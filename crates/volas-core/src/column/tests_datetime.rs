@@ -79,7 +79,7 @@ fn dt_fields_match_expected_and_preserve_nat() {
         (DatetimeField::DaysInMonth, [Some(31), None, Some(29), Some(31), Some(30)]),
     ];
     for &(field, expected) in cases {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let out = col.dt_field(field, &mut budget).unwrap();
         assert_eq!(out.dtype(), DType::I64, "{field:?}");
         assert_eq!(i64_opt(&out), expected, "{field:?}");
@@ -99,7 +99,7 @@ fn dt_predicates_match_expected_and_preserve_nat() {
         (DatetimePredicate::IsLeapYear, [Some(false), None, Some(true), Some(false), Some(true)]),
     ];
     for &(pred, expected) in cases {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let out = col.dt_predicate(pred, &mut budget).unwrap();
         assert_eq!(out.dtype(), DType::Bool, "{pred:?}");
         assert_eq!(bool_opt(&out), expected, "{pred:?}");
@@ -109,7 +109,7 @@ fn dt_predicates_match_expected_and_preserve_nat() {
 #[test]
 fn dt_names_and_strftime_cover_fixed_variable_empty_and_all_nat() {
     let col = sample_col();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
 
     let days = col.dt_name(DatetimeName::Day, &mut budget).unwrap();
     assert_eq!(days.dtype(), DType::Utf8);
@@ -160,7 +160,7 @@ fn dt_names_and_strftime_cover_fixed_variable_empty_and_all_nat() {
 #[test]
 fn dt_round_and_round_freq_handle_modes_nat_and_errors() {
     let col = sample_col();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
 
     let norm = col.dt_round(datetime::NS_PER_DAY, Rounding::Floor, &mut budget).unwrap();
     assert_eq!(norm.dtype(), DType::Datetime);
@@ -195,10 +195,10 @@ fn dt_round_and_round_freq_handle_modes_nat_and_errors() {
 
     // Rounding overflow rolls back caller budget cleanly.
     let max_col = Column::datetime(vec![i64::MAX]).unwrap();
-    let mut ov_budget = MemoryBudget::host_default();
+    let mut ov_budget = MemoryBudget::tracked();
     let err = max_col.dt_round(datetime::NS_PER_DAY, Rounding::Ceil, &mut ov_budget).unwrap_err();
     assert!(matches!(err, VolasError::Overflow(_)), "unexpected error: {err:?}");
-    assert_eq!(ov_budget.committed(), 0);
+    assert_eq!(ov_budget.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn dt_isocalendar_handles_iso_boundaries_nat_empty_and_preserves_index() {
     ]);
     let idx = Index::new(None, IndexKind::Int64(vec![10, 20, 30, 40].into())).unwrap();
     let series = Series::new(Some("t".into()), col, SharedIndex::try_new(idx).unwrap()).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
 
     let df = series.dt_isocalendar(&mut budget).unwrap();
     assert_eq!(df.names(), &["year", "week", "day"]);
@@ -228,7 +228,7 @@ fn dt_isocalendar_handles_iso_boundaries_nat_empty_and_preserves_index() {
 
 #[test]
 fn dt_primitives_reject_non_datetime_and_enforce_budget() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let ints = Column::i64(vec![1, 2, 3]);
     assert!(matches!(ints.dt_field(DatetimeField::Year, &mut budget), Err(VolasError::DType(_))));
     assert!(matches!(ints.dt_predicate(DatetimePredicate::IsLeapYear, &mut budget), Err(VolasError::DType(_))));
@@ -239,13 +239,13 @@ fn dt_primitives_reject_non_datetime_and_enforce_budget() {
     assert!(matches!(ints.dt_isocalendar(&mut budget), Err(VolasError::DType(_))));
 
     let col = sample_col();
-    let mut tight = MemoryBudget::with_cap(Some(8));
+    let mut tight = MemoryBudget::with_cap(8);
     assert!(matches!(col.dt_field(DatetimeField::Year, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
     assert!(matches!(col.dt_name(DatetimeName::Day, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
     assert!(matches!(col.dt_strftime("%Y-%m-%d", &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
     assert!(matches!(col.dt_isocalendar(&mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 }

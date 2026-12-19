@@ -6,7 +6,7 @@ use volas_numeric::{exact::SliceSum, product::ScaledProduct};
 
 use crate::dtype::DType;
 use crate::error::Result;
-use crate::materialization::{AdmittedBatch, AdmittedVec, BudgetScope};
+use crate::materialization::{AdmittedVec, AllocSink};
 #[cfg(test)]
 use crate::materialization::vec_bytes;
 use crate::numeric::{overflow, Numeric};
@@ -14,11 +14,11 @@ pub use crate::ops::RankMethod;
 
 /// Cumulative sum over dense values (propagating present `NaN`); an integer
 /// overflow is an error.
-pub fn cumsum<T: Numeric>(v: &[T], scope: &mut BudgetScope<'_>) -> Result<AdmittedVec<T>> {
+pub fn cumsum<T: Numeric>(v: &[T], sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<T>> {
     if T::DTYPE.is_float() {
-        return float_cumsum(v, scope);
+        return float_cumsum(v, sink);
     }
-    running(v, T::ZERO, T::checked_add, "cumsum", scope)
+    running(v, T::ZERO, T::checked_add, "cumsum", sink)
 }
 
 /// Advance a checked integer accumulator for each value.
@@ -27,13 +27,13 @@ fn running<T: Numeric>(
     seed: T,
     op: fn(T, T) -> Option<T>,
     name: &str,
-    scope: &mut BudgetScope<'_>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
     let mut acc = seed;
     try_collect(v.len(), v.iter().map(|&x| {
         acc = op(acc, x).ok_or_else(|| overflow(T::DTYPE, name))?;
         Ok(acc)
-    }), scope)
+    }), sink)
 }
 
 /// Collect `n` fallible values into an exactly sized admitted buffer (a `Result`
@@ -41,69 +41,46 @@ fn running<T: Numeric>(
 pub(crate) fn try_collect<T>(
     n: usize,
     items: impl Iterator<Item = Result<T>>,
-    scope: &mut BudgetScope<'_>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
-    let ws = scope.workspace("column values");
-    let mut out = ws.vec::<T>(n)?;
+    let mut val_sink = sink.with_role("column values");
+    let mut out = val_sink.vec::<T>(n)?;
     for item in items {
-        out.try_push(item?, &ws)?;
+        out.try_push(item?, &mut val_sink)?;
     }
-    Ok(out)
-}
-
-/// Collect `n` fallible values into an exactly sized buffer carved from `batch`.
-pub(crate) fn try_collect_in_batch<T>(
-    n: usize,
-    items: impl Iterator<Item = Result<T>>,
-    batch: &mut AdmittedBatch,
-) -> Result<AdmittedVec<T>> {
-    let mut out = batch.take_vec::<T>(n, "column values")?;
-    for item in items {
-        out.push_reserved(item?);
-    }
+    drop(val_sink);
     Ok(out)
 }
 
 /// Collect exact-size values into a fallibly reserved admitted buffer.
 pub(crate) fn collect_rows<T>(
     items: impl ExactSizeIterator<Item = T>,
-    scope: &mut BudgetScope<'_>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
-    let ws = scope.workspace("column values");
-    let mut out = ws.vec::<T>(items.len())?;
+    let mut val_sink = sink.with_role("column values");
+    let mut out = val_sink.vec::<T>(items.len())?;
     for item in items {
-        out.try_push(item, &ws)?;
+        out.try_push(item, &mut val_sink)?;
     }
-    Ok(out)
-}
-
-/// Collect exact-size values into an exactly sized buffer carved from `batch`.
-pub(crate) fn collect_rows_in_batch<T>(
-    items: impl ExactSizeIterator<Item = T>,
-    batch: &mut AdmittedBatch,
-) -> Result<AdmittedVec<T>> {
-    let mut out = batch.take_vec::<T>(items.len(), "column values")?;
-    for item in items {
-        out.push_reserved(item);
-    }
+    drop(val_sink);
     Ok(out)
 }
 
 /// Cumulative maximum over dense values (propagating present `NaN`), dtype-preserving.
-pub fn cummax<T: Numeric>(v: &[T], scope: &mut BudgetScope<'_>) -> Result<AdmittedVec<T>> {
-    cum_extreme(v, true, scope)
+pub fn cummax<T: Numeric>(v: &[T], sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<T>> {
+    cum_extreme(v, true, sink)
 }
 
 /// Cumulative minimum over dense values (propagating present `NaN`), dtype-preserving.
-pub fn cummin<T: Numeric>(v: &[T], scope: &mut BudgetScope<'_>) -> Result<AdmittedVec<T>> {
-    cum_extreme(v, false, scope)
+pub fn cummin<T: Numeric>(v: &[T], sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<T>> {
+    cum_extreme(v, false, sink)
 }
 
 /// Running extreme over dense values, retaining a participating NaN.
 fn cum_extreme<T: Numeric>(
     v: &[T],
     want_max: bool,
-    scope: &mut BudgetScope<'_>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
     let mut acc: Option<T> = None;
     collect_rows(v.iter().map(|&x| {
@@ -115,25 +92,16 @@ fn cum_extreme<T: Numeric>(
         };
         acc = Some(next);
         next
-    }), scope)
+    }), sink)
 }
 
 /// Dtype-preserving element-wise absolute value. A NaN keeps its payload.
 /// The absolute value of the minimum integer overflows its dtype.
-#[cfg(test)]
-fn abs<T: Numeric>(v: &[T], scope: &mut BudgetScope<'_>) -> Result<AdmittedVec<T>> {
-    let mut batch = scope
-        .workspace("column values")
-        .admit_batch(v.len(), crate::materialization::vec_bytes::<T>(v.len()))?;
-    abs_in_batch(v, &mut batch)
-}
-
-/// Dtype-preserving element-wise absolute value carved from `batch`.
-pub(crate) fn abs_in_batch<T: Numeric>(
+pub(crate) fn abs_in<T: Numeric>(
     v: &[T],
-    batch: &mut AdmittedBatch,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
-    try_collect_in_batch(
+    try_collect(
         v.len(),
         v.iter().map(|&x| {
             if x.is_nan_value() {
@@ -142,20 +110,20 @@ pub(crate) fn abs_in_batch<T: Numeric>(
                 x.checked_abs().ok_or_else(|| overflow(T::DTYPE, "abs"))
             }
         }),
-        batch,
+        sink,
     )
 }
 
 /// Cumulative product over dense values (propagating present `NaN`); an
 /// integer overflow is an error.
-pub fn cumprod<T: Numeric>(v: &[T], scope: &mut BudgetScope<'_>) -> Result<AdmittedVec<T>> {
+pub fn cumprod<T: Numeric>(v: &[T], sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<T>> {
     if T::DTYPE.is_float() {
         return collect_rows(
             float_running(v, ScaledProduct::default(), ScaledProduct::multiply, product_value::<T>),
-            scope,
+            sink,
         );
     }
-    running(v, T::ONE, T::checked_mul, "cumprod", scope)
+    running(v, T::ONE, T::checked_mul, "cumprod", sink)
 }
 
 /// One exact floating accumulator lives beside the output while the column runs.
@@ -163,17 +131,25 @@ pub(crate) fn sum_scratch_bytes(dtype: DType, rows: usize) -> u128 {
     if dtype.is_float() && rows != 0 { size_of::<SliceSum>() as u128 } else { 0 }
 }
 
-fn float_cumsum<T: Numeric>(v: &[T], scope: &mut BudgetScope<'_>) -> Result<AdmittedVec<T>> {
+fn float_cumsum<T: Numeric>(v: &[T], sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<T>> {
     let rows = v.len();
-    let ws = scope.workspace("floating cumsum rows");
+    let mut val_sink = sink.with_role("floating cumsum rows");
     if rows == 0 {
-        return ws.vec::<T>(0);
+        let out = val_sink.vec::<T>(0)?;
+        drop(val_sink);
+        return Ok(out);
     }
-    let _scratch = ws.reserve(1, sum_scratch_bytes(T::DTYPE, rows))?;
-    let mut out = ws.vec::<T>(rows)?;
+    let _scratch = if val_sink.remaining_credit().is_none() {
+        Some(val_sink.reserve(1, sum_scratch_bytes(T::DTYPE, rows))?)
+    } else {
+        None
+    };
+    let mut out = val_sink.vec::<T>(rows)?;
     for item in float_running(v, SliceSum::default(), SliceSum::add, sum_value::<T>) {
-        out.try_push(item, &ws)?;
+        out.try_push(item, &mut val_sink)?;
     }
+    drop(_scratch);
+    drop(val_sink);
     Ok(out)
 }
 
@@ -202,38 +178,22 @@ fn product_value<T: Numeric>(product: &ScaledProduct) -> f64 {
 /// `pct`) serves every ordered dtype (numeric by value, `str` lexically,
 /// `datetime` by raw `i64`), not just `f64`. Invalid positions rank `NaN`; `cmp`
 /// is only ever called on positions that pass `is_valid`.
-#[cfg(test)]
-pub fn rank_by(
-    n: usize,
-    is_valid: impl Fn(usize) -> bool,
-    cmp: impl Fn(usize, usize) -> Ordering,
-    method: RankMethod,
-    ascending: bool,
-    pct: bool,
-    scope: &mut BudgetScope<'_>,
-) -> Result<AdmittedVec<f64>> {
-    let peak = crate::materialization::vec_bytes::<usize>(n)
-        .saturating_add(crate::materialization::vec_bytes::<f64>(n));
-    let mut batch = scope.workspace("rank values").admit_batch(n, peak)?;
-    rank_by_in_batch(n, is_valid, cmp, method, ascending, pct, &mut batch, scope)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rank_by_in_batch(
+pub(crate) fn rank_by_in(
     n: usize,
     is_valid: impl Fn(usize) -> bool,
     cmp: impl Fn(usize, usize) -> Ordering,
     method: RankMethod,
     ascending: bool,
     pct: bool,
-    batch: &mut AdmittedBatch,
-    scope: &mut BudgetScope<'_>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<f64>> {
-    let idx_ws = scope.workspace("rank index");
-    let mut idx = batch.take_vec::<usize>(n, "rank index")?;
+    let mut idx_sink = sink.with_role("rank index");
+    let mut idx = idx_sink.vec::<usize>(n)?;
     for i in (0..n).filter(|&i| is_valid(i)) {
-        idx.try_push(i, &idx_ws)?;
+        idx.try_push(i, &mut idx_sink)?;
     }
+    drop(idx_sink);
     let cnt = idx.len();
     // Sort surviving positions by value (stable, so `First` keeps input order).
     idx.as_mut_slice().sort_unstable_by(|&a, &b| {
@@ -242,11 +202,12 @@ pub(crate) fn rank_by_in_batch(
         order.then_with(|| a.cmp(&b))
     });
 
-    let out_ws = scope.workspace("rank values");
-    let mut out = batch.take_vec::<f64>(n, "rank values")?;
+    let mut out_sink = sink.with_role("rank values");
+    let mut out = out_sink.vec::<f64>(n)?;
     for _ in 0..n {
-        out.try_push(f64::NAN, &out_ws)?;
+        out.try_push(f64::NAN, &mut out_sink)?;
     }
+    drop(out_sink);
     let idx_slice = idx.as_slice();
     let out_slice = out.as_mut_slice();
     let mut dense_rank = 0.0;
@@ -303,27 +264,56 @@ mod tests {
     #[test]
     fn dense_cumulatives_propagate_nan() {
         use crate::MemoryBudget;
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let mut scope = budget.scope();
-        assert!(eq(cumsum(&[1.0, nan(), 2.0, 3.0], &mut scope).unwrap().as_slice(), &[1.0, nan(), nan(), nan()]));
-        assert!(eq(cummax(&[1.0, nan(), 2.0, 4.0], &mut scope).unwrap().as_slice(), &[1.0, nan(), nan(), nan()]));
-        assert!(eq(cummin(&[3.0, nan(), 1.0, 2.0], &mut scope).unwrap().as_slice(), &[3.0, nan(), nan(), nan()]));
-        assert!(eq(cumprod(&[1.0, nan(), 2.0, 4.0], &mut scope).unwrap().as_slice(), &[1.0, nan(), nan(), nan()]));
+        let mut sink = scope.sink("stats test");
+        assert!(eq(cumsum(&[1.0, nan(), 2.0, 3.0], &mut sink).unwrap().as_slice(), &[1.0, nan(), nan(), nan()]));
+        assert!(eq(cummax(&[1.0, nan(), 2.0, 4.0], &mut sink).unwrap().as_slice(), &[1.0, nan(), nan(), nan()]));
+        assert!(eq(cummin(&[3.0, nan(), 1.0, 2.0], &mut sink).unwrap().as_slice(), &[3.0, nan(), nan(), nan()]));
+        assert!(eq(cumprod(&[1.0, nan(), 2.0, 4.0], &mut sink).unwrap().as_slice(), &[1.0, nan(), nan(), nan()]));
         // leading NaN: accumulator stays unset until the first finite value
-        assert!(eq(cummax(&[nan(), 5.0, 3.0], &mut scope).unwrap().as_slice(), &[nan(), nan(), nan()]));
-        assert!(eq(cumsum(&[], &mut scope).unwrap().as_slice(), &[]));
+        assert!(eq(cummax(&[nan(), 5.0, 3.0], &mut sink).unwrap().as_slice(), &[nan(), nan(), nan()]));
+        assert!(eq(cumsum(&[], &mut sink).unwrap().as_slice(), &[]));
         // integer overflow is an error, never a wrap
-        assert!(cumsum(&[i64::MAX, 1], &mut scope).is_err());
-        assert!(cumprod(&[i64::MAX, 2], &mut scope).is_err());
-        assert!(abs(&[i64::MIN], &mut scope).is_err());
-        assert_eq!(abs(&[-2_i64, 3], &mut scope).unwrap().as_slice(), &[2, 3]);
-        assert!(eq(abs(&[-2.0, nan()], &mut scope).unwrap().as_slice(), &[2.0, nan()]));
+        assert!(cumsum(&[i64::MAX, 1], &mut sink).is_err());
+        assert!(cumprod(&[i64::MAX, 2], &mut sink).is_err());
+        drop(sink);
+        scope.commit();
+
+        let abs_handle = crate::BudgetLedgerHandle::tracked();
+        let mut abs_budget = abs_handle.open_budget();
+        let run_abs_i64 = |v: &[i64], b: &mut MemoryBudget| {
+            let mut scope = b.scope();
+            let res = {
+                let mut sink = scope.pre_reserve("abs values", v.len(), vec_bytes::<i64>(v.len())).unwrap();
+                abs_in(v, &mut sink)
+            };
+            if res.is_ok() {
+                scope.commit();
+            }
+            res
+        };
+        let run_abs_f64 = |v: &[f64], b: &mut MemoryBudget| {
+            let mut scope = b.scope();
+            let res = {
+                let mut sink = scope.pre_reserve("abs values", v.len(), vec_bytes::<f64>(v.len())).unwrap();
+                abs_in(v, &mut sink)
+            };
+            if res.is_ok() {
+                scope.commit();
+            }
+            res
+        };
+        assert!(run_abs_i64(&[i64::MIN], &mut abs_budget).is_err());
+        assert_eq!(run_abs_i64(&[-2_i64, 3], &mut abs_budget).unwrap().as_slice(), &[2, 3]);
+        assert!(eq(run_abs_f64(&[-2.0, nan()], &mut abs_budget).unwrap().as_slice(), &[2.0, nan()]));
+        assert_eq!(abs_handle.committed(), 0);
     }
 
     #[test]
     fn floating_sum_and_cumsum_admit_the_co_resident_peak() {
         use crate::materialization::buffer_bytes;
-        use crate::{Column, MemoryBudget, UnaryOp, VolasError};
+        use crate::{BudgetLedgerHandle, Column, UnaryOp, VolasError};
 
         let separated: Vec<_> = (0..17).map(|i| 2f64.powi(60 * i)).collect();
         let huge = 2f64.powi(1023);
@@ -333,32 +323,37 @@ mod tests {
             let scratch = size_of::<SliceSum>() as u64;
             let payload = vec_bytes::<f64>(values.len()) as u64;
             let output = buffer_bytes::<f64>(values.len()) as u64;
-            let cap = |bytes| MemoryBudget::with_cap(Some(bytes));
 
-            let mut short_vec = cap(scratch + payload - 1);
+            let short_handle = BudgetLedgerHandle::with_cap(scratch + payload - 1);
+            let mut short_vec = short_handle.open_budget();
             {
                 let mut scope = short_vec.scope();
-                assert!(matches!(float_cumsum(&values, &mut scope), Err(VolasError::Memory(_))));
+                let mut sink = scope.sink("floating cumsum rows");
+                assert!(matches!(float_cumsum(&values, &mut sink), Err(VolasError::Memory(_))));
             }
-            assert_eq!(short_vec.committed(), 0);
-            let mut exact_vec = cap(scratch + payload);
+            assert_eq!(short_handle.committed(), 0);
+            let exact_vec_handle = BudgetLedgerHandle::with_cap(scratch + payload);
+            let mut exact_vec = exact_vec_handle.open_budget();
             {
                 let mut scope = exact_vec.scope();
-                let out = float_cumsum(&values, &mut scope).unwrap();
+                let mut sink = scope.sink("floating cumsum rows");
+                let out = float_cumsum(&values, &mut sink).unwrap();
                 assert_eq!(out.as_slice()[values.len() - 1], expected);
             }
-            assert_eq!(exact_vec.committed(), 0);
+            assert_eq!(exact_vec_handle.committed(), 0);
 
-            let mut too_small = cap(output - 1);
+            let too_small_handle = BudgetLedgerHandle::with_cap(output - 1);
+            let mut too_small = too_small_handle.open_budget();
             assert!(matches!(
                 input.unary_in_budget(UnaryOp::CumSum, &mut too_small),
                 Err(VolasError::Memory(_))
             ));
-            assert_eq!(too_small.committed(), 0);
+            assert_eq!(too_small_handle.committed(), 0);
 
-            let mut exact = cap(output);
+            let exact_handle = BudgetLedgerHandle::with_cap(output);
+            let mut exact = exact_handle.open_budget();
             let result = input.unary_in_budget(UnaryOp::CumSum, &mut exact).unwrap();
-            assert_eq!(exact.committed(), u128::from(output));
+            assert_eq!(exact_handle.committed(), u128::from(output));
             assert_eq!(result.get_f64(values.len() - 1), expected);
             assert_eq!(before.to_f64_vec(), input.to_f64_vec());
             assert_eq!(input.to_f64_vec().unwrap(), values);
@@ -371,12 +366,18 @@ mod tests {
         use RankMethod::*;
         let v = [3.0, 1.0, 1.0, 2.0, nan()];
         let r = |m, asc, pct| {
-            let mut budget = MemoryBudget::host_default();
+            let mut budget = MemoryBudget::tracked();
             let mut scope = budget.scope();
-            rank_by(v.len(), |i| !v[i].is_nan(), |a, b| v[a].partial_cmp(&v[b]).unwrap(), m, asc, pct, &mut scope)
-                .unwrap()
-                .into_parts()
-                .0
+            let peak = vec_bytes::<usize>(v.len()).saturating_add(vec_bytes::<f64>(v.len()));
+            let out = {
+                let mut sink = scope.pre_reserve("rank values", v.len(), peak).unwrap();
+                rank_by_in(v.len(), |i| !v[i].is_nan(), |a, b| v[a].partial_cmp(&v[b]).unwrap(), m, asc, pct, &mut sink)
+                    .unwrap()
+                    .into_parts()
+                    .0
+            };
+            scope.commit();
+            out
         };
         assert!(eq(&r(Average, true, false), &[4.0, 1.5, 1.5, 3.0, nan()]));
         assert!(eq(&r(Min, true, false), &[4.0, 1.0, 1.0, 3.0, nan()]));
@@ -390,14 +391,19 @@ mod tests {
         assert!(eq(&r(Dense, true, true), &[1.0, 1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, nan()]));
         // all-NaN: every rank is NaN, pct is a no-op
         let all_nan = [nan(), nan()];
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
-        assert!(eq(
-            rank_by(all_nan.len(), |i| !all_nan[i].is_nan(), |a, b| all_nan[a].partial_cmp(&all_nan[b]).unwrap(), Average, true, true, &mut scope)
-                .unwrap()
-                .as_slice(),
-            &[nan(), nan()],
-        ));
+        let peak = vec_bytes::<usize>(all_nan.len()).saturating_add(vec_bytes::<f64>(all_nan.len()));
+        {
+            let mut sink = scope.pre_reserve("rank values", all_nan.len(), peak).unwrap();
+            assert!(eq(
+                rank_by_in(all_nan.len(), |i| !all_nan[i].is_nan(), |a, b| all_nan[a].partial_cmp(&all_nan[b]).unwrap(), Average, true, true, &mut sink)
+                    .unwrap()
+                    .as_slice(),
+                &[nan(), nan()],
+            ));
+        }
+        scope.commit();
     }
 
 

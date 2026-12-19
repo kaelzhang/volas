@@ -15,18 +15,19 @@ impl Column {
         if !self.is_valid(0) {
             return Column::na_of(self.dtype(), count);
         }
-        let budget = MemoryBudget::host_default();
-        let ws = budget.workspace("broadcast values");
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("broadcast values");
         macro_rules! values {
             ($buf:ident) => {{
-                let mut out = ws.vec(count)?;
+                let mut out = sink.vec(count)?;
                 for _ in 0..count {
-                    out.try_push($buf[0], &ws)?;
+                    out.try_push($buf[0], &mut sink)?;
                 }
                 out.into_parts().0
             }};
         }
-        Ok(match &self.data {
+        let col = match &self.data {
             ColumnValues::F64(v) => Column::f64(values!(v)),
             ColumnValues::F32(v) => Column::f32(values!(v)),
             ColumnValues::Datetime(v) => Column::datetime(values!(v))?,
@@ -37,7 +38,10 @@ impl Column {
                 let values = StrBuffer::repeat(v.get(0), count)?;
                 Column { data: ColumnValues::Str(values), validity: Validity::dense() }
             }
-        })
+        };
+        drop(sink);
+        scope.commit();
+        Ok(col)
     }
 
     /// Build an `F64` column.
@@ -131,22 +135,25 @@ impl Column {
     pub fn str_from_options(cells: impl IntoIterator<Item = Option<String>>) -> Column {
         let cells = cells.into_iter();
         let mut builder = crate::StrBufferBuilder::with_capacity(cells.size_hint().0);
-        let budget = MemoryBudget::host_default();
-        let ws = budget.workspace("column validity");
-        let mut valid = ws.vec::<bool>(cells.size_hint().0)
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("column validity");
+        let mut valid = sink.vec::<bool>(cells.size_hint().0)
             .expect("validity buffer for materialized values");
         for cell in cells {
             match cell {
                 Some(s) => {
-                    valid.try_push(true, &ws).expect("validity buffer for materialized values");
+                    valid.try_push(true, &mut sink).expect("validity buffer for materialized values");
                     builder.push(&s);
                 }
                 None => {
-                    valid.try_push(false, &ws).expect("validity buffer for materialized values");
+                    valid.try_push(false, &mut sink).expect("validity buffer for materialized values");
                     builder.push("");
                 }
             }
         }
+        drop(sink);
+        scope.commit();
         let valid = valid.into_parts().0;
         let validity = Validity::from_valid_iter(valid.len(), valid).expect("validity bitmap for materialized values");
         Column { data: ColumnValues::Str(builder.finish()), validity }
@@ -242,14 +249,10 @@ impl Column {
     /// Returns [`VolasError::Overflow`] if the column layout cannot be represented
     /// or [`VolasError::Memory`] if it exceeds host physical memory.
     pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
-        let mut budget = crate::MemoryBudget::ephemeral_host();
-        let mut scope = budget.scope();
-        let out = Self::na_of_funded(dtype, len, &mut scope)?;
-        scope.commit();
-        Ok(out)
+        Self::na_of_in_budget(dtype, len, &mut crate::MemoryBudget::unbounded())
     }
 
-    pub(crate) fn na_of_funded(dtype: DType, len: usize, scope: &mut crate::BudgetScope<'_>) -> Result<Column> {
+    pub(crate) fn na_of_in_budget(dtype: DType, len: usize, budget: &mut MemoryBudget) -> Result<Column> {
         use crate::materialization::{buffer_bytes, capacity_overflow, utf8_buffer_bytes};
         let value_bytes = match dtype {
             DType::Utf8 => len.checked_add(1).and_then(|n| n.checked_mul(8)),
@@ -272,21 +275,25 @@ impl Column {
             DType::I32 => buffer_bytes::<i32>(len),
             DType::Bool => buffer_bytes::<bool>(len),
         };
-        let ws = scope.workspace("missing column values");
-        let mut batch = ws.admit_batch(len, peak)?;
-        Self::na_of_in_batch(dtype, len, &mut batch)
+        let mut scope = budget.scope();
+        let mut sink = scope.pre_reserve("missing column values", len, peak)?;
+        let out = Self::na_of_in(dtype, len, &mut sink)?;
+        drop(sink);
+        scope.commit();
+        Ok(out)
     }
 
-    pub(crate) fn na_of_in_batch(
+    pub(crate) fn na_of_in(
         dtype: DType,
         len: usize,
-        batch: &mut crate::materialization::AdmittedBatch,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Column> {
+        let mut val_sink = sink.with_role("missing column values");
         macro_rules! fill {
             ($value:expr) => {{
-                let mut values = batch.take_vec(len, "missing column values")?;
+                let mut values = val_sink.vec(len)?;
                 values.resize_within_capacity(len, $value);
-                batch.take_buffer(values)?
+                val_sink.buffer(values)?
             }};
         }
         let data = match dtype {
@@ -300,18 +307,20 @@ impl Column {
                 let off_cap = len
                     .checked_add(1)
                     .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-                let mut offsets = batch.take_vec::<i64>(off_cap, "string offsets")?;
+                let mut off_sink = val_sink.with_role("string offsets");
+                let mut offsets = off_sink.vec::<i64>(off_cap)?;
                 offsets.resize_within_capacity(off_cap, 0);
-                let data = batch.take_vec::<u8>(0, "missing column values")?;
+                let offsets_buf = off_sink.buffer(offsets)?;
+                drop(off_sink);
+                let data = val_sink.vec::<u8>(0)?;
+                let data_buf = val_sink.buffer(data)?;
+                drop(val_sink);
                 let validity = Validity::missing_prefix(len, len);
-                let strbuf = StrBuffer::try_from_buffers(
-                    batch.take_buffer(offsets)?,
-                    batch.take_buffer(data)?,
-                    &validity,
-                )?;
+                let strbuf = StrBuffer::try_from_buffers(offsets_buf, data_buf, &validity)?;
                 return Ok(Column { data: ColumnValues::Str(strbuf), validity });
             }
         };
+        drop(val_sink);
         Ok(Column { data, validity: Validity::missing_prefix(len, len) })
     }
 
@@ -325,15 +334,21 @@ where
 {
     let cells = cells.into_iter();
     let rows = cells.size_hint().0;
-    let budget = MemoryBudget::host_default();
-    let val_ws = budget.workspace("column values");
-    let flag_ws = budget.workspace("column validity");
-    let mut values = val_ws.vec::<T>(rows)?;
-    let mut valid = flag_ws.vec::<bool>(rows)?;
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("column values");
+    let mut values = sink.vec::<T>(rows)?;
+    let mut valid = sink.with_role("column validity").vec::<bool>(rows)?;
     for cell in cells {
-        valid.try_push(cell.is_some(), &flag_ws)?;
-        values.try_push(cell.unwrap_or_else(|| placeholder.clone()), &val_ws)?;
+        {
+            let mut flag_sink = sink.with_role("column validity");
+            valid.try_push(cell.is_some(), &mut flag_sink)?;
+            drop(flag_sink);
+        }
+        values.try_push(cell.unwrap_or_else(|| placeholder.clone()), &mut sink)?;
     }
+    drop(sink);
+    scope.commit();
     let values = values.into_parts().0;
     let valid = valid.into_parts().0;
     let validity = Validity::from_valid_iter(values.len(), valid)?;

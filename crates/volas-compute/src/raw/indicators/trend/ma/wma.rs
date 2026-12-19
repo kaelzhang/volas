@@ -1,6 +1,6 @@
 //! Amortized O(n) careful pass for weighted moving average (`wma`).
 
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::{AdmittedVec, AllocSink};
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
 use volas_numeric::{SpillBudget, SpillExhausted};
@@ -13,10 +13,10 @@ volas_numeric::fma_dispatch! {
 pub(super) fn wma_careful(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
-) -> VolasResult<Vec<f64>> {
+    workspace: &mut AllocSink<'_, '_>,
+) -> VolasResult<AdmittedVec<f64>> {
     let n = data.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(workspace, n, f64::NAN)?;
     let spill = workspace.admit_wide_spill()?;
     let memory = || workspace.over_budget_for_spill("weighted moving average recovery");
     let denom = wma_weight_sum(period);
@@ -90,7 +90,7 @@ pub(super) fn wma_careful(
     let first = settle_read(data, period, denom, period - 1, bad, &mut sum, &mut wsum, &mut amort, &spill)
         .map_err(|_| memory())?;
     // SAFETY: `period <= n`, so `period - 1` is in range.
-    out[period - 1] = first;
+    out.as_mut_slice()[period - 1] = first;
     for i in period..n {
         let entering = data[i];
         let leaving = data[i - period];
@@ -111,7 +111,7 @@ pub(super) fn wma_careful(
                 went_out.then_some(leaving),
             );
         }
-        out[i] = settle_read(data, period, denom, i, bad, &mut sum, &mut wsum, &mut amort, &spill)
+        out.as_mut_slice()[i] = settle_read(data, period, denom, i, bad, &mut sum, &mut wsum, &mut amort, &spill)
             .map_err(|_| memory())?;
     }
     Ok(out)

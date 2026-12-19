@@ -100,7 +100,7 @@ impl PySeries {
     /// — the Series-level mirror of `df.tz_localize`.
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let tzv = tz_from_py(tz)?;
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let inner = self.inner.tz_localize(Some(tzv), &mut budget).map_err(pyerr)?;
         Ok(PySeries { inner })
     }

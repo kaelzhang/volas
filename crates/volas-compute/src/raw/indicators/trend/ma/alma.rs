@@ -3,9 +3,9 @@ use crate::missing;
 use volas_numeric::wide::Wide;
 
 /// Fallible workspace-admitted version of [`alma`].
-pub(crate) fn alma_with_workspace(
+pub(crate) fn alma_in(
     close: &[f64], period: usize, offset: f64, sigma: f64,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
     let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;

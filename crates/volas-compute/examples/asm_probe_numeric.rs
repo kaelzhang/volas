@@ -10,15 +10,25 @@ use volas_core::MemoryBudget;
 #[inline(never)]
 #[no_mangle]
 pub fn probe_ma(close: &[f64], period: usize) -> Vec<f64> {
-    let ws = MemoryBudget::host_default().workspace("probe ma");
-    sma_pass(close, period, &ws).expect("probe ma")
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("probe ma");
+    let out = sma_pass(close, period, &mut sink).expect("probe ma");
+    drop(sink);
+    scope.commit();
+    out
 }
 
 #[inline(never)]
 #[no_mangle]
 pub fn probe_ema(close: &[f64], period: usize) -> Vec<f64> {
-    let ws = MemoryBudget::host_default().workspace("probe ema");
-    ema(close, period, &ws).expect("probe ema")
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("probe ema");
+    let out = ema(close, period, &mut sink).expect("probe ema");
+    drop(sink);
+    scope.commit();
+    out
 }
 
 fn main() {

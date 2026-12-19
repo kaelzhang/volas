@@ -82,18 +82,26 @@ impl FormingRecord {
 }
 
 pub fn encode_forming(bar: &FormingBar, budget: &mut MemoryBudget) -> Vec<u8> {
-    let scope = budget.scope();
-    let ws = scope.workspace("test forming record");
-    let mut out: AdmittedVec<u8> = ws.vec(64).expect("admit test vec");
-    bar.encode_state(&mut out, &ws).expect("encode forming bar");
+    let mut scope = budget.scope();
+    let out = {
+        let mut sink = scope.sink("test forming record");
+        let mut out: AdmittedVec<u8> = sink.vec(64).expect("admit test vec");
+        bar.encode_state(&mut out, &mut sink).expect("encode forming bar");
+        out
+    };
+    scope.commit();
     out.as_slice().to_vec()
 }
 
 pub fn encode_frame(frame: &DataFrame, budget: &mut MemoryBudget) -> Vec<u8> {
-    let scope = budget.scope();
-    let ws = scope.workspace("test raw frame");
-    let mut out: AdmittedVec<u8> = ws.vec(64).expect("admit test vec");
-    frame.encode_record(&mut out, &ws).expect("encode raw frame");
+    let mut scope = budget.scope();
+    let out = {
+        let mut sink = scope.sink("test raw frame");
+        let mut out: AdmittedVec<u8> = sink.vec(64).expect("admit test vec");
+        frame.encode_record(&mut out, &mut sink).expect("encode raw frame");
+        out
+    };
+    scope.commit();
     out.as_slice().to_vec()
 }
 

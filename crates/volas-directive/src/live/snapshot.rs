@@ -1,7 +1,7 @@
 //! Sole binary continuation envelope (`VOLASCT1`) for [`LiveFrame`].
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
+use volas_core::materialization::{AdmittedVec, AllocSink};
 use volas_core::{Column, DType, DataFrame, IndexKind, MemoryBudget, Result, VolasError};
 use volas_time::FormingBar;
 
@@ -141,48 +141,57 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> std::result::Result<ContinuationBytes, ServiceError> {
         let mut scope = budget.scope();
-        let workspace = scope.workspace("live continuation envelope");
-        let mut out = workspace.vec::<u8>(64)?;
-        out.try_extend_from_slice(MAGIC, &workspace)?;
+        let mut sink = scope.sink("live continuation envelope");
+        let mut out = sink.vec::<u8>(64)?;
+        out.try_extend_from_slice(MAGIC, &mut sink)?;
 
         // 1. Physical frame binding
-        write_section(&mut out, TAG_FRAME_BINDING, &workspace, |buf, ws| {
+        write_section(&mut out, TAG_FRAME_BINDING, &mut sink, |buf, ws| {
             encode_frame_binding(self, buf, ws)
         })?;
 
         // 2. Coordinates, staleness, lead count, and optional bounded window
-        write_section(&mut out, TAG_COORDINATES, &workspace, |buf, ws| {
+        write_section(&mut out, TAG_COORDINATES, &mut sink, |buf, ws| {
             encode_coordinates(self, buf, ws)
         })?;
 
         // 3. Source generations in coordinate order
         let retained = self.retained_start()..self.origin + self.height();
         let source_history = self.source.snapshot(retained);
-        write_section(&mut out, TAG_SOURCE_GENERATIONS, &workspace, |buf, ws| {
+        write_section(&mut out, TAG_SOURCE_GENERATIONS, &mut sink, |buf, ws| {
             encode_source_history(&source_history, buf, ws)
         })?;
 
         // 4. Retained lead columns in physical schema order
-        write_section(&mut out, TAG_LEAD_COLUMNS, &workspace, |buf, ws| {
-            encode_lead_columns(self, buf, ws, &mut scope)
+        drop(sink);
+        let lead_entries = match &self.lead {
+            Some(lead) if lead.len() > 0 => {
+                lead.export_ordered_in(self.frame.names(), &mut scope)?
+            }
+            _ => Vec::new(),
+        };
+        let mut sink = scope.sink("live continuation envelope");
+        write_section(&mut out, TAG_LEAD_COLUMNS, &mut sink, |buf, ws| {
+            encode_lead_columns(lead_entries, buf, ws)
         })?;
 
         // 5. Computed entries in physical schema order
-        write_section(&mut out, TAG_COMPUTED_ENTRIES, &workspace, |buf, ws| {
+        write_section(&mut out, TAG_COMPUTED_ENTRIES, &mut sink, |buf, ws| {
             encode_computed_entries(self, buf, ws)
         })?;
 
         // 6. Optional Time subrecord
         if let Some(forming) = &self.forming {
-            write_section(&mut out, TAG_FORMING_BAR, &workspace, |buf, ws| {
+            write_section(&mut out, TAG_FORMING_BAR, &mut sink, |buf, ws| {
                 forming.encode_state(buf, ws)
             })?;
         }
 
         // 7. Trailing 8-byte integrity digest over the entire envelope.
         let digest = envelope_digest(out.as_slice());
-        write_u64(&mut out, digest, &workspace)?;
+        write_u64(&mut out, digest, &mut sink)?;
 
+        drop(sink);
         scope.commit();
         Ok(ContinuationBytes { bytes: out })
     }
@@ -223,11 +232,14 @@ impl LiveFrame {
             forming: forming_bytes,
         } = parse_envelope(record)?;
 
-        let mut scope = budget.scope();
-        data.admit_storage_in(&mut scope)?;
+        let leases = {
+            let mut scope = budget.scope();
+            data.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
 
-        let expected_computed = validate_frame_binding(&data, frame_binding_bytes, &mut scope)?;
-        let coords = decode_coordinates(coords_bytes)?;
+        let expected_computed = validate_frame_binding(&data, frame_binding_bytes, budget)?;
+        let coords = decode_coordinates(coords_bytes, budget)?;
         let height = data.height();
         let retained_start = coords
             .origin
@@ -240,7 +252,7 @@ impl LiveFrame {
         )
         .map_err(|_| malformed())?;
 
-        let source_history = decode_source_history(source_bytes)?;
+        let source_history = decode_source_history(source_bytes, budget)?;
         source_history
             .validate(retained_start..held_end)
             .map_err(|_| malformed())?;
@@ -250,7 +262,7 @@ impl LiveFrame {
             &expected_computed,
             coords.lead_rows,
             lead_bytes,
-            &mut scope,
+            budget,
         )?;
 
         let mut computed = decode_computed_entries(
@@ -261,7 +273,7 @@ impl LiveFrame {
             coords.origin,
             coords.stale_by_write,
             computed_bytes,
-            &mut scope,
+            budget,
         )?;
         if coords.window.is_some() {
             for (name, meta) in computed.iter_mut() {
@@ -279,6 +291,16 @@ impl LiveFrame {
             }
         }
 
+        let source = {
+            let mut scope = budget.scope();
+            let src = {
+                let mut sink = scope.sink("source directory");
+                SourceDirectory::from_history_in(source_history, &mut sink)?
+            };
+            scope.commit();
+            src
+        };
+
         let mut live = Self {
             frame: data,
             forming: None,
@@ -291,8 +313,10 @@ impl LiveFrame {
                 StaleCause::Append
             },
             lead,
-            source: SourceDirectory::from_history(source_history),
+            source,
             window: coords.window.map(Box::new),
+            serving_leases: leases,
+            column_leases: volas_core::ServingLeases::default(),
         };
         live.refresh_first_computed();
         super::namespace::validate_schema(&live)?;
@@ -307,12 +331,11 @@ impl LiveFrame {
         }
 
         if let Some(forming_bytes) = forming_bytes {
-            let data_only = live.data_frame_in(&mut scope)?;
-            let forming = FormingBar::restore(&data_only, forming_bytes, &mut scope)?;
+            let data_only = live.data_frame_in_budget(budget)?;
+            let forming = FormingBar::restore(&data_only, forming_bytes, budget)?;
             live.forming = Some(Box::new(forming));
         }
 
-        scope.commit();
         Ok(live)
     }
 }
@@ -336,14 +359,14 @@ pub(super) fn history_err(column: impl Into<String>) -> ServiceError {
 fn write_section(
     out: &mut AdmittedVec<u8>,
     tag: u8,
-    workspace: &AdmittedWorkspace,
-    encode: impl FnOnce(&mut AdmittedVec<u8>, &AdmittedWorkspace) -> Result<()>,
+    sink: &mut AllocSink<'_, '_>,
+    encode: impl FnOnce(&mut AdmittedVec<u8>, &mut AllocSink<'_, '_>) -> Result<()>,
 ) -> Result<()> {
-    let mut payload = workspace.vec::<u8>(0)?;
-    encode(&mut payload, workspace)?;
-    out.try_push(tag, workspace)?;
-    write_u64(out, payload.len() as u64, workspace)?;
-    out.try_extend_from_slice(payload.as_slice(), workspace)
+    let mut payload = sink.vec::<u8>(0)?;
+    encode(&mut payload, sink)?;
+    out.try_push(tag, sink)?;
+    write_u64(out, payload.len() as u64, sink)?;
+    out.try_extend_from_slice(payload.as_slice(), sink)
 }
 
 fn envelope_digest(bytes: &[u8]) -> u64 {
@@ -438,7 +461,7 @@ pub(super) fn column_digest(col: &Column) -> u64 {
 fn encode_frame_binding(
     live: &LiveFrame,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     write_u64(out, live.height() as u64, ws)?;
     write_u64(out, live.width() as u64, ws)?;
@@ -461,7 +484,7 @@ fn encode_frame_binding(
 fn encode_coordinates(
     live: &LiveFrame,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     write_u64(out, live.origin as u64, ws)?;
     out.try_push(u8::from(live.stale_by == StaleCause::Write), ws)?;
@@ -484,7 +507,7 @@ fn encode_coordinates(
 fn encode_source_history(
     history: &SourceHistory,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     write_u64(out, history.spans.len() as u64, ws)?;
     for span in &history.spans {
@@ -498,15 +521,10 @@ fn encode_source_history(
 }
 
 fn encode_lead_columns(
-    live: &LiveFrame,
+    entries: Vec<(String, Column)>,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
-    budget: &mut MemoryBudget,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
-    let entries = match &live.lead {
-        Some(lead) if lead.len() > 0 => lead.export_ordered_in(live.frame.names(), budget)?,
-        _ => Vec::new(),
-    };
     write_u64(out, entries.len() as u64, ws)?;
     for (name, col) in entries {
         write_str(out, &name, ws)?;
@@ -521,7 +539,7 @@ fn encode_lead_columns(
 fn encode_computed_entries(
     live: &LiveFrame,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     let entries: Vec<(&String, &ComputedMeta)> = live
         .frame
@@ -593,7 +611,7 @@ fn encode_computed_entries(
 fn encode_options(
     options: IndicatorOptions,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     out.try_push(options.nan_policy.code(), ws)?;
     out.try_push(options.recursive_clock.code(), ws)?;
@@ -605,7 +623,7 @@ fn encode_binding(
     binding: &CheckpointBinding,
     frame_end: usize,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     write_str(out, &binding.key, ws)?;
     encode_options(binding.options, out, ws)?;
@@ -636,7 +654,7 @@ fn encode_opt_endpoint(
     options: IndicatorOptions,
     frame_end: usize,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     match (state, binding) {
         (Some(state), Some(binding)) => {
@@ -663,7 +681,7 @@ fn encode_opt_checkpoint(
     options: IndicatorOptions,
     frame_end: usize,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     match cp {
         None => out.try_push(0, ws),
@@ -683,7 +701,7 @@ fn encode_checkpoint(
     options: IndicatorOptions,
     frame_end: usize,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     let mut b_buf = ws.vec::<u8>(0)?;
     encode_binding(cp.binding(), frame_end, &mut b_buf, ws)?;
@@ -715,7 +733,7 @@ fn encode_checkpoint(
 fn encode_opt_error(
     err: Option<&super::LostError>,
     out: &mut AdmittedVec<u8>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     match err {
         None => out.try_push(0, ws),
@@ -738,11 +756,11 @@ fn encode_opt_error(
     }
 }
 
-fn write_u64(out: &mut AdmittedVec<u8>, value: u64, ws: &AdmittedWorkspace) -> Result<()> {
+fn write_u64(out: &mut AdmittedVec<u8>, value: u64, ws: &mut AllocSink<'_, '_>) -> Result<()> {
     out.try_extend_from_slice(&value.to_le_bytes(), ws)
 }
 
-fn write_str(out: &mut AdmittedVec<u8>, value: &str, ws: &AdmittedWorkspace) -> Result<()> {
+fn write_str(out: &mut AdmittedVec<u8>, value: &str, ws: &mut AllocSink<'_, '_>) -> Result<()> {
     write_u64(out, value.len() as u64, ws)?;
     out.try_extend_from_slice(value.as_bytes(), ws)
 }
@@ -750,7 +768,7 @@ fn write_str(out: &mut AdmittedVec<u8>, value: &str, ws: &AdmittedWorkspace) -> 
 fn write_opt_str(
     out: &mut AdmittedVec<u8>,
     value: Option<&str>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     match value {
         None => out.try_push(0, ws),

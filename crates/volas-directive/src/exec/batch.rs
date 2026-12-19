@@ -22,10 +22,8 @@ fn execute_typed(
     macro_rules! compute {
         ($function:path, [$($input:ident = $slot:literal => $default:literal),+] $(, $argument:expr)*) => {
             (|| -> ExecResult<Column> {
-                let mut resolve_scope = budget.scope();
-                $(let $input = operands.column($slot, $default, &mut resolve_scope)?;)+
-                let res = $function($(&$input,)+ $($argument,)* options, &mut resolve_scope)?;
-                resolve_scope.commit();
+                $(let $input = operands.column($slot, $default, budget)?;)+
+                let res = $function($(&$input,)+ $($argument,)* options, budget)?;
                 Ok(res)
             })()
         };
@@ -33,10 +31,8 @@ fn execute_typed(
     Some(match (cmd.name, cmd.sub) {
         ("ma", _) => {
             (|| -> ExecResult<Column> {
-                let mut resolve_scope = budget.scope();
-                let data = operands.column(0, "close", &mut resolve_scope)?;
-                let res = ma_complete(operands.frame(), &data, period(), arg_usize(args, 1), origin, &mut resolve_scope)?;
-                resolve_scope.commit();
+                let data = operands.column(0, "close", budget)?;
+                let res = ma_complete(operands.frame(), &data, period(), arg_usize(args, 1), origin, budget)?;
                 Ok(res)
             })()
         }
@@ -299,7 +295,7 @@ mod tests {
         // unreachable from the validated directive boundary — are exercised
         // directly: the underflow-prone tools, the ADX/ADXR pair, and the
         // EMA-cascade warm-up (via DEMA / TEMA / T3).
-        let mut budget = volas_core::MemoryBudget::with_cap(None);
+        let mut budget = volas_core::MemoryBudget::unbounded();
         let opts = volas_compute::IndicatorOptions::default();
         let assert_guarded = |res: Result<Column>| match res {
             Ok(col) => assert!((0..col.len()).all(|i| !col.is_valid(i))),
@@ -623,7 +619,7 @@ mod tests {
     #[test]
     fn empty_name_is_an_error() {
         let df = stock();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         assert!(evaluate_node(Frame::new(&df), &Node::Name(String::new()), &mut budget).is_err());
     }
 }

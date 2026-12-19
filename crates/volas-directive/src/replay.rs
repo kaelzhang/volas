@@ -210,7 +210,7 @@ mod tests {
     fn a_slice_start_past_the_frame_carries_no_checkpoint() {
         let base = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None).unwrap();
         let mut frame = LiveFrame::new(base).unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let node = crate::bind_live_frame(&frame, &crate::parse("ema:5").unwrap()).unwrap();
         frame
             .install_computed("ema:5", node, Default::default(), &mut budget)

@@ -25,8 +25,12 @@ mod indicator_boundary_tests;
 mod state_words;
 
 #[cfg(test)]
-#[path = "../../volas-core/tests/support/allocation.rs"]
-mod test_allocation;
+use volas_core::test_support as test_allocation;
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: volas_core::test_support::CountingAllocator =
+    volas_core::test_support::CountingAllocator;
 
 pub mod indicators;
 pub mod kernels;
@@ -43,5 +47,5 @@ pub const LINEAR_REGRESSION_MIN_PERIOD: usize = 2;
 pub use raw::indicators::generic_ma_type;
 pub use resume::{
     CapturePlan, CaptureRequest, HistoryNeed, IndicatorCodec, IndicatorInput, IndicatorKernel,
-    IndicatorState, IndicatorStep,
+    IndicatorState, IndicatorStep, KernelSpec, KERNEL_SPECS,
 };

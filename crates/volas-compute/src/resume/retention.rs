@@ -219,7 +219,7 @@ impl IndicatorCodec {
             } else if !self.kernel.uses_observation_clock(self.options) {
                 (local_end >= lb).then(|| origin + lb)
             } else {
-                let mut budget = MemoryBudget::host_default();
+                let mut budget = MemoryBudget::unbounded();
                 let rel = self.kernel.earliest_exact_row(input.columns, 0..local_end, lb, self.options, &mut budget)?;
                 (rel != usize::MAX).then(|| origin + rel)
             };

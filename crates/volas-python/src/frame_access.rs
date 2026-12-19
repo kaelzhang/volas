@@ -46,46 +46,54 @@ impl PyDataFrame {
         if let Some(cond) = borrowed::<PyDataFrame>(key)? {
             return this.assign_cell_mask(&cond, value);
         }
-        let mut budget = MemoryBudget::host_default();
-        if let Some(mask) = {
-            let mut scope = budget.scope();
-            bool_mask_key(key, &mut scope, |scope| this.meta().labels().index_in(scope))?
-        } {
+        let mut budget = MemoryBudget::tracked();
+        if let Some(mask) = bool_mask_key(key, &mut budget, |b| this.meta().labels().index_in(b))? {
             if mask.len() != this.inner.visible_view().height() {
                 return Err(crate::errors::val_err(
                     "boolean mask must match the frame height",
                 ));
             }
-            let mut scope = budget.scope();
-            scope.charge_persistent(mask.len(), mask.scratch_bytes(), "boolean selection")
-                .map_err(pyerr)?;
-            return this.assign_row_mask(mask.write_values()?, value, &mut scope);
+            let _mask_guard = crate::frame_budget::reserve_in_budget(
+                &mut budget,
+                mask.len(),
+                mask.scratch_bytes(),
+                "boolean selection",
+            )?;
+            this.assign_row_mask(mask.write_values()?, value, &mut budget)?;
+            return Ok(());
         }
         let invalid_key = |_| crate::errors::type_err(
             "DataFrame key must be a column name or a boolean mask",
         );
         let key = key.cast::<pyo3::types::PyString>().map_err(invalid_key)?;
-        let mut operation = budget.scope();
         let bytes = crate::sequence::Utf8Counter::default().count(key)?;
-        operation.charge_persistent(1, bytes as u128, "assigned column name").map_err(pyerr)?;
+        let _name_guard = crate::frame_budget::reserve_in_budget(
+            &mut budget,
+            1,
+            bytes as u128,
+            "assigned column name",
+        )?;
         let name = key.to_str().map_err(|_| crate::errors::type_err(
             "DataFrame key must be a column name or a boolean mask",
         ))?;
-        this.inner.frame().admit_storage_in(&mut operation).map_err(pyerr)?;
+        let _frame_leases = {
+            let mut scope = budget.scope();
+            this.inner.frame().admit_storage_in(&mut scope).map_err(pyerr)?;
+            scope.commit_leased()
+        };
         let values = if let Some(series) = borrowed::<PySeries>(value)? {
-            let labels = this.meta().labels().index_in(&mut operation)?;
+            let labels = this.meta().labels().index_in(&mut budget)?;
             require_aligned(&labels, series.inner.index())?;
             series.inner.data().clone()
         } else {
             let existing = this.inner.frame().column(name).ok().map(Column::dtype);
             let rows = this.inner.visible_view().height();
-            match CellScalar::broadcast_column_in(value, rows, existing, &mut operation)? {
+            match CellScalar::broadcast_column_in(value, rows, existing, &mut budget)? {
                 Some(values) => values,
-                None => crate::coerce::pyany_to_column_named_in(value, None, Some(name), &mut operation)?,
+                None => crate::coerce::pyany_to_column_named_in(value, None, Some(name), &mut budget)?,
             }
         };
-        this.assign_values(name, values, &mut operation)?;
-        operation.commit();
+        this.assign_values(name, values, &mut budget)?;
         Ok(())
     }
 
@@ -103,7 +111,7 @@ impl PyDataFrame {
             let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
                 let pf = pf;
                 let view = pf.read()?;
-                let mut budget = MemoryBudget::host_default();
+                let mut budget = MemoryBudget::tracked();
                 let sel = slice_rows(&pf.meta().labels(), slice, &mut budget)?;
                 Ok(Py::new(py, pf.derive_rows_in(&view, &sel, &mut budget)?)?.into_any())
             })();
@@ -114,11 +122,8 @@ impl PyDataFrame {
         // windowed frame's hidden margin is never selectable (a zero-cost borrow
         // when unbounded).
         // boolean mask (Series or numpy)
-        let mut budget = MemoryBudget::host_default();
-        if let Some(mask) = {
-            let mut scope = budget.scope();
-            bool_mask_key(key, &mut scope, |scope| this.meta().labels().index_in(scope))?
-        } {
+        let mut budget = MemoryBudget::tracked();
+        if let Some(mask) = bool_mask_key(key, &mut budget, |b| this.meta().labels().index_in(b))? {
             let height = this.inner.visible_view().height();
             if mask.len() != height
                 && (key.is_instance_of::<pyo3::types::PyList>()
@@ -223,7 +228,7 @@ impl PyDataFrame {
         if let Some(df) = borrowed::<PyDataFrame>(other)? {
             // A source frame is read like any bulk read: its visible rows only, and never
             // while a cached column of it is stale (its placeholders are not data).
-            let mut budget = MemoryBudget::host_default();
+            let mut budget = MemoryBudget::tracked();
             let rows = df.data_view(&mut budget)?;
             if slf.as_ptr() == other.as_ptr() {
                 // `df.append(df)` needs an owned snapshot before taking `self` mutably.
@@ -323,7 +328,7 @@ impl PyDataFrame {
     /// The one path every append form takes once its rows are built: delegates to
     /// [`LiveFrame::append_rows`].
     pub(crate) fn append_rows(&mut self, rows: &DataFrame) -> PyResult<()> {
-        self.append_rows_in(rows, &mut MemoryBudget::host_default())
+        self.append_rows_in(rows, &mut MemoryBudget::tracked())
     }
 
     pub(crate) fn append_rows_in(&mut self, rows: &DataFrame, budget: &mut MemoryBudget) -> PyResult<()> {
@@ -367,14 +372,12 @@ impl PyDataFrame {
         budget: &mut MemoryBudget,
         present: impl FnOnce(PyDataFrame) -> PyResult<T>,
     ) -> PyResult<T> {
-        let mut scope = budget.scope();
-        let mut next = self.copy_in(&mut scope)?;
-        let result = next.project_staged(list, None, &mut scope)?;
+        let mut next = self.copy_in(budget)?;
+        let result = next.project_staged(list, None, budget)?;
         let result = present(result)?;
         if let Some(cache) = next.into_projection_cache() {
             self.install_projection_cache(cache);
         }
-        scope.commit();
         Ok(result)
     }
 
@@ -393,23 +396,29 @@ impl PyDataFrame {
         options: Option<IndicatorOptions>,
         budget: &mut MemoryBudget,
     ) -> PyResult<Self> {
-        let mut scope = budget.scope();
-        let ws = scope.workspace("Python projection selectors");
-        let mut names = ws.vec(list.len()).map_err(pyerr)?;
-        for name in list {
-            names.try_push(name.as_str(), &ws).map_err(pyerr)?;
-        }
+        let names = {
+            let mut scope = budget.scope();
+            let names = {
+                let mut sink = scope.sink("Python projection selectors");
+                let mut names = sink.vec(list.len()).map_err(pyerr)?;
+                for name in list {
+                    names.try_push(name.as_str(), &mut sink).map_err(pyerr)?;
+                }
+                names
+            };
+            scope.commit();
+            names
+        };
         let mut changed = false;
         for &name in names.as_slice() {
             let (_, step_changed) =
-                self.inner.with_series(name, options, &mut scope, service_pyerr, |_, _| Ok(()))?;
+                self.inner.with_series(name, options, budget, service_pyerr, |_, _| Ok(()))?;
             changed |= step_changed;
         }
-        let next = self.inner.project_columns(names.as_slice(), &mut scope).map_err(service_pyerr)?;
+        let next = self.inner.project_columns(names.as_slice(), budget).map_err(service_pyerr)?;
         if changed {
             self.record_write();
         }
-        scope.commit();
         Ok(Self::from_live(next))
     }
 

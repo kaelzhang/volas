@@ -16,7 +16,7 @@ fn rolling_max_period_10_respects_nan_policy_propagate_and_raise() {
         nan_policy: NanPolicy::Propagate,
         ..IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let out = kernels::rolling_max(&col, 10, propagate, &mut budget).expect("rolling_max propagate");
     for row in 9..15 {
         assert!(out.is_valid(row), "row {row} should be valid NaN");
@@ -53,10 +53,10 @@ fn sliding_reduction_variance_recovery_respects_tight_budget() {
         metric: WindowMetric::Var(1),
         options: ReductionOptions::default(),
     };
-    let mut tight = MemoryBudget::with_cap(Some(256));
+    let (tight_h, mut tight) = volas_core::test_support::capped_budget(256);
     let err = request.run(&col, None, &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 }
 
 #[test]
@@ -71,40 +71,40 @@ fn accbands_ttm_squeeze_kst_dpo_respect_tight_budget_without_panic() {
     let cl = Column::f64(extreme_cl);
     let opts = IndicatorOptions::default();
 
-    let mut tight = MemoryBudget::with_cap(Some(512));
+    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
     assert!(matches!(
         indicators::accbands_upper(&hi, &lo, 10, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
-    let mut tight = MemoryBudget::with_cap(Some(512));
+    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
     assert!(matches!(
         indicators::ttm_squeeze_momentum(&hi, &lo, &cl, 10, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
-    let mut tight = MemoryBudget::with_cap(Some(512));
+    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
     assert!(matches!(
         indicators::ttm_squeeze_on(&hi, &lo, &cl, 10, 1.0, 1.0, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
-    let mut tight = MemoryBudget::with_cap(Some(512));
+    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
     assert!(matches!(
         indicators::kst(&cl, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
-    let mut tight = MemoryBudget::with_cap(Some(256));
+    let (tight_h, mut tight) = volas_core::test_support::capped_budget(256);
     assert!(matches!(
         indicators::dpo(&cl, 10, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn validate_rank_rejects_first_and_dense_and_quantile_validates_unit_interval() 
     );
 
     let col = Column::f64(vec![3.0, 1.0, 2.0, 2.0]);
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let err = window::rank(
         &col,
         3,

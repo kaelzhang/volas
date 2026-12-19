@@ -15,9 +15,9 @@ fn prices(start: usize, end: usize) -> DataFrame {
 
 #[test]
 fn contiguous_slice_retains_history_for_subsequent_appends_and_refresh() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let expr = "ema:5";
-    let mut live = LiveFrame::new_in(prices(0, 20), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(prices(0, 20), &mut budget).unwrap();
     let ast = bind_live_frame(&live, &parse(expr).unwrap()).unwrap();
     live.install_computed(expr, ast, IndicatorOptions::default(), &mut budget)
         .unwrap();

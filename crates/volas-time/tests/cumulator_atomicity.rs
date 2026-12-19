@@ -1,5 +1,8 @@
 //! Refused appends preserve the committed cumulator state.
 
+mod support;
+use support::capped_budget;
+
 use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{AggSpec, CombineOp, Cumulator, TimeFrame};
 
@@ -12,15 +15,15 @@ fn a_large_prior_checkpoint_requires_room_before_initial_publication() {
         Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(120_000));
+    let (handle, mut budget) = capped_budget(120_000);
     let mut cum = Cumulator::new(TimeFrame::Sec1, AggSpec::new(CombineOp::Replace, []));
     let result = cum.append(&fine, &mut budget);
     assert!(matches!(result, Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{result:?}");
     assert!(cum.forming_bar().is_none());
     assert!(cum.last(&mut budget).unwrap().is_none());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
-    assert_eq!(budget.committed(), 0);
-    let mut budget = MemoryBudget::host_default();
+    assert_eq!(handle.committed(), 0);
+    let mut budget = MemoryBudget::unbounded();
 
     cum.append(&fine, &mut budget).unwrap();
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 2);
@@ -41,7 +44,7 @@ fn refused_period_growth_preserves_both_the_aggregate_and_raw_timestamps() {
         Some(Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+    let (handle, mut budget) = capped_budget(1024 * 1024);
     let mut cum = Cumulator::from_frame_in_budget(
         &initial, TimeFrame::Day1, AggSpec::ohlcv(), &mut budget,
     ).unwrap();
@@ -56,15 +59,20 @@ fn refused_period_growth_preserves_both_the_aggregate_and_raw_timestamps() {
     )
     .unwrap();
 
-    let committed = budget.committed();
-    let ballast = budget.workspace("held data").reserve(1, budget.remaining()).unwrap();
+    let committed = handle.committed();
+    let remaining = handle.limit() - committed;
+    let ballast = {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("held data");
+        sink.reserve(1, remaining).unwrap()
+    };
     let error = cum.append(&next, &mut budget).unwrap_err();
     assert!(matches!(error, volas_time::TimeError::Core(VolasError::Memory(_))), "{error:?}");
-    assert_eq!(budget.committed(), budget.limit());
+    assert_eq!(handle.committed(), handle.limit());
     drop(ballast);
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8192);
     assert_eq!(cum.forming_bar().unwrap().last_ts().unwrap(), last_ts_before);
-    assert_eq!(budget.committed(), committed);
+    assert_eq!(handle.committed(), committed);
     assert_eq!(
         cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0),
         8192.0,
@@ -89,7 +97,7 @@ fn unknown_rename_sources_leave_the_established_aggregator_unchanged() {
     ).unwrap();
     let mut spec = AggSpec::ohlcv();
     spec.set("close", CombineOp::Keep);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let original = FormingBar::from_bars(input.clone(), TimeFrame::Sec1, spec, &mut budget).unwrap();
     for destination in ["x", "close"] {
         let mapping = HashMap::from([("ghost".to_owned(), destination.to_owned())]);
@@ -117,7 +125,7 @@ fn explicit_overrides_are_checked_even_when_equal_to_the_baseline() {
     let tf = TimeFrame::Sec1;
     let mut explicit = AggSpec::ohlcv();
     explicit.set("volume", CombineOp::Sum);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     assert!(matches!(explicit.check(&input), Err(volas_time::TimeError::MissingOverrideColumn { column }) if column == "volume"));
     for err in [
         cumulate(&input, tf, &explicit).unwrap_err(),
@@ -158,11 +166,11 @@ fn count_uses_validity_for_empty_selections_and_omitted_rows() {
     let coarse = aggregate_period(&fine, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
     assert_eq!(coarse.column("samples").unwrap().as_i64().unwrap(), [2]);
 
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
     for row in 0..fine.height() {
         cum.append(
-            &fine.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut budget,
+            &fine.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget,
         ).unwrap();
         let result = cum.last(&mut budget).unwrap().unwrap();
         assert_eq!(result.column("samples").unwrap().as_i64().unwrap(), [[0, 1, 2][row]]);

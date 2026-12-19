@@ -1,7 +1,7 @@
 //! ASI, Wilder's Accumulative Swing Index: the swing increment and its running total.
 
 use volas_numeric::algebra::ratio_needs_recovery;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{FixedWide, Wide};
 
 /// One Wilder Swing Index increment: `SI = 50·(N/R)·(K/T)`, or zero where R is zero.
 /// An overflowing divisor can hide the problem by producing a finite zero.
@@ -49,21 +49,18 @@ fn asi_si_wide(bars @ [o, h, l, c, op, cp]: [f64; 6], t: f64) -> Wide {
         return Wide::of(50.0 * (n / r) * (gap / t));
     }
     let abs_diff = |a: f64, b: f64| Wide::difference(a.max(b), a.min(b));
-    let mut n_sum = WideSum::default();
-    n_sum.add(Wide::difference(c, cp));
-    n_sum.add(Wide::difference(c, o) * 0.5);
-    n_sum.add(Wide::difference(cp, op) * 0.25);
-    let n = n_sum.mean(1);
+    let n = FixedWide::<3>::from_terms([
+        Wide::difference(c, cp),
+        Wide::difference(c, o) * 0.5,
+        Wide::difference(cp, op) * 0.25,
+    ])
+    .mean(1);
 
     let (tr1, tr2, tr3) = (abs_diff(h, cp), abs_diff(l, cp), abs_diff(h, l));
     let move_term = abs_diff(cp, op) * 0.25;
     let (gap, small) = if tr2 < tr1 { (tr1, tr2) } else { (tr2, tr1) };
     let r = if gap >= tr3 {
-        let mut r_sum = WideSum::default();
-        r_sum.add(gap);
-        r_sum.add(small * -0.5);
-        r_sum.add(move_term);
-        r_sum.mean(1)
+        FixedWide::<3>::from_terms([gap, small * -0.5, move_term]).mean(1)
     } else {
         tr3 + move_term
     };

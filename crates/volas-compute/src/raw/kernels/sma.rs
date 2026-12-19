@@ -1,6 +1,6 @@
 //! Simple moving average batch and continuation rows share one guarded slide.
 use crate::guard::{Order, Slide, Window};
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::{Csum, CsumPair};
 
@@ -8,7 +8,7 @@ use volas_numeric::exact::{Csum, CsumPair};
 pub(crate) fn sma_in_band(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
@@ -49,7 +49,7 @@ pub(crate) fn sma_in_band(
 pub fn sma_pass(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     sma_values::<false, false>(data, period, false, workspace)
 }
@@ -59,7 +59,7 @@ pub fn sma_pass(
 pub(crate) fn sma_value_kernel(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     sma_values::<false, false>(data, period, false, workspace)
 }
@@ -68,7 +68,7 @@ pub(crate) fn sma_value_kernel(
 pub(crate) fn sma_internal_pass(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     sma_internal_admitted_pass(data, period, false, workspace)
 }
@@ -79,14 +79,14 @@ pub(crate) fn sma_internal_admitted_pass(
     data: &[f64],
     period: usize,
     bounded: bool,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     sma_values::<true, false>(data, period, bounded, workspace)
 }
 
 volas_numeric::fma_dispatch! {
 #[inline]
-fn sma_values[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND](data: &[f64], period: usize, bounded: bool, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
+fn sma_values[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND](data: &[f64], period: usize, bounded: bool, workspace: &mut AllocSink<'_, '_>) -> VolasResult<Vec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
         return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
@@ -177,7 +177,7 @@ volas_numeric::fma_dispatch! {
 #[inline(never)]
 pub(crate) fn sma_internal_pair[T: Copy, P: Fn([f64; 2]) -> T]::[T, P](
     terms: &[[f64; 2]], period: usize, first: usize,
-    workspace: &AdmittedWorkspace, project: P,
+    workspace: &mut AllocSink<'_, '_>, project: P,
 ) -> VolasResult<Vec<T>> {
     let len = terms.len();
     if period == 0 || period > len || len <= first {
@@ -220,7 +220,7 @@ pub(crate) fn sma_internal_pair[T: Copy, P: Fn([f64; 2]) -> T]::[T, P](
 fn sma_pair_checked<T>(
     terms: &[[f64; 2]],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
     project: impl Fn([f64; 2]) -> T,
 ) -> VolasResult<Vec<T>> {
     let len = terms.len();
@@ -246,7 +246,7 @@ fn sma_pair_checked<T>(
 pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
     let pf = period as f64;
@@ -258,9 +258,7 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     let mut bad = super::NonFiniteCounts::default();
     let scratch = std::cell::OnceCell::new();
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
-    let memory = |_| workspace.over_budget_for_spill("indicator sum recovery");
     let row = |j: usize| data[j];
-    let recovery = || crate::buf::lazy_spill(&scratch, workspace);
     for i in 0..n {
         let x = data[i];
         if x.is_finite() {
@@ -282,9 +280,9 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
         }
         if i + 1 >= period {
             if let Some(a) = &mut amort {
-                a.try_step(i, period, n, &row).map_err(memory)?;
+                a.try_step(i, period, n, &row).map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?;
             } else if !sum.is_exact() {
-                let budget = recovery()?;
+                let budget = crate::buf::lazy_spill(&scratch, workspace)?;
                 sum = Csum::try_of(
                     data[i + 1 - period..=i]
                         .iter()
@@ -292,40 +290,40 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
                         .filter(|&v| v.is_finite()),
                     budget,
                 )
-                .map_err(memory)?;
+                .map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?;
                 if !sum.is_exact() {
                     let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
-                    a.try_step(i, period, n, &row).map_err(memory)?;
+                    a.try_step(i, period, n, &row).map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?;
                     amort = Some(a);
                 }
             }
             out[i] = if !bad.has_any() {
                 if MEAN {
                     if let Some(a) = &amort {
-                        let c = a.try_csum_state().map_err(memory)?;
+                        let c = a.try_csum_state().map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?;
                         let m = c.mean(pf);
                         if c.is_exact() && m.is_finite() {
                             m
                         } else {
-                            a.try_mean_value(pf).map_err(memory)?
+                            a.try_mean_value(pf).map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?
                         }
                     } else {
                         let m = sum.mean(pf);
                         if m.is_finite() {
                             m
                         } else {
-                            let budget = recovery()?;
+                            let budget = crate::buf::lazy_spill(&scratch, workspace)?;
                             let mut a =
                                 volas_numeric::window::SlidingSumState::with_budget(budget);
-                            a.try_step(i, period, n, &row).map_err(memory)?;
-                            let val = a.try_mean_value(pf).map_err(memory)?;
+                            a.try_step(i, period, n, &row).map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?;
+                            let val = a.try_mean_value(pf).map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?;
                             amort = Some(a);
                             val
                         }
                     }
                 } else {
                     match &amort {
-                        Some(a) => a.try_sum_value().map_err(memory)?,
+                        Some(a) => a.try_sum_value().map_err(|_| workspace.over_budget_for_spill("indicator sum recovery"))?,
                         None => sum.value(),
                     }
                 }
@@ -435,7 +433,7 @@ impl Slide<1> {
         row: usize,
         term: impl Fn(usize) -> f64,
         next: &mut [f64],
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
         _resident: u128,
     ) -> VolasResult<Option<f64>> {
         if next.len() != SMA_STATE {
@@ -447,8 +445,6 @@ impl Slide<1> {
             return Ok(None);
         };
         let scratch = std::cell::OnceCell::new();
-        let budget = || crate::buf::lazy_spill(&scratch, workspace);
-        let memory = |_| workspace.over_budget_for_spill("SMA recovery");
         let mut failure = None;
         let window = slide.row_with_recovery(
             Order::AddDrop,
@@ -458,8 +454,9 @@ impl Slide<1> {
                 let value = term(j);
                 ([value], present(value))
             },
-            |rows| match budget().and_then(|budget| {
-                Csum::try_of(rows.map(&term).filter(|&x| present(x)), budget).map_err(memory)
+            |rows| match crate::buf::lazy_spill(&scratch, workspace).and_then(|budget| {
+                Csum::try_of(rows.map(&term).filter(|&x| present(x)), budget)
+                    .map_err(|_| workspace.over_budget_for_spill("SMA recovery"))
             }) {
                 Ok(sum) => [sum],
                 Err(error) => {
@@ -482,12 +479,13 @@ impl Slide<1> {
                 if sum.is_exact() && mean.is_finite() {
                     mean
                 } else {
+                    let spill = crate::buf::lazy_spill(&scratch, workspace)?;
                     volas_numeric::exact::ExactExpansion::try_mean_of_unit_terms(
                         (row + 1 - period..=row).map(&term),
                         divisor,
-                        budget()?,
+                        spill,
                     )
-                    .map_err(memory)?
+                    .map_err(|_| workspace.over_budget_for_spill("SMA recovery"))?
                 }
             }
         };

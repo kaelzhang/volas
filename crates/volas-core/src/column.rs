@@ -25,22 +25,6 @@ use crate::validity::Validity;
 use crate::MemoryBudget;
 
 /// Run a numeric kernel over a column's element type, monomorphised per dtype
-/// (`F64` / `I64`) with no f64 round-trip. `$slice` is bound to the typed slice;
-/// `$body` must produce a `Column` (via [`Numeric::into_column`]). `Bool` is
-/// handled per-op by the caller (pandas treats it inconsistently — `cumsum -> int`
-/// but `abs/cummax -> bool`); a `Bool` / `Str` / `Datetime` column here is an error.
-macro_rules! numeric_dispatch {
-    ($col:expr, $slice:ident => $body:expr) => {
-        match &$col.data {
-            ColumnValues::F64(buf) => { let $slice: &[f64] = buf.as_slice(); Ok($body) }
-            ColumnValues::F32(buf) => { let $slice: &[f32] = buf.as_slice(); Ok($body) }
-            ColumnValues::I64(buf) => { let $slice: &[i64] = buf.as_slice(); Ok($body) }
-            ColumnValues::I32(buf) => { let $slice: &[i32] = buf.as_slice(); Ok($body) }
-            _ => Err(VolasError::DType(format!("expected a numeric column, got {}", $col.dtype()))),
-        }
-    };
-}
-
 /// Dispatch uniformly across the six fixed-width [`Buffer`] variants of [`ColumnValues`],
 /// with an explicit arm for [`ColumnValues::Str`].
 macro_rules! dispatch_fixed_buffer {
@@ -154,7 +138,7 @@ mod view;
 pub use view::ColumnView;
 mod build;
 mod cast;
-pub use cast::{explicit_infinity, CastTarget, DatetimeParseErrors};
+pub use cast::{explicit_infinity, CastPlan, CastTarget, DatetimeParseErrors};
 #[doc(hidden)]
 pub mod fold;
 pub use fold::CombineOp;
@@ -348,14 +332,15 @@ impl Column {
     pub fn true_positions(&self, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
         if self.dtype() != DType::Bool { return Err(VolasError::DType("filter requires a Boolean column".into())); }
         let count = (0..self.len()).filter(|&row| self.truth_at(row) == Some(true)).count();
-        let scope = budget.scope();
-        let workspace = scope.workspace("true positions");
-        let mut out = workspace.vec::<usize>(count)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("true positions");
+        let mut out = sink.vec::<usize>(count)?;
         for row in 0..self.len() {
             if self.truth_at(row) == Some(true) {
-                out.try_push(row, &workspace)?;
+                out.try_push(row, &mut sink)?;
             }
         }
+        drop(sink);
         let (out, _owner) = out.into_parts();
         scope.commit();
         Ok(out)
@@ -364,15 +349,16 @@ impl Column {
     #[doc(hidden)]
     pub fn isnan_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
         let mut scope = budget.scope();
-        let ws = scope.workspace("column values");
+        let mut sink = scope.sink("column values");
         let values = stats::collect_rows(
             (0..self.len()).map(|row| self.valid_float_at(row).is_some_and(f64::is_nan)),
-            &mut scope,
+            &mut sink,
         )?;
         let out = Column {
-            data: ColumnValues::Bool(Buffer::from_admitted(values, &ws)?),
+            data: ColumnValues::Bool(sink.buffer(values)?),
             validity: Validity::dense(),
         };
+        drop(sink);
         scope.commit();
         Ok(out)
     }
@@ -380,16 +366,17 @@ impl Column {
     #[doc(hidden)]
     pub fn isfinite_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
         let mut scope = budget.scope();
-        let ws = scope.workspace("column values");
+        let mut sink = scope.sink("column values");
         let values = stats::collect_rows(
             (0..self.len())
                 .map(|row| self.is_valid_in_bounds(row) && self.valid_float_at(row).is_none_or(f64::is_finite)),
-            &mut scope,
+            &mut sink,
         )?;
         let out = Column {
-            data: ColumnValues::Bool(Buffer::from_admitted(values, &ws)?),
+            data: ColumnValues::Bool(sink.buffer(values)?),
             validity: Validity::dense(),
         };
+        drop(sink);
         scope.commit();
         Ok(out)
     }
@@ -454,12 +441,15 @@ impl Column {
     /// Returns [`VolasError::Memory`] if the mask cannot be admitted or reserved.
     pub fn validity_mask(&self, present: bool) -> Result<Vec<bool>> {
         let validity = &self.validity;
-        let budget = MemoryBudget::host_default();
-        let ws = budget.workspace("column validity mask");
-        let mut out = ws.vec::<bool>(self.len())?;
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("column validity mask");
+        let mut out = sink.vec::<bool>(self.len())?;
         for i in 0..self.len() {
-            out.try_push(validity.is_valid_in_bounds(i) == present, &ws)?;
+            out.try_push(validity.is_valid_in_bounds(i) == present, &mut sink)?;
         }
+        drop(sink);
+        scope.commit();
         Ok(out.into_parts().0)
     }
 
@@ -534,10 +524,13 @@ impl Column {
     fn project_f64_vec(&self) -> Result<Vec<f64>> {
         match &self.data {
             ColumnValues::F64(v) if !self.validity.has_nulls() => {
-                let budget = MemoryBudget::host_default();
-                let ws = budget.workspace("float64 values");
-                let mut out = ws.vec::<f64>(v.len())?;
-                out.try_extend_from_slice(v, &ws)?;
+                let mut budget = MemoryBudget::unbounded();
+                let mut scope = budget.scope();
+                let mut sink = scope.sink("float64 values");
+                let mut out = sink.vec::<f64>(v.len())?;
+                out.try_extend_from_slice(v, &mut sink)?;
+                drop(sink);
+                scope.commit();
                 Ok(out.into_parts().0)
             }
             _ => self.project_f64(0..self.len(), export::CollectF64),
@@ -635,7 +628,7 @@ fn select_aligned(source: &Column, condition: &[bool], other: &Column) -> Result
     use selection::{Keep, Replacement, Selection};
     let values = Column::bool(condition.to_vec());
     Selection::new(source, Keep::Condition { values: &values, keep_on_true: true, }, Replacement::Aligned(other))?
-    .execute(&mut crate::MemoryBudget::host_default())
+    .execute(&mut crate::MemoryBudget::unbounded())
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
 //! Lifecycle tests for `FormingBar` and `Cumulator`: folding, resending,
 //! rollover, refold, column projection, and cumulator handoff.
 
-#[path = "support/forming_bar.rs"]
-mod forming_bar;
-
-use forming_bar::{capture_batch, checkpoint, restore_raw_period};
+mod support;
+use support::forming_bar::{capture_batch, checkpoint, restore_raw_period};
+use support::{capped_budget, tracked_budget};
 
 use volas_core::{
     datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz,
@@ -30,7 +29,7 @@ fn bar_frame(stamps: &[&str], open: &[f64], high: &[f64], low: &[f64], close: &[
 
 #[test]
 fn forming_bar_fold_bar_updates_revises_and_rolls_over() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let seed = bar_frame(&["2024-01-01 00:00:00"], &[10.0], &[15.0], &[9.0], &[12.0], &[100.0]);
     let mut fb = FormingBar::from_bars(seed, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
 
@@ -80,7 +79,7 @@ fn forming_bar_fold_bar_updates_revises_and_rolls_over() {
 
 #[test]
 fn forming_bar_rollover_refold_and_select_columns() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let bars = bar_frame(
         &["2024-01-01 00:00:00", "2024-01-01 00:02:00"],
         &[10.0, 11.0],
@@ -121,7 +120,7 @@ fn cumulator_into_parts_hands_off_forming_bar() {
         &[11.0, 12.0, 21.0],
         &[100.0, 50.0, 10.0],
     );
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let cum = Cumulator::from_frame(&fine, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
     let (frame, forming) = cum.into_parts(&mut budget).unwrap();
     assert_eq!(frame.height(), 2);
@@ -142,7 +141,7 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         &[11.0, 21.0],
         &[100.0, 50.0],
     );
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &bars, &mut budget).unwrap();
     assert_eq!(forming.last_ts(), Some(datetime::parse_ns("2024-01-01 00:05:00").unwrap()));
 
@@ -151,16 +150,16 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
     let renamed = forming.renamed(&mapping, &mut budget).unwrap();
     assert!(renamed.bars().unwrap().has_column("vol"));
 
-    let mut rezone_budget = MemoryBudget::host_default();
+    let (rezone_handle, mut rezone_budget) = tracked_budget();
     let rezoned = forming
         .rezoned(&bars, &mut rezone_budget, |b, _| b.tz_convert(Tz::Utc))
         .unwrap()
         .expect("still on grid");
     assert_eq!(rezoned.bars().unwrap().height(), 1);
-    assert!(rezone_budget.committed() > 0);
-    let source_floor = rezone_budget.committed();
+    assert!(rezone_handle.committed() > 0);
+    let source_floor = rezone_handle.committed();
     drop(rezoned);
-    assert!(rezone_budget.committed() < source_floor);
+    assert!(rezone_handle.committed() < source_floor);
 
     let fine = bar_frame(
         &["2024-01-01 00:06:00", "2024-01-01 00:10:00"],
@@ -170,7 +169,7 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         &[22.0, 31.0],
         &[25.0, 40.0],
     );
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (rows, replaces_forming) = capture_batch(&mut forming, &fine, &Tz::Utc, None, &mut budget)
         .unwrap();
     assert!(replaces_forming);
@@ -205,9 +204,9 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
             vec![Column::str(vec!["a".repeat(4_096), "b".repeat(4_096)])],
             Some(index),
         ).unwrap();
-        let mut source_budget = MemoryBudget::host_default();
+        let (source_handle, mut source_budget) = tracked_budget();
         let source = FormingBar::seeded(grid, spec.clone(), &display, &mut source_budget).unwrap();
-        let source_bytes = source_budget.committed();
+        let source_bytes = source_handle.committed();
         let create = |entry, budget: &mut MemoryBudget| -> Result<FormingBar, volas_time::TimeError> {
             match entry {
                 "renamed" => source.renamed(&mapping, budget).map_err(Into::into),
@@ -219,19 +218,19 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
                 _ => unreachable!(),
             }
         };
-        let mut budget = MemoryBudget::with_cap(Some(4_095));
+        let (handle, mut budget) = capped_budget(4_095);
         assert!(matches!(create(entry, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{entry}");
-        assert_eq!(budget.committed(), 0, "{entry}");
-        let mut budget = MemoryBudget::with_cap(Some(32_768));
+        assert_eq!(handle.committed(), 0, "{entry}");
+        let (handle, mut budget) = capped_budget(32_768);
         let derived = create(entry, &mut budget).unwrap();
         assert_eq!(derived.last_ts(), Some(last_ts), "{entry}");
         assert_eq!(derived.bars().unwrap().height(), 1, "{entry}");
-        assert!(budget.committed() >= 4_096 + 2 * 4 + 8, "{entry}");
+        assert!(handle.committed() >= 4_096 + 2 * 4 + 8, "{entry}");
         drop(derived);
-        assert_eq!(source_budget.committed(), source_bytes, "{entry}");
+        assert_eq!(source_handle.committed(), source_bytes, "{entry}");
         drop((source, display, spec));
-        assert_eq!(budget.committed(), 0, "{entry}");
-        assert_eq!(source_budget.committed(), 0, "{entry}");
+        assert_eq!(handle.committed(), 0, "{entry}");
+        assert_eq!(source_handle.committed(), 0, "{entry}");
     }
 }
 
@@ -247,20 +246,20 @@ fn readonly_numeric_slab_is_admitted_once_by_forming_bar() {
             Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let slab = frame.slice_rows_in_budget(0, rows, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(500_000));
+    let slab = frame.slice_rows_in_budget(0, rows, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+    let (handle, mut budget) = capped_budget(500_000);
     let mut forming = FormingBar::from_bars(
         slab, TimeFrame::Day1, AggSpec::new(CombineOp::Sum, []), &mut budget,
     ).unwrap();
     // Each input value and label is an f64/i64 word. The packed values
     // occupy one allocation regardless of the number of column views.
-    assert!(budget.committed() >= ((1 + width) * rows * 8) as u128);
+    assert!(handle.committed() >= ((1 + width) * rows * 8) as u128);
     let row = forming.refold(&mut budget).unwrap();
     for col in 0..width {
         assert_eq!(row.columns()[col].get_f64(0), rows as f64 * (col as f64 + 1.0));
     }
     drop((forming, row, frame));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
 }
 
 // A signed net count detects freed live storage as well as leaked allocations.

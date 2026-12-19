@@ -13,7 +13,7 @@ fn prices(start: usize, end: usize) -> DataFrame {
 #[test]
 fn weighted_psychological_line_preserves_its_observation_clock_after_repeated_cuts() {
     let name = "wma:3@(psy:5)";
-    let mut budget = MemoryBudget::with_cap(Some(4 << 20));
+    let mut budget = MemoryBudget::with_cap(4 << 20);
     let mut parent = LiveFrame::new(prices(0, 200)).unwrap();
     let node = bind_live_frame(&parent, &parse(name).unwrap()).unwrap();
     parent.install_computed(name, node, Default::default(), &mut budget).unwrap();
@@ -53,7 +53,7 @@ fn unit_period_averages_have_the_same_bounded_history_with_joint_missing_inputs(
     };
     for (clock, at_nine) in [(Clock::Observations, Some(9.0)), (Clock::Positions, None)] {
         for name in ["ma:1,0@(midprice:2)", "ma:1,1@(midprice:2)"] {
-            let mut budget = MemoryBudget::with_cap(Some(2 << 20));
+            let mut budget = MemoryBudget::with_cap(2 << 20);
             let options = IndicatorOptions { window_clock: clock, ..Default::default() };
             let mut live = LiveFrame::bounded(ohlc(0, 3), 1, &[name], options, &mut budget).unwrap();
             for row in 3..12 {
@@ -83,14 +83,15 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
         DataFrame::new(vec!["close".into(), "marker".into()], vec![close, Column::f64(marker.to_vec())], None).unwrap()
     };
     for gap in [16, 128, 512] {
-        let mut budget = MemoryBudget::with_cap(Some(4 << 20));
+        let budget_handle = volas_core::BudgetLedgerHandle::with_cap(4 << 20);
+        let mut budget = budget_handle.open_budget();
         let seed = data(&[Some(3.0), Some(1.0), Some(9.0), Some(5.0), None], &[0.0; 5]);
         let mut frame = LiveFrame::bounded(seed, 1, &[name], Default::default(), &mut budget).unwrap();
         for _ in 0..gap {
             frame.append_folded(&data(&[None, None], &[1.0, 0.0]), true, &mut budget).unwrap();
             frame.refresh_cached(Some(name), &mut budget).unwrap();
         }
-        let committed = budget.committed();
+        let committed = budget_handle.committed();
         let snapshot = frame.encode_continuation(&mut budget).unwrap();
         assert!(committed < 4096, "{gap} gaps retained {committed} bytes");
         let physical = frame.frame().try_clone_in_budget(&mut budget).unwrap();
@@ -116,7 +117,7 @@ fn mixed_window_and_recursive_stages_survive_repeated_head_cuts() {
         ("ema:3@(psy:5)", (|_: usize| 100.0) as fn(usize) -> f64),
         ("median:3@(ema:2)", |row| 98.5 + row as f64),
     ] {
-        let mut budget = MemoryBudget::with_cap(Some(4 << 20));
+        let mut budget = MemoryBudget::with_cap(4 << 20);
         let mut parent = LiveFrame::new(prices(0, 704)).unwrap();
         let node = bind_live_frame(&parent, &parse(name).unwrap()).unwrap();
         parent.install_computed(name, node.clone(), Default::default(), &mut budget).unwrap();

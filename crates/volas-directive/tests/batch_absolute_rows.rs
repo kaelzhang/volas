@@ -3,10 +3,10 @@ use volas_compute::IndicatorOptions;
 use volas_directive::{live::LiveFrame, parse, stringify, Ast, ServiceError};
 
 fn with_origin(raw: DataFrame, origin: usize) -> LiveFrame {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut cols = Vec::with_capacity(raw.width());
     for col in raw.columns() {
-        let joined = Column::join_segments_in(
+        let joined = Column::join_segments_in_budget(
             &[
                 volas_core::column::ColumnSegment::Missing(origin),
                 volas_core::column::ColumnSegment::Slice(col, 0..col.len()),
@@ -41,7 +41,7 @@ impl TestFrameExecution for LiveFrame {
         options: IndicatorOptions,
         _extra: usize,
     ) -> volas_core::Result<Column> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let mut live = self.slice_rows(0, self.height(), &mut budget).unwrap();
         let req = stringify(node);
         live.with_series(
@@ -86,7 +86,7 @@ fn batch_kernel_errors_report_absolute_rows_after_a_head_cut() {
         nan_policy: NanPolicy::Raise,
         ..Default::default()
     };
-    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::unbounded()).unwrap();
     let expected = format!(" at row {}", ORIGIN + BAD);
     let mut failures = Vec::new();
     for expression in [
@@ -324,7 +324,7 @@ fn expression_operand_errors_report_absolute_rows_at_the_read() {
         ("ema:3@(close+1)", &wide, true),
         ("ema:3@(-close)", &min, false),
     ] {
-        let data = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
+        let data = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::unbounded()).unwrap();
         let error = data
             .execute_from(
                 data.frame(),
@@ -360,7 +360,7 @@ fn lagged_change_reports_the_absolute_row_of_a_failed_read() {
         Column::f64(values)
     });
     let node = parse("change:3").unwrap();
-    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::unbounded()).unwrap();
     for frame in [&data, &retained] {
         let error = frame
             .execute_from(frame.frame(), 0, &node, options, 0)
@@ -380,7 +380,7 @@ fn lagged_change_reports_i64_precision_at_the_failing_absolute_step() {
         Column::i64(values)
     });
     let node = parse("change:3").unwrap();
-    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::unbounded()).unwrap();
     for frame in [&data, &retained] {
         let error = frame
             .execute_from(frame.frame(), 0, &node, Default::default(), 0)
@@ -404,7 +404,7 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         ..Default::default()
     };
     let cut = 7;
-    let retained = data.slice_rows(cut, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let retained = data.slice_rows(cut, ROWS, &mut volas_core::MemoryBudget::unbounded()).unwrap();
     for expression in [
         "style.bullish",
         "style.bearish",
@@ -478,7 +478,7 @@ fn mavp_reports_the_absolute_row_of_an_invalid_period_operand() {
         nan_policy: NanPolicy::Raise,
         ..Default::default()
     };
-    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::unbounded()).unwrap();
     for matype in [0, 1] {
         let node = parse(&format!("mavp:2,6,{matype}@close,periods")).unwrap();
         for frame in [&data, &retained] {

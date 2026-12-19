@@ -348,7 +348,7 @@ fn an_extra_column_is_rejected() {
 fn a_new_row_never_replaces_or_precedes_the_last() {
     let mut df = labelled(Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap(), 1.0);
     let before = snapshot(&df);
-    let mut budget = crate::MemoryBudget::host_default();
+    let mut budget = crate::MemoryBudget::tracked();
     for label in [20, 15] {
         let err = df
             .append_new_with_budget(
@@ -390,7 +390,7 @@ fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
         Some(Index::new(None, crate::IndexKind::Int64(Vec::new().into())).unwrap()),
     )
     .unwrap();
-    let admitted = target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::host_default()).unwrap();
+    let admitted = target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(admitted.names(), target.names());
     for (name, col) in admitted.names().iter().zip(admitted.columns()) {
         assert_eq!(col.len(), 0, "{name}");
@@ -404,25 +404,25 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
     let owner = crate::Buffer::<f64>::VEC_OWNER_BYTES as u128;
     // Column::append_in_budget: peak covers converted + growth, committed drops back to retained.
     let mut col = Column::f64(vec![]);
-    let mut budget = crate::MemoryBudget::with_cap(Some(28_000 + 3 * owner as u64));
+    let mut budget = crate::MemoryBudget::with_cap(28_000 + 3 * owner as u64);
     col.append_in_budget(&Column::i64(vec![1; 1000]), &mut budget).unwrap();
-    assert_eq!(budget.committed(), 8_000 + owner);
+    assert_eq!(budget.shared_handle().unwrap().committed(), 8_000 + owner);
     col.append_in_budget(&Column::i64(vec![2; 500]), &mut budget).unwrap();
     assert_eq!(col.len(), 1500);
     drop(col);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
 
     // DataFrame::append_in_window: committed must not retain dropped converted column.
     let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
     let first_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1; 1000])], None).unwrap();
     let second_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2; 500])], None).unwrap();
-    let mut df_budget = crate::MemoryBudget::with_cap(Some(28_760));
+    let mut df_budget = crate::MemoryBudget::with_cap(28_760);
     df.append_in_window(&first_rows, 0, 0, &mut df_budget).unwrap();
-    assert_eq!(df_budget.committed(), 8_000 + owner);
+    assert_eq!(df_budget.shared_handle().unwrap().committed(), 8_000 + owner);
     df.append_in_window(&second_rows, 0, 0, &mut df_budget).unwrap();
     assert_eq!(df.height(), 1500);
     drop(df);
-    assert_eq!(df_budget.committed(), 0);
+    assert_eq!(df_budget.shared_handle().unwrap().committed(), 0);
 
     // DataFrame::append_new_with_budget: committed must not retain dropped converted column.
     let mut df_new = DataFrame::new(
@@ -440,10 +440,10 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
         vec![Column::i64(vec![2; 500])],
         Some(Index::new(None, crate::IndexKind::Int64((1000..1500).collect::<Vec<i64>>().into())).unwrap()),
     ).unwrap();
-    let mut new_budget = crate::MemoryBudget::with_cap(Some(56_000));
-    let before_new = new_budget.committed();
+    let mut new_budget = crate::MemoryBudget::with_cap(56_000);
+    let before_new = new_budget.shared_handle().unwrap().committed();
     df_new.append_new_with_budget(&new1, &mut new_budget).unwrap();
-    let after_new1 = new_budget.committed();
+    let after_new1 = new_budget.shared_handle().unwrap().committed();
     assert!(
         after_new1 < before_new + 16_000 + 4 * owner,
         "transient conversion leaked into committed: {after_new1}"
@@ -451,5 +451,5 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
     df_new.append_new_with_budget(&new2, &mut new_budget).unwrap();
     assert_eq!(df_new.height(), 1500);
     drop(df_new);
-    assert_eq!(new_budget.committed(), before_new);
+    assert_eq!(new_budget.shared_handle().unwrap().committed(), before_new);
 }

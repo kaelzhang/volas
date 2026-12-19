@@ -16,9 +16,11 @@ fn raw_and_in_band_relative_vigor_recover_the_same_weighted_cancellation() {
     let big = 2.0_f64.powi(54);
     let prices = [2.0, 2.0, 2.0, 2.0, 0.0, -big, big, 1.0];
     let zeros = [0.0; 8];
-    let ws = crate::raw::codec_test_support::workspace();
-    let raw = relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, false, &ws).unwrap();
-    let bounded = relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, true, &ws).unwrap();
+    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("indicator codec test");
+    let raw = relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, false, &mut ws).unwrap();
+    let bounded = relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, true, &mut ws).unwrap();
     assert_eq!(bits(&raw[3..]), [1.0_f64.to_bits(); 5], "raw");
     assert_eq!(bits(&bounded[3..]), bits(&raw[3..]), "in band");
 }
@@ -28,9 +30,11 @@ fn in_band_relative_vigor_signal_publishes_the_recovered_value() {
     let big = 2.0_f64.powi(54);
     let prices = [2.0, 2.0, 2.0, 2.0, 0.0, -big, big, 1.0];
     let zeros = [0.0; 8];
-    let ws = crate::raw::codec_test_support::workspace();
-    let raw = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, false, &ws).unwrap();
-    let bounded = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, true, &ws).unwrap();
+    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("indicator codec test");
+    let raw = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, false, &mut ws).unwrap();
+    let bounded = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, true, &mut ws).unwrap();
     assert_eq!(bits(&raw[6..]), [1.0_f64.to_bits(); 2], "raw");
     assert_eq!(bits(&bounded[6..]), bits(&raw[6..]), "in band");
 }
@@ -39,12 +43,14 @@ fn in_band_relative_vigor_signal_publishes_the_recovered_value() {
 fn in_band_relative_vigor_preserves_flat_windows_and_infinite_quotients() {
     let zeros = [0.0; 9];
     let close = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let ws = crate::raw::codec_test_support::workspace();
-    let bounded = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 1, true, &ws).unwrap();
+    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("indicator codec test");
+    let bounded = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 1, true, &mut ws).unwrap();
     assert!(bounded[..3].iter().all(|x| x.is_nan()));
     assert_eq!(bits(&bounded[3..7]), [f64::INFINITY.to_bits(); 4]);
     assert!(bounded[7..].iter().all(|x| x.is_nan()));
-    let no_period = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 0, true, &ws).unwrap();
+    let no_period = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 0, true, &mut ws).unwrap();
     assert!(no_period.iter().all(|x| x.is_nan()));
 }
 
@@ -193,9 +199,11 @@ fn morning_star_checks_penetration_even_when_prices_are_within_band() {
                 penetration, 0, prop_options(), &mut budget(),
             ).unwrap(),
         );
-        let ws = crate::raw::codec_test_support::workspace();
+        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_scope = _ws_budget.scope();
+        let mut ws = _ws_scope.sink("indicator codec test");
         let full = crate::raw::indicators::cdl_morningstar(
-            &open, &high, &low, &close, penetration, 0, &ws,
+            &open, &high, &low, &close, penetration, 0, &mut ws,
         ).unwrap();
         assert_eq!(bits(&actual), bits(&full));
         assert!(actual[..reach].iter().all(|x| x.is_nan()));

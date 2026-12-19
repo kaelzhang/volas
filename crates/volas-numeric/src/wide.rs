@@ -399,14 +399,19 @@ impl Div<f64> for Wide {
     }
 }
 
-/// Exact sum of signed products with separate binary exponents. Adding the
-/// negative of an observation removes its terms even after a larger term has
-/// passed through the sum. Its default and one-word constructors allow inline storage only.
-pub type WideSum = WideExpansion<'static>;
-
 /// Exact wide expansion whose heap storage is charged to the caller’s allowance.
 #[derive(Debug)]
 pub struct WideExpansion<'a>(Partials<'a, Wide>);
+
+/// Proof-bounded inline wide expansion holding at most `N` non-overlapping words
+/// (`N <= WideExpansion::INLINE_WORDS`).
+///
+/// Every infallible constructor and combinator enforces the worst-case word bound
+/// at compile time so `FixedWide` can never spill to the heap or panic on OOM.
+/// For unbounded or runtime-length accumulations, use [`WideExpansion::with_budget`]
+/// and its fallible `try_*` methods.
+#[derive(Debug)]
+pub struct FixedWide<const N: usize>(WideExpansion<'static>);
 
 pub(crate) fn expansion_sign(words: &[Wide]) -> f64 {
     words.last().map_or(0.0, |word| {
@@ -424,21 +429,44 @@ impl AsRef<[Wide]> for WideExpansion<'_> {
     }
 }
 
-impl Default for WideSum {
-    fn default() -> Self {
-        Self::with_budget(&INLINE_ONLY)
+impl<const N: usize> AsRef<[Wide]> for FixedWide<N> {
+    #[inline]
+    fn as_ref(&self) -> &[Wide] {
+        self.0.words_slice()
     }
 }
 
-impl Clone for WideSum {
+impl<const N: usize> Default for FixedWide<N> {
+    #[inline]
+    fn default() -> Self {
+        const { assert!(N <= WideExpansion::INLINE_WORDS, "FixedWide bound exceeds INLINE_WORDS"); }
+        Self(WideExpansion::with_budget(&INLINE_ONLY))
+    }
+}
+
+impl<const N: usize> Clone for FixedWide<N> {
+    #[inline]
     fn clone(&self) -> Self {
-        ordinary(self.try_clone())
+        const { assert!(N <= WideExpansion::INLINE_WORDS, "FixedWide bound exceeds INLINE_WORDS"); }
+        Self(ordinary(self.0.try_clone()))
     }
 }
 
 impl<'a> WideExpansion<'a> {
     pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self(Partials::new(budget))
+    }
+
+    /// Construct a one-word expansion under `budget` (infallible: one word always fits inline).
+    pub fn from_wide_in(value: Wide, budget: &'a SpillBudget) -> Self {
+        let mut sum = Self::with_budget(budget);
+        ordinary(sum.try_add(value));
+        sum
+    }
+
+    /// Construct a one-word expansion from `f64` under `budget` (infallible: one word always fits inline).
+    pub fn of_in(value: f64, budget: &'a SpillBudget) -> Self {
+        Self::from_wide_in(Wide::of(value), budget)
     }
 
     pub(crate) fn budget(&self) -> &'a SpillBudget {
@@ -674,46 +702,171 @@ impl<'a> WideExpansion<'a> {
     }
 }
 
-impl WideSum {
+impl<const N: usize> FixedWide<N> {
+    pub const MAX_WORDS: usize = N;
+
+    #[inline]
     pub fn from_wide(value: Wide) -> Self {
-        let mut sum = Self::default();
-        sum.add(value);
-        sum
+        const { assert!(1 <= N && N <= WideExpansion::INLINE_WORDS, "FixedWide<N> requires 1 <= N <= INLINE_WORDS"); }
+        let mut sum = WideExpansion::with_budget(&INLINE_ONLY);
+        ordinary(sum.try_add(value));
+        Self(sum)
     }
 
+    #[inline]
     pub fn of(value: f64) -> Self {
         Self::from_wide(Wide::of(value))
     }
 
     #[inline]
-    pub fn add(&mut self, value: Wide) {
-        ordinary(self.try_add(value))
+    pub fn from_terms<const K: usize>(terms: [Wide; K]) -> Self {
+        const { assert!(K <= N && N <= WideExpansion::INLINE_WORDS, "FixedWide term count exceeds bound"); }
+        let mut sum = WideExpansion::with_budget(&INLINE_ONLY);
+        for term in terms {
+            ordinary(sum.try_add(term));
+        }
+        Self(sum)
     }
 
     #[inline]
-    pub fn add_f64(&mut self, value: f64) {
-        ordinary(self.try_add_f64(value))
+    pub fn from_f64_terms<const K: usize>(terms: [f64; K]) -> Self {
+        const { assert!(K <= N && N <= WideExpansion::INLINE_WORDS, "FixedWide term count exceeds bound"); }
+        let mut sum = WideExpansion::with_budget(&INLINE_ONLY);
+        for term in terms {
+            ordinary(sum.try_add_f64(term));
+        }
+        Self(sum)
     }
 
     #[cold]
-    pub fn add_float_product(&mut self, a: Wide, b: Wide) {
-        ordinary(self.try_add_float_product(a, b))
+    pub fn from_products<const K: usize>(products: [(Wide, Wide); K]) -> Self {
+        const { assert!(2 * K <= N && N <= WideExpansion::INLINE_WORDS, "FixedWide product words exceed bound"); }
+        let mut sum = WideExpansion::with_budget(&INLINE_ONLY);
+        for (a, b) in products {
+            ordinary(sum.try_add_float_product(a, b));
+        }
+        Self(sum)
     }
 
     #[cold]
-    pub fn scaled(&self, factor: f64) -> Self {
-        ordinary(self.try_scaled(factor))
+    pub fn from_f64_products<const K: usize>(products: [(f64, f64); K]) -> Self {
+        const { assert!(2 * K <= N && N <= WideExpansion::INLINE_WORDS, "FixedWide product words exceed bound"); }
+        let mut sum = WideExpansion::with_budget(&INLINE_ONLY);
+        for (a, b) in products {
+            ordinary(sum.try_add_float_product(Wide::of(a), Wide::of(b)));
+        }
+        Self(sum)
+    }
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub fn add<const K: usize, const M: usize>(mut self, terms: [Wide; K]) -> FixedWide<M> {
+        const { assert!(N + K <= M && M <= WideExpansion::INLINE_WORDS, "FixedWide::add exceeds bound"); }
+        for term in terms {
+            ordinary(self.0.try_add(term));
+        }
+        FixedWide(self.0)
+    }
+
+    #[inline]
+    pub fn add_f64<const K: usize, const M: usize>(mut self, terms: [f64; K]) -> FixedWide<M> {
+        const { assert!(N + K <= M && M <= WideExpansion::INLINE_WORDS, "FixedWide::add_f64 exceeds bound"); }
+        for term in terms {
+            ordinary(self.0.try_add_f64(term));
+        }
+        FixedWide(self.0)
+    }
+
+    #[cold]
+    pub fn add_product<const K: usize, const M: usize>(mut self, products: [(Wide, Wide); K]) -> FixedWide<M> {
+        const { assert!(N + 2 * K <= M && M <= WideExpansion::INLINE_WORDS, "FixedWide::add_product exceeds bound"); }
+        for (a, b) in products {
+            ordinary(self.0.try_add_float_product(a, b));
+        }
+        FixedWide(self.0)
+    }
+
+    #[cold]
+    pub fn add_f64_product<const K: usize, const M: usize>(mut self, products: [(f64, f64); K]) -> FixedWide<M> {
+        const { assert!(N + 2 * K <= M && M <= WideExpansion::INLINE_WORDS, "FixedWide::add_f64_product exceeds bound"); }
+        for (a, b) in products {
+            ordinary(self.0.try_add_float_product(Wide::of(a), Wide::of(b)));
+        }
+        FixedWide(self.0)
+    }
+
+    #[cold]
+    pub fn scaled<const M: usize>(&self, factor: f64) -> FixedWide<M> {
+        const { assert!(2 * N <= M && M <= WideExpansion::INLINE_WORDS, "FixedWide::scaled exceeds bound"); }
+        FixedWide(ordinary(self.0.try_scaled(factor)))
+    }
+
+    #[inline]
+    pub fn as_expansion(&self) -> &WideExpansion<'static> {
+        &self.0
+    }
+
+    #[inline]
+    pub fn into_expansion(self) -> WideExpansion<'static> {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn word_count(&self) -> usize {
+        self.0.word_count()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn is_negative(&self) -> bool {
+        self.0.is_negative()
+    }
+
+    #[inline]
+    pub fn cmp_zero(&self) -> Ordering {
+        self.0.cmp_zero()
+    }
+
+    #[inline]
+    pub fn negate_in_place(&mut self) {
+        self.0.negate_in_place();
+    }
+
+    pub fn rounded_wide(&self) -> Wide {
+        const { assert!(N < WideExpansion::INLINE_WORDS, "FixedWide::rounded_wide exceeds bound"); }
+        ordinary(self.0.try_rounded_wide())
+    }
+
+    pub fn rounded_value(&self) -> f64 {
+        self.csum_words().0
+    }
+
+    pub fn csum_words(&self) -> (f64, f64, bool) {
+        const { assert!(N < WideExpansion::INLINE_WORDS, "FixedWide::csum_words exceeds bound"); }
+        ordinary(self.0.try_csum_words())
     }
 
     #[cold]
     pub fn mean(&self, count: usize) -> Wide {
-        ordinary(self.try_mean(count))
+        const { assert!(N < WideExpansion::INLINE_WORDS, "FixedWide::mean exceeds bound"); }
+        ordinary(self.0.try_mean(count))
     }
 
     /// Round the quotient after all signed terms have cancelled.
     #[cold]
     pub fn divided_by(self, divisor: Wide) -> f64 {
-        ordinary(self.try_divided_by(divisor))
+        const { assert!(N + 4 <= WideExpansion::INLINE_WORDS, "FixedWide::divided_by exceeds bound"); }
+        ordinary(self.0.try_divided_by(divisor))
+    }
+
+    #[cold]
+    pub fn divided_by_wide(&self, divisor: Wide) -> f64 {
+        const { assert!(N <= WideExpansion::INLINE_WORDS, "FixedWide::divided_by_wide exceeds bound"); }
+        ordinary(self.0.try_divided_by_wide(divisor))
     }
 }
 

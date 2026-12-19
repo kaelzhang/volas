@@ -127,11 +127,13 @@ fn spill_deque_growth_failure_rolls_back_cleanly() {
 }
 
 #[test]
-fn spill_deque_refuses_power_of_two_overrun_before_allocating() {
-    // VecDeque rounds capacity 5 up to 8 u64s (64 B). Under a 48 B cap,
-    // reservation must be refused before any heap allocation occurs.
+fn spill_deque_refuses_below_published_capacity_and_accounts_within_cap() {
+    // VecDeque rounds capacity 5 up to 8 u64s (64 B).
     assert_eq!(SpillDeque::<u64>::capacity_bytes(5), 64);
-    let tight = SpillBudget::new(48);
+    let required = SpillDeque::<u64>::capacity_bytes(5) as u128;
+
+    // One byte below the published capacity cost must be refused before allocating.
+    let tight = SpillBudget::new(required - 1);
     assert_eq!(
         SpillDeque::<u64>::try_with_capacity(5, &tight).unwrap_err(),
         SpillExhausted
@@ -141,14 +143,20 @@ fn spill_deque_refuses_power_of_two_overrun_before_allocating() {
     assert_eq!(report.peak_bytes, 0);
     assert_eq!(report.refusal_count, 1);
 
-    let exact = SpillBudget::new(SpillDeque::<u64>::capacity_bytes(5) as u128);
-    let deque = SpillDeque::<u64>::try_with_capacity(5, &exact).unwrap();
+    // At the published capacity cost, allocation succeeds, holds 5 items without growing,
+    // matches stdlib VecDeque's exact capacity, and returns live_bytes to 0 on drop.
+    let exact = SpillBudget::new(required);
+    let mut deque = SpillDeque::<u64>::try_with_capacity(5, &exact).unwrap();
+    for v in 0..5_u64 {
+        deque.try_push_back(v).unwrap();
+    }
     let mut std_deque = std::collections::VecDeque::<u64>::new();
     std_deque.reserve_exact(5);
     let expected_live = (std_deque.capacity() * std::mem::size_of::<u64>()) as u128;
-    assert_eq!(exact.report().live_bytes, expected_live);
-    assert_eq!(exact.report().peak_bytes, 64);
-    assert_eq!(exact.report().refusal_count, 0);
+    let live = exact.report();
+    assert_eq!(live.live_bytes, expected_live);
+    assert_eq!(live.peak_bytes, 64);
+    assert_eq!(live.refusal_count, 0);
     drop(deque);
     assert_eq!(exact.report().live_bytes, 0);
 }

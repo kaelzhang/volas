@@ -1,6 +1,6 @@
 //! Exact removable power sums for central moments.
 
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 /// Power sums with request-owned spill storage.
@@ -95,7 +95,7 @@ impl<'a> SlidingPowerState<'a> {
         if KURTOSIS {
             max = max.max(self.p4.word_count());
         }
-        self.p1.word_count() <= FIRST_WORD_LIMIT && max <= WideSum::INLINE_WORDS
+        self.p1.word_count() <= FIRST_WORD_LIMIT && max <= WideExpansion::INLINE_WORDS
     }
 
     /// Number of finite rows in the current window.

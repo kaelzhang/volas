@@ -1,6 +1,8 @@
+mod support;
 #[path = "support/ffi_helpers.rs"]
 mod ffi_helpers;
 use ffi_helpers::{column_from_c_capsules_with, take_and_import_frame};
+use support::{capped_budget, tracked_budget};
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::ptr::NonNull;
@@ -294,33 +296,33 @@ fn check_cells(label: &str, col: &Column, dtype: DType, expected: &[Expected]) {
 
 fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype: DType) {
     let measure = |col: &Column| {
-        let mut probe = volas_core::MemoryBudget::host_default();
+        let (handle, mut probe) = tracked_budget();
         let utf8 = col
             .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut probe)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let report = probe.report();
+        let report = handle.report();
         let text_bytes: usize = (0..utf8.len())
             .map(|i| utf8.str_at(i).map_or(0, str::len))
             .sum();
         // Casting to Utf8 allocates the new string offsets/bytes buffers and shares
         // the source column's existing validity bitmap without reallocating it.
         let retained_min = utf8_buffer_bytes(utf8.len(), text_bytes);
-        (utf8, probe, report, retained_min)
+        (utf8, handle, report, retained_min)
     };
-    let (utf8, probe, report, retained_min) = measure(single);
+    let (utf8, probe_handle, report, retained_min) = measure(single);
     if dtype == DType::Utf8 {
         assert_eq!(utf8.storage_identity(), single.storage_identity(), "{label}");
-        let mut admitted_budget = volas_core::MemoryBudget::host_default();
+        let (admitted_handle, mut admitted_budget) = tracked_budget();
         let mut scope = admitted_budget.scope();
         single.admit_storage_in(&mut scope).unwrap();
         scope.commit();
-        let before = admitted_budget.report().committed_bytes;
+        let before = admitted_handle.report().committed_bytes;
         let again = single
             .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut admitted_budget)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         assert_eq!(again.storage_identity(), single.storage_identity(), "{label}");
-        assert_eq!(admitted_budget.report().committed_bytes, before, "{label}");
-        assert_eq!(admitted_budget.report().peak_committed_bytes, before, "{label}");
+        assert_eq!(admitted_handle.report().committed_bytes, before, "{label}");
+        assert_eq!(admitted_handle.report().peak_committed_bytes, before, "{label}");
         return;
     }
     let (utf8_2, _probe_2, report_2, retained_min_2) = measure(doubled);
@@ -333,8 +335,8 @@ fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype:
         "{label}"
     );
     drop(utf8);
-    assert_eq!(probe.committed(), 0, "{label}");
-    let mut short = volas_core::MemoryBudget::with_cap(Some(retained_min.saturating_sub(1) as u64));
+    assert_eq!(probe_handle.committed(), 0, "{label}");
+    let (short_handle, mut short) = capped_budget(retained_min.saturating_sub(1) as u64);
     assert!(
         matches!(
             single.astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut short),
@@ -342,7 +344,7 @@ fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype:
         ),
         "{label}"
     );
-    assert_eq!(short.report().committed_bytes, 0, "{label}");
+    assert_eq!(short_handle.report().committed_bytes, 0, "{label}");
 }
 
 #[test]
@@ -388,7 +390,7 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
             let options = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None };
             let single = read_column(&data, options).unwrap_err().to_string();
             let streamed = import_stream(vec![batch(vec![data.clone()])], options).unwrap_err().to_string();
-            let mut budget = volas_core::MemoryBudget::host_default();
+            let (handle, mut budget) = tracked_budget();
             let budgeted = unsafe {
                 volas_arrow::import_column_stream_in(
                     stream(vec![batch(vec![data.clone()])]),
@@ -401,8 +403,8 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
             assert!(single.contains(why), "{label}: {single}");
             assert_eq!(single, streamed, "{label}");
             assert_eq!(single, budgeted, "{label}");
-            assert_eq!(budget.report().refusal_count, 0, "{label}");
-            assert_eq!(budget.report().committed_bytes, 0, "{label}");
+            assert_eq!(handle.report().refusal_count, 0, "{label}");
+            assert_eq!(handle.report().committed_bytes, 0, "{label}");
         }
     }
 }
@@ -460,7 +462,7 @@ fn a_stream_funds_schema_names_and_retained_foreign_values() {
         assert_eq!(frame.height(), rows);
         assert_eq!(frame.columns()[0].as_f64().unwrap(), vec![3.25; rows]);
     }
-    let mut budget = volas_core::MemoryBudget::with_cap(Some(0));
+    let (handle, mut budget) = capped_budget(0);
     let error = unsafe {
         volas_arrow::import_column_stream_in(
             producer(2000), volas_arrow::BudgetImportOptions { copy: false, nan_to_na: volas_core::FloatNaNMode::Preserve },
@@ -468,5 +470,5 @@ fn a_stream_funds_schema_names_and_retained_foreign_values() {
         )
     }.unwrap_err();
     assert!(matches!(error, VolasError::Memory(_)));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
 }

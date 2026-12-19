@@ -23,19 +23,19 @@
 //! running the suite, and `cargo miri test` in CI, for three independent,
 //! luck-free guards against an unwritten slot.
 
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace, capacity_overflow, reservation_error};
+use volas_core::materialization::{AdmittedVec, AllocSink, capacity_overflow, reservation_error};
 use volas_core::{Buffer, Column, Result, Validity, VolasError};
 use volas_numeric::{SpillBudget, window::WideWindowError};
 
 /// Allocate a `VecDeque<T>` with exact admitted capacity and its paired [`AllocationOwner`].
 pub(crate) fn alloc_deque<T>(
     count: usize,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<(std::collections::VecDeque<T>, volas_core::materialization::AllocationOwner)> {
     let exact_bytes = std::alloc::Layout::array::<T>(count)
         .map_err(|_| capacity_overflow("window entries"))?
         .size() as u128;
-    let reservation = workspace.reserve(count, exact_bytes)?;
+    let reservation = sink.reserve(count, exact_bytes)?;
     let mut deque = std::collections::VecDeque::new();
     deque
         .try_reserve_exact(count)
@@ -50,13 +50,13 @@ pub(crate) fn alloc_deque<T>(
 /// Allocate an `AdmittedVec<f64>` of `len` elements filled with `fill`.
 #[inline]
 pub(crate) fn alloc_filled(
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
     len: usize,
     fill: f64,
 ) -> Result<AdmittedVec<f64>> {
-    let mut values = workspace.vec(len)?;
+    let mut values = sink.vec(len)?;
     for _ in 0..len {
-        values.try_push(fill, workspace)?;
+        values.try_push(fill, sink)?;
     }
     Ok(values)
 }
@@ -64,18 +64,18 @@ pub(crate) fn alloc_filled(
 /// Allocate a `Vec<f64>` of `len` elements filled with `fill`, keeping its owner paired.
 #[inline]
 pub(crate) fn alloc_filled_vec(
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
     len: usize,
     fill: f64,
 ) -> Result<(Vec<f64>, volas_core::materialization::AllocationOwner)> {
-    Ok(alloc_filled(workspace, len, fill)?.into_parts())
+    Ok(alloc_filled(sink, len, fill)?.into_parts())
 }
 
 /// Admit and construct `N` compact `SlidingWideSum` rings under `spill`.
 pub(crate) fn admit_wide_rings<'a, const N: usize>(
     period: usize,
     spill: &'a SpillBudget,
-    workspace: &AdmittedWorkspace,
+    sink: &AllocSink<'_, '_>,
     role: &'static str,
 ) -> Result<[volas_numeric::window::SlidingWideSum<'a>; N]> {
     crate::params::validate_period(period)?;
@@ -87,7 +87,7 @@ pub(crate) fn admit_wide_rings<'a, const N: usize>(
     let mut rings: [Option<volas_numeric::window::SlidingWideSum<'a>>; N] = [const { None }; N];
     for ring in &mut rings {
         let next = volas_numeric::window::SlidingWideSum::try_new(period, per_ring, spill)
-            .map_err(|err| wide_window_error(workspace, role, err))?;
+            .map_err(|err| wide_window_error(sink, role, err))?;
         *ring = Some(next);
     }
     Ok(rings.map(|ring| ring.expect("initialized ring")))
@@ -95,27 +95,27 @@ pub(crate) fn admit_wide_rings<'a, const N: usize>(
 
 pub(crate) static INLINE_SPILL: SpillBudget = SpillBudget::new(0);
 
-/// Lazily attach a workspace-backed spill budget on first wide recovery.
+/// Lazily attach a sink-backed spill budget on first wide recovery.
 pub(crate) fn lazy_spill<'a>(
     slot: &'a std::cell::OnceCell<Result<SpillBudget>>,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<&'a SpillBudget> {
-    slot.get_or_init(|| workspace.admit_wide_spill())
+    slot.get_or_init(|| sink.admit_wide_spill())
         .as_ref()
         .map_err(Clone::clone)
 }
 
 /// Map a [`WideWindowError`] failure to a [`VolasError`], reporting the
-/// workspace's real parent budget cap and cap source on spill exhaustion.
+/// sink's real parent budget cap and cap source on spill exhaustion.
 #[cold]
 #[inline(never)]
 pub(crate) fn wide_window_error(
-    workspace: &AdmittedWorkspace,
+    sink: &AllocSink<'_, '_>,
     role: &str,
     err: WideWindowError,
 ) -> VolasError {
     match err {
-        WideWindowError::Memory => workspace.over_budget_for_spill(role),
+        WideWindowError::Memory => sink.over_budget_for_spill(role),
         WideWindowError::Invalid => VolasError::Value(format!("invalid {role} window")),
         WideWindowError::Capacity => capacity_overflow(role),
         WideWindowError::Allocation(count) => reservation_error(count, role),
@@ -125,7 +125,7 @@ pub(crate) fn wide_window_error(
 pub(crate) fn missing_prefix_validity(
     len: usize,
     missing: usize,
-    _workspace: &AdmittedWorkspace,
+    _sink: &AllocSink<'_, '_>,
 ) -> Result<Validity> {
     Ok(Validity::missing_prefix(len, missing))
 }
@@ -133,19 +133,79 @@ pub(crate) fn missing_prefix_validity(
 pub(crate) fn f64_column_from_admitted(
     values: AdmittedVec<f64>,
     validity: Validity,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<Column> {
-    let buffer = Buffer::from_admitted(values, workspace)?;
+    let buffer = Buffer::from_admitted(values, sink)?;
     Column::from_f64_buffer(buffer, validity)
 }
 
 pub(crate) fn bool_column_from_admitted(
     values: AdmittedVec<bool>,
     validity: Validity,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<Column> {
-    let buffer = Buffer::from_admitted(values, workspace)?;
+    let buffer = Buffer::from_admitted(values, sink)?;
     Column::from_bool_buffer(buffer, validity)
+}
+
+/// Lifetime-free validity accumulator for loops that also borrow `&mut AllocSink`
+/// between row pushes. Allocates a packed word bitmap lazily on the first interior null.
+pub(crate) struct SinkValidity {
+    len: usize,
+    seen: usize,
+    saw_valid: bool,
+    prefix_missing: usize,
+    words: Option<AdmittedVec<u64>>,
+}
+
+impl SinkValidity {
+    #[inline]
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            len,
+            seen: 0,
+            saw_valid: false,
+            prefix_missing: 0,
+            words: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, valid: bool, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        let row = self.seen;
+        self.seen += 1;
+        if let Some(bits) = &mut self.words {
+            if valid {
+                bits.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
+            }
+        } else if valid {
+            self.saw_valid = true;
+        } else if !self.saw_valid {
+            self.prefix_missing += 1;
+        } else {
+            let word_count = self.len.div_ceil(64);
+            let mut words_sink = sink.with_role("validity words");
+            let mut bits = words_sink.vec::<u64>(word_count)?;
+            for _ in 0..word_count {
+                bits.try_push(0u64, &mut words_sink)?;
+            }
+            for prev in self.prefix_missing..row {
+                bits.as_mut_slice()[prev / 64] |= 1u64 << (prev % 64);
+            }
+            self.words = Some(bits);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, sink: &mut AllocSink<'_, '_>) -> Result<Validity> {
+        if let Some(bits) = self.words {
+            Validity::from_admitted_words(bits, self.len, sink)
+        } else if self.prefix_missing == 0 {
+            Ok(Validity::dense())
+        } else {
+            Ok(Validity::missing_prefix(self.len, self.prefix_missing))
+        }
+    }
 }
 
 /// Contiguous f64 slice either borrowed from a column or materialized into an admitted buffer.
@@ -168,14 +228,14 @@ impl std::ops::Deref for ContiguousSlice<'_> {
 
 pub(crate) fn contiguous_input<'a>(
     input: &'a Column,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<ContiguousSlice<'a>> {
     if let Some(data) = input.as_f64() {
         return Ok(ContiguousSlice::Borrowed(data));
     }
-    let mut data = workspace.vec(input.len())?;
+    let mut data = sink.vec(input.len())?;
     for row in 0..input.len() {
-        data.try_push(input.get_f64(row), workspace)?;
+        data.try_push(input.get_f64(row), sink)?;
     }
     Ok(ContiguousSlice::Owned(data))
 }
@@ -183,41 +243,41 @@ pub(crate) fn contiguous_input<'a>(
 fn stage_into<'a>(
     inputs: &[&'a Column],
     staged: &mut [ContiguousSlice<'a>],
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     for (destination, input) in staged.iter_mut().zip(inputs) {
-        *destination = contiguous_input(input, workspace)?;
+        *destination = contiguous_input(input, sink)?;
     }
     Ok(())
 }
 
 pub(crate) fn stage_contiguous_inputs<'a, const N: usize>(
     inputs: [&'a Column; N],
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<[ContiguousSlice<'a>; N]> {
     let mut staged: [ContiguousSlice<'a>; N] =
         std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
-    stage_into(&inputs, &mut staged, workspace)?;
+    stage_into(&inputs, &mut staged, sink)?;
     Ok(staged)
 }
 
 pub(crate) fn stage_contiguous_slice<'a>(
     inputs: &[&'a Column],
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<[ContiguousSlice<'a>; 8]> {
     let mut staged: [ContiguousSlice<'a>; 8] =
         std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
-    stage_into(inputs, &mut staged, workspace)?;
+    stage_into(inputs, &mut staged, sink)?;
     Ok(staged)
 }
 
 /// Copy a plain `Vec<f64>` produced by a raw kernel into a budget-admitted vector.
 pub(crate) fn admit_f64_vec(
     values: Vec<f64>,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<f64>> {
-    let mut out = workspace.vec(values.len())?;
-    out.try_extend_from_slice(&values, workspace)?;
+    let mut out = sink.vec(values.len())?;
+    out.try_extend_from_slice(&values, sink)?;
     Ok(out)
 }
 
@@ -226,10 +286,10 @@ pub(crate) fn dense_batch_output(
     rows: usize,
     lookback: usize,
     budget: &mut volas_core::MemoryBudget,
-    calculate: impl FnOnce(&AdmittedWorkspace) -> Result<AdmittedVec<f64>>,
+    calculate: impl FnOnce(&mut AllocSink<'_, '_>) -> Result<AdmittedVec<f64>>,
 ) -> Result<Column> {
-    try_dense_batch_output(rows, lookback, budget, |workspace| {
-        calculate(workspace).map(Some)
+    try_dense_batch_output(rows, lookback, budget, |sink| {
+        calculate(sink).map(Some)
     })
     .map(|column| column.expect("the batch calculation provides its output"))
 }
@@ -239,19 +299,19 @@ pub(crate) fn try_dense_batch_output(
     rows: usize,
     lookback: usize,
     budget: &mut volas_core::MemoryBudget,
-    calculate: impl FnOnce(&AdmittedWorkspace) -> Result<Option<AdmittedVec<f64>>>,
+    calculate: impl FnOnce(&mut AllocSink<'_, '_>) -> Result<Option<AdmittedVec<f64>>>,
 ) -> Result<Option<Column>> {
-    let scope = budget.scope();
-    let workspace = scope.workspace("contiguous indicator column bytes");
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("contiguous indicator column bytes");
     let missing = lookback.min(rows);
     let mut values = if rows <= lookback {
-        let mut v = workspace.vec(rows)?;
+        let mut v = sink.vec(rows)?;
         for _ in 0..rows {
-            v.try_push(0.0, &workspace)?;
+            v.try_push(0.0, &mut sink)?;
         }
         v
     } else {
-        let Some(values) = calculate(&workspace)? else {
+        let Some(values) = calculate(&mut sink)? else {
             return Ok(None);
         };
         if values.len() != rows {
@@ -260,8 +320,9 @@ pub(crate) fn try_dense_batch_output(
         values
     };
     values.as_mut_slice()[..missing].fill(0.0);
-    let validity = missing_prefix_validity(rows, missing, &workspace)?;
-    let column = f64_column_from_admitted(values, validity, &workspace)?;
+    let validity = missing_prefix_validity(rows, missing, &sink)?;
+    let column = f64_column_from_admitted(values, validity, &mut sink)?;
+    drop(sink);
     scope.commit();
     Ok(Some(column))
 }

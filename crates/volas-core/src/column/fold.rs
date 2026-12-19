@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::column::reduce::{classify, reduction_special, NumericFold, Reduction as NumericReduction, ReductionOptions, Row};
-use crate::materialization::{AdmittedVec, AdmittedWorkspace};
+use crate::materialization::AdmittedVec;
 use super::groups::FoldStorage;
 
 pub fn same_fold_value(left: FoldValue<'_>, right: FoldValue<'_>) -> bool {
@@ -114,34 +114,45 @@ impl Column {
             return Err(op.unsupported(dtype));
         }
         crate::bounds::check_positions(kept.iter().copied(), self.len(), "aggregation row")?;
-        let mut budget = MemoryBudget::host_default();
-        let value = self.reduce_rows(op, kept, options, &mut budget)?;
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let value = {
+            let mut sink = scope.sink("fold output");
+            self.reduce_rows_in(op, kept, options, &mut sink)?
+        };
+        scope.commit();
         value.materialize(op.result_dtype(dtype), &mut budget)
     }
 
-    pub(super) fn reduce_rows(
+    pub(super) fn reduce_rows_in(
         &self,
         op: CombineOp,
         rows: &[usize],
         options: ReductionOptions,
-        budget: &mut MemoryBudget,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<FoldValue<'_>> {
-        self.reduce_positions(op, rows.iter().copied(), options, budget)
+        self.reduce_positions_in(op, rows.iter().copied(), options, sink)
     }
 
-    pub(crate) fn reduce_positions(
+    pub(crate) fn reduce_positions_in(
         &self,
         op: CombineOp,
         rows: impl Iterator<Item = usize>,
         options: ReductionOptions,
-        budget: &mut MemoryBudget,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<FoldValue<'_>> {
         if op == CombineOp::Count {
             let count = rows.filter(|&row| self.is_valid_in_bounds(row)).count();
             return add_valid_count(0, count).map(|count| FoldValue::Number(Scalar::I64(count)));
         }
         let mut rows = rows;
-        reduce_cells(self.dtype(), op, options, |_| rows.next().map(|row| Ok(self.fold_value_at(row))), budget)
+        reduce_cells_in(
+            self.dtype(),
+            op,
+            options,
+            |_| rows.next().map(|row| Ok(self.fold_value_at(row))),
+            sink,
+        )
     }
 
     /// UTF-8 capacity for the value selected from an admitted row range.
@@ -208,13 +219,49 @@ impl Column {
         &self,
         op: CombineOp,
         options: ReductionOptions,
-        groups: impl ExactSizeIterator<Item = &'a [usize]>,
+        mut groups: impl ExactSizeIterator<Item = &'a [usize]>,
         output: FoldOutput,
-        budget: &mut MemoryBudget,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> std::result::Result<Column, (usize, VolasError)> {
         let dtype = self.dtype();
-        let values = groups.map(|rows| self.reduce_rows(op, rows, options, budget));
-        output.write(op.result_dtype(dtype), values)
+        let len = groups.len();
+        let numeric_op = op.numeric_reduction().filter(|_| dtype.is_numeric());
+        let _acc_guard = if len > 0 {
+            if let Some(operation) = numeric_op {
+                let bytes = super::reduce::sum_workspace(dtype, operation);
+                if bytes > 0 {
+                    Some(
+                        sink.with_role("exact reduction accumulator")
+                            .reserve(1, bytes)
+                            .map_err(|error| (0, error))?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut sum = volas_numeric::exact::SliceSum::default();
+        output.write(op.result_dtype(dtype), len, sink, |sink| {
+            let rows = groups.next().expect("exact group count");
+            if let Some(operation) = numeric_op {
+                sum = volas_numeric::exact::SliceSum::default();
+                let mut iter = rows.iter().copied();
+                reduce_numeric_cells_in(
+                    dtype,
+                    operation,
+                    options,
+                    &mut sum,
+                    |_| iter.next().map(|row| Ok(self.fold_value_at(row))),
+                    sink,
+                )
+            } else {
+                self.reduce_rows_in(op, rows, options, sink)
+            }
+        })
     }
 
     pub(crate) fn write_fold_value(&mut self, row: usize, value: FoldValue<'_>) -> Result<()> {
@@ -279,8 +326,7 @@ impl FoldValue<'_> {
     }
 
     fn materialize(self, dtype: DType, budget: &mut MemoryBudget) -> Result<Column> {
-        let scope = budget.scope();
-        let workspace = scope.workspace("column values");
+        let mut scope = budget.scope();
         let capacity = FoldStorage {
             rows: 1,
             spare_rows: 0,
@@ -288,38 +334,57 @@ impl FoldValue<'_> {
             spare_bytes: 0,
             has_nulls: !self.is_valid(),
         };
-        let result = FoldOutput { capacity, workspace }
-            .write(dtype, std::iter::once(Ok(self)))
-            .map_err(|(_, error)| error)?;
+        let mut cell = Some(self);
+        let result = {
+            let mut sink = scope.sink("fold output");
+            FoldOutput { capacity }
+                .write(dtype, 1, &mut sink, |_| Ok(cell.take().expect("one cell")))
+                .map_err(|(_, error)| error)?
+        };
         scope.commit();
         Ok(result)
     }
 }
 
-fn reduce_cells<'a>(
+fn reduce_numeric_cells_in<'a, 's, 'b>(
+    dtype: DType,
+    operation: NumericReduction,
+    options: ReductionOptions,
+    sum: &mut volas_numeric::exact::SliceSum,
+    mut next_cell: impl FnMut(&mut crate::AllocSink<'s, 'b>) -> Option<Result<FoldValue<'a>>>,
+    sink: &mut crate::AllocSink<'s, 'b>,
+) -> Result<FoldValue<'a>> {
+    use super::reduce::FoldAccumulator;
+    let mut fold = FoldAccumulator::temporary(dtype, operation, options, sum)?;
+    while let Some(cell) = next_cell(sink) {
+        fold.push_in(numeric_value(dtype, cell?), sink)?;
+    }
+    numeric_result(dtype, fold.finish_in(sink)?)
+}
+
+fn reduce_cells_in<'a, 's, 'b>(
     dtype: DType,
     op: CombineOp,
     options: ReductionOptions,
-    mut next_cell: impl FnMut(&mut MemoryBudget) -> Option<Result<FoldValue<'a>>>,
-    budget: &mut MemoryBudget,
+    mut next_cell: impl FnMut(&mut crate::AllocSink<'s, 'b>) -> Option<Result<FoldValue<'a>>>,
+    sink: &mut crate::AllocSink<'s, 'b>,
 ) -> Result<FoldValue<'a>> {
     if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
-        use super::reduce::{sum_workspace, FoldAccumulator};
+        use super::reduce::sum_workspace;
         let mut sum = volas_numeric::exact::SliceSum::default();
-        let ws = budget.workspace("exact reduction accumulator");
-        let _acc_guard = ws.reserve(1, sum_workspace(dtype, operation))?;
-        let mut fold = FoldAccumulator::temporary(dtype, operation, options, &mut sum)?;
-        while let Some(cell) = next_cell(budget) {
-            fold.push(numeric_value(dtype, cell?), budget)?;
-        }
-        return numeric_result(dtype, fold.finish_in_budget(budget)?);
+        let bytes = sum_workspace(dtype, operation);
+        let _acc_guard = if bytes > 0 {
+            Some(sink.with_role("exact reduction accumulator").reserve(1, bytes)?)
+        } else {
+            None
+        };
+        return reduce_numeric_cells_in(dtype, operation, options, &mut sum, next_cell, sink);
     }
-    let mut scope = budget.scope();
-    let mut fold = ColumnFold::new(dtype, op, options, &mut scope)?;
-    while let Some(cell) = next_cell(&mut scope) {
-        fold.push(cell?, &mut scope, |text, _| Ok(text))?;
+    let mut fold = ColumnFold::new_in(dtype, op, options, sink)?;
+    while let Some(cell) = next_cell(sink) {
+        fold.push_in(cell?, sink, |text, _| Ok(text))?;
     }
-    fold.finish_in_budget(&scope)
+    fold.finish_in(sink)
 }
 
 #[doc(hidden)]
@@ -374,14 +439,49 @@ impl<T> ColumnFold<T> {
     }
 
     #[doc(hidden)]
-    pub fn new(dtype: DType, op: CombineOp, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Self> {
+    pub fn new_in(
+        dtype: DType,
+        op: CombineOp,
+        options: ReductionOptions,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Self> {
         Ok(if op == CombineOp::Count {
             Self::Count(0)
         } else if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
-            Self::Numeric { dtype, fold: NumericFold::new(dtype, operation, options, budget)? }
+            Self::Numeric { dtype, fold: NumericFold::new_in(dtype, operation, options, sink)? }
         } else {
             Self::Selection(Selection { op, options, dtype, observed: 0, missing: false, nan: None, selected: FoldCellValue::Missing })
         })
+    }
+
+    #[doc(hidden)]
+    pub fn new(dtype: DType, op: CombineOp, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Self> {
+        let mut scope = budget.scope();
+        let fold = {
+            let mut sink = scope.sink("exact reduction accumulator");
+            Self::new_in(dtype, op, options, &mut sink)?
+        };
+        scope.commit();
+        Ok(fold)
+    }
+
+    #[doc(hidden)]
+    pub fn push_in<U>(
+        &mut self,
+        value: FoldCellValue<U>,
+        sink: &mut crate::AllocSink<'_, '_>,
+        convert: impl FnOnce(U, &mut crate::AllocSink<'_, '_>) -> Result<T>,
+    ) -> Result<()> {
+        match self {
+            Self::Count(count) => {
+                *count = add_valid_count(*count, usize::from(value.is_valid()))?;
+                Ok(())
+            }
+            Self::Numeric { dtype, fold } => {
+                fold.push_in(numeric_value(*dtype, value), sink)
+            }
+            Self::Selection(state) => state.push(value, |text| convert(text, sink)),
+        }
     }
 
     #[doc(hidden)]
@@ -391,26 +491,23 @@ impl<T> ColumnFold<T> {
         budget: &mut MemoryBudget,
         convert: impl FnOnce(U, &mut MemoryBudget) -> Result<T>,
     ) -> Result<()> {
-        match self {
-            Self::Count(count) => {
-                *count = add_valid_count(*count, usize::from(value.is_valid()))?;
-                Ok(())
-            }
-            Self::Numeric { dtype, fold } => {
-                fold.push(numeric_value(*dtype, value), budget)
-            }
-            Self::Selection(state) => state.push(value, |text| convert(text, budget)),
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("reduction values");
+            self.push_in(value, &mut sink, |text, sink| convert(text, sink.scope_mut().budget_mut()))?;
         }
+        scope.commit();
+        Ok(())
     }
 
     #[doc(hidden)]
-    pub fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self>
+    pub fn try_clone_in_sink(&self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self>
     where
         T: Clone,
     {
         Ok(match self {
             Self::Count(count) => Self::Count(*count),
-            Self::Numeric { dtype, fold } => Self::Numeric { dtype: *dtype, fold: fold.try_clone_payload_in(budget)? },
+            Self::Numeric { dtype, fold } => Self::Numeric { dtype: *dtype, fold: fold.try_clone_payload_in_sink(sink)? },
             Self::Selection(state) => Self::Selection(Selection {
                 op: state.op,
                 options: state.options,
@@ -424,13 +521,27 @@ impl<T> ColumnFold<T> {
     }
 
     #[doc(hidden)]
-    pub fn finish_in_budget(&self, budget: &MemoryBudget) -> Result<FoldCellValue<T>>
+    pub fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self>
+    where
+        T: Clone,
+    {
+        let mut scope = budget.scope();
+        let copy = {
+            let mut sink = scope.sink("reduction state copy");
+            self.try_clone_in_sink(&mut sink)?
+        };
+        scope.commit();
+        Ok(copy)
+    }
+
+    #[doc(hidden)]
+    pub fn finish_in(&self, sink: &mut crate::AllocSink<'_, '_>) -> Result<FoldCellValue<T>>
     where
         T: Clone,
     {
         Ok(match self {
             Self::Count(count) => FoldCellValue::Number(Scalar::I64(*count)),
-            Self::Numeric { dtype, fold } => numeric_result(*dtype, fold.finish_in_budget(budget)?)?,
+            Self::Numeric { dtype, fold } => numeric_result(*dtype, fold.finish_in(sink)?)?,
             Self::Selection(state) => {
                 match reduction_special(
                     state.dtype, state.observed, state.missing, state.nan.is_some(), state.options, 1,
@@ -441,6 +552,20 @@ impl<T> ColumnFold<T> {
                 }
             }
         })
+    }
+
+    #[doc(hidden)]
+    pub fn finish_in_budget(&self, budget: &mut MemoryBudget) -> Result<FoldCellValue<T>>
+    where
+        T: Clone,
+    {
+        let mut scope = budget.scope();
+        let result = {
+            let mut sink = scope.sink("reduction moment spill");
+            self.finish_in(&mut sink)?
+        };
+        scope.commit();
+        Ok(result)
     }
 
     /// Retain the selected text even when the visible value is below threshold.
@@ -511,43 +636,57 @@ impl<T: AsRef<str>> FoldCellValue<T> {
 
 pub(super) struct FoldOutput {
     pub(super) capacity: FoldStorage,
-    pub(super) workspace: AdmittedWorkspace,
 }
 
 impl FoldOutput {
-    fn alloc_validity_words(&self, len: usize) -> Result<Option<AdmittedVec<u64>>> {
+    fn alloc_validity_words(
+        &self,
+        len: usize,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Option<AdmittedVec<u64>>> {
         if !self.capacity.has_nulls {
             return Ok(None);
         }
-        let words_ws = self.workspace.with_role("validity words");
+        let mut words_sink = sink.with_role("validity words");
         let count = crate::validity::words_for(len);
-        let mut words = words_ws.vec(count)?;
+        let mut words = words_sink.vec(count)?;
         for _ in 0..count {
-            words.try_push(0u64, &words_ws)?;
+            words.try_push(0u64, &mut words_sink)?;
         }
         Ok(Some(words))
     }
 
-    fn finish_validity(&self, words: Option<AdmittedVec<u64>>, len: usize) -> Result<Validity> {
+    fn finish_validity(
+        &self,
+        words: Option<AdmittedVec<u64>>,
+        len: usize,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Validity> {
         match words {
             None => Ok(Validity::dense()),
-            Some(words) => Validity::from_admitted_words(words, len, &self.workspace.with_role("validity words")),
+            Some(words) => {
+                let mut words_sink = sink.with_role("validity words");
+                Validity::from_admitted_words(words, len, &mut words_sink)
+            }
         }
     }
 
-    fn write<'a>(
+    fn write<'a, 's, 'b>(
         self,
         dtype: DType,
-        cells: impl ExactSizeIterator<Item = Result<FoldValue<'a>>>,
+        len: usize,
+        sink: &mut crate::AllocSink<'s, 'b>,
+        mut next_cell: impl FnMut(&mut crate::AllocSink<'s, 'b>) -> Result<FoldValue<'a>>,
     ) -> std::result::Result<Column, (usize, VolasError)> {
         macro_rules! fixed {
             ($pattern:pat => $value:expr, $variant:ident) => {{
-                let (values, validity) = self.write_fixed(cells, |cell| match cell {
+                let (values, validity) = self.write_fixed(len, sink, next_cell, |cell| match cell {
                     $pattern => Some($value),
                     FoldValue::Missing => None,
                     _ => unreachable!("fold result has the planned dtype"),
                 })?;
-                let buffer = Buffer::from_admitted(values, &self.workspace).map_err(|error| (0, error))?;
+                let mut col_sink = sink.with_role("column values");
+                let buffer = col_sink.buffer(values).map_err(|error| (0, error))?;
                 Column { data: ColumnValues::$variant(buffer), validity }
             }};
         }
@@ -567,55 +706,72 @@ impl FoldOutput {
                 let total_bytes = payload_bytes.checked_add(spare_bytes)
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(|| capacity_error(()))?;
-                let off_ws = self.workspace.with_role("string offsets");
-                let data_ws = self.workspace.with_role("string bytes");
-                let mut offsets = off_ws.vec::<i64>(total_rows).map_err(|error| (0, error))?;
-                offsets.try_push(0, &off_ws).map_err(|error| (0, error))?;
-                let mut data = data_ws.vec::<u8>(total_bytes).map_err(|error| (0, error))?;
-                let mut words = self.alloc_validity_words(rows).map_err(|error| (0, error))?;
-                for (row, result) in cells.enumerate() {
-                    let value = result.map_err(|error| (row, error))?;
+                let mut offsets = {
+                    let mut off_sink = sink.with_role("string offsets");
+                    let mut v = off_sink.vec::<i64>(total_rows).map_err(|error| (0, error))?;
+                    v.try_push(0, &mut off_sink).map_err(|error| (0, error))?;
+                    v
+                };
+                let mut data = {
+                    let mut data_sink = sink.with_role("string bytes");
+                    data_sink.vec::<u8>(total_bytes).map_err(|error| (0, error))?
+                };
+                let mut words = self.alloc_validity_words(rows, sink).map_err(|error| (0, error))?;
+                for row in 0..len {
+                    let value = next_cell(sink).map_err(|error| (row, error))?;
                     let text = match value {
                         FoldValue::Text(text) => text,
                         FoldValue::Missing => "",
                         _ => unreachable!("string fold result has the planned dtype"),
                     };
-                    data.try_extend_from_slice(text.as_bytes(), &data_ws).map_err(|error| (row, error))?;
+                    {
+                        let mut data_sink = sink.with_role("string bytes");
+                        data.try_extend_from_slice(text.as_bytes(), &mut data_sink).map_err(|error| (row, error))?;
+                    }
                     let offset = i64::try_from(data.len())
                         .map_err(|_| (row, crate::materialization::capacity_overflow("string offsets")))?;
-                    offsets.try_push(offset, &off_ws).map_err(|error| (row, error))?;
+                    {
+                        let mut off_sink = sink.with_role("string offsets");
+                        offsets.try_push(offset, &mut off_sink).map_err(|error| (row, error))?;
+                    }
                     if value.is_valid() {
                         if let Some(words) = words.as_mut() {
                             words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
                         }
                     }
                 }
-                let validity = self.finish_validity(words, rows).map_err(|error| (0, error))?;
-                let strbuf = StrBuffer::from_admitted_parts(offsets, data, &self.workspace)
+                let validity = self.finish_validity(words, rows, sink).map_err(|error| (0, error))?;
+                let mut col_sink = sink.with_role("column values");
+                let strbuf = StrBuffer::from_admitted_parts_in(offsets, data, &mut col_sink)
                     .map_err(|error| (0, error))?;
                 Column { data: ColumnValues::Str(strbuf), validity }
             }
         })
     }
 
-    fn write_fixed<'a, T: Default + crate::Element>(
+    fn write_fixed<'a, 's, 'b, T: Default + crate::Element>(
         &self,
-        cells: impl ExactSizeIterator<Item = Result<FoldValue<'a>>>,
+        len: usize,
+        sink: &mut crate::AllocSink<'s, 'b>,
+        mut next_cell: impl FnMut(&mut crate::AllocSink<'s, 'b>) -> Result<FoldValue<'a>>,
         project: impl Fn(FoldValue<'a>) -> Option<T>,
     ) -> std::result::Result<(AdmittedVec<T>, Validity), (usize, VolasError)> {
-        let len = cells.len();
-        let mut values = self.workspace.vec::<T>(self.capacity.rows).map_err(|error| (0, error))?;
-        let mut words = self.alloc_validity_words(len).map_err(|error| (0, error))?;
-        for (row, cell) in cells.enumerate() {
-            let value = project(cell.map_err(|error| (row, error))?);
+        let mut values = {
+            let mut col_sink = sink.with_role("column values");
+            col_sink.vec::<T>(self.capacity.rows).map_err(|error| (0, error))?
+        };
+        let mut words = self.alloc_validity_words(len, sink).map_err(|error| (0, error))?;
+        for row in 0..len {
+            let value = project(next_cell(sink).map_err(|error| (row, error))?);
             if value.is_some() {
                 if let Some(words) = words.as_mut() {
                     words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
                 }
             }
-            values.try_push(value.unwrap_or_default(), &self.workspace).map_err(|error| (row, error))?;
+            let mut col_sink = sink.with_role("column values");
+            values.try_push(value.unwrap_or_default(), &mut col_sink).map_err(|error| (row, error))?;
         }
-        let validity = self.finish_validity(words, len).map_err(|error| (0, error))?;
+        let validity = self.finish_validity(words, len, sink).map_err(|error| (0, error))?;
         Ok((values, validity))
     }
 

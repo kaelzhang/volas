@@ -18,7 +18,7 @@ pub(crate) fn beta_selected_pass(
     period: usize,
     origin: usize,
     positions: &[usize],
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let Some(n) = (x.len() == y.len() && x.len() == positions.len()).then_some(x.len()) else {
         return Ok(Vec::new());
@@ -40,7 +40,7 @@ pub fn beta_pass(
     y: &[f64],
     period: usize,
     origin: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let Some(n) = (x.len() == y.len()).then_some(x.len()) else {
         return Ok(Vec::new());
@@ -94,7 +94,7 @@ fn beta_span(
     y: &[f64],
     ring: &mut [(f64, f64)],
     out: &mut [f64],
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<bool> {
     let BetaPass { mut sums, mut y_peak, mut anchors, mut shift, mut prev, mut next_slot } = *pass;
     let period = ring.len();
@@ -174,7 +174,7 @@ fn beta_careful(
     y: &[f64],
     period: usize,
     origin: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     beta_careful_with(x, y, period, origin, None, workspace)
 }
@@ -187,7 +187,7 @@ fn beta_careful_with(
     period: usize,
     origin: usize,
     positions: Option<&[usize]>,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = x.len();
     let n_ret = n - 1;
@@ -382,7 +382,7 @@ fn beta_settle(
     bar: impl Fn(usize) -> [f64; 2],
     j: usize,
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     resident: u128,
 ) -> volas_core::Result<f64> {
     let peak = beta_y_peak_at(|i| bar(i)[1], k.1, j, period);
@@ -416,7 +416,7 @@ fn beta_recover_at(
     bar: impl Fn(usize) -> [f64; 2],
     j: usize,
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _resident: u128,
 ) -> volas_core::Result<f64> {
     let spill = workspace.admit_wide_spill()?;
@@ -436,7 +436,7 @@ volas_numeric::fma_dispatch! {
 /// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
 #[allow(clippy::too_many_arguments)]
 fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64; 2], period: usize, j: usize,
-    anchor: (usize, bool), workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
+    anchor: (usize, bool), workspace: &mut volas_core::materialization::AllocSink<'_, '_>, resident: u128,
 ) -> volas_core::Result<f64> {
     let (anchor_row, rebuild) = anchor;
     let returns = |t| {
@@ -589,7 +589,7 @@ pub(crate) fn beta_step_at(
     state: &[f64],
     next: &mut [f64],
     anchor: impl FnOnce(usize, usize) -> (usize, bool),
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let Some((&peak, words)) = state.split_last() else { return Ok(None); };

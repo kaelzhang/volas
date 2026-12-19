@@ -4,7 +4,7 @@ use std::fmt;
 
 use volas_compute::resume::IndicatorState;
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace, BudgetScope};
+use volas_core::materialization::{AdmittedVec, AllocSink, BudgetScope};
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 
 use crate::types::{Ast, Continuation};
@@ -80,18 +80,18 @@ impl CarriedState {
         }
     }
 
-    pub(crate) fn fork(&self, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(crate) fn fork(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
         match self {
-            Self::Single(state) => state.fork(workspace).map(Self::Single),
+            Self::Single(state) => state.fork(sink).map(Self::Single),
             Self::Chain(chain) => {
-                let mut stages = workspace.vec(chain.stages.len())?;
+                let mut stages = sink.vec(chain.stages.len())?;
                 for stage in chain.stages.as_slice() {
                     stages.try_push(
                         ChainStageState {
-                            state: stage.state.fork(workspace)?,
+                            state: stage.state.fork(sink)?,
                             tail: stage.tail.clone(),
                         },
-                        workspace,
+                        sink,
                     )?;
                 }
                 Ok(Self::Chain(ChainState { next_row: chain.next_row, stages }))
@@ -113,7 +113,7 @@ impl CarriedState {
         node: &Ast,
         options: IndicatorOptions,
         out: &mut AdmittedVec<u8>,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
         match (self, node.continuation()) {
             (Self::Single(state), Continuation::Own(cmd)) => {
@@ -123,20 +123,20 @@ impl CarriedState {
                 )? else {
                     return Err(VolasError::Value("directive has no indicator codec".into()));
                 };
-                out.try_push(0u8, workspace)?;
-                let mut payload = workspace.vec::<u8>(0)?;
-                codec.encode_state(state, &mut payload, workspace)?;
-                write_u64(out, payload.len() as u64, workspace)?;
-                out.try_extend_from_slice(payload.as_slice(), workspace)?;
+                out.try_push(0u8, sink)?;
+                let mut payload = sink.vec::<u8>(0)?;
+                codec.encode_state(state, &mut payload, sink)?;
+                write_u64(out, payload.len() as u64, sink)?;
+                out.try_extend_from_slice(payload.as_slice(), sink)?;
                 Ok(())
             }
             (Self::Chain(chain), Continuation::Chain(plan)) => {
                 if chain.stages.len() != plan.nodes.len() {
                     return Err(VolasError::Value("chain stage count mismatch".into()));
                 }
-                out.try_push(1u8, workspace)?;
-                write_u64(out, chain.next_row as u64, workspace)?;
-                write_u64(out, chain.stages.len() as u64, workspace)?;
+                out.try_push(1u8, sink)?;
+                write_u64(out, chain.next_row as u64, sink)?;
+                write_u64(out, chain.stages.len() as u64, sink)?;
                 for (stage, stage_node) in chain.stages.as_slice().iter().zip(&plan.nodes) {
                     let Continuation::Own(cmd) = stage_node.continuation() else {
                         return Err(VolasError::Value("invalid chain stage node".into()));
@@ -147,15 +147,15 @@ impl CarriedState {
                     )? else {
                         return Err(VolasError::Value("chain stage has no indicator codec".into()));
                     };
-                    let mut state_bytes = workspace.vec::<u8>(0)?;
-                    codec.encode_state(&stage.state, &mut state_bytes, workspace)?;
-                    write_u64(out, state_bytes.len() as u64, workspace)?;
-                    out.try_extend_from_slice(state_bytes.as_slice(), workspace)?;
+                    let mut state_bytes = sink.vec::<u8>(0)?;
+                    codec.encode_state(&stage.state, &mut state_bytes, sink)?;
+                    write_u64(out, state_bytes.len() as u64, sink)?;
+                    out.try_extend_from_slice(state_bytes.as_slice(), sink)?;
 
-                    let mut tail_bytes = workspace.vec::<u8>(0)?;
-                    stage.tail.encode_record(&mut tail_bytes, workspace)?;
-                    write_u64(out, tail_bytes.len() as u64, workspace)?;
-                    out.try_extend_from_slice(tail_bytes.as_slice(), workspace)?;
+                    let mut tail_bytes = sink.vec::<u8>(0)?;
+                    stage.tail.encode_record(&mut tail_bytes, sink)?;
+                    write_u64(out, tail_bytes.len() as u64, sink)?;
+                    out.try_extend_from_slice(tail_bytes.as_slice(), sink)?;
                 }
                 Ok(())
             }
@@ -172,19 +172,17 @@ impl CarriedState {
     ) -> Result<Self> {
         let mut cursor = bytes;
         let tag = read_u8(&mut cursor)?;
-        let mut scope = budget.scope();
-        let workspace = scope.workspace("decoded carried state");
         let decode_cmd = |cmd: &crate::types::Command<crate::types::Bound>,
                           payload: &[u8],
                           stage_frame: Option<crate::operands::Frame<'_>>,
-                          scope: &mut BudgetScope<'_>|
+                          budget: &mut MemoryBudget|
          -> Result<(volas_compute::resume::IndicatorCodec, IndicatorState)> {
             crate::exec_resume::recurrence::decode_state_command(
                 &crate::exec_resume::bound(cmd),
                 options,
                 payload,
                 stage_frame,
-                scope,
+                budget,
             )
         };
         let result = match (tag, node.continuation()) {
@@ -193,7 +191,7 @@ impl CarriedState {
                 if !cursor.is_empty() {
                     return Err(VolasError::Value("trailing bytes in carried indicator state".into()));
                 }
-                let (_, state) = decode_cmd(cmd, payload, frame, &mut scope)?;
+                let (_, state) = decode_cmd(cmd, payload, frame, budget)?;
                 Self::Single(state)
             }
             (1, Continuation::Chain(plan)) => {
@@ -202,22 +200,32 @@ impl CarriedState {
                 if count != plan.nodes.len() {
                     return Err(VolasError::Value("chain stage count mismatch".into()));
                 }
-                let mut stages = workspace.vec(count)?;
+                let mut stages = {
+                    let mut scope = budget.scope();
+                    let v = scope.sink("decoded carried state").vec(count)?;
+                    scope.commit();
+                    v
+                };
                 for stage_node in &plan.nodes {
                     let Continuation::Own(cmd) = stage_node.continuation() else {
                         return Err(VolasError::Value("invalid chain stage node".into()));
                     };
                     let state_bytes = read_slice(&mut cursor)?;
                     let tail_bytes = read_slice(&mut cursor)?;
-                    let (codec, state) = decode_cmd(cmd, state_bytes, None, &mut scope)?;
+                    let (codec, state) = decode_cmd(cmd, state_bytes, None, budget)?;
                     if state.next_row() != next_row {
                         return Err(VolasError::Value("chain stage cursor mismatch".into()));
                     }
-                    let tail = Column::decode_record(tail_bytes, &mut scope)?;
+                    let tail = Column::decode_record(tail_bytes, budget)?;
                     if tail.len() > plan.span || tail.dtype() != codec.output_dtype() {
                         return Err(VolasError::Value("invalid chain stage tail".into()));
                     }
-                    stages.try_push(ChainStageState { state, tail }, &workspace)?;
+                    let mut scope = budget.scope();
+                    {
+                        let mut sink = scope.sink("decoded carried state");
+                        stages.try_push(ChainStageState { state, tail }, &mut sink)?;
+                    }
+                    scope.commit();
                 }
                 if !cursor.is_empty() {
                     return Err(VolasError::Value("trailing bytes in carried chain state".into()));
@@ -228,13 +236,12 @@ impl CarriedState {
                 return Err(VolasError::Value("carried state tag does not match directive".into()));
             }
         };
-        scope.commit();
         Ok(result)
     }
 }
 
-fn write_u64(out: &mut AdmittedVec<u8>, value: u64, workspace: &AdmittedWorkspace) -> Result<()> {
-    out.try_extend_from_slice(&value.to_le_bytes(), workspace)
+fn write_u64(out: &mut AdmittedVec<u8>, value: u64, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+    out.try_extend_from_slice(&value.to_le_bytes(), sink)
 }
 
 fn read_u8(cursor: &mut &[u8]) -> Result<u8> {

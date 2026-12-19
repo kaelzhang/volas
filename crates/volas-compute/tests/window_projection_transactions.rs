@@ -107,19 +107,22 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
         Default::default(),
     ).unwrap();
     let row_bytes = (vec_bytes::<usize>(1) + vec_bytes::<Option<f64>>(1)) as usize;
-    let budget = MemoryBudget::with_cap(Some((3 * row_bytes) as u64 + 80));
-    let storage = budget.workspace("growing window");
-    let mut state = codec.start(0, &storage).unwrap();
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget((3 * row_bytes) as u64 + 80);
+    let mut scope = budget.scope();
+    let mut storage = scope.sink("growing window");
+    let mut state = codec.start(0, &mut storage).unwrap();
     assert_eq!(
-        codec.advance_row(&mut state, 0, &[Some(1.0)], Clock::Observations, &storage).unwrap(),
+        codec.advance_row(&mut state, 0, &[Some(1.0)], Clock::Observations, &mut storage).unwrap(),
         StepOutcome::Value(None),
     );
     let original = checkpoint(&codec, &state);
-    let committed_before = budget.committed();
+    let committed_before = budget_h.committed();
     let cursor = state.cursor();
-    let too_small = MemoryBudget::with_cap(Some((3 * row_bytes - 1) as u64)).workspace("growing window");
+    let mut too_small_budget = MemoryBudget::with_cap((3 * row_bytes - 1) as u64);
+    let mut too_small_scope = too_small_budget.scope();
+    let mut too_small = too_small_scope.sink("growing window");
     let (refused, bytes) = probe(2, false, || {
-        codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &too_small)
+        codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &mut too_small)
     });
     assert!(matches!(refused, Err(VolasError::Memory(_))));
     assert_eq!(bytes.live, 0);
@@ -127,57 +130,63 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
     assert_eq!(state.cursor().next_row, cursor.next_row);
 
     let (refused, bytes) = probe(2, true, || {
-        codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &storage)
+        codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &mut storage)
     });
     assert!(matches!(refused, Err(VolasError::Memory(message)) if message.message.contains("reserve 2 window entries")));
     assert_eq!((bytes.allocations, bytes.refusals, bytes.live), (1, 1, 0));
     assert_eq!(bytes.peak as u128, vec_bytes::<usize>(2));
     assert_eq!(checkpoint(&codec, &state), original);
     assert_eq!(state.cursor().next_row, cursor.next_row);
-    assert_eq!(budget.committed(), committed_before);
+    assert_eq!(budget_h.committed(), committed_before);
 
     let (retry, bytes) = probe(2, false, || {
-        codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &storage)
+        codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &mut storage)
     });
     // The deallocated old value buffer has the same size as the new
     // position buffer, so only the allocation peak is used on success.
     assert_eq!(bytes.peak as usize, 2 * row_bytes);
     assert_eq!(retry.unwrap(), StepOutcome::Value(None));
 
-    let ample = MemoryBudget::with_cap(Some(1024)).workspace("growing window");
+    let mut ample_budget = MemoryBudget::with_cap(1024);
+    let mut ample_scope = ample_budget.scope();
+    let mut ample = ample_scope.sink("growing window");
     for row in 2..5 {
-        let got = codec.advance_row(&mut state, row, &[Some((row + 1) as f64)], Clock::Observations, &ample).unwrap();
+        let got = codec.advance_row(&mut state, row, &[Some((row + 1) as f64)], Clock::Observations, &mut ample).unwrap();
         let expected = (row >= 3).then(|| (row as f64 - 0.5) + 5.0_f64.sqrt());
         assert_eq!(got, StepOutcome::Value(expected));
     }
     drop(state);
-    assert_eq!(budget.committed(), 0);
+    drop(storage);
+    drop(scope);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[test]
 fn projection_refusal_discards_both_candidate_buffers() {
     const PERIOD: usize = 32;
     let row_bytes = (vec_bytes::<usize>(1) + vec_bytes::<Option<f64>>(1)) as usize;
-    let cap = ((2 * PERIOD - 1) * row_bytes) as u64 + 80;
-    let budget = MemoryBudget::with_cap(Some(cap));
-    let storage = budget.workspace("regression projection");
+    let cap = ((2 * PERIOD - 1) * row_bytes) as u64
+        + volas_core::materialization::wide_spill_bytes() as u64;
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
+    let mut scope = budget.scope();
+    let mut storage = scope.sink("regression projection");
     let codec = IndicatorCodec::new(
         IndicatorKernel::LinearRegression { period: PERIOD, line: LinregLine::Slope },
         Default::default(),
     ).unwrap();
-    let mut state = codec.start(0, &storage).unwrap();
+    let mut state = codec.start(0, &mut storage).unwrap();
     let input = |row| 2.0_f64.powi(1000 - 64 * row as i32);
     for row in 0..PERIOD - 1 {
         assert_eq!(
-            codec.advance_row(&mut state, row, &[Some(input(row))], Clock::Observations, &storage).unwrap(),
+            codec.advance_row(&mut state, row, &[Some(input(row))], Clock::Observations, &mut storage).unwrap(),
             StepOutcome::Value(None),
         );
     }
     let original = checkpoint(&codec, &state);
-    let committed_before = budget.committed();
+    let committed_before = budget_h.committed();
     let last = PERIOD - 1;
     let (refused, bytes) = probe(PERIOD, false, || {
-        codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &storage)
+        codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &mut storage)
     });
     assert!(matches!(refused, Err(VolasError::Memory(message)) if message.message.contains("linear regression recovery")));
     assert_eq!((bytes.refusals, bytes.live), (0, 0));
@@ -185,22 +194,33 @@ fn projection_refusal_discards_both_candidate_buffers() {
     assert!(bytes.peak as usize <= 2 * PERIOD * row_bytes + 512, "peak {}", bytes.peak);
     assert_eq!(state.cursor().next_row, last);
     assert_eq!(checkpoint(&codec, &state), original);
-    assert_eq!(budget.committed(), committed_before);
+    assert_eq!(budget_h.committed(), committed_before);
 
-    let ample = MemoryBudget::with_cap(Some(64 << 10)).workspace("regression projection");
-    let value = codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &ample).unwrap();
+    let mut ample_budget = MemoryBudget::with_cap(64 << 10);
+    let mut ample_scope = ample_budget.scope();
+    let mut ample = ample_scope.sink("regression projection");
+    let value = codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &mut ample).unwrap();
     // The first price contributes -6*2^1000 / (32*33). The remaining
     // terms alter it by less than 2^-63 relative, below the midpoint margin.
     assert_eq!(value, StepOutcome::Value(Some(-2.0_f64.powi(1000) / 176.0)));
     drop(state);
-    assert_eq!(budget.committed(), 0);
+    drop(storage);
+    drop(scope);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[test]
 fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
     let bytes = KernelPoints::uniform_capture_bytes(1, 1);
-    let budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let mut points = KernelPoints::try_with_uniform_workspace(1, 1, budget.workspace("one checkpoint")).unwrap();
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget(bytes as u64);
+    let mut points = {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("one checkpoint");
+        let pts = KernelPoints::try_with_uniform_in(1, 1, &mut sink).unwrap();
+        drop(sink);
+        scope.commit();
+        pts
+    };
     let mut called = false;
     assert!(matches!(
         points.try_capture(1, 2, |_| called = true),
@@ -210,9 +230,9 @@ fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
     assert_eq!(points.allocated_bytes(), bytes);
     points.try_capture(1, 1, |words| words[0] = -0.0).unwrap();
     assert_eq!(points.at(1).unwrap()[0].to_bits(), (-0.0_f64).to_bits());
-    assert_eq!(budget.committed(), bytes);
+    assert_eq!(budget_h.committed(), bytes);
     drop(points);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[cfg(volas_test_work)]
@@ -225,8 +245,7 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
     const PERIOD: usize = 801;
     let high = 2.0_f64.powi(600);
     let price = |i| if i % 2 == 0 { high } else { 1.0 };
-    let mut budget = MemoryBudget::with_cap(Some(64 << 20));
-    let storage = budget.workspace("wide Bollinger");
+    let mut budget = MemoryBudget::with_cap(64 << 20);
     let codec = IndicatorCodec::new(
         IndicatorKernel::Bollinger { period: PERIOD, times: 2.0, line: BollLine::Upper },
         Default::default(),
@@ -247,9 +266,11 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
         assert!(!column.is_valid(2 * row + 1));
     }
 
-    let mut owned = codec.start(0, &storage).unwrap();
+    let mut scope = budget.scope();
+    let mut storage = scope.sink("wide Bollinger");
+    let mut owned = codec.start(0, &mut storage).unwrap();
     for row in 0..ROWS {
-        let output = codec.advance_row(&mut owned, row, &[Some(price(row))], Clock::Observations, &storage).unwrap();
+        let output = codec.advance_row(&mut owned, row, &[Some(price(row))], Clock::Observations, &mut storage).unwrap();
         assert_eq!(output, StepOutcome::Value(expected(row)), "owned row {row}");
     }
 
@@ -262,28 +283,33 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
             initial: None,
         })
         .unwrap()
-        .capture(&storage)
+        .capture(&mut storage)
         .unwrap();
     let mut words = vec![0.0; pass.end.word_len()];
     codec.write_words(&pass.end, &mut words).unwrap();
-    let mut resumed = codec.restore(&words, &storage).unwrap();
+    let mut resumed = codec.restore(&words, &mut storage).unwrap();
     for row in PERIOD..ROWS {
-        let output = codec.advance_row(&mut resumed, row, &[Some(price(row))], Clock::Observations, &storage).unwrap();
+        let output = codec.advance_row(&mut resumed, row, &[Some(price(row))], Clock::Observations, &mut storage).unwrap();
         assert_eq!(output, StepOutcome::Value(expected(row)), "resumed row {row}");
     }
 }
 
 #[test]
 fn checkpoint_layout_overflow_precedes_budget_and_fixed_plan_refusal() {
-    let budget = MemoryBudget::with_cap(Some(32));
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget(32);
     let width = isize::MAX as usize / size_of::<f64>() + 1;
-    let storage = budget.workspace("checkpoint layout");
-    assert!(matches!(
-        KernelPoints::try_with_uniform_workspace(1, width, storage),
-        Err(VolasError::Overflow(_))
-    ));
-    let room = MemoryBudget::with_cap(Some(128)).workspace("fixed checkpoint overflow");
-    let mut points = KernelPoints::try_with_uniform_workspace(1, 1, room).unwrap();
+    {
+        let mut scope = budget.scope();
+        let mut storage = scope.sink("checkpoint layout");
+        assert!(matches!(
+            KernelPoints::try_with_uniform_in(1, width, &mut storage),
+            Err(VolasError::Overflow(_))
+        ));
+    }
+    let mut room_budget = MemoryBudget::with_cap(128);
+    let mut room_scope = room_budget.scope();
+    let mut room = room_scope.sink("fixed checkpoint overflow");
+    let mut points = KernelPoints::try_with_uniform_in(1, 1, &mut room).unwrap();
     assert!(matches!(
         points.try_capture(1, width, |_| panic!("impossible layout reached the encoder")),
         Err(VolasError::Overflow(_))
@@ -293,5 +319,5 @@ fn checkpoint_layout_overflow_precedes_budget_and_fixed_plan_refusal() {
         Err(VolasError::Value(_))
     ));
     assert!(points.is_empty());
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }

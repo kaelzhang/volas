@@ -124,7 +124,6 @@ impl Series {
         }
         let role = "drop missing series bytes";
         let mut scope = budget.scope();
-        let workspace = scope.workspace(role);
         let positions_bytes = (count as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
         let data_payload = if let crate::ColumnView::Str(values, _) = self.data.view() {
             (0..self.len())
@@ -157,16 +156,19 @@ impl Series {
             .saturating_add(data_peak)
             .saturating_add(index_peak)
             .saturating_add(shared_index_bytes);
-        drop(workspace.reserve(count, total_peak)?);
-        let mut retained = workspace.vec::<usize>(count)?;
-        for i in 0..self.len() {
-            if self.data.is_valid(i) {
-                retained.try_push(i, &workspace)?;
+        let (data, index) = {
+            let mut sink = scope.pre_reserve(role, count, total_peak)?;
+            let mut retained = sink.vec::<usize>(count)?;
+            for i in 0..self.len() {
+                if self.data.is_valid(i) {
+                    retained.try_push(i, &mut sink)?;
+                }
             }
-        }
-        let index = self.index.gather_funded(retained.as_slice().iter().copied(), &mut scope)?;
-        let data = self.data.gather_funded(retained.as_slice().iter().copied(), &mut scope)?;
-        let index = SharedIndex::try_new_in(index, &mut scope)?;
+            let index = self.index.gather_in(retained.as_slice().iter().copied(), &mut sink)?;
+            let data = self.data.gather_in(retained.as_slice().iter().copied(), &mut sink)?;
+            let index = SharedIndex::try_new_in(index, &mut sink)?;
+            (data, index)
+        };
         let result = Self::new(self.name.clone(), data, index)?;
         scope.commit();
         Ok(result)
@@ -176,7 +178,7 @@ impl Series {
     /// timezone when `tz` is `None`), returning a new Series.
     #[doc(hidden)]
     pub fn tz_localize(&self, tz: Option<crate::Tz>, budget: &mut MemoryBudget) -> Result<Series> {
-        let index = self.index.tz_localize(tz, budget)?;
+        let index = self.index.tz_localize_in_budget(tz, budget)?;
         Series::new(self.name.clone(), self.data.clone(), SharedIndex::try_new(index)?)
     }
 
@@ -193,7 +195,7 @@ impl Series {
     #[doc(hidden)]
     pub fn dt_isocalendar(&self, budget: &mut MemoryBudget) -> Result<crate::DataFrame> {
         let mut scope = budget.scope();
-        let [year, week, day] = self.data.dt_isocalendar(&mut scope)?;
+        let [year, week, day] = self.data.dt_isocalendar(scope.budget_mut())?;
         let df = crate::DataFrame::new(
             vec!["year".to_string(), "week".to_string(), "day".to_string()],
             vec![year, week, day],
@@ -282,12 +284,13 @@ mod tests {
         )
         .unwrap();
         // Enough for the 3*8 = 24 B shifted timestamps, too tight for the uniqueness hash table.
-        let mut budget = MemoryBudget::with_cap(Some(32));
+        let handle = crate::BudgetLedgerHandle::with_cap(32);
+        let mut budget = handle.open_budget();
         let err = s.tz_localize(None, &mut budget).unwrap_err();
         assert!(
             matches!(err, VolasError::Memory(_)),
             "expected Memory error, got {err:?}"
         );
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(handle.committed(), 0);
     }
 }

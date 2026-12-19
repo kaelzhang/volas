@@ -55,7 +55,7 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
             (0..height as i64).collect::<Vec<_>>().into(), volas_core::Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let mut budget = volas_core::MemoryBudget::host_default();
+    let mut budget = volas_core::MemoryBudget::unbounded();
     let mut frame = LiveFrame::new(df.slice_data(0, height - 2).unwrap()).unwrap();
     let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
     frame.install_computed(d, node.clone(), Default::default(), &mut budget).unwrap();
@@ -67,10 +67,10 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
     for _ in 0..1000 {
-        let mut fresh = volas_core::MemoryBudget::host_default();
+        let mut fresh = volas_core::MemoryBudget::unbounded();
         frame.append_rows(&incoming, same_budget.as_mut().unwrap_or(&mut fresh)).unwrap();
         drop(fresh);
-        let mut fresh_step = fresh_caller.then(volas_core::MemoryBudget::host_default);
+        let mut fresh_step = fresh_caller.then(volas_core::MemoryBudget::unbounded);
         let step_budget = same_budget
             .as_mut()
             .or(fresh_step.as_mut())

@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use volas_numeric::quotient::QuotientSum;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{FixedWide, Wide};
 use volas_numeric::window::SlidingQuotientSum;
 use volas_numeric::{SpillAccount, SpillBudget, SpillExhausted};
 
@@ -80,7 +80,7 @@ fn term(row: usize, budget: &SpillBudget) -> Result<Option<QuotientSum<'_>>, Spi
 
 #[test]
 fn exact_division_admits_live_limbs_before_mutation() {
-    let divisor = WideSum::of(7.0);
+    let divisor = FixedWide::<1>::of(7.0);
     fn prepare(budget: &SpillBudget) -> SlidingQuotientSum<true, &SpillBudget> {
         let mut sum = SlidingQuotientSum::new(6, budget);
         for row in 0..4 {
@@ -92,7 +92,7 @@ fn exact_division_admits_live_limbs_before_mutation() {
     let step = SpillBudget::new(u128::MAX);
     let mut exact = prepare(&step);
     let before_bytes = exact.resident_bytes();
-    let before = exact.try_divided_by_in(&divisor).unwrap().unwrap().to_bits();
+    let before = exact.try_divided_by_in(divisor.as_expansion()).unwrap().unwrap().to_bits();
     // Exact rational oracle: sum (i + 1) * numerator[i] / prime[i], then
     // divide by seven and round once. The tiny terms are over 1,800 binary
     // places below MAX, far below the distance to a rounding midpoint.
@@ -111,32 +111,31 @@ fn exact_division_admits_live_limbs_before_mutation() {
     assert!(measured < peak, "refusal allocated {measured} bytes");
     assert_eq!(retry.resident_bytes(), before_bytes);
     account.set_cap(u128::MAX);
-    assert_eq!(retry.try_divided_by_in(&divisor).unwrap().unwrap().to_bits(), before);
+    assert_eq!(retry.try_divided_by_in(divisor.as_expansion()).unwrap().unwrap().to_bits(), before);
 
     account.set_cap(peak);
     retry.try_step_in(4, term).unwrap();
     account.set_cap(u128::MAX);
 
     step.reset_peak();
-    let (projected, measured) = measure(exact.resident_bytes(), || exact.try_divided_by_in(&divisor));
+    let (projected, measured) = measure(exact.resident_bytes(), || exact.try_divided_by_in(divisor.as_expansion()));
     let bits = projected.unwrap().unwrap().to_bits();
     assert_eq!(bits, 0x7e08_8aec_64c5_1610);
     assert!(measured <= step.report().peak_bytes);
     account.set_cap(step.report().peak_bytes - 1);
-    let (refused, observed) = measure(retry.resident_bytes(), || retry.try_divided_by_in(&divisor));
+    let (refused, observed) = measure(retry.resident_bytes(), || retry.try_divided_by_in(divisor.as_expansion()));
     assert_eq!(refused, Err(SpillExhausted));
     assert!(observed < step.report().peak_bytes);
     account.set_cap(u128::MAX);
-    assert_eq!(bits, retry.try_divided_by_in(&divisor).unwrap().unwrap().to_bits());
+    assert_eq!(bits, retry.try_divided_by_in(divisor.as_expansion()).unwrap().unwrap().to_bits());
 
     let oracle_budget = SpillBudget::new(1 << 20);
     let mut oracle = QuotientSum::default();
     for row in 0..=4 {
         let (num, den) = inputs(row);
-        let mut two_words = WideSum::from_wide(num);
-        two_words.try_add(Wide::new(1.0, -4000)).unwrap();
+        let two_words = FixedWide::<2>::from_terms([num, Wide::new(1.0, -4000)]);
         oracle
-            .try_add_weighted_expansion_ratio_in(&two_words, &WideSum::from_wide(den), Wide::of((row + 1) as f64), &oracle_budget)
+            .try_add_weighted_expansion_ratio_in(two_words.as_expansion(), FixedWide::<1>::from_wide(den).as_expansion(), Wide::of((row + 1) as f64), &oracle_budget)
             .unwrap();
         oracle.try_add_weighted_ratio_in(Wide::new(-1.0, -4000), den, Wide::of((row + 1) as f64), &oracle_budget).unwrap();
     }
@@ -175,7 +174,7 @@ fn quotient_window_growth_keeps_the_old_and_new_allocations_debited() {
     assert_eq!(budget.report().peak_bytes, growth);
     assert_eq!(window.resident_bytes(), grown);
     assert_eq!(budget.report().live_bytes, grown);
-    assert_eq!(window.try_divided_by_in(WideSum::of(1.0)), Ok(None));
+    assert_eq!(window.try_divided_by_in(FixedWide::<1>::of(1.0).as_expansion()), Ok(None));
     drop(window);
     assert_eq!(budget.report().live_bytes, 0);
 }

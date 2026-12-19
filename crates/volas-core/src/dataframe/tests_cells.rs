@@ -29,7 +29,7 @@ fn f64s(df: &DataFrame, name: &str) -> Vec<f64> {
 #[test]
 fn a_uniquely_owned_column_preserves_unselected_values() {
     let mut df = frame();
-    df.stage_cell_writes(&[w(0, &[2], Column::f64(vec![9.0]))], &mut crate::MemoryBudget::host_default()).unwrap().land();
+    df.stage_cell_writes(&[w(0, &[2], Column::f64(vec![9.0]))], &mut crate::MemoryBudget::tracked()).unwrap().land();
     assert_eq!(f64s(&df, "x"), [1.0, 2.0, 9.0, 4.0]);
 }
 
@@ -47,15 +47,15 @@ fn a_refused_batch_leaves_the_frame_unchanged() {
     let mut df = frame();
     let snapshot = df.clone();
     // the first write is fine; the second is lossy: nothing lands
-    let r = df.stage_cell_writes(&[w(0, &[1], Column::f64(vec![9.0])), w(1, &[1], Column::f64(vec![2.5]))], &mut crate::MemoryBudget::host_default());
+    let r = df.stage_cell_writes(&[w(0, &[1], Column::f64(vec![9.0])), w(1, &[1], Column::f64(vec![2.5]))], &mut crate::MemoryBudget::tracked());
     assert!(matches!(r.unwrap_err(), VolasError::PrecisionLoss(_)));
     assert!(df.equals(&snapshot));
     // each check, in order: the column, the value count, the rows, the dtype
     let check_index = |df: &mut DataFrame, writes: &[CellWrite], says: &str| {
-        matches!(df.stage_cell_writes(writes, &mut crate::MemoryBudget::host_default()), Err(VolasError::Index(m)) if m.contains(says))
+        matches!(df.stage_cell_writes(writes, &mut crate::MemoryBudget::tracked()), Err(VolasError::Index(m)) if m.contains(says))
     };
     let check_shape = |df: &mut DataFrame, writes: &[CellWrite], says: &str| {
-        matches!(df.stage_cell_writes(writes, &mut crate::MemoryBudget::host_default()), Err(VolasError::Shape(m)) if m.contains(says))
+        matches!(df.stage_cell_writes(writes, &mut crate::MemoryBudget::tracked()), Err(VolasError::Shape(m)) if m.contains(says))
     };
     assert!(check_index(&mut df, &[w(7, &[0], Column::f64(vec![1.0]))], "column position 7"));
     assert!(check_shape(&mut df, &[w(0, &[0, 1], Column::f64(vec![1.0, 2.0, 3.0]))], "3 values to 2"));
@@ -70,7 +70,7 @@ fn a_write_selecting_no_row_is_dropped_unchecked() {
     let mut df = frame();
     let snapshot = df.clone();
     // an out-of-range column and a lossy value: no row selected, nothing checked
-    df.stage_cell_writes(&[w(9, &[], Column::f64(vec![1.0])), w(1, &[], Column::f64(vec![2.5]))], &mut crate::MemoryBudget::host_default())
+    df.stage_cell_writes(&[w(9, &[], Column::f64(vec![1.0])), w(1, &[], Column::f64(vec![2.5]))], &mut crate::MemoryBudget::tracked())
         .unwrap()
         .land();
     assert!(df.equals(&snapshot));
@@ -79,7 +79,7 @@ fn a_write_selecting_no_row_is_dropped_unchecked() {
 #[test]
 fn landing_writes_updates_validity_and_last_repeat_wins() {
     let mut df = frame();
-    df.stage_cell_writes(&[w(1, &[0, 3], crate::column::nullable_f64([Some(1.0), None])), w(2, &[1, 1], Column::i64(vec![60, 61]))], &mut crate::MemoryBudget::host_default())
+    df.stage_cell_writes(&[w(1, &[0, 3], crate::column::nullable_f64([Some(1.0), None])), w(2, &[1, 1], Column::i64(vec![60, 61]))], &mut crate::MemoryBudget::tracked())
         .unwrap()
         .land();
     let n = df.column("n").unwrap();
@@ -97,10 +97,10 @@ fn row_selection_after_a_batch_uses_the_final_cell_values() {
             w(0, &[3, 0, 3], Column::f64(vec![10.0, 11.0, 12.0])),
             w(1, &[3], crate::column::nullable_f64([None])),
             w(2, &[0], Column::f64(vec![99.0])),
-        ], &mut crate::MemoryBudget::host_default())
+        ], &mut crate::MemoryBudget::tracked())
         .unwrap();
     writes.land();
-    let row = candidate.slice_rows_in_budget(3, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
+    let row = candidate.slice_rows_in_budget(3, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(row.names(), ["x", "n", "c"]);
     assert_eq!(row.height(), 1);
     assert_eq!(f64s(&row, "x"), [12.0]);
@@ -113,10 +113,10 @@ fn row_selection_after_a_batch_uses_the_final_cell_values() {
 fn data_rows_hold_all_columns_at_their_labels() {
     let df = frame();
     assert_eq!(
-        (df.slice_rows_in_budget(4, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap().height(), df.slice_rows_in_budget(4, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap().names()),
+        (df.slice_rows_in_budget(4, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::tracked()).unwrap().height(), df.slice_rows_in_budget(4, 4, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::tracked()).unwrap().names()),
         (0, &["x".to_string(), "n".to_string(), "c".to_string()][..])
     );
-    let row = df.slice_rows_in_budget(2, 3, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
+    let row = df.slice_rows_in_budget(2, 3, super::SliceMode::ReadOnly, &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(row.names(), ["x", "n", "c"]);
     assert_eq!(row.index().label_at(0), Label::I64(2));
     assert_eq!(f64s(&row, "x"), [3.0]);
@@ -128,7 +128,7 @@ fn a_checked_batch_only_changes_the_rows_it_writes() {
         let mut df = frame();
         df.stage_cell_writes(
             &[w(0, &rows, Column::f64(vec![9.0]))],
-            &mut crate::MemoryBudget::host_default(),
+            &mut crate::MemoryBudget::tracked(),
         ).unwrap().land();
         assert_eq!(df.column("x").unwrap().as_f64().unwrap()[3], expected);
     }
@@ -143,7 +143,7 @@ fn unsorted_str_stage_cell_writes_respects_tight_budget() {
         None,
     ).unwrap();
     let rows: Vec<usize> = (0..n).rev().collect();
-    let mut tight = crate::MemoryBudget::with_cap(Some(16 * 1024));
+    let mut tight = crate::MemoryBudget::with_cap(16 * 1024);
     assert!(matches!(
         df.stage_cell_writes(&[w(0, &rows, Column::str(vec![String::new()]))], &mut tight),
         Err(VolasError::Memory(_))
@@ -160,11 +160,11 @@ fn text_write_refusal_preserves_packed_and_prefix_missing_cells() {
         let old = Column::str_masked(vec![String::new(); n], mask);
         let mut df = DataFrame::new(vec!["s".into()], vec![old.clone()], None).unwrap();
         let writes = [w(0, &[0], Column::str(vec!["a".into()]))];
-        let mut tight = crate::MemoryBudget::with_cap(Some(0));
+        let mut tight = crate::MemoryBudget::with_cap(0);
         assert!(matches!(df.stage_cell_writes(&writes, &mut tight), Err(VolasError::Memory(_))));
-        assert_eq!(tight.committed(), 0);
+        assert_eq!(tight.shared_handle().unwrap().committed(), 0);
         assert!(df.columns()[0].equals(&old));
-        df.stage_cell_writes(&writes, &mut crate::MemoryBudget::host_default()).unwrap().land();
+        df.stage_cell_writes(&writes, &mut crate::MemoryBudget::tracked()).unwrap().land();
         assert_eq!(df.columns()[0].str_at(0), Some("a"));
         assert_eq!(df.columns()[0].is_valid(100), old.is_valid(100));
     }
@@ -181,9 +181,9 @@ fn text_staging_funds_the_final_values_and_leaves_the_original_visible() {
         w(0, &[0], Column::str(vec![big.clone()])),
         w(0, &[1], Column::str(vec!["B".into()])),
     ];
-    let mut budget = crate::MemoryBudget::with_cap(Some(64_000));
+    let mut budget = crate::MemoryBudget::with_cap(64_000);
     assert!(matches!(df.stage_cell_writes(&writes, &mut budget), Err(VolasError::Memory(_))));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
     let second = [w(0, &[0], Column::str(vec![big])), w(0, &[0], Column::str(vec!["B".into()]))];
     let staged = df.stage_cell_writes(&second, &mut budget).unwrap();
     assert_eq!(staged.frame().columns()[0].str_at(0), Some(""));
@@ -191,7 +191,7 @@ fn text_staging_funds_the_final_values_and_leaves_the_original_visible() {
     assert_eq!(df.columns()[0].str_at(0), Some("B"));
     assert_eq!(df.columns()[0].str_at(1), Some(""));
     drop(df);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
@@ -199,14 +199,14 @@ fn staged_writes_release_transient_cross_dtype_conversion_budget() {
     let n = 1000;
     let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![0.0; n])], None).unwrap();
     let rows: Vec<usize> = (0..n).collect();
-    let mut too_small = crate::MemoryBudget::with_cap(Some(4_000));
+    let mut too_small = crate::MemoryBudget::with_cap(4_000);
     let writes = |value| [w(0, &rows, Column::i64(vec![value; n]))];
     assert!(matches!(df.stage_cell_writes(&writes(1), &mut too_small), Err(VolasError::Memory(_))));
-    assert_eq!(too_small.committed(), 0);
-    let mut budget = crate::MemoryBudget::with_cap(Some(64_000));
+    assert_eq!(too_small.shared_handle().unwrap().committed(), 0);
+    let mut budget = crate::MemoryBudget::with_cap(64_000);
     for value in 1..=3 {
         df.stage_cell_writes(&writes(value), &mut budget).unwrap().land();
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(budget.shared_handle().unwrap().committed(), 0);
     }
     assert_eq!(df.columns()[0].get_f64(0), 3.0);
 }
@@ -218,15 +218,15 @@ fn column_and_frame_text_scatter_share_payload_and_validity_rules() {
     let source = Column::str(vec!["a".into(), "b".into(), "c".into()]);
     let mut column = source.clone();
     let mut frame = DataFrame::new(vec!["x".into()], vec![source.clone()], None).unwrap();
-    let mut tight = crate::MemoryBudget::with_cap(Some(16));
+    let mut tight = crate::MemoryBudget::with_cap(16);
     assert!(matches!(column.scatter_assignable(&rows, &values, &mut tight), Err(VolasError::Memory(_))));
     assert!(column.equals(&source));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
     assert!(matches!(frame.stage_cell_writes(&[w(0, &rows, values.clone())], &mut tight), Err(VolasError::Memory(_))));
     assert!(frame.columns()[0].equals(&source));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 
-    let mut budget = crate::MemoryBudget::host_default();
+    let mut budget = crate::MemoryBudget::tracked();
     column.scatter_assignable(&rows, &values, &mut budget).unwrap();
     frame.stage_cell_writes(&[w(0, &rows, values)], &mut budget).unwrap().land();
     for actual in [&column, &frame.columns()[0]] {

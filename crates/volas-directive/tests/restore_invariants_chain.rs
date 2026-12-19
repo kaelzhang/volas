@@ -2,6 +2,7 @@
 //! state (`CarriedState::Chain`) and extra-kernel-word rejection across
 //! `state`, `state_before_last`, and `checkpoint.state`.
 
+mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 #[path = "support/chain_and_payload.rs"]
@@ -42,13 +43,16 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let committed = budget.committed();
+    let handle = budget
+        .shared_handle()
+        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let committed = handle.committed();
     let err = match LiveFrame::restore(data.clone(), record, budget) {
         Ok(_) => panic!("case {label}: expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        budget.committed(),
+        handle.committed(),
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -57,13 +61,13 @@ fn assert_restore_refused_budget_neutral(
 
 #[test]
 fn chain_node_with_oversized_kernel_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let ast = parse("ema:2 - ema:3").unwrap();
     let canonical = stringify(&*ast);
     assert_eq!(canonical, "ema:2-ema:3");
 
     let mut live =
-        LiveFrame::new_in(close_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), &mut budget).unwrap();
+        LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), &mut budget).unwrap();
     live.install_computed(&canonical, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
@@ -120,13 +124,13 @@ fn chain_node_with_oversized_kernel_is_refused() {
 
 #[test]
 fn chain_state_invalid_words_metadata_and_tails_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let ast = parse("ema:3 - ema:5").unwrap();
     let canonical = stringify(&*ast);
     assert_eq!(canonical, "ema:3-ema:5");
 
     let prices: Vec<f64> = (1..=12).map(f64::from).collect();
-    let mut live = LiveFrame::new_in(close_frame(0, &prices), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(&canonical, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
@@ -223,14 +227,14 @@ fn chain_state_invalid_words_metadata_and_tails_are_refused() {
 
 #[test]
 fn extra_kernel_word_is_refused_across_state_state_before_last_and_checkpoint_state() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let base_df = close_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
 
     // Single-node directives from test_pickle_admission.py::test_an_extra_kernel_word_is_refused_across_all_state_fields
     for expr in ["ema:3", "ma:2", "mom:2"] {
         let ast = parse(expr).unwrap();
         let canonical = stringify(&*ast);
-        let mut live = LiveFrame::new_in(base_df.clone(), &mut budget).unwrap();
+        let mut live = LiveFrame::new_in_budget(base_df.clone(), &mut budget).unwrap();
         live.install_computed(&canonical, (*ast).clone(), Default::default(), &mut budget)
             .unwrap();
         let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
@@ -294,7 +298,7 @@ fn extra_kernel_word_is_refused_across_state_state_before_last_and_checkpoint_st
     // Also verify all three fields independently on a multi-node chain directive (`ema:2-ema:3`).
     let chain_ast = parse("ema:2 - ema:3").unwrap();
     let chain_name = stringify(&*chain_ast);
-    let mut chain_live = LiveFrame::new_in(base_df, &mut budget).unwrap();
+    let mut chain_live = LiveFrame::new_in_budget(base_df, &mut budget).unwrap();
     chain_live
         .install_computed(&chain_name, (*chain_ast).clone(), Default::default(), &mut budget)
         .unwrap();

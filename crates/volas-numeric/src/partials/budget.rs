@@ -94,9 +94,16 @@ impl SpillBudget {
                 self.0.store(false, Ordering::Release);
             }
         }
+        const SPIN_LIMIT: u32 = 64;
+        let mut spins = 0u32;
         while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             while self.locked.load(Ordering::Relaxed) {
-                std::hint::spin_loop();
+                if spins < SPIN_LIMIT {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
             }
         }
         let _unlock = Unlock(&self.locked);

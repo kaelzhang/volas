@@ -537,7 +537,7 @@ impl ExplicitFailure {
         format: &str,
         tz: &Tz,
         errors: DatetimeParseErrors,
-        ws: &crate::materialization::AdmittedWorkspace,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Option<i64>> {
         use ExplicitFailure::*;
         if errors == DatetimeParseErrors::Coerce && !matches!(self, Range) {
@@ -552,11 +552,12 @@ impl ExplicitFailure {
             Localize(failure) => return Err(failure.diagnostic(tz)),
         };
         let len = parts.iter().map(|part| part.len()).sum();
-        let diag_ws = ws.with_role("strptime diagnostic");
-        let mut message = diag_ws.string(len)?;
+        let mut diag_sink = sink.with_role("strptime diagnostic");
+        let mut message = diag_sink.string(len)?;
         for part in parts {
-            message.try_push_str(part, &diag_ws)?;
+            message.try_push_str(part, &mut diag_sink)?;
         }
+        drop(diag_sink);
         Err(wrap(message.into_parts().0))
     }
 }
@@ -565,12 +566,12 @@ fn read_tokens(
     input: &str,
     mut tokens: &[Token<'_>],
     tz: &Tz,
-    ws: &crate::materialization::AdmittedWorkspace,
+    sink: &mut crate::AllocSink<'_, '_>,
 ) -> Result<std::result::Result<i64, ExplicitFailure>> {
     let mut text = input;
-    let role_ws = ws.with_role("strptime offset candidates");
+    let mut role_sink = sink.with_role("strptime offset candidates");
     let mut fields = Fields::default();
-    let mut alternatives = role_ws.vec::<(&str, &[Token<'_>], Fields)>(0)?;
+    let mut alternatives = role_sink.vec::<(&str, &[Token<'_>], Fields)>(0)?;
     let mut explored = None;
     let mut deferred_err = None;
     loop {
@@ -597,7 +598,7 @@ fn read_tokens(
                         if let Some(second) = candidates.next() {
                             if !alternatives.is_empty() || explored.is_some() {
                                 if explored.is_none() {
-                                    match role_ws.hash_set::<(usize, usize, Fields)>(0) {
+                                    match role_sink.hash_set::<(usize, usize, Fields), crate::SeededHashBuilder>(0) {
                                         Ok(set) => explored = Some(set),
                                         Err(error) => {
                                             allocation_error = Some(error);
@@ -607,7 +608,7 @@ fn read_tokens(
                                 }
                                 let explored_set = explored.as_mut().unwrap();
                                 let key = (text.len(), tokens.len(), fields.clone());
-                                match explored_set.try_insert(key, &role_ws) {
+                                match explored_set.try_insert(key, &mut role_sink) {
                                     Ok(false) => return None,
                                     Ok(true) => {}
                                     Err(error) => {
@@ -618,7 +619,7 @@ fn read_tokens(
                             }
                             let start = alternatives.len();
                             if alternatives.capacity() == 0 {
-                                if let Err(error) = alternatives.try_reserve_exact(4, &role_ws) {
+                                if let Err(error) = alternatives.try_reserve_exact(4, &mut role_sink) {
                                     allocation_error = Some(error);
                                     return None;
                                 }
@@ -626,7 +627,7 @@ fn read_tokens(
                             for (rest, offset) in std::iter::once(second).chain(candidates) {
                                 let mut option = fields.clone();
                                 option.offset = Some(offset);
-                                if let Err(error) = alternatives.try_push((rest, tokens, option), &role_ws) {
+                                if let Err(error) = alternatives.try_push((rest, tokens, option), &mut role_sink) {
                                     allocation_error = Some(error);
                                     return None;
                                 }
@@ -665,12 +666,16 @@ fn read_tokens(
             return Err(error);
         }
         match parsed {
-            Some(Ok(ns)) => return Ok(Ok(ns)),
+            Some(Ok(ns)) => {
+                drop(role_sink);
+                return Ok(Ok(ns));
+            }
             Some(Err(err)) => deferred_err = Some(err),
             None => {},
         }
         let len = alternatives.len();
         if len == 0 {
+            drop(role_sink);
             return Ok(Err(deferred_err.unwrap_or(ExplicitFailure::Mismatch)));
         }
         let (mut vec, owner) = alternatives.into_parts();
@@ -689,7 +694,7 @@ struct ParseTokens<'a> {
 }
 
 impl<'a> ParseTokens<'a> {
-    fn compile(fmt: &'a str, ws: &crate::materialization::AdmittedWorkspace) -> Result<Self> {
+    fn compile(fmt: &'a str, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self> {
         let mut inline = [Token::Literal(""); INLINE_TOKENS];
         let mut len = 0;
         if format::tokenize(fmt, &mut |token| {
@@ -701,8 +706,10 @@ impl<'a> ParseTokens<'a> {
             return Err(VolasError::Value(format!("invalid strptime format {fmt:?}")));
         }
         let heap = if len > INLINE_TOKENS {
-            let token_ws = ws.with_role("strptime format tokens");
-            format::tokens_in_workspace(fmt, &token_ws)?
+            let mut token_sink = sink.with_role("strptime format tokens");
+            let tokens = format::tokens_in(fmt, &mut token_sink)?;
+            drop(token_sink);
+            tokens
         } else {
             None
         };
@@ -724,10 +731,10 @@ pub struct Strptime<'a> {
 }
 
 impl<'a> Strptime<'a> {
-    /// Compile and validate an explicit format against `ws` at construction time.
+    /// Compile and validate an explicit format against `sink` at construction time.
     /// Rejects invalid format strings and `%Z` immediately so `Coerce` never swallows format errors.
-    pub fn new_in_budget(fmt: &'a str, ws: &crate::materialization::AdmittedWorkspace) -> Result<Self> {
-        let tokens = ParseTokens::compile(fmt, ws)?;
+    pub fn new_in(fmt: &'a str, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self> {
+        let tokens = ParseTokens::compile(fmt, sink)?;
         if tokens
             .as_slice()
             .iter()
@@ -741,6 +748,34 @@ impl<'a> Strptime<'a> {
         Ok(Self { fmt, tokens })
     }
 
+    /// Compile and validate an explicit format against `budget` at construction time.
+    pub fn new_in_budget(fmt: &'a str, budget: &mut crate::MemoryBudget) -> Result<Self> {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("strptime format tokens");
+        let out = Self::new_in(fmt, &mut sink)?;
+        drop(sink);
+        scope.commit();
+        Ok(out)
+    }
+
+    /// Parse one value, interpreting a zone-less wall clock in `tz`, funded on `sink`.
+    #[doc(hidden)]
+    pub fn parse_in(
+        &self,
+        s: &str,
+        tz: &Tz,
+        errors: DatetimeParseErrors,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Option<i64>> {
+        let mut parse_sink = sink.with_role("strptime parse");
+        let res = match read_tokens(s, self.tokens.as_slice(), tz, &mut parse_sink)? {
+            Ok(ns) => Ok(Some(ns)),
+            Err(failure) => failure.finish(s, self.fmt, tz, errors, &mut parse_sink),
+        };
+        drop(parse_sink);
+        res
+    }
+
     /// Parse one value, interpreting a zone-less wall clock in `tz`.
     #[doc(hidden)]
     pub fn parse_in_budget(
@@ -748,12 +783,13 @@ impl<'a> Strptime<'a> {
         s: &str,
         tz: &Tz,
         errors: DatetimeParseErrors,
-        budget: &crate::MemoryBudget,
+        budget: &mut crate::MemoryBudget,
     ) -> Result<Option<i64>> {
-        let ws = budget.workspace("strptime parse");
-        match read_tokens(s, self.tokens.as_slice(), tz, &ws)? {
-            Ok(ns) => Ok(Some(ns)),
-            Err(failure) => failure.finish(s, self.fmt, tz, errors, &ws),
-        }
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("strptime parse");
+        let res = self.parse_in(s, tz, errors, &mut sink)?;
+        drop(sink);
+        scope.commit();
+        Ok(res)
     }
 }

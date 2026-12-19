@@ -18,7 +18,7 @@ fn labelled(range: std::ops::Range<usize>) -> DataFrame {
 
 #[test]
 fn bounded_compaction_and_tail_replacement_preserve_exact_indicator_values() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let expr = "ema:4";
     let mut live = LiveFrame::bounded(
         labelled(0..6),
@@ -57,7 +57,7 @@ fn bounded_compaction_and_tail_replacement_preserve_exact_indicator_values() {
 
 #[test]
 fn bounded_stream_with_chained_comparison_refreshes_across_compaction() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let directives = ["ma:30", "ema:20", "atr:14", "rsi:14", "macd", "ma:30>ema:20"];
     let bar = |i: usize| {
         let idx = Index::new(None, IndexKind::Range { start: i as i64, len: 1 }).unwrap();

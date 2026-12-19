@@ -37,7 +37,7 @@ impl PyDataFrame {
         match over {
             Over::EachColumn => boxed(py, self.reduce_columns(py, operation, options)?),
             Over::EveryCell => {
-                let mut budget = MemoryBudget::host_default();
+                let mut budget = MemoryBudget::tracked();
                 let view = self.data_view(&mut budget)?;
                 let value = py
                     .detach(|| view.reduce_all(operation, options, &mut budget))
@@ -48,7 +48,7 @@ impl PyDataFrame {
     }
 
     fn reduce_columns(&self, py: Python<'_>, operation: Reduction, options: ReductionOptions) -> PyResult<PySeries> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
             .detach(|| view.reduce_columns(operation, options, &mut budget))
@@ -58,7 +58,7 @@ impl PyDataFrame {
 
     fn count_slots(&self, op: &str, axis: &Axis, count: fn(&Column) -> usize) -> PyResult<PySeries> {
         per_column(op, axis)?;
-        let view = self.data_view(&mut MemoryBudget::host_default())?;
+        let view = self.data_view(&mut MemoryBudget::tracked())?;
         let mut counts = Vec::new();
         crate::errors::reserve_exact_vec(&mut counts, view.width(), "column counts")?;
         counts.extend(view.columns().iter().map(|col| count(col) as i64));
@@ -66,7 +66,7 @@ impl PyDataFrame {
     }
 
     fn bool_result(&self, py: Python<'_>, over: Over, want_any: bool, skipna: bool) -> PyResult<Py<PyAny>> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let op = if want_any {
             volas_core::BoolReduction::Any
@@ -89,7 +89,7 @@ impl PyDataFrame {
 
     /// Label values follow the index's dtype, including exact epoch nanoseconds.
     fn idx_extreme(&self, py: Python<'_>, want_max: bool, options: ReductionOptions) -> PyResult<PySeries> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
             .detach(|| view.idx_extreme(want_max, options, &mut budget))
@@ -98,7 +98,7 @@ impl PyDataFrame {
     }
 
     fn pairwise(&self, py: Python<'_>, operation: Reduction, options: ReductionOptions) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
             .detach(|| view.pairwise(operation, options, &mut budget))
@@ -386,7 +386,7 @@ impl PyDataFrame {
         nan_policy: &str,
     ) -> PyResult<PyDataFrame> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
             .detach(|| view.describe(options, &mut budget))
@@ -435,7 +435,7 @@ impl PyDataFrame {
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
     pub(crate) fn nunique(&self, py: Python<'_>, axis: Axis) -> PyResult<PySeries> {
         per_column("nunique", &axis)?;
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py.detach(|| view.nunique(&mut budget)).map_err(pyerr)?;
         Ok(PySeries { inner })

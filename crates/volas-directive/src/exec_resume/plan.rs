@@ -83,18 +83,22 @@ impl AnchorSchedule {
             return Ok(Vec::new());
         }
         let count = (stop - first) / self.spacing + 1;
-        let scope = budget.scope();
-        let workspace = scope.workspace("periodic anchor marks");
-        let mut admitted = workspace.vec::<usize>(count)?;
-        let mut cur = Some(first);
-        while let Some(end) = cur {
-            if end > stop {
-                break;
+        let mut scope = budget.scope();
+        let admitted = {
+            let mut sink = scope.sink("periodic anchor marks");
+            let mut admitted = sink.vec::<usize>(count)?;
+            let mut cur = Some(first);
+            while let Some(end) = cur {
+                if end > stop {
+                    break;
+                }
+                admitted.try_push(end, &mut sink)?;
+                cur = end.checked_add(self.spacing);
             }
-            admitted.try_push(end, &workspace)?;
-            cur = end.checked_add(self.spacing);
-        }
+            admitted
+        };
         let (marks, _owner) = admitted.into_parts();
+        scope.commit();
         Ok(marks)
     }
 }

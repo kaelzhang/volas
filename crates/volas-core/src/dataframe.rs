@@ -7,10 +7,9 @@ use crate::column::Column;
 use crate::error::{Result, VolasError};
 use crate::index::{Index, SharedIndex};
 use crate::materialization::state::StateShare;
-use crate::materialization::{BudgetScope, MemoryBudget};
+use crate::materialization::{AllocSink, BudgetScope, MemoryBudget, ServingLeases};
+use crate::SeededHashMap;
 use std::sync::Arc;
-use std::mem::size_of;
-use crate::seeded_hash::SeededHashMap;
 use crate::series::Series;
 
 
@@ -37,11 +36,12 @@ pub struct DataFrame {
     columns: Vec<Column>,
     columns_charge: StorageCharge,
     // Column names come from user input, so this map uses the randomly seeded
-    // hasher (`SeededHashMap`) while staying fast on short keys.
+    // hasher while staying fast on short keys.
     name_to_idx: StateShare<SeededHashMap<String, usize>>,
     schema_charge: Arc<schema::SchemaCharges>,
     index: SharedIndex,
     height: usize,
+    serving_leases: ServingLeases,
 }
 
 impl Clone for DataFrame {
@@ -54,46 +54,62 @@ impl DataFrame {
     /// Copy the frame, sharing schema and copy-on-write column/index buffers.
     #[doc(hidden)]
     pub fn try_clone(&self) -> Result<Self> {
-        self.try_clone_in_budget(&mut MemoryBudget::ephemeral_host())
+        self.try_clone_in_budget(&mut MemoryBudget::unbounded())
     }
 
     pub fn try_clone_in_budget(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let mut scope = budget.scope();
         self.admit_shared_storage_in(&mut scope)?;
-        let workspace = scope.workspace("frame columns");
-        let mut columns = workspace.vec(self.width())?;
-        for column in &self.columns {
-            columns.try_push(column.clone(), &workspace)?;
-        }
-        let (columns, owner) = columns.into_parts();
-        let mut result = self.same_schema(columns, self.index.clone())?;
-        result.columns_charge = StorageCharge::owned(owner);
-        scope.commit();
+        let columns = {
+            let mut sink = scope.sink("frame columns");
+            let mut columns = sink.vec(self.width())?;
+            for column in &self.columns {
+                columns.try_push(column.clone(), &mut sink)?;
+            }
+            columns
+        };
+        let mut result = self.same_schema_admitted(columns, self.index.clone())?;
+        result.serving_leases = scope.commit_leased();
         Ok(result)
     }
 
-    /// Mutable reference to the column at position `pos` (for in-place single-row updates).
+    /// Overwrite `(col_pos, row)` in place with `scalar` if the column's value
+    /// and validity buffers are uniquely owned and require no allocation.
+    /// Preserves `col.len() == self.height` by construction.
     #[doc(hidden)]
     #[inline]
-    pub fn column_mut(&mut self, pos: usize) -> Option<&mut Column> {
-        self.columns.get_mut(pos)
+    pub fn try_set_scalar_in_place(
+        &mut self,
+        col_pos: usize,
+        row: usize,
+        scalar: crate::Scalar,
+    ) -> bool {
+        if row >= self.height {
+            return false;
+        }
+        self.columns
+            .get_mut(col_pos)
+            .is_some_and(|col| col.try_set_scalar_in_place(row, scalar))
     }
 
     pub fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        self.columns_charge.admit(
-            scope, self.width(), self.columns.capacity() as u128 * size_of::<Column>() as u128,
-            "frame columns",
-        )?;
-        self.admit_shared_storage_in(scope)
+        let mut res = Ok(());
+        self.visit_owners(&mut |visit| {
+            if res.is_ok() {
+                res = visit.admit_in(scope);
+            }
+        });
+        res
     }
 
     fn admit_shared_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        self.admit_schema_in(scope)?;
-        self.index.admit_storage_in(scope)?;
-        for column in &self.columns {
-            column.admit_storage_in(scope)?;
-        }
-        Ok(())
+        let mut res = Ok(());
+        self.visit_shared_owners(&mut |visit| {
+            if res.is_ok() {
+                res = visit.admit_in(scope);
+            }
+        });
+        res
     }
 
     /// Copy the frame into pre-reserved column storage without allocating when
@@ -110,6 +126,7 @@ impl DataFrame {
             name_to_idx: self.name_to_idx.clone(),
             index: self.index.clone(),
             height: self.height,
+            serving_leases: self.serving_leases.clone(),
         }
     }
 
@@ -129,7 +146,7 @@ impl DataFrame {
     /// Returns [`VolasError::Shape`] on mismatched column/index lengths, [`VolasError::Value`]
     /// on duplicate column names, or [`VolasError::Memory`] if allocation fails.
     pub fn new(names: Vec<String>, columns: Vec<Column>, index: Option<Index>) -> Result<Self> {
-        Self::admit(names, columns, index, None, &mut MemoryBudget::ephemeral_host())
+        Self::admit(names, columns, index, None, &mut MemoryBudget::unbounded())
     }
 
     pub fn new_in_budget(
@@ -139,21 +156,22 @@ impl DataFrame {
     }
 
     /// Assemble a `DataFrame` from already-funded `AdmittedVec` name and column
-    /// directories without double-counting their capacities.
+    /// directories without double-counting their capacities, leasing any foreign
+    /// storage admissions to the returned frame's lifetime.
     pub fn from_admitted_parts(
         names: crate::materialization::AdmittedVec<String>,
         columns: crate::materialization::AdmittedVec<Column>,
         index: Index,
-        budget: &mut MemoryBudget,
+        scope: &mut BudgetScope<'_>,
     ) -> Result<Self> {
         let (columns, columns_owner) = columns.into_parts();
-        Self::admit_parts(
+        Self::admit_parts_in_scope(
             schema::FrameNames::from_admitted(names),
             columns,
             StorageCharge::owned(columns_owner),
             Some(index),
             None,
-            budget,
+            scope,
         )
     }
 
@@ -166,7 +184,7 @@ impl DataFrame {
     /// duplicate column names, or [`VolasError::Overflow`] / [`VolasError::Memory`] if the
     /// positional index cannot be represented or allocated.
     pub fn from_columns(names: Vec<String>, columns: Vec<Column>, height: usize) -> Result<Self> {
-        Self::from_columns_in_budget(names, columns, height, &mut MemoryBudget::ephemeral_host())
+        Self::from_columns_in_budget(names, columns, height, &mut MemoryBudget::unbounded())
     }
 
     /// Assemble already-owned inputs on the caller's ledger.
@@ -194,6 +212,20 @@ impl DataFrame {
         index: Option<Index>,
         height: Option<usize>,
         budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        let mut scope = budget.scope();
+        let frame = Self::admit_parts_in_scope(names, columns, columns_charge, index, height, &mut scope)?;
+        scope.commit();
+        Ok(frame)
+    }
+
+    fn admit_parts_in_scope(
+        names: schema::FrameNames,
+        columns: Vec<Column>,
+        columns_charge: StorageCharge,
+        index: Option<Index>,
+        height: Option<usize>,
+        scope: &mut BudgetScope<'_>,
     ) -> Result<Self> {
         if names.values.len() != columns.len() {
             return Err(VolasError::Shape(format!(
@@ -254,13 +286,13 @@ impl DataFrame {
                 None => Index::positional(height)?,
             },
         };
-        Self::validate_schema_names(names.values.iter().map(String::as_str), |_| Ok(()), budget)?;
-        let mut scope = budget.scope();
-        let index = SharedIndex::try_new_in(index, &mut scope)?;
-        let mut frame = Self::assemble_schema(names, columns, index, height, &mut scope)?;
+        Self::validate_schema_names(names.values.iter().map(String::as_str), |_| Ok(()), scope.budget_mut())?;
+        let mut inner = scope.nested_scope();
+        let index = SharedIndex::try_new_in_budget(index, inner.budget_mut())?;
+        let mut frame = Self::assemble_schema(names, columns, index, height, &mut inner)?;
         frame.columns_charge = columns_charge;
-        frame.admit_storage_in(&mut scope)?;
-        scope.commit();
+        frame.admit_storage_in(&mut inner)?;
+        frame.serving_leases = inner.commit_leased();
         Ok(frame)
     }
 
@@ -336,7 +368,7 @@ impl DataFrame {
     /// Overwrite rows `[from, from + tail.len())` of column `pos` with `tail`,
     /// preserving frame height and layout invariants.
     #[doc(hidden)]
-    pub fn write_column_rows(&mut self, pos: usize, from: usize, tail: &Column, budget: &MemoryBudget) -> Result<()> {
+    pub fn write_column_rows(&mut self, pos: usize, from: usize, tail: &Column, budget: &mut MemoryBudget) -> Result<()> {
         crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
         self.columns[pos].write_tail_in_budget(from, tail, budget)?;
         #[cfg(debug_assertions)]
@@ -345,7 +377,7 @@ impl DataFrame {
     }
 
     /// Prepare column `pos` for an in-place scatter write starting at `row`,
-    /// admitting growth bytes against `workspace` (with `resident` bytes
+    /// admitting growth bytes against `sink` (with `resident` bytes
     /// already live), and installing any staged validity bitmap.
     #[doc(hidden)]
     pub fn prepare_column_scatter(
@@ -354,7 +386,7 @@ impl DataFrame {
         row: usize,
         has_missing: bool,
         _resident: u128,
-        workspace: &crate::materialization::AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
         role: &'static str,
     ) -> Result<()> {
         crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
@@ -370,8 +402,8 @@ impl DataFrame {
         if bytes == (0, 0) {
             return Ok(());
         }
-        let ws = workspace.with_role(role);
-        let staged = column.stage_cell_scatter_workspace(row, has_missing, &ws)?;
+        let mut sub_sink = sink.with_role(role);
+        let staged = column.stage_cell_scatter_in(row, has_missing, &mut sub_sink)?;
         column.install_fixed_scatter(staged);
         Ok(())
     }
@@ -384,16 +416,17 @@ impl DataFrame {
         row: usize,
         missing: bool,
         _resident: u128,
-        workspace: &crate::materialization::AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Option<(crate::Validity, u128)>> {
         let column = &self.columns[pos];
         if column.scatter_value_growth_bytes(row)? != 0 {
             return Ok(None);
         }
-        let ws = workspace.with_role("scalar validity scatter");
-        let validity = crate::Validity::from_flags_workspace(
+        let mut sub_sink = sink.with_role("scalar validity scatter");
+        let validity = crate::Validity::from_flags_in(
             (0..self.height).map(|i| if i == row { !missing } else { column.is_valid(i) }),
-            &ws,
+            false,
+            &mut sub_sink,
         )?;
         let bytes = validity.allocated_bytes();
         Ok(Some((validity, bytes)))
@@ -527,7 +560,7 @@ impl DataFrame {
     /// Returns [`VolasError::Shape`] if `col.len()` does not match the frame height, or
     /// [`VolasError::Overflow`] / [`VolasError::Memory`] if building the default index fails.
     pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
-        self.set_column_in_budget(name, col, &mut MemoryBudget::ephemeral_host())
+        self.set_column_in_budget(name, col, &mut MemoryBudget::unbounded())
     }
 
     #[doc(hidden)]
@@ -547,16 +580,19 @@ impl DataFrame {
         } else {
             let width = self.width().checked_add(1)
                 .ok_or_else(|| crate::materialization::capacity_overflow("frame columns"))?;
-            let workspace = scope.workspace("frame columns");
-            let mut columns = workspace.vec(width)?;
-            for column in &self.columns {
-                columns.try_push(column.clone(), &workspace)?;
-            }
-            columns.try_push(col, &workspace)?;
+            let columns = {
+                let mut sink = scope.sink("frame columns");
+                let mut columns = sink.vec(width)?;
+                for column in &self.columns {
+                    columns.try_push(column.clone(), &mut sink)?;
+                }
+                columns.try_push(col, &mut sink)?;
+                columns
+            };
             let index = if height == self.height {
                 self.index.clone()
             } else {
-                SharedIndex::try_new_in(Index::positional(height)?, &mut scope)?
+                SharedIndex::try_new_in_budget(Index::positional(height)?, scope.budget_mut())?
             };
             let names = Self::fund_names(
                 width, self.names.iter().map(String::as_str).chain(std::iter::once(name)), &mut scope,
@@ -605,57 +641,64 @@ impl DataFrame {
         if n == 0 {
             return Ok(Column::bool(Vec::new()));
         }
-        let scope = budget.scope();
-        let workspace = scope.workspace("row_duplicated result");
-        let mut out = workspace.vec::<bool>(n)?;
+        let mut scope = budget.scope();
+        let mut out = {
+            let mut sink = scope.sink("row_duplicated result");
+            sink.vec::<bool>(n)?
+        };
         let empty_key = subset.map_or(self.columns.is_empty(), <[usize]>::is_empty);
         if empty_key {
             match keep {
                 DuplicateKeep::First => {
-                    out.try_push(false, &workspace)?;
+                    out.push_reserved(false);
                     for _ in 1..n {
-                        out.try_push(true, &workspace)?;
+                        out.push_reserved(true);
                     }
                 }
                 DuplicateKeep::Last => {
                     for _ in 0..n - 1 {
-                        out.try_push(true, &workspace)?;
+                        out.push_reserved(true);
                     }
-                    out.try_push(false, &workspace)?;
+                    out.push_reserved(false);
                 }
                 DuplicateKeep::None => {
                     let dup = n > 1;
                     for _ in 0..n {
-                        out.try_push(dup, &workspace)?;
+                        out.push_reserved(dup);
                     }
                 }
             }
-            let col = Column::from_bool_buffer(crate::Buffer::from_admitted(out, &workspace)?, crate::Validity::dense())?;
+            let buf = {
+                let mut sink = scope.sink("row_duplicated result");
+                sink.buffer(out)?
+            };
+            let col = Column::from_bool_buffer(buf, crate::Validity::dense())?;
             scope.commit();
             return Ok(col);
         }
         for _ in 0..n {
-            out.try_push(false, &workspace)?;
+            out.push_reserved(false);
         }
         const EMPTY: usize = usize::MAX;
         // Two columns sharing storage_identity() have identical cells at every row;
         // deduplicating avoids rescanning shared wide columns on every hash/equality check.
         let total_cols = subset.map_or(self.columns.len(), <[usize]>::len);
-        let key_ws = scope.workspace("row_duplicated key columns");
-        let mut key_cols = key_ws.vec::<&Column>(0)?;
-        {
-            let seen_ws = scope.workspace("row_duplicated column set");
-            let mut seen = seen_ws.hash_set::<crate::ColumnIdentity>(0)?;
+        let key_cols = {
+            let mut key_sink = scope.sink("row_duplicated key columns");
+            let mut key_cols = key_sink.vec::<&Column>(0)?;
+            let mut seen_sink = key_sink.with_role("row_duplicated column set");
+            let mut seen = seen_sink.hash_set::<crate::ColumnIdentity, crate::SeededHashBuilder>(0)?;
             for i in 0..total_cols {
                 let col = match subset {
                     Some(cols) => &self.columns[cols[i]],
                     None => &self.columns[i],
                 };
-                if seen.try_insert(col.storage_identity(), &seen_ws)? {
-                    key_cols.try_push(col, &key_ws)?;
+                if seen.try_insert(col.storage_identity(), &mut seen_sink)? {
+                    key_cols.try_push(col, &mut seen_sink)?;
                 }
             }
-        }
+            key_cols
+        };
         let hasher = foldhash::fast::RandomState::default();
         let key_slice = key_cols.as_slice();
         let hash_row = |row: usize| -> u64 {
@@ -670,68 +713,74 @@ impl DataFrame {
                 .iter()
                 .all(|col| col.cell_key(a) == col.cell_key(b))
         };
-        let table_ws = scope.workspace("row_duplicated hash table");
-        let initial_cap = 16usize;
-        let mut table = table_ws.vec::<usize>(initial_cap)?;
-        for _ in 0..initial_cap {
-            table.try_push(EMPTY, &table_ws)?;
-        }
-        let mut used = 0usize;
-        let mut insert_or_mark = |row: usize, out: &mut [bool]| -> Result<()> {
-            if used * 10 >= table.len() * 7 {
-                let next_cap = table.len().checked_mul(2).ok_or_else(|| {
-                    crate::materialization::capacity_overflow("row_duplicated hash table")
-                })?;
-                let mut next = table_ws.vec::<usize>(next_cap)?;
-                for _ in 0..next_cap {
-                    next.try_push(EMPTY, &table_ws)?;
-                }
-                let mask = next_cap - 1;
-                for &existing in table.as_slice() {
-                    if existing != EMPTY {
-                        let mut slot = (hash_row(existing) as usize) & mask;
-                        while next.as_slice()[slot] != EMPTY {
-                            slot = (slot + 1) & mask;
+        {
+            let mut table_sink = scope.sink("row_duplicated hash table");
+            let initial_cap = 16usize;
+            let mut table = table_sink.vec::<usize>(initial_cap)?;
+            for _ in 0..initial_cap {
+                table.push_reserved(EMPTY);
+            }
+            let mut used = 0usize;
+            let mut insert_or_mark = |row: usize, out: &mut [bool], table_sink: &mut AllocSink<'_, '_>| -> Result<()> {
+                if used * 10 >= table.len() * 7 {
+                    let next_cap = table.len().checked_mul(2).ok_or_else(|| {
+                        crate::materialization::capacity_overflow("row_duplicated hash table")
+                    })?;
+                    let mut next = table_sink.vec::<usize>(next_cap)?;
+                    for _ in 0..next_cap {
+                        next.push_reserved(EMPTY);
+                    }
+                    let mask = next_cap - 1;
+                    for &existing in table.as_slice() {
+                        if existing != EMPTY {
+                            let mut slot = (hash_row(existing) as usize) & mask;
+                            while next.as_slice()[slot] != EMPTY {
+                                slot = (slot + 1) & mask;
+                            }
+                            next.as_mut_slice()[slot] = existing;
                         }
-                        next.as_mut_slice()[slot] = existing;
+                    }
+                    table = next;
+                }
+                let mask = table.len() - 1;
+                let mut slot = (hash_row(row) as usize) & mask;
+                loop {
+                    let entry = table.as_slice()[slot];
+                    if entry == EMPTY {
+                        table.as_mut_slice()[slot] = row;
+                        used += 1;
+                        return Ok(());
+                    }
+                    if rows_eq(entry, row) {
+                        out[row] = true;
+                        if matches!(keep, DuplicateKeep::None) {
+                            out[entry] = true;
+                        }
+                        return Ok(());
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            };
+            match keep {
+                DuplicateKeep::Last => {
+                    for row in (0..n).rev() {
+                        insert_or_mark(row, out.as_mut_slice(), &mut table_sink)?;
                     }
                 }
-                table = next;
-            }
-            let mask = table.len() - 1;
-            let mut slot = (hash_row(row) as usize) & mask;
-            loop {
-                let entry = table.as_slice()[slot];
-                if entry == EMPTY {
-                    table.as_mut_slice()[slot] = row;
-                    used += 1;
-                    return Ok(());
-                }
-                if rows_eq(entry, row) {
-                    out[row] = true;
-                    if matches!(keep, DuplicateKeep::None) {
-                        out[entry] = true;
+                DuplicateKeep::First | DuplicateKeep::None => {
+                    for row in 0..n {
+                        insert_or_mark(row, out.as_mut_slice(), &mut table_sink)?;
                     }
-                    return Ok(());
-                }
-                slot = (slot + 1) & mask;
-            }
-        };
-        match keep {
-            DuplicateKeep::Last => {
-                for row in (0..n).rev() {
-                    insert_or_mark(row, out.as_mut_slice())?;
                 }
             }
-            DuplicateKeep::First | DuplicateKeep::None => {
-                for row in 0..n {
-                    insert_or_mark(row, out.as_mut_slice())?;
-                }
-            }
+            drop(table);
         }
-        drop(table);
         drop(key_cols);
-        let col = Column::from_bool_buffer(crate::Buffer::from_admitted(out, &workspace)?, crate::Validity::dense())?;
+        let buf = {
+            let mut sink = scope.sink("row_duplicated result");
+            sink.buffer(out)?
+        };
+        let col = Column::from_bool_buffer(buf, crate::Validity::dense())?;
         scope.commit();
         Ok(col)
     }
@@ -747,11 +796,11 @@ mod cells;
 pub use cells::{CellWrite, StagedCellWrites};
 mod compact;
 #[doc(hidden)]
-pub use compact::{CompactIndex, CompactReplacements};
+pub use compact::CompactReplacements;
 mod derive;
 mod record;
 mod schema;
-pub use derive::FrameSlicePlan;
+pub use derive::{ColumnMapPlan, FrameSlicePlan};
 #[doc(hidden)]
 pub mod reduce;
 
@@ -777,7 +826,8 @@ mod tests_row_duplicate_admission {
     fn row_duplicated_rolls_back_budget_on_hash_table_oom() {
         let col = Column::i64((0..20).collect());
         let df = DataFrame::new(vec!["a".into()], vec![col], None).unwrap();
-        let mut budget = MemoryBudget::with_cap(Some(100));
+        let handle = crate::BudgetLedgerHandle::with_cap(100);
+        let mut budget = handle.open_budget();
         let err = df
             .row_duplicated(None, DuplicateKeep::First, &mut budget)
             .unwrap_err();
@@ -785,7 +835,7 @@ mod tests_row_duplicate_admission {
             matches!(err, VolasError::Memory(_)),
             "unexpected error: {err:?}"
         );
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(handle.committed(), 0);
     }
 
     #[test]
@@ -794,12 +844,13 @@ mod tests_row_duplicate_admission {
         // 1. Initial 16-slot hash table must be admitted against caller budget.
         let small = DataFrame::new(vec!["a".into()], vec![Column::i64(vec![1, 2])], None).unwrap();
         let small_out = 2u64;
-        let mut budget = MemoryBudget::with_cap(Some(small_out + 16 * word - 1));
+        let handle = crate::BudgetLedgerHandle::with_cap(small_out + 16 * word - 1);
+        let mut budget = handle.open_budget();
         let err = small
             .row_duplicated(None, DuplicateKeep::First, &mut budget)
             .unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "unexpected error: {err:?}");
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(handle.committed(), 0);
 
         // 2. Rehash from 16 -> 32 slots holds old (16) and new (32) tables concurrently.
         let df = DataFrame::new(
@@ -809,21 +860,23 @@ mod tests_row_duplicate_admission {
         )
         .unwrap();
         let out_bytes = 20u64;
-        let mut rehash_budget = MemoryBudget::with_cap(Some(out_bytes + 32 * word));
+        let rehash_handle = crate::BudgetLedgerHandle::with_cap(out_bytes + 32 * word);
+        let mut rehash_budget = rehash_handle.open_budget();
         let err = df
             .row_duplicated(None, DuplicateKeep::First, &mut rehash_budget)
             .unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "unexpected error: {err:?}");
-        assert_eq!(rehash_budget.committed(), 0);
+        assert_eq!(rehash_handle.committed(), 0);
     }
 
     #[test]
     fn index_try_slice_in_budget_returns_memory_error_without_panicking() {
         let index = Index::new(None, crate::IndexKind::Int64((0..16).collect())).unwrap();
-        let mut tight = MemoryBudget::with_cap(Some(16));
+        let handle = crate::BudgetLedgerHandle::with_cap(16);
+        let mut tight = handle.open_budget();
         let err = index.try_slice_in_budget(0, 16, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "unexpected error: {err:?}");
-        assert_eq!(tight.committed(), 0);
+        assert_eq!(handle.committed(), 0);
     }
 
     #[test]
@@ -846,15 +899,22 @@ mod tests_row_duplicate_admission {
             None,
         )
         .unwrap();
-        assert!(df.write_column_rows(1, 0, &Column::f64(vec![9.0]), &crate::MemoryBudget::host_default()).is_err());
-        df.write_column_rows(0, 1, &Column::f64(vec![20.0, 30.0]), &crate::MemoryBudget::host_default())
+        assert!(df.write_column_rows(1, 0, &Column::f64(vec![9.0]), &mut crate::MemoryBudget::unbounded()).is_err());
+        df.write_column_rows(0, 1, &Column::f64(vec![20.0, 30.0]), &mut crate::MemoryBudget::unbounded())
             .unwrap();
         assert_eq!(df.columns()[0].to_f64_vec().unwrap(), vec![1.0, 20.0, 30.0]);
 
-        let ws = MemoryBudget::host_default().workspace("column scatter");
-        assert!(df.prepare_column_scatter(1, 0, false, 0, &ws, "column scatter").is_err());
-        assert!(df.prepare_column_scatter(0, 3, false, 0, &ws, "column scatter").is_err());
-        df.prepare_column_scatter(0, 2, true, 0, &ws, "column scatter").unwrap();
+        {
+            let mut budget = MemoryBudget::unbounded();
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("column scatter");
+                assert!(df.prepare_column_scatter(1, 0, false, 0, &mut sink, "column scatter").is_err());
+                assert!(df.prepare_column_scatter(0, 3, false, 0, &mut sink, "column scatter").is_err());
+                df.prepare_column_scatter(0, 2, true, 0, &mut sink, "column scatter").unwrap();
+            }
+            scope.commit();
+        }
         assert!(df
             .write_admitted_scalar_at(0, 2, crate::Scalar::I64(7))
             .is_err());
@@ -865,20 +925,22 @@ mod tests_row_duplicate_admission {
             .unwrap();
         assert!(!df.columns()[0].is_valid(2));
 
-        let mut budget = MemoryBudget::host_default();
-        let scope = budget.scope();
-        let workspace = scope.workspace("prefix f64");
-        let mut vals = workspace.vec::<f64>(3).unwrap();
-        for _ in 0..3 {
-            vals.try_push(4.5f64, &workspace).unwrap();
-        }
-        let mut words = workspace.vec::<u64>(1).unwrap();
-        words.try_push(0b110, &workspace).unwrap();
-        let col = Column::from_f64_buffer(
-            crate::Buffer::from_admitted(vals, &workspace).unwrap(),
-            crate::Validity::from_admitted_words(words, 3, &workspace).unwrap(),
-        )
-        .unwrap();
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let col = {
+            let mut sink = scope.sink("prefix f64");
+            let mut vals = sink.vec::<f64>(3).unwrap();
+            for _ in 0..3 {
+                vals.push_reserved(4.5f64);
+            }
+            let mut words = sink.vec::<u64>(1).unwrap();
+            words.push_reserved(0b110);
+            Column::from_f64_buffer(
+                sink.buffer(vals).unwrap(),
+                crate::Validity::from_admitted_words(words, 3, &mut sink).unwrap(),
+            )
+            .unwrap()
+        };
         scope.commit();
         assert!(!col.is_valid(0));
         assert!(col.is_valid(1) && col.is_valid(2));

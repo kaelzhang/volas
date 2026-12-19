@@ -1,7 +1,10 @@
 //! Frame operations preserve live views and the serving budget on refusal or cancellation.
 
 use volas_core::index::RowStride;
-use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, Label, MemoryBudget, SliceMode, Tz, Validity, VolasError};
+use volas_core::{
+    BudgetLedgerHandle, CellWrite, Column, DataFrame, Index, IndexKind, Label, MemoryBudget,
+    SliceMode, Tz, Validity, VolasError,
+};
 
 #[test]
 fn dropping_prepared_rows_preserves_labels_and_refunds_growth() {
@@ -12,13 +15,14 @@ fn dropping_prepared_rows_preserves_labels_and_refunds_growth() {
     let mut target = frame(10, 15);
     let incoming = frame(20, 25);
     let snapshot = target.clone();
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
 
     let plan = target.index().admit_input(incoming.index()).unwrap().row_plan(0, 0).unwrap();
     let prepared = target.prepare_row_append(&incoming, true, plan, &mut budget).unwrap();
-    assert!(budget.committed() > 0);
+    assert!(budget_h.committed() > 0);
     drop(prepared);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
     assert!(target.equals(&snapshot));
     target.append_in_window(&incoming, 0, 0, &mut budget).unwrap();
     assert_eq!(target.columns()[0].as_i64().unwrap(), [15, 25]);
@@ -36,16 +40,18 @@ fn fixed_and_text_writes_preserve_live_views_under_refusal_abandonment_and_landi
         let mut target = DataFrame::new(vec!["value".into()], vec![source], None).unwrap();
         let old = target.clone();
         let writes = [CellWrite { col: 0, rows: vec![1], values: replacement }];
-        let mut tight = MemoryBudget::with_cap(Some(0));
+        let tight_h = BudgetLedgerHandle::with_cap(0);
+        let mut tight = tight_h.open_budget();
         assert!(matches!(target.stage_cell_writes(&writes, &mut tight), Err(VolasError::Memory(_))));
         assert!(target.equals(&old));
-        assert_eq!(tight.committed(), 0);
-        let mut budget = MemoryBudget::host_default();
+        assert_eq!(tight_h.committed(), 0);
+        let budget_h = BudgetLedgerHandle::tracked();
+        let mut budget = budget_h.open_budget();
         let staged = target.stage_cell_writes(&writes, &mut budget).unwrap();
         assert!(staged.frame().equals(&old));
-        assert!(budget.committed() > 0);
+        assert!(budget_h.committed() > 0);
         drop(staged);
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(budget_h.committed(), 0);
         assert!(target.equals(&old));
         target.stage_cell_writes(&writes, &mut budget).unwrap().land();
         assert_eq!(target.columns()[0], expected);
@@ -70,10 +76,11 @@ fn last_row_replacement_preserves_the_shared_old_validity() {
             let incoming = DataFrame::new(
                 names, vec![Column::i64_from_options([value]); width], Some(dt(vec![ROWS as i64 - 1])),
             ).unwrap();
-            let mut tight = MemoryBudget::with_cap(Some(0));
+            let tight_h = BudgetLedgerHandle::with_cap(0);
+            let mut tight = tight_h.open_budget();
             assert!(matches!(target.append_in_window(&incoming, 0, 0, &mut tight), Err(VolasError::Memory(_))));
             assert!(target.equals(&old));
-            assert_eq!(tight.committed(), 0);
+            assert_eq!(tight_h.committed(), 0);
             target.append(&incoming).unwrap();
             assert_eq!(target.index().as_ref(), old.index().as_ref());
             for (prior, current) in old.columns().iter().zip(target.columns()) {
@@ -120,16 +127,18 @@ fn refused_and_successful_gathers_keep_the_source_and_charge_the_returned_frame(
                 } else {
                     source.take_in_budget(&[1], budget)
                 };
-                let mut tight = MemoryBudget::with_cap(Some(0));
+                let tight_h = BudgetLedgerHandle::with_cap(0);
+                let mut tight = tight_h.open_budget();
                 assert!(matches!(gather(&mut tight), Err(VolasError::Memory(_))));
-                assert_eq!(tight.committed(), 0);
-                let mut budget = MemoryBudget::host_default();
+                assert_eq!(tight_h.committed(), 0);
+                let budget_h = BudgetLedgerHandle::tracked();
+                let mut budget = budget_h.open_budget();
                 let gathered = gather(&mut budget).unwrap();
                 assert_eq!(gathered.index().to_i64_labels().unwrap(), [if explicit { 9 } else { 1 }]);
                 assert_eq!(gathered.columns()[0].as_i64().unwrap(), [0]);
                 assert!(gathered.columns()[0].is_valid(0));
                 assert!(!source.columns()[0].is_valid(0));
-                assert!(budget.committed() > 0);
+                assert!(budget_h.committed() > 0);
                 drop(gathered);
                 drop(budget);
             }
@@ -142,19 +151,21 @@ fn strided_axis_funds_explicit_labels_when_its_step_exceeds_i64() {
     let index = Index::integer_range(None, i64::MIN, 1i128 << 62, 3).unwrap();
     let source = DataFrame::new(Vec::new(), Vec::new(), Some(index)).unwrap();
     let stride = RowStride::new(0, 2, 2);
-    let mut low = MemoryBudget::with_cap(Some(0));
+    let low_h = BudgetLedgerHandle::with_cap(0);
+    let mut low = low_h.open_budget();
     assert!(matches!(source.take_data_stride_in_budget(stride, &mut low), Err(VolasError::Memory(_))));
-    assert_eq!(low.committed(), 0);
-    let actual = source.take_data_stride_in_budget(stride, &mut MemoryBudget::host_default()).unwrap();
+    assert_eq!(low_h.committed(), 0);
+    let actual = source.take_data_stride_in_budget(stride, &mut MemoryBudget::unbounded()).unwrap();
     assert_eq!(actual.index().to_i64_labels().unwrap(), [i64::MIN, 0]);
 }
 
 #[test]
 fn construction_projection_slice_and_schema_growth_refuse_atomically() {
-    let mut tight = MemoryBudget::with_cap(Some(0));
+    let tight_h = BudgetLedgerHandle::with_cap(0);
+    let mut tight = tight_h.open_budget();
     let index = Index::positional(0).unwrap();
     assert!(matches!(DataFrame::new_in_budget(vec![], vec![], index, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
     let mut source = DataFrame::new(vec!["one".into()], vec![Column::i64(vec![42, 43])], None).unwrap();
     let old = source.clone();
@@ -163,11 +174,11 @@ fn construction_projection_slice_and_schema_growth_refuse_atomically() {
     for end in [1, 2] {
         assert!(matches!(source.slice_rows_in_budget(0, end, SliceMode::ReadOnly, &mut tight), Err(VolasError::Memory(_))));
         assert!(matches!(source.project_in_budget(&[], 0, end, &mut tight), Err(VolasError::Memory(_))));
-        let projected = source.project_in_budget(&[], 0, end, &mut MemoryBudget::host_default()).unwrap();
+        let projected = source.project_in_budget(&[], 0, end, &mut MemoryBudget::unbounded()).unwrap();
         assert_eq!(projected.height(), end);
         assert_eq!(projected.width(), 0);
     }
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 }
 
 #[test]
@@ -178,11 +189,12 @@ fn cached_tail_refusal_keeps_fixed_and_text_cells_unchanged() {
             Column::str(vec!["a".into(), "replacement".into(), "c".into()])),
     ] {
         let mut frame = DataFrame::new(vec!["cell".into()], vec![before.clone()], None).unwrap();
-        let tight = MemoryBudget::with_cap(Some(0));
-        assert!(matches!(frame.write_column_rows(0, 1, &tail, &tight), Err(VolasError::Memory(_))));
-        assert_eq!(tight.committed(), 0);
+        let tight_h = BudgetLedgerHandle::with_cap(0);
+        let mut tight = tight_h.open_budget();
+        assert!(matches!(frame.write_column_rows(0, 1, &tail, &mut tight), Err(VolasError::Memory(_))));
+        assert_eq!(tight_h.committed(), 0);
         assert_eq!(frame.columns()[0], before);
-        frame.write_column_rows(0, 1, &tail, &MemoryBudget::host_default()).unwrap();
+        frame.write_column_rows(0, 1, &tail, &mut MemoryBudget::unbounded()).unwrap();
         assert_eq!(frame.columns()[0], expected);
         assert_eq!(frame.index().to_i64_labels().unwrap(), [0, 1, 2]);
     }
@@ -195,22 +207,24 @@ fn storage_accounting_coalesces_repeated_admission_and_releases_on_last_view() {
         (0..48).map(|i| Column::i64(vec![i])).collect(),
         None,
     ).unwrap();
-    let mut first = MemoryBudget::host_default();
-    let mut second = MemoryBudget::host_default();
-    for budget in [&mut first, &mut second] {
+    let first_h = BudgetLedgerHandle::tracked();
+    let mut first = first_h.open_budget();
+    let second_h = BudgetLedgerHandle::tracked();
+    let mut second = second_h.open_budget();
+    for (h, budget) in [(&first_h, &mut first), (&second_h, &mut second)] {
         let mut scope = budget.scope();
         frame.admit_storage_in(&mut scope).unwrap();
-        let committed = scope.committed();
+        let committed = h.committed();
         assert!(committed > 0);
         frame.admit_storage_in(&mut scope).unwrap();
-        assert_eq!(scope.committed(), committed);
+        assert_eq!(h.committed(), committed);
         scope.commit();
     }
     let view = frame.try_clone_in_budget(&mut second).unwrap();
-    assert!(first.committed() > 0 && second.committed() > 0);
+    assert!(first_h.committed() > 0 && second_h.committed() > 0);
     drop(frame);
-    assert!(first.committed() > 0);
+    assert!(first_h.committed() > 0);
     drop(view);
-    assert_eq!(first.committed(), 0);
-    assert_eq!(second.committed(), 0);
+    assert_eq!(first_h.committed(), 0);
+    assert_eq!(second_h.committed(), 0);
 }

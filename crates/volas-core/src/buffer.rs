@@ -38,7 +38,7 @@ use std::sync::Arc;
 mod shared;
 mod charge;
 pub(crate) use capacity::try_alloc_host_vec;
-pub(crate) use charge::StorageCharge;
+pub(crate) use charge::{OwnerVisit, StorageCharge};
 use crate::materialization::{AdmittedArc, AllocationOwner};
 use crate::missing::{self, scan_nan, InputFact};
 pub(crate) use shared::Appender;

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use volas_core::{MemoryBudget, Result, SeededHashMap, SliceMode};
+use volas_core::{MemoryBudget, Result, SeededHashMap, ServingLeases, SliceMode};
 
 use crate::operands::Frame;
 use crate::replay::ReplayHistory;
@@ -19,12 +19,15 @@ impl LiveFrame {
             return Ok(());
         }
         let start = height - keep;
-        let mut scope = budget.scope();
-        self.admit_storage_in(&mut scope)?;
-        let mut next = self.slice_rows_core(start, height, SliceMode::LiveAppend, &mut scope)?;
+        let leases = {
+            let mut scope = budget.scope();
+            self.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
+        let mut next = self.slice_rows_core(start, height, SliceMode::LiveAppend, budget)?;
         next.forming = self.forming.take();
+        next.serving_leases = leases;
         *self = next;
-        scope.commit();
         Ok(())
     }
 
@@ -107,7 +110,6 @@ impl LiveFrame {
         let new_height = end - start;
         let new_origin = self.origin + start;
 
-        let mut scope = budget.scope();
         if start > 0 && !self.computed.is_empty() {
             let want = self
                 .computed
@@ -142,26 +144,36 @@ impl LiveFrame {
                         })
                         .saturating_add(self.frame.index().slice_bytes(start, end))
                 };
-                let workspace = scope.workspace("frame slice and lead bytes");
-                let batch = workspace.admit_batch(
-                    new_height.max(want),
-                    slice_bytes.saturating_add(lead_bytes),
-                )?;
-                drop(batch);
+                let total_bytes = slice_bytes.saturating_add(lead_bytes);
+                if total_bytes > 0 {
+                    let mut scope = budget.scope();
+                    let _sink = scope.pre_reserve(
+                        "frame slice and lead bytes",
+                        new_height.max(want),
+                        total_bytes,
+                    )?;
+                }
             }
         }
         let next_frame = self
             .frame
-            .slice_rows_in_budget(start, end, mode, &mut scope)?;
+            .slice_rows_in_budget(start, end, mode, budget)?;
 
         let mut next_computed: SeededHashMap<Arc<str>, ComputedMeta> = SeededHashMap::default();
-        let workspace = scope.workspace("sliced computed metadata");
 
         // Build lead+frame execution view once if any computed column needs a checkpoint.
         let mut combined_df = None;
         let mut full_df = None;
         for (name, meta) in &self.computed {
-            let mut next_meta = meta.fork_in(&workspace)?;
+            let mut next_meta = {
+                let mut scope = budget.scope();
+                let m = {
+                    let mut sink = scope.sink("sliced computed metadata");
+                    meta.fork_in(&mut sink)?
+                };
+                scope.commit();
+                m
+            };
             next_meta.valid_rows = meta.valid_rows.saturating_sub(start).min(new_height);
 
             // If we're slicing off the end, truncate endpoints/anchors/checkpoints past `new_origin + new_height`.
@@ -225,7 +237,7 @@ impl LiveFrame {
                         next_meta.checkpoint = Some(Arc::new(cp));
                     } else {
                         if combined_df.is_none() && self.lead_rows() > 0 {
-                            combined_df = Some(super::lead::lead_frame_prefix_in(self, start, &mut scope)?);
+                            combined_df = Some(super::lead::lead_frame_prefix_in(self, start, budget)?);
                         }
                         let (rows_df, rows_origin) = match &combined_df {
                             Some(df) => (df, self.retained_start()),
@@ -242,10 +254,15 @@ impl LiveFrame {
                             anchors: meta.anchors.view(),
                             kept: meta.checkpoint.as_ref(),
                         };
-                        match history.stage_at_in_budget(rows_view, target_view, target_at, &mut scope) {
+                        match history.stage_at_in_budget(rows_view, target_view, target_at, budget) {
                             Ok(Some(staged)) => {
                                 next_meta.checkpoint = Some(Arc::new(staged.point));
-                                next_meta.anchors.merge_in(staged.anchors, &workspace)?;
+                                let mut scope = budget.scope();
+                                {
+                                    let mut sink = scope.sink("sliced computed metadata");
+                                    next_meta.anchors.merge_in(staged.anchors, &mut sink)?;
+                                }
+                                scope.commit();
                             }
                             Ok(None) => {}
                             Err(super::ServiceError::Core(err))
@@ -290,7 +307,7 @@ impl LiveFrame {
                         .any(|a| a.state.as_ref().is_some_and(|s| s.has_mavp_covered()));
                 if has_mavp {
                     if full_df.is_none() && self.lead_rows() > 0 {
-                        full_df = Some(super::lead::lead_frame_in(self, &mut scope)?);
+                        full_df = Some(super::lead::lead_frame_in(self, budget)?);
                     }
                     let (retain_df, retain_origin) = match &full_df {
                         Some(df) => (df, self.retained_start()),
@@ -301,19 +318,26 @@ impl LiveFrame {
                         .with_source(Some(self.source_view()))
                         .with_options(meta.options);
                     let retain_arc = |arc: &mut Arc<super::state_buffer::CarriedState>,
-                                      scope: &mut volas_core::materialization::BudgetScope<'_>|
+                                      budget: &mut MemoryBudget|
                      -> Result<()> {
                         if !arc.has_mavp_covered() {
                             return Ok(());
                         }
-                        let ws = scope.workspace("MAVP prefix retention");
-                        let mut forked = arc.fork(&ws)?;
+                        let mut forked = {
+                            let mut scope = budget.scope();
+                            let f = {
+                                let mut sink = scope.sink("MAVP prefix retention");
+                                arc.fork(&mut sink)?
+                            };
+                            scope.commit();
+                            f
+                        };
                         crate::exec_resume::states::retain_mavp_prefix(
                             retain_view,
                             &meta.directive,
                             &mut forked,
                             new_origin,
-                            scope,
+                            budget,
                         )
                         .map_err(|err| match err {
                             super::ServiceError::Core(core) => core,
@@ -323,16 +347,16 @@ impl LiveFrame {
                         Ok(())
                     };
                     if let Some(st) = &mut next_meta.state {
-                        retain_arc(st, &mut scope)?;
+                        retain_arc(st, budget)?;
                     }
                     if let Some(st) = &mut next_meta.state_before_last {
-                        retain_arc(st, &mut scope)?;
+                        retain_arc(st, budget)?;
                     }
                     if let Some(cp_arc) = &mut next_meta.checkpoint {
                         if cp_arc.state.as_ref().is_some_and(|s| s.has_mavp_covered()) {
                             let mut cp = (**cp_arc).clone();
                             if let Some(st) = &mut cp.state {
-                                retain_arc(st, &mut scope)?;
+                                retain_arc(st, budget)?;
                             }
                             *cp_arc = Arc::new(cp);
                         }
@@ -347,14 +371,23 @@ impl LiveFrame {
         }
 
         let next_lead = if start > 0 && !next_computed.is_empty() {
-            self.extend_lead_on_drop(start, &next_computed, new_origin, new_height, &mut scope)?
+            self.extend_lead_on_drop(start, &next_computed, new_origin, new_height, budget)?
         } else if !next_computed.is_empty() {
             self.lead.clone()
         } else {
             None
         };
         let retained_start = new_origin.saturating_sub(next_lead.as_ref().map_or(0, super::lead::Lead::len));
-        let next_source = self.source.select(retained_start..new_origin + new_height);
+        let next_source = {
+            let mut scope = budget.scope();
+            let src = {
+                let mut sink = scope.sink("source directory");
+                self.source
+                    .select_in(retained_start..new_origin + new_height, &mut sink)?
+            };
+            scope.commit();
+            src
+        };
         for meta in next_computed.values_mut() {
             meta.trim_generations(retained_start);
         }
@@ -369,9 +402,10 @@ impl LiveFrame {
             lead: next_lead,
             source: next_source,
             window: self.window.clone(),
+            serving_leases: ServingLeases::default(),
+            column_leases: ServingLeases::default(),
         };
         next.refresh_first_computed();
-        scope.commit();
         Ok(next)
     }
 

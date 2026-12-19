@@ -77,24 +77,23 @@ fn assert_plan_bounds_peak(label: &str, request: WindowRequest, source: &Column)
     let plan = request.planned_bytes(source, None);
 
     let cap = u64::try_from(plan).unwrap();
-    let mut short = MemoryBudget::with_cap(Some(cap - 1));
+    let (short_h, mut short) = volas_core::test_support::capped_budget(cap - 1);
     let (refused, refusal_peak) = measure(|| request.run(source, None, &mut short));
     assert!(
         matches!(refused, Err(VolasError::Memory(_))),
         "{label}: expected refusal at cap {}",
         cap - 1
     );
-    assert_eq!(short.committed(), 0);
+    assert_eq!(short_h.committed(), 0);
     assert!(
         refusal_peak < 4096,
         "{label}: refusal allocated {refusal_peak} bytes"
     );
 
-    let mut exact = MemoryBudget::with_cap(Some(cap));
-    let _ = exact.workspace("warm");
+    let (exact_h, mut exact) = volas_core::test_support::capped_budget(cap);
     let (output, measured_peak) = measure(|| request.run(source, None, &mut exact));
     assert!(output.is_ok(), "{label}: run failed at plan cap {plan}");
-    let admitted_peak = exact.report().peak_committed_bytes;
+    let admitted_peak = exact_h.report().peak_committed_bytes;
     assert!(
         admitted_peak <= plan,
         "{label}: admitted peak {admitted_peak} exceeds plan {plan}"
@@ -211,6 +210,6 @@ fn centered_nunique_all_nan_succeeds_at_its_exact_admitted_peak() {
     };
 
     let planned = request.planned_bytes(&source, None);
-    let mut exact = MemoryBudget::with_cap(Some(u64::try_from(planned).unwrap()));
+    let mut exact = MemoryBudget::with_cap(u64::try_from(planned).unwrap());
     assert!(request.run(&source, None, &mut exact).is_ok());
 }

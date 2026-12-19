@@ -2,6 +2,8 @@
 //! lead-history joins, tail compaction, cached directive installation/refresh,
 //! and one-shot directive execution.
 
+mod support;
+
 use volas_compute::IndicatorOptions;
 use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, vec_bytes};
 use volas_core::{Buffer, CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError};
@@ -40,20 +42,20 @@ fn lead_before_shared_strings_refused_before_allocating() {
     rows.push("");
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::host_default();
+    let mut setup = MemoryBudget::unbounded();
     install(&mut live, "ma:4", &mut setup).unwrap();
 
     // 3 lead rows * 8192 bytes * 32 cols = 786_432 bytes (+ offsets).
     // Cap fits 4 columns (~100 KiB), well under 32 columns, so without summed
     // preflight `extended_from_frame` would allocate ~4 columns before refusing.
     let cap = 128 * 1024;
-    let mut tight = MemoryBudget::with_cap(Some(cap));
+    let (tight_handle, mut tight) = support::capped_budget(cap);
     let err = live
         .slice_rows(nrows - 1, nrows, &mut tight)
         .err()
         .expect("expected MemoryError");
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    let report = tight.report();
+    let report = tight_handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert!(report.refusal_count >= 1);
     // Refused at the combined slice+lead preflight before allocating any column.
@@ -67,19 +69,19 @@ fn copied_rows_slice_plus_lead_refused_before_allocating() {
     let ncols = 16;
     let s = str_col(&vec![cell.as_str(); nrows]);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::host_default();
+    let mut setup = MemoryBudget::unbounded();
     install(&mut live, "ma:4", &mut setup).unwrap();
 
     // Visible 4-row slice: ~524 KiB; 3-row lead: ~393 KiB; combined: ~917 KiB.
     // Cap = 750 KiB fits each alone, but not both together.
     let cap = 750 * 1024;
-    let mut tight = MemoryBudget::with_cap(Some(cap));
+    let (tight_handle, mut tight) = support::capped_budget(cap);
     let err = live
         .slice_rows(4, 8, &mut tight)
         .err()
         .expect("expected MemoryError");
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    let report = tight.report();
+    let report = tight_handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert!(report.refusal_count >= 1);
     // Must refuse BEFORE slicing the visible 4-row frame.
@@ -95,7 +97,7 @@ fn compact_tail_lead_before_bytes_refused_atomically_before_allocating() {
     rows[5] = big.as_str();
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::host_default();
+    let mut setup = MemoryBudget::unbounded();
     install(&mut live, "ma:5@close", &mut setup).unwrap();
 
     // Kept tail [6..12] holds empty strings; 4-row lead [2..6] includes row 5's
@@ -103,10 +105,10 @@ fn compact_tail_lead_before_bytes_refused_atomically_before_allocating() {
     // frame admission, so refusal must happen before allocating lead columns.
     let base_bytes = live.frame().admit_storage_bytes() as u64;
     let cap = base_bytes + 128 * 1024;
-    let mut tight = MemoryBudget::with_cap(Some(cap));
+    let (tight_handle, mut tight) = support::capped_budget(cap);
     let err = live.compact_to(6, &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-    let report = tight.report();
+    let report = tight_handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert!(report.refusal_count >= 1);
     assert!(
@@ -129,7 +131,7 @@ fn lead_trimmed_drop_and_writes_refused_atomically_before_allocating() {
     rows.push("");
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::host_default();
+    let mut setup = MemoryBudget::unbounded();
     install(&mut live, "ma:4", &mut setup).unwrap();
     install(&mut live, "ma:7", &mut setup).unwrap();
 
@@ -143,28 +145,28 @@ fn lead_trimmed_drop_and_writes_refused_atomically_before_allocating() {
 
     // 1. drop(["ma:7"]) trims lead from 6 -> 3 rows (~768 KiB). Cap allows ~128 KiB extra.
     let cap = base_bytes + 128 * 1024;
-    let mut tight_drop = MemoryBudget::with_cap(Some(cap));
+    let (tight_drop_handle, mut tight_drop) = support::capped_budget(cap);
     let err = sub
         .edit(FrameEdit::DropColumns(&["ma:7"]), &mut tight_drop)
         .err()
         .expect("expected MemoryError");
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    let report = tight_drop.report();
+    let report = tight_drop_handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert!(report.refusal_count >= 1);
 
     // 2. assign_column("ma:7", [0.0]) refuses atomically without demoting ma:7.
-    let mut tight_assign = MemoryBudget::with_cap(Some(cap));
+    let (tight_assign_handle, mut tight_assign) = support::capped_budget(cap);
     let err = sub
         .assign_column("ma:7", Column::f64(vec![0.0]), &mut tight_assign)
         .unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tight_assign.report().committed_bytes, 0);
+    assert_eq!(tight_assign_handle.report().committed_bytes, 0);
     assert!(sub.is_computed("ma:7"));
     assert_eq!(sub.frame().column("ma:7").unwrap().get_f64(0), before);
 
     // 3. write_cells on ma:7 refuses atomically without demoting ma:7.
-    let mut tight_cell = MemoryBudget::with_cap(Some(cap));
+    let (tight_cell_handle, mut tight_cell) = support::capped_budget(cap);
     let write = CellWrite {
         col: ma_pos,
         rows: vec![0],
@@ -172,7 +174,7 @@ fn lead_trimmed_drop_and_writes_refused_atomically_before_allocating() {
     };
     let err = sub.write_cells(&[write], &mut tight_cell).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tight_cell.report().committed_bytes, 0);
+    assert_eq!(tight_cell_handle.report().committed_bytes, 0);
     assert!(sub.is_computed("ma:7"));
     assert_eq!(sub.frame().column("ma:7").unwrap().get_f64(0), before);
 }
@@ -186,20 +188,20 @@ fn lead_export_and_joined_refresh_refused_before_allocating() {
     rows.push("");
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::host_default();
+    let mut setup = MemoryBudget::unbounded();
     install(&mut live, "ma:7", &mut setup).unwrap();
 
     // Tail slice shares 6 lead rows zero-copy.
     let mut sub = live.slice_rows(nrows - 1, nrows, &mut setup).unwrap();
 
     // 1. encode_continuation exports sliced lead (~1.5 MiB). Cap = 128 KiB.
-    let mut tight_export = MemoryBudget::with_cap(Some(128 * 1024));
+    let (tight_export_handle, mut tight_export) = support::capped_budget(128 * 1024);
     let err = sub
         .encode_continuation(&mut tight_export)
         .err()
         .expect("expected MemoryError");
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    let report = tight_export.report();
+    let report = tight_export_handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert!(report.refusal_count >= 1);
     assert!(
@@ -219,10 +221,10 @@ fn lead_export_and_joined_refresh_refused_before_allocating() {
         &mut setup,
     )
     .unwrap();
-    let mut tight_refresh = MemoryBudget::with_cap(Some(128 * 1024));
+    let (tight_refresh_handle, mut tight_refresh) = support::capped_budget(128 * 1024);
     let err = sub.refresh_cached(Some("ma:7"), &mut tight_refresh).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    let report = tight_refresh.report();
+    let report = tight_refresh_handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert!(report.refusal_count >= 1);
     assert!(
@@ -240,14 +242,14 @@ fn unbacked_range_anchor_heavy_refused_before_marks_allocated() {
     let mut live = LiveFrame::new(df).unwrap();
 
     for expr in ["rsi:5@(1)", "ema:5@(1)", "ma:5@(ema:5@(1))"] {
-        let mut budget = MemoryBudget::host_default();
+        let (handle, mut budget) = support::tracked_budget();
         let err = install(&mut live, expr, &mut budget).unwrap_err();
         assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{expr}: {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("cannot reserve"), "{expr}: {msg}");
         assert!(msg.contains("directive output"), "{expr}: {msg}");
         assert!(msg.contains("physical memory"), "{expr}: {msg}");
-        let report = budget.report();
+        let report = handle.report();
         assert_eq!(report.committed_bytes, 0, "{expr}");
         assert!(
             report.peak_committed_bytes <= 1024,
@@ -275,13 +277,13 @@ fn combined_half_cap_cached_and_exec_refused_before_allocating() {
         "ma:5@(ema:5@(1))",
         "ma:5@(mavp:2,3,1@(1),(2))",
     ] {
-        let mut cache_budget = MemoryBudget::with_cap(Some(cap));
+        let (cache_handle, mut cache_budget) = support::capped_budget(cap);
         let err = install(&mut live, expr, &mut cache_budget).unwrap_err();
         assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "cache {expr}: {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("cannot reserve"), "cache {expr}: {msg}");
         assert!(msg.contains("directive output"), "cache {expr}: {msg}");
-        let report = cache_budget.report();
+        let report = cache_handle.report();
         assert_eq!(report.committed_bytes, 0, "cache {expr}");
         assert!(
             report.peak_committed_bytes <= 1024,
@@ -291,14 +293,14 @@ fn combined_half_cap_cached_and_exec_refused_before_allocating() {
         assert!(report.refusal_count >= 1, "cache {expr}");
         assert_eq!(live.width(), 0, "cache {expr} mutated frame");
 
-        let mut exec_budget = MemoryBudget::with_cap(Some(cap));
+        let (exec_handle, mut exec_budget) = support::capped_budget(cap);
         let ast = parse(expr).unwrap();
         let err = execute_in(&df, &ast, IndicatorOptions::default(), &mut exec_budget).unwrap_err();
         assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "exec {expr}: {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("cannot reserve"), "exec {expr}: {msg}");
         assert!(msg.contains("literal values"), "exec {expr}: {msg}");
-        let report = exec_budget.report();
+        let report = exec_handle.report();
         assert_eq!(report.committed_bytes, 0, "exec {expr}");
         assert_eq!(report.peak_committed_bytes, 0, "exec {expr}");
         assert!(report.refusal_count >= 1, "exec {expr}");
@@ -312,13 +314,13 @@ fn distinct_scalar_operands_mavp_refused_before_materializing_literals() {
     let df = DataFrame::new(vec![], vec![], Some(index)).unwrap();
     // Fits 2 f64 column buffers, does NOT fit 2 distinct literals + 1 output.
     let cap = (3 * buffer_bytes::<f64>(n) - 1) as u64;
-    let mut budget = MemoryBudget::with_cap(Some(cap));
+    let (handle, mut budget) = support::capped_budget(cap);
     let ast = parse("mavp:2,3,1@(1),(2)").unwrap();
     let err = execute_in(&df, &ast, IndicatorOptions::default(), &mut budget).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
     let msg = err.to_string();
     assert!(msg.contains("literal values"), "{msg}");
-    let report = budget.report();
+    let report = handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert!(report.refusal_count >= 1);
 }
@@ -337,11 +339,11 @@ fn multi_column_lead_join_counts_owner_headers_upfront() {
     }
     let df = DataFrame::new(names, cols, None).unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    let mut setup = MemoryBudget::host_default();
+    let mut setup = MemoryBudget::unbounded();
     install(&mut live, "ma:5", &mut setup).unwrap();
 
     // Slicing the last row [19..20] needs 4 lead rows [15..19] across 33 data columns
-    // (2 * 4 < 20, so lead is copied via join_segments_batch).
+    // (2 * 4 < 20, so lead is copied via join_segments_in).
     let data_cols = ncols + 1;
     let lead_rows = 4usize;
     let slice_bytes: u128 = live
@@ -359,13 +361,13 @@ fn multi_column_lead_join_counts_owner_headers_upfront() {
 
     // Cap = slice_bytes + lead payload only (short by data_cols * VEC_OWNER_BYTES):
     // must be refused upfront before slicing or materializing any column.
-    let mut short = MemoryBudget::with_cap(Some((slice_bytes + lead_payload_only) as u64));
+    let (short_handle, mut short) = support::capped_budget((slice_bytes + lead_payload_only) as u64);
     let err = live
         .slice_rows(nrows - 1, nrows, &mut short)
         .err()
         .expect("expected MemoryError when short by owner headers");
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    let report = short.report();
+    let report = short_handle.report();
     assert_eq!(report.committed_bytes, 0);
     assert_eq!(report.peak_committed_bytes, 0);
     assert!(report.refusal_count >= 1);

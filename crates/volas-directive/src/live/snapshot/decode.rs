@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{
-    Column, DType, DataFrame, IndexKind, MemoryBudget, NanPolicy, Result, SeededHashMap, VolasError,
+    Column, DType, DataFrame, IndexKind, MemoryBudget, NanPolicy, Result, SeededHashBuilder,
+    SeededHashMap, VolasError,
 };
 
 use super::super::generation::{GenerationSpan, SourceGeneration, SourceHistory};
@@ -83,7 +84,9 @@ pub(super) fn validate_frame_binding(
     if height != data.height() || width != data.width() {
         return Err(binding_err(""));
     }
-    let mut expected_computed = HashSet::new();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("frame binding metadata");
+    let mut expected_computed = sink.hash_map::<String, (), SeededHashBuilder>(0)?;
     for (actual_name, actual_col) in data.names().iter().zip(data.columns()) {
         let name = read_str(&mut cursor).map_err(|_| malformed())?;
         let dtype_name = read_str(&mut cursor).map_err(|_| malformed())?;
@@ -100,10 +103,9 @@ pub(super) fn validate_frame_binding(
             return Err(binding_err(actual_name.clone()));
         }
         if is_computed {
-            expected_computed.insert(actual_name.clone());
+            expected_computed.try_insert(actual_name.clone(), (), &mut sink)?;
         }
     }
-    let _ = budget;
     let idx_kind = read_u8(&mut cursor)
         .ok()
         .and_then(ContinuationIndexKind::from_tag)
@@ -124,10 +126,17 @@ pub(super) fn validate_frame_binding(
     if !cursor.is_empty() {
         return Err(malformed());
     }
-    Ok(expected_computed)
+    let result: HashSet<String> = expected_computed.keys().cloned().collect();
+    drop(expected_computed);
+    drop(sink);
+    scope.commit();
+    Ok(result)
 }
 
-pub(super) fn decode_coordinates(bytes: &[u8]) -> std::result::Result<DecodedCoords, ServiceError> {
+pub(super) fn decode_coordinates(
+    bytes: &[u8],
+    budget: &mut MemoryBudget,
+) -> std::result::Result<DecodedCoords, ServiceError> {
     let mut cursor = bytes;
     let origin = read_usize(&mut cursor).map_err(|_| malformed())?;
     let stale_by_write = read_bool(&mut cursor).map_err(|_| malformed())?;
@@ -137,11 +146,18 @@ pub(super) fn decode_coordinates(bytes: &[u8]) -> std::result::Result<DecodedCoo
         let win = read_usize(&mut cursor).map_err(|_| malformed())?;
         let lookback = read_usize(&mut cursor).map_err(|_| malformed())?;
         let count = read_usize(&mut cursor).map_err(|_| malformed())?;
-        let mut declared = Vec::with_capacity(count.min(1024));
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("decoded window declarations");
+        let mut declared = sink.vec::<String>(count.min(1024))?;
         for _ in 0..count {
-            declared.push(read_str(&mut cursor).map_err(|_| malformed())?.to_owned());
+            declared.try_push(read_str(&mut cursor).map_err(|_| malformed())?.to_owned(), &mut sink)?;
         }
-        Some(WindowState::restored(win, lookback, declared).map_err(|_| malformed())?)
+        let (declared_vec, _owner) = declared.into_parts();
+        let state = WindowState::restored(win, lookback, declared_vec).map_err(|_| malformed())?;
+        drop(_owner);
+        drop(sink);
+        scope.commit();
+        Some(state)
     } else {
         None
     };
@@ -158,10 +174,13 @@ pub(super) fn decode_coordinates(bytes: &[u8]) -> std::result::Result<DecodedCoo
 
 pub(super) fn decode_source_history(
     bytes: &[u8],
+    budget: &mut MemoryBudget,
 ) -> std::result::Result<SourceHistory, ServiceError> {
     let mut cursor = bytes;
     let count = read_usize(&mut cursor).map_err(|_| malformed())?;
-    let mut spans = Vec::with_capacity(count.min(1024));
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("decoded source history");
+    let mut spans = sink.vec::<GenerationSpan>(count.min(1024))?;
     for _ in 0..count {
         let start = read_usize(&mut cursor).map_err(|_| malformed())?;
         let end = read_usize(&mut cursor).map_err(|_| malformed())?;
@@ -169,14 +188,21 @@ pub(super) fn decode_source_history(
         let w1 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let w2 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let generation = SourceGeneration::from_words([w0, w1, w2]).map_err(|_| malformed())?;
-        spans.push(GenerationSpan {
-            rows: start..end,
-            generation,
-        });
+        spans.try_push(
+            GenerationSpan {
+                rows: start..end,
+                generation,
+            },
+            &mut sink,
+        )?;
     }
     if !cursor.is_empty() {
         return Err(malformed());
     }
+    let (spans, _owner) = spans.into_parts();
+    drop(_owner);
+    drop(sink);
+    scope.commit();
     Ok(SourceHistory { spans })
 }
 
@@ -192,11 +218,17 @@ pub(super) fn decode_lead_columns(
     if lead_rows == 0 && count != 0 {
         return Err(malformed());
     }
-    let mut cols: SeededHashMap<String, Column> = SeededHashMap::default();
+    let mut cols_vec = {
+        let mut scope = budget.scope();
+        let v = scope.sink("decoded lead columns").vec::<(String, Column)>(count.min(1024))?;
+        scope.commit();
+        v
+    };
+    let mut seen_names: HashSet<String> = HashSet::new();
     for _ in 0..count {
         let name = read_str(&mut cursor).map_err(|_| malformed())?;
         let col_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
-        if computed_names.contains(name) || !data.has_column(name) || cols.contains_key(name) {
+        if computed_names.contains(name) || !data.has_column(name) || !seen_names.insert(name.to_owned()) {
             return Err(history_err(name));
         }
         let col = Column::decode_record(col_bytes, budget).map_err(|err| match err {
@@ -209,27 +241,25 @@ pub(super) fn decode_lead_columns(
         let data_col = data.column(name)?;
         let mut compat = HistoryCompat::of(data_col);
         compat.admit(&col).map_err(|_| binding_err(name))?;
-        cols.insert(name.to_owned(), col);
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("decoded lead columns");
+        cols_vec.try_push((name.to_owned(), col), &mut sink)?;
+        drop(sink);
+        scope.commit();
     }
     if !cursor.is_empty() {
         return Err(malformed());
     }
-    if lead_rows > 0 && cols.is_empty() {
-        let scope = budget.scope();
-        let workspace = scope.workspace("lead rows");
-        let batch = workspace.admit_batch(
-            lead_rows,
-            volas_core::materialization::vec_bytes::<f64>(lead_rows),
-        )?;
-        drop(batch);
-        scope.commit();
-        return Ok(Some(Lead::new(cols, lead_rows)));
-    }
     if lead_rows == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(Lead::new(cols, lead_rows)))
+        return Ok(None);
     }
+    let (entries, _owner) = cols_vec.into_parts();
+    let mut cols: SeededHashMap<String, Column> = SeededHashMap::default();
+    for (name, col) in entries {
+        cols.insert(name, col);
+    }
+    drop(_owner);
+    Ok(Some(Lead::new(cols, lead_rows)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,14 +287,21 @@ pub(super) fn decode_computed_entries(
         .filter(|n| !expected_computed.contains(*n))
         .collect();
 
-    let mut out: SeededHashMap<Arc<str>, ComputedMeta> = SeededHashMap::default();
-    let mut scope = budget.scope();
+    let mut out_vec = {
+        let mut scope = budget.scope();
+        let v = scope
+            .sink("decoded computed entries")
+            .vec::<(Arc<str>, ComputedMeta)>(count.min(1024))?;
+        scope.commit();
+        v
+    };
+    let mut seen: HashSet<String> = HashSet::new();
 
     for _ in 0..count {
         let entry_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
         let mut ec = entry_bytes;
         let name = read_str(&mut ec).map_err(|_| malformed())?;
-        if !expected_computed.contains(name) || out.contains_key(name) {
+        if !expected_computed.contains(name) || !seen.insert(name.to_owned()) {
             return Err(binding_err(name));
         }
         let binding_key: Arc<str> = read_str(&mut ec).map_err(|_| malformed())?.into();
@@ -317,6 +354,13 @@ pub(super) fn decode_computed_entries(
             }
         }
         let reach = crate::lookback::reach(&directive);
+        if since < origin && lead.is_some_and(|l| l.len() > 0 && l.is_empty_columns()) {
+            let mut inputs = Vec::new();
+            crate::exec_resume::history::input_names(directive.node(), &mut inputs);
+            if inputs.iter().any(|col| data_names.contains(col.as_str())) {
+                return Err(malformed());
+            }
+        }
 
         let end = origin + valid_rows;
         let decode_frame = crate::operands::Frame::new(data).with_origin(origin).with_options(options);
@@ -333,7 +377,7 @@ pub(super) fn decode_computed_entries(
             height,
             name,
             decode_frame,
-            &mut scope,
+            budget,
         )?;
         let state_before_last = decode_opt_endpoint(
             &mut ec,
@@ -348,7 +392,7 @@ pub(super) fn decode_computed_entries(
             height,
             name,
             decode_frame,
-            &mut scope,
+            budget,
         )?;
         let checkpoint = decode_opt_checkpoint(
             &mut ec,
@@ -365,7 +409,7 @@ pub(super) fn decode_computed_entries(
             height,
             name,
             decode_frame,
-            &mut scope,
+            budget,
         )?;
         let pending = decode_opt_checkpoint(
             &mut ec,
@@ -382,7 +426,7 @@ pub(super) fn decode_computed_entries(
             height,
             name,
             decode_frame,
-            &mut scope,
+            budget,
         )?;
         let anchor_count = read_usize(&mut ec).map_err(|_| malformed())?;
         if anchor_count != 0 {
@@ -410,13 +454,22 @@ pub(super) fn decode_computed_entries(
         meta.pending = pending.map(Arc::new);
         meta.anchors = Anchors::default();
         meta.lost = lost;
-        out.insert(Arc::from(name), meta);
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("decoded computed entries");
+        out_vec.try_push((Arc::from(name), meta), &mut sink)?;
+        drop(sink);
+        scope.commit();
     }
 
     if !cursor.is_empty() {
         return Err(malformed());
     }
-    scope.commit();
+    let (entries, _owner) = out_vec.into_parts();
+    let mut out: SeededHashMap<Arc<str>, ComputedMeta> = SeededHashMap::default();
+    for (name, meta) in entries {
+        out.insert(name, meta);
+    }
+    drop(_owner);
     Ok(out)
 }
 
@@ -434,7 +487,10 @@ fn decode_options(cursor: &mut &[u8]) -> std::result::Result<IndicatorOptions, S
     })
 }
 
-fn decode_binding(bytes: &[u8]) -> std::result::Result<CheckpointBinding, ServiceError> {
+fn decode_binding(
+    bytes: &[u8],
+    budget: &mut MemoryBudget,
+) -> std::result::Result<CheckpointBinding, ServiceError> {
     let mut cursor = bytes;
     let key: Arc<str> = read_str(&mut cursor).map_err(|_| malformed())?.into();
     let options = decode_options(&mut cursor)?;
@@ -443,7 +499,9 @@ fn decode_binding(bytes: &[u8]) -> std::result::Result<CheckpointBinding, Servic
     let cov_end = read_usize(&mut cursor).map_err(|_| malformed())?;
     let forming = read_bool(&mut cursor).map_err(|_| malformed())?;
     let gen_count = read_usize(&mut cursor).map_err(|_| malformed())?;
-    let mut generations = Vec::with_capacity(gen_count.min(256));
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("decoded binding generations");
+    let mut generations = sink.vec::<GenerationSpan>(gen_count.min(256))?;
     for _ in 0..gen_count {
         let s = read_usize(&mut cursor).map_err(|_| malformed())?;
         let e = read_usize(&mut cursor).map_err(|_| malformed())?;
@@ -451,14 +509,21 @@ fn decode_binding(bytes: &[u8]) -> std::result::Result<CheckpointBinding, Servic
         let w1 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let w2 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let generation = SourceGeneration::from_words([w0, w1, w2]).map_err(|_| malformed())?;
-        generations.push(GenerationSpan {
-            rows: s..e,
-            generation,
-        });
+        generations.try_push(
+            GenerationSpan {
+                rows: s..e,
+                generation,
+            },
+            &mut sink,
+        )?;
     }
     if !cursor.is_empty() {
         return Err(malformed());
     }
+    let (generations, _owner) = generations.into_parts();
+    drop(_owner);
+    drop(sink);
+    scope.commit();
     Ok(CheckpointBinding {
         key,
         options,
@@ -497,7 +562,7 @@ fn decode_opt_endpoint(
     }
     let b_bytes = read_slice(cursor).map_err(|_| malformed())?;
     let s_bytes = read_slice(cursor).map_err(|_| malformed())?;
-    let binding = decode_binding(b_bytes)?;
+    let binding = decode_binding(b_bytes, budget)?;
     if !binding.same_history(binding_key, options, since)
         || binding.covered.end != expected_end
         || !binding.fits_frame(origin, height)
@@ -578,7 +643,7 @@ fn decode_checkpoint(
 ) -> std::result::Result<Checkpoint, ServiceError> {
     let mut cursor = bytes;
     let b_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
-    let binding = decode_binding(b_bytes)?;
+    let binding = decode_binding(b_bytes, budget)?;
     let same_key = binding.key.as_ref() == binding_key
         || (stale_by_write
             && crate::exec_resume::history::same_binding_lineage(binding_key, &binding.key));

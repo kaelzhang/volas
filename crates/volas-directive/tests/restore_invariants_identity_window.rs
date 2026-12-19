@@ -2,6 +2,7 @@
 //! bounded window invariants, cached error discriminants, Time subrecord cached-column
 //! overrides, and lazy-slice unrestored state across failed refresh.
 
+mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 
@@ -33,13 +34,16 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let committed = budget.committed();
+    let handle = budget
+        .shared_handle()
+        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let committed = handle.committed();
     let err = match LiveFrame::restore(data.clone(), record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        budget.committed(),
+        handle.committed(),
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -48,12 +52,12 @@ fn assert_restore_refused_budget_neutral(
 
 #[test]
 fn restore_rejects_cached_and_data_column_identity_collisions() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let base_df = close_frame(0, &[1.0, 2.0, 3.0]);
 
     // 1. Cached + data alias collision (both alias-first and cached-first orderings).
     for (cached, alias, identity) in [("ema:2", "EMA:02", "ema:2"), ("1", "1.0", "1")] {
-        let mut live = LiveFrame::new_in(base_df.clone(), &mut budget).unwrap();
+        let mut live = LiveFrame::new_in_budget(base_df.clone(), &mut budget).unwrap();
         live.install_computed(
             cached,
             (*parse(cached).unwrap()).clone(),
@@ -127,7 +131,7 @@ fn restore_rejects_cached_and_data_column_identity_collisions() {
     wide_names.push("close".into());
     let wide_cols: Vec<Column> = (0..9).map(|_| Column::f64(vec![1.0, 2.0, 3.0])).collect();
     let wide_df = DataFrame::new(wide_names, wide_cols, None).unwrap();
-    let mut wide_live = LiveFrame::new_in(wide_df, &mut budget).unwrap();
+    let mut wide_live = LiveFrame::new_in_budget(wide_df, &mut budget).unwrap();
     wide_live
         .install_computed("1", (*parse("1").unwrap()).clone(), Default::default(), &mut budget)
         .unwrap();
@@ -151,9 +155,9 @@ fn restore_rejects_cached_and_data_column_identity_collisions() {
 
 #[test]
 fn restore_rejects_noncanonical_cached_name_colliding_with_canonical_data_column() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let base_df = close_frame(0, &[1.0, 2.0, 3.0]);
-    let mut mlive = LiveFrame::new_in(base_df, &mut budget).unwrap();
+    let mut mlive = LiveFrame::new_in_budget(base_df, &mut budget).unwrap();
     mlive
         .install_computed(
             "ma:2",
@@ -189,8 +193,8 @@ fn restore_rejects_noncanonical_cached_name_colliding_with_canonical_data_column
 
 #[test]
 fn noncanonical_computed_column_name_without_collision_is_refused() {
-    let mut budget = MemoryBudget::host_default();
-    let mut live = LiveFrame::new_in(close_frame(0, &[1.0, 2.0, 3.0, 4.0]), &mut budget).unwrap();
+    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0, 3.0, 4.0]), &mut budget).unwrap();
     live.install_computed(
         "ema:12",
         (*parse("ema:12").unwrap()).clone(),
@@ -220,7 +224,7 @@ fn noncanonical_computed_column_name_without_collision_is_refused() {
 
 #[test]
 fn window_invariants_zero_lookback_undeclared_duplicate_and_drop_bound_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let prices: Vec<f64> = (1..=40).map(f64::from).collect();
 
     // 1. window == 0 is refused.
@@ -267,7 +271,7 @@ fn window_invariants_zero_lookback_undeclared_duplicate_and_drop_bound_are_refus
     });
 
     // 4. Insufficient max_lookback for cached column `ema:5@(ma:20)` is refused.
-    let mut nested = LiveFrame::new_in(close_frame(0, &prices), &mut budget).unwrap();
+    let mut nested = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     nested
         .install_computed(
             "ema:5@(ma:20)",
@@ -313,7 +317,7 @@ fn window_invariants_zero_lookback_undeclared_duplicate_and_drop_bound_are_refus
 
 #[test]
 fn window_missing_history_without_lost_reason_refuses_refresh() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let init: Vec<f64> = (1..=100).map(f64::from).collect();
     let mut live = LiveFrame::bounded(
         close_frame(0, &init),
@@ -347,8 +351,8 @@ fn window_missing_history_without_lost_reason_refuses_refresh() {
 
 #[test]
 fn cached_error_discriminants_roundtrip_and_invalid_tags_are_refused() {
-    let mut budget = MemoryBudget::host_default();
-    let mut live = LiveFrame::new_in(close_frame(0, &[1.0, 2.0, 3.0]), &mut budget).unwrap();
+    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0, 3.0]), &mut budget).unwrap();
     live.install_computed(
         "ema:2",
         (*parse("ema:2").unwrap()).clone(),
@@ -393,7 +397,7 @@ fn cached_error_discriminants_roundtrip_and_invalid_tags_are_refused() {
 
 #[test]
 fn time_subrecord_override_naming_cached_directive_column_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let base_ns: i64 = 1_767_225_600_000_000_000;
     let step_ns: i64 = 5 * 60_000_000_000;
     let idx = Index::new(
@@ -435,7 +439,7 @@ fn time_subrecord_override_naming_cached_directive_column_is_refused() {
 
 #[test]
 fn failed_refresh_keeps_a_lazy_slice_unrestored() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let name = "mavp:2,3,1@close,p";
     let df = DataFrame::new(
         vec!["close".into(), "p".into()],
@@ -446,7 +450,7 @@ fn failed_refresh_keeps_a_lazy_slice_unrestored() {
         Some(Index::new(None, IndexKind::Range { start: 0, len: 8 }).unwrap()),
     )
     .unwrap();
-    let mut live = LiveFrame::new_in(df, &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(df, &mut budget).unwrap();
     live.install_computed(name, (*parse(name).unwrap()).clone(), Default::default(), &mut budget)
         .unwrap();
 

@@ -72,7 +72,8 @@ pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>, planned: Planne
         None => {
             // A pandas DatetimeArray also implements NumPy's array protocol.
             // Its base dtype carries the native unit without the display zone.
-            admit_cells(declared_cells(obj)?, 8, "NumPy values")?;
+            let budget = planned.map_or_else(volas_core::MemoryBudget::tracked, crate::frame_input::PlannedSource::open_budget);
+            let _admitted = admit_cells(declared_cells(obj)?, 8, "NumPy values", &budget)?;
             let base = obj.getattr("dtype")?.getattr_opt("base")?
                 .ok_or_else(column_value_error)?;
             (asarray(obj, Some(&base), planned)?, ASARRAY)
@@ -328,7 +329,7 @@ pub(crate) fn masked_array_column(
 
 /// Inspect, admit and materialize a single column using the shared source plans.
 pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>, mode: Option<FloatNaNMode>) -> PyResult<Column> {
-    pyany_to_column_named_in(v, mode, None, &mut volas_core::MemoryBudget::host_default())
+    pyany_to_column_named_in(v, mode, None, &mut volas_core::MemoryBudget::tracked())
 }
 
 pub(crate) fn pyany_to_column_named_in(
@@ -417,7 +418,8 @@ impl ValuesRoute {
         match self {
             Self::Datetime => datetime_array_like_column(v, planned),
             Self::Objects => {
-                admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
+                let budget = planned.map_or_else(volas_core::MemoryBudget::tracked, crate::frame_input::PlannedSource::open_budget);
+                let _admitted = admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values", &budget)?;
                 let raw = v.call_method0("tolist")?;
                 let list = expect_list(&raw, "tolist()")?;
                 check_planned(planned, list.len())?;
@@ -425,7 +427,8 @@ impl ValuesRoute {
                 list_to_column(list, planned)
             }
             Self::Unsigned => {
-                admit_cells(declared_cells(v)?, 8, "NumPy values")?;
+                let budget = planned.map_or_else(volas_core::MemoryBudget::tracked, crate::frame_input::PlannedSource::open_budget);
+                let _admitted = admit_cells(declared_cells(v)?, 8, "NumPy values", &budget)?;
                 let raw = asarray(v, None, planned)?;
                 let converted = raw.cast::<PyUntypedArray>()?;
                 if converted.ndim() != 1 {
@@ -479,7 +482,8 @@ pub(crate) fn plain_ndarray_to_column(
             None => items_column(v, dtype, planned),
         },
         Materializes::Undecided => {
-            admit_cells(Some(array.len()), LIST_SLOT, "NumPy values")?;
+            let budget = planned.map_or_else(volas_core::MemoryBudget::tracked, crate::frame_input::PlannedSource::open_budget);
+            let _admitted = admit_cells(Some(array.len()), LIST_SLOT, "NumPy values", &budget)?;
             if array.len() > 1 && array.strides()[0] == 0 {
                 let idx = 0usize.into_pyobject(v.py())?.into_any();
                 let first = ndarray_method(v, "item", &[idx], None)?;

@@ -134,8 +134,7 @@ fn seed_mean_wide(data: &[f64], last: usize, period: usize) -> f64 {
 fn sma_seeded_in(
     data: &[f64],
     period: usize,
-    step: Seeded,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    step: Seeded, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
     if period == 0 {
@@ -195,8 +194,7 @@ pub(crate) fn ema_step(period: usize) -> Seeded {
 pub(crate) fn ema_diff_seeded_admitted(
     data: &[f64],
     fast: usize,
-    slow: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    slow: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let mut out = crate::buf::alloc_filled(workspace, data.len(), f64::NAN)?;
     ema_diff_into::<false>(data, fast, slow, out.as_mut_slice());
@@ -275,8 +273,7 @@ fn ema_diff_into<const TESTED: bool>(data: &[f64], fast: usize, slow: usize, out
 #[inline]
 pub(crate) fn ema_seeded_in(
     data: &[f64],
-    period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    period: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     sma_seeded_in(data, period, ema_step(period), workspace)
 }
@@ -475,8 +472,7 @@ pub fn ema_cascade_step<const S: usize>(e: &mut [f64; S], x: f64, period: NonZer
 /// (TRIX).
 pub(crate) fn ema_cascade_in<const S: usize>(
     data: &[f64],
-    period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    period: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _resident: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
@@ -498,8 +494,7 @@ pub(crate) fn ema_cascade_in<const S: usize>(
 pub(crate) fn ewma_with_init_in(
     data: &[f64],
     period: usize,
-    init: f64,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    init: f64, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _resident: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
@@ -556,13 +551,15 @@ mod tests {
     #[test]
     fn ema_cascade_final_declines_on_degenerate_shape() {
         let data: Vec<f64> = (0..40).map(|i| 100.0 + i as f64).collect();
-        let ws = crate::raw::codec_test_support::workspace();
+        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_scope = _ws_budget.scope();
+        let mut ws = _ws_scope.sink("indicator codec test");
         // S == 0 -> the cascade has no stages.
-        assert!(ema_cascade_in::<0>(&data, 12, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(ema_cascade_in::<0>(&data, 12, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
         // period == 0 -> the smoothing factor is undefined.
-        assert!(ema_cascade_in::<3>(&data, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(ema_cascade_in::<3>(&data, 0, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
         // lookback = S*(period-1) = 3*29 = 87 >= n (3) -> never seeds.
-        assert!(ema_cascade_in::<3>(&[1.0, 2.0, 3.0], 30, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(ema_cascade_in::<3>(&[1.0, 2.0, 3.0], 30, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
     }
 
     #[test]
@@ -609,8 +606,10 @@ mod tests {
         let opt = prop_options();
         let empty = Vec::<f64>::new();
         assert_eq!(sma_prod(&empty, 3, 0).len(), 0);
-        let ws = crate::raw::codec_test_support::workspace();
-        assert_eq!(ewma_with_init_in(&empty, 3, 0.0, &ws, 0).unwrap().len(), 0);
+        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_scope = _ws_budget.scope();
+        let mut ws = _ws_scope.sink("indicator codec test");
+        assert_eq!(ewma_with_init_in(&empty, 3, 0.0, &mut ws, 0).unwrap().len(), 0);
 
         let d = vec![1.0, 2.0];
         let dc = col(&d);
@@ -786,18 +785,20 @@ mod tests {
         assert!(values(prod::macd(&col(&[1.0, 2.0]), 2, 5, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
 
         // ema_cascade_in: zero period, and lookback exceeding the input length.
-        let ws = crate::raw::codec_test_support::workspace();
-        assert!(ema_cascade_in::<3>(&[1.0, 2.0], 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
-        assert!(ema_cascade_in::<3>(&[1.0, 2.0, 3.0], 5, &ws, 0)
+        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_scope = _ws_budget.scope();
+        let mut ws = _ws_scope.sink("indicator codec test");
+        assert!(ema_cascade_in::<3>(&[1.0, 2.0], 0, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(ema_cascade_in::<3>(&[1.0, 2.0, 3.0], 5, &mut ws, 0)
             .unwrap()
             .iter()
             .all(|x| x.is_nan()));
 
         // rolling_max_min_in: invalid period, then an interior missing value, blanked in
         // the windows holding it only.
-        let (hh, ll) = rolling_max_min_in(&[1.0, 2.0], &[1.0, 2.0], 0, &ws, 0).unwrap();
+        let (hh, ll) = rolling_max_min_in(&[1.0, 2.0], &[1.0, 2.0], 0, &mut ws, 0).unwrap();
         assert!(hh.iter().all(|x| x.is_nan()) && ll.iter().all(|x| x.is_nan()));
-        let (hh, ll) = rolling_max_min_in(&[1.0, f64::NAN, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0], 2, &ws, 0).unwrap();
+        let (hh, ll) = rolling_max_min_in(&[1.0, f64::NAN, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0], 2, &mut ws, 0).unwrap();
         assert!(hh[1].is_nan() && hh[2].is_nan());
         assert_eq!(hh[3], 4.0);
         assert_eq!(ll[1..], [1.0, 2.0, 3.0]);

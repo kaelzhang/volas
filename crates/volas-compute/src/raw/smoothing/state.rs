@@ -9,7 +9,7 @@ use crate::Clock;
 
 use super::Stage;
 use crate::raw::kernels::sma_seed;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 
 use super::{ema_blend_plain, ema_identity, ema_k, Wilder};
 
@@ -18,7 +18,7 @@ use super::{ema_blend_plain, ema_identity, ema_k, Wilder};
 /// the carried value and the weight costs at most another 63. The plain
 /// transition then cannot lose information to intermediate underflow.
 #[inline]
-pub(crate) fn ema_values(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
+pub(crate) fn ema_values(data: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Vec<f64>> {
     if period <= 1 {
         return ema_short(data, period, workspace);
     }
@@ -65,7 +65,7 @@ fn ema_block(mut previous: f64, factor: f64, data: &[f64], output: &mut [f64]) -
 }
 
 #[inline(never)]
-fn ema_short(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
+fn ema_short(data: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Vec<f64>> {
     let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
     if period == 1 {
         for (slot, &price) in out.iter_mut().zip(data) {

@@ -1,7 +1,7 @@
 //! Volatility warm-up and bound activity words.
 
 use volas_core::materialization::AdmittedVec;
-use super::{AdmittedWorkspace, IndicatorCursor, Result, VolatilityCodec, Words,
+use super::{AllocSink, IndicatorCursor, Result, VolatilityCodec, Words,
     capacity_error, invalid_state, read_integer, read_u32, write_integer};
 
 pub(super) struct VolatilityActivity {
@@ -40,7 +40,7 @@ impl VolatilityActivity {
         values: [f64; 3],
         elapsed: usize,
         prior: &[ [f64; 3] ],
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<VolatilityStep> {
         let minimum = codec.seed_rows();
         let next_seen = seen.saturating_add(1).min(minimum);
@@ -106,14 +106,14 @@ impl VolatilityActivity {
         else { seed }
     }
 
-    pub(super) fn new(codec: VolatilityCodec, rows: usize, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(super) fn new(codec: VolatilityCodec, rows: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
         let cap = rows.min(codec.seed_rows() - 1);
         let seed = if cap > 0 { Some(workspace.vec(cap)?) } else { None };
         Ok(Self { seed, live: None, poisoned: false, seen: 0 })
     }
 
     pub(super) fn advance(&mut self, codec: VolatilityCodec, values: [f64; 3], elapsed: usize,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<f64>> {
         let prior = self.seed.as_ref().map_or(&[][..], AdmittedVec::as_slice);
         let step = Self::step_transition(
@@ -155,7 +155,7 @@ impl VolatilityActivity {
 
     fn seed(
         codec: VolatilityCodec, values: [f64; 3], prior: &[[f64; 3]],
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<crate::raw::indicators::VolatilityState>> {
         let rows = codec.seed_rows();
         let capacity = rows.checked_mul(3).ok_or_else(capacity_error)?;
@@ -215,7 +215,7 @@ impl VolatilityActivity {
         codec: VolatilityCodec,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         let (seen, tag, live) = Self::parse(codec, words, cursor).ok_or_else(invalid_state)?;
         let rows = if !codec.channel() && tag == 0 { seen } else { 0 };

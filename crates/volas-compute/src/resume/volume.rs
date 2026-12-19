@@ -1,4 +1,4 @@
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::{NanPolicy, Result};
 use crate::IndicatorOptions;
 use volas_numeric::scale::{ScaledState, Total};
@@ -132,7 +132,7 @@ impl CumulativeActivity {
         row: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<(bool, Option<f64>)> {
         use CumulativeVolume::*;
         let policy = options.nan_policy;
@@ -276,13 +276,11 @@ impl CumulativeActivity {
 fn flow(
     input: RowInput<'_>,
     policy: NanPolicy,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> Result<Option<f64>> {
     let Some(values) = input.read([0, 1, 2, 3], policy)? else {
         return Ok(None);
     };
     let spill = std::cell::OnceCell::new();
-    money_flow_volume_in(values, workspace, || {
-        crate::buf::lazy_spill(&spill, workspace)
-    }).map(Some)
+    money_flow_volume_in(values, workspace, &spill).map(Some)
 }

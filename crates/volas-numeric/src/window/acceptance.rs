@@ -144,7 +144,7 @@ fn quotient_windows<const WEIGHTED: bool>(
     read: bool,
     emit: &mut impl FnMut(usize, &str, Vec<u64>),
 ) {
-    let unit = WideSum::of(1.0);
+    let unit = FixedWide::<1>::of(1.0);
     let budget = crate::SpillBudget::new(1 << 20);
     let mut sum = SlidingQuotientSum::<WEIGHTED, _>::new(period, &budget);
     for i in 0..data.len() {

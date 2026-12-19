@@ -132,42 +132,43 @@ fn collect_fixed<T: Element>(
     values: impl Iterator<Item = Result<Option<T>>>,
     column: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
 ) -> Result<Column> {
-    let scope = budget.scope();
-    let workspace = scope.workspace("directive column operation");
-    let mut out = workspace.vec::<T>(rows)?;
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("directive column operation");
+    let mut out = sink.vec::<T>(rows)?;
     let validity = if nullable && rows > 0 {
         let word_count = rows.div_ceil(64);
-        let mut words = workspace.vec::<u64>(word_count)?;
+        let mut words = sink.vec::<u64>(word_count)?;
         for _ in 0..word_count {
-            words.try_push(0, &workspace)?;
+            words.try_push(0, &mut sink)?;
         }
         let mut any_null = false;
         for (i, value) in values.enumerate() {
             let value = value?;
             match value {
                 Some(v) => {
-                    out.try_push(v, &workspace)?;
+                    out.try_push(v, &mut sink)?;
                     words.as_mut_slice()[i / 64] |= 1u64 << (i % 64);
                 }
                 None => {
-                    out.try_push(default, &workspace)?;
+                    out.try_push(default, &mut sink)?;
                     any_null = true;
                 }
             }
         }
         if any_null {
-            Validity::from_admitted_words(words, rows, &workspace)?
+            Validity::from_admitted_words(words, rows, &mut sink)?
         } else {
             drop(words);
             Validity::dense()
         }
     } else {
         for value in values {
-            out.try_push(value?.unwrap_or(default), &workspace)?;
+            out.try_push(value?.unwrap_or(default), &mut sink)?;
         }
         Validity::dense()
     };
-    let buffer = Buffer::from_admitted(out, &workspace)?;
+    let buffer = Buffer::from_admitted(out, &mut sink)?;
+    drop(sink);
     let col = column(buffer, validity)?;
     scope.commit();
     Ok(col)
@@ -286,7 +287,7 @@ mod traversal_tests {
         ];
         let comparisons = [(Op::Lt, CmpOp::Lt), (Op::Le, CmpOp::Le), (Op::Eq, CmpOp::Eq),
             (Op::Ne, CmpOp::Ne), (Op::Ge, CmpOp::Ge), (Op::Gt, CmpOp::Gt)];
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         for left in &columns {
             for right in &columns {
                 for (op, cmp) in comparisons {
@@ -305,7 +306,7 @@ mod traversal_tests {
 
     #[test]
     fn crossings_keep_the_prior_row_and_exact_integer_boundary() {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let high = 9_007_199_254_740_993i64;
         let low = 9_007_199_254_740_992i64;
         let l = Column::i64(vec![low, high, low]);

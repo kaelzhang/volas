@@ -5,7 +5,7 @@ use super::ring::{WindowGrowth, WindowSpec, WindowUpdate};
 #[cfg(test)]
 use super::IndicatorKernel;
 use super::{
-    read_optional_row, write_optional_row, AdmittedWorkspace, GainLossActivity, HilbertActivity,
+    read_optional_row, write_optional_row, AllocSink, GainLossActivity, HilbertActivity,
     IndicatorCursor, IndicatorOptions, KdjLine, MaStage, Momentum, Result, Stage, StageSpec,
     StageState, Streak, Words,
 };
@@ -14,7 +14,7 @@ use crate::raw::indicators::Momentum as Rate;
 use crate::Clock;
 #[cfg(test)]
 use volas_core::Column;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{FixedWide, Wide};
 
 mod spec;
 
@@ -82,22 +82,24 @@ impl Projection {
 
     pub(super) fn difference(self, other: Self) -> Self {
         if self.is_extended() || other.is_extended() {
-            let mut difference = WideSum::from_wide(self.wide_value());
-            difference.add(-other.wide_value());
-            difference.add(self.exact_residual());
-            difference.add(-other.exact_residual());
+            let difference = FixedWide::<4>::from_terms([
+                self.wide_value(),
+                -other.wide_value(),
+                self.exact_residual(),
+                -other.exact_residual(),
+            ]);
             let value = difference.clone().divided_by(Wide::of(1.0));
             if !value.is_finite() {
                 let wide = difference.rounded_wide();
                 if !wide.is_finite() {
                     return Self::wide(value, wide);
                 }
-                difference.add(-wide);
-                return Self::wide(value, wide).with_residual(difference.rounded_wide());
+                let residual = difference.add::<1, 5>([-wide]).rounded_wide();
+                return Self::wide(value, wide).with_residual(residual);
             }
-            difference.add_f64(-value);
+            let residual = difference.add_f64::<1, 5>([-value]).rounded_wide();
             return Self {
-                residual: difference.rounded_wide(),
+                residual,
                 ..Self::value(value)
             };
         }
@@ -117,17 +119,21 @@ impl Projection {
                 Wide::default()
             });
         } else {
-            let mut difference = WideSum::of(self.value);
-            difference.add_f64(-other.value);
-            difference.add(self.residual);
-            difference.add(-other.residual);
+            let difference = FixedWide::<4>::from_terms([
+                Wide::of(self.value),
+                Wide::of(-other.value),
+                self.residual,
+                -other.residual,
+            ]);
             return Self::value(difference.divided_by(Wide::of(1.0)));
         };
         if value.is_finite() && (!self.residual.is_zero() || !other.residual.is_zero()) {
-            let mut difference = WideSum::of(value);
-            difference.add(residual);
-            difference.add(self.residual);
-            difference.add(-other.residual);
+            let difference = FixedWide::<4>::from_terms([
+                Wide::of(value),
+                residual,
+                self.residual,
+                -other.residual,
+            ]);
             return Self::value(difference.divided_by(Wide::of(1.0)));
         }
         Self::wide(value, wide).with_residual(residual)
@@ -343,7 +349,7 @@ impl Pipeline {
     pub(super) fn start(
         spec: PipelineSpec,
         rows: usize,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         Self::allocate(spec, rows, workspace, false)
     }
@@ -351,7 +357,7 @@ impl Pipeline {
     pub(super) fn start_scalar_capture(
         spec: PipelineSpec,
         rows: usize,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         debug_assert!(spec.can_finish_from_scalar_tail());
         Self::allocate(spec, rows, workspace, true)
@@ -360,18 +366,17 @@ impl Pipeline {
     fn allocate(
         spec: PipelineSpec,
         rows: usize,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
         packed: bool,
     ) -> Result<Self> {
         let (mut stages, _owner) = workspace.vec(spec.len())?.into_parts();
         for i in 0..spec.len() {
             let stage = spec.at(i).for_prefix(rows);
-            let stage_ws = workspace.clone();
             let state = match stage {
                 StageSpec::Window(window) if packed => {
-                    StageState::Window(Box::new(super::Window::scalar_capture(window, &stage_ws)?))
+                    StageState::Window(Box::new(super::Window::scalar_capture(window, workspace)?))
                 }
-                _ => stage.start(&stage_ws)?,
+                _ => stage.start(workspace)?,
             };
             stages.push(PipelineStage { state, last: None });
         }
@@ -394,7 +399,7 @@ impl Pipeline {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> super::StepResult<(bool, Option<f64>)> {
         let mut resident = self.allocated_bytes();
         let stochastic_tail = match spec {
@@ -503,7 +508,7 @@ impl Pipeline {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
         resident: u128,
     ) -> super::StepResult<(bool, Option<f64>)> {
         let [extrema, average] = self.stages.as_mut_slice() else {
@@ -610,12 +615,11 @@ impl Pipeline {
         spec: PipelineSpec,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         let (mut stages, _owner) = workspace.vec(spec.len())?.into_parts();
         spec.walk(words, cursor, |math, stage_words, local| {
-            let stage_ws = workspace.clone();
-            let state = math.decode(stage_words, local, &stage_ws)?;
+            let state = math.decode(stage_words, local, workspace)?;
             stages.push(PipelineStage {
                 state,
                 last: local.last_observation,
@@ -643,12 +647,12 @@ pub(super) fn preview(
     row: usize,
     values: &[Option<f64>],
     options: IndicatorOptions,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
     resident: u128,
 ) -> super::StepResult<Option<Projection>> {
     *candidate = Update::Hold;
     if let (StageState::Window(window), StageSpec::Window(spec)) = (state, spec) {
-        let eval_with = |spill: &volas_numeric::SpillBudget| -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
+        let eval_with = |spill: &volas_numeric::SpillBudget, ws: &mut AllocSink<'_, '_>| -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
             let Some(update) = window.preview(
                 spec,
                 cursor,
@@ -657,7 +661,7 @@ pub(super) fn preview(
                 options.window_clock,
                 options.recursive_clock,
                 spill,
-                workspace,
+                ws,
             )?
             else {
                 return Ok(None);
@@ -668,15 +672,15 @@ pub(super) fn preview(
                 options.window_clock,
                 cursor.history_start,
                 spill,
-                workspace,
+                ws,
             )?;
             Ok(Some((update, output)))
         };
-        let evaluated = match eval_with(&crate::buf::INLINE_SPILL) {
+        let evaluated = match eval_with(&crate::buf::INLINE_SPILL, workspace) {
             Ok(res) => res,
             Err(super::StepError::Error(volas_core::VolasError::Memory(_))) => {
                 let spill = workspace.admit_wide_spill()?;
-                eval_with(&spill)?
+                eval_with(&spill, workspace)?
             }
             Err(err) => return Err(err),
         };

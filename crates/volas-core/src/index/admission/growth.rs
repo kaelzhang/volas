@@ -417,14 +417,16 @@ impl Index {
     /// Fallibly admit and reserve every buffer [`commit_append`](Self::commit_append)
     /// will grow, without mutating labels, kind or order.
     pub(crate) fn prepare_append(&mut self, plan: &AppendPlan<'_>) -> Result<PreparedIndex> {
-        let mut budget = crate::MemoryBudget::ephemeral_host();
+        let mut budget = crate::MemoryBudget::unbounded();
         let mut scope = budget.scope();
+        let mut sink = scope.sink(self.growth_role());
         let mut staged = self.growth_needs_staging(plan)?.then(|| self.clone());
         let candidate = staged.as_mut().unwrap_or(&mut *self);
-        let out = candidate.prepare_append_funded(plan, &mut scope)?;
+        let out = candidate.prepare_append_in(plan, &mut sink)?;
         if let Some(staged) = staged {
             *self = staged;
         }
+        drop(sink);
         scope.commit();
         Ok(out)
     }
@@ -434,10 +436,10 @@ impl Index {
         Ok(match (&self.kind, &plan.labels.labels) {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => 0,
             (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
-                values.growth_bytes(values.len(), added)?
+                values.growth_bytes_after_clone(values.len(), added)?
             }
             (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
-                values.growth_bytes(values.len(), added)?
+                values.growth_bytes_after_clone(values.len(), added)?
             }
             (IndexKind::Str(values), Labels::Str(rows)) => {
                 if added == 0 {
@@ -445,83 +447,61 @@ impl Index {
                 } else {
                     let (offsets, data) = values.buffers();
                     offsets
-                        .growth_bytes(offsets.len(), added)?
-                        .saturating_add(data.growth_bytes(data.len(), rows.byte_len())?)
+                        .growth_bytes_after_clone(offsets.len(), added)?
+                        .saturating_add(data.growth_bytes_after_clone(data.len(), rows.byte_len())?)
                 }
             }
             (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
-                (self.materialized_range_capacity(added)? as u128).saturating_mul(8)
+                crate::materialization::buffer_bytes::<i64>(self.materialized_range_capacity(added)?)
             }
             _ => unreachable!("kind admitted"),
         })
     }
 
-    pub(crate) fn prepare_append_in_batch(
+    pub(crate) fn prepare_append_in(
         &mut self,
         plan: &AppendPlan<'_>,
-        batch: &mut crate::materialization::AdmittedBatch,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<PreparedIndex> {
         let added = plan.appended();
         match (&mut self.kind, &plan.labels.labels) {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => {
                 Ok(PreparedIndex::InPlace)
             }
-            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
-                let held = self.range_labels().expect("range kind");
-                let capacity = self.materialized_range_capacity(added)?;
-                let mut labels = batch.take_vec::<i64>(capacity, "integer index labels")?;
-                for label in held.iter() {
-                    labels.push_reserved(label);
-                }
-                if capacity > 0 {
-                    batch.reserve_more(
-                        capacity,
-                        crate::Buffer::<i64>::VEC_OWNER_BYTES as u128,
-                        "integer index labels",
-                    )?;
-                }
-                Ok(PreparedIndex::Materialized(batch.take_buffer(labels)?))
-            }
-            _ => {
-                let bytes = self.append_growth_bytes(plan)?;
-                batch.release(bytes);
-                self.prepare_append_funded(plan, scope)
-            }
-        }
-    }
-
-    pub(crate) fn prepare_append_funded(
-        &mut self, plan: &AppendPlan<'_>, scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<PreparedIndex> {
-        let added = plan.appended();
-        match (&mut self.kind, &plan.labels.labels) {
-            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => (),
             (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
-                values.try_reserve_from_funded(values.len(), added, scope)
+                let len = values.len();
+                crate::column::capacity::reserve_buffer_in(values, len, added, sink)
                     .map_err(|err| index_reservation_error(err, added, "datetime index labels"))?;
+                Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
-                values.try_reserve_from_funded(values.len(), added, scope)
+                let len = values.len();
+                crate::column::capacity::reserve_buffer_in(values, len, added, sink)
                     .map_err(|err| index_reservation_error(err, added, "integer index labels"))?;
+                Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Str(values), Labels::Str(rows)) => {
                 if added != 0 {
-                    values.prepare_growth_funded(added, rows.byte_len(), false, scope)
+                    values
+                        .prepare_growth_in(added, rows.byte_len(), false, sink)
                         .map_err(|err| index_reservation_error(err, added, "string index labels"))?;
                 }
+                Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
                 let held = self.range_labels().expect("range kind");
                 let capacity = self.materialized_range_capacity(added)?;
-                let workspace = scope.workspace("integer index labels");
-                let mut labels = workspace.vec(capacity)?;
-                for label in held.iter() { labels.try_push(label, &workspace)?; }
-                return Ok(PreparedIndex::Materialized(crate::Buffer::from_admitted(labels, &workspace)?));
+                let mut idx_sink = sink.with_role("integer index labels");
+                let mut labels = idx_sink.vec::<i64>(capacity)?;
+                for label in held.iter() {
+                    labels.try_push(label, &mut idx_sink)?;
+                }
+                let buf = idx_sink.buffer(labels)?;
+                drop(idx_sink);
+                Ok(PreparedIndex::Materialized(buf))
             }
             _ => unreachable!("kind admitted"),
         }
-        Ok(PreparedIndex::InPlace)
     }
 
     /// Consume the proof and prepared storage without allocating or failing.

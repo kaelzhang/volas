@@ -5,22 +5,18 @@ use volas_compute::metadata::{BollLine, DirectionalLine, KdjLine, MaStage};
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::{
     Column, DType, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
     Validity, VolasError,
 };
-
-fn workspace(bytes: u128) -> AdmittedWorkspace {
-    MemoryBudget::with_cap(Some(bytes as u64)).workspace("window healing and resume contracts")
-}
 
 fn capture_pass_test(
     codec: &IndicatorCodec,
     inputs: &[&Column],
     origin: usize,
     rows: std::ops::Range<usize>,
-    ws: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> volas_compute::resume::IndicatorCapture {
     codec
         .prepare_capture(volas_compute::CaptureRequest {
@@ -30,7 +26,7 @@ fn capture_pass_test(
             initial: None,
         })
         .unwrap()
-        .capture(ws)
+        .capture(sink)
         .unwrap()
 }
 
@@ -44,7 +40,9 @@ fn col_opt_f64(values: &[Option<f64>]) -> Column {
 /// `Direction` `adxr` checkpoint round-trip with NA rows where `lag.count < reachable(rows)`.
 #[test]
 fn adxr_ring_snapshot_roundtrip_with_na_rows() {
-    let ws = workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
     let codec = IndicatorCodec::new(
         IndicatorKernel::Directional {
             line: DirectionalLine::Adxr,
@@ -73,18 +71,18 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
     let ch = col_opt_f64(&h);
     let cl = col_opt_f64(&l);
     let cc = col_opt_f64(&c);
-    let full = capture_pass_test(&codec, &[&ch, &cl, &cc], 0, 0..12, &ws);
+    let full = capture_pass_test(&codec, &[&ch, &cl, &cc], 0, 0..12, &mut sink);
 
     // Restore at split = 6 (where lag.count == 0 < reachable(6) == 1) and step through row 11.
     let split = 6;
-    let prefix = capture_pass_test(&codec, &[&ch, &cl, &cc], 0, 0..split, &ws);
+    let prefix = capture_pass_test(&codec, &[&ch, &cl, &cc], 0, 0..split, &mut sink);
     let mut words = vec![0.0; prefix.end.word_len()];
     codec.write_words(&prefix.end, &mut words).unwrap();
-    let mut state = codec.restore(&words, &ws).unwrap();
+    let mut state = codec.restore(&words, &mut sink).unwrap();
 
     for row in split..12 {
         let outcome = codec
-            .advance_row(&mut state, row, &[h[row], l[row], c[row]], Clock::Observations, &ws)
+            .advance_row(&mut state, row, &[h[row], l[row], c[row]], Clock::Observations, &mut sink)
             .unwrap();
         let expected = full.values.is_valid(row).then(|| full.values.get_f64(row));
         match (outcome, expected) {
@@ -97,20 +95,30 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
         // Round-trip checkpoint through both write_words/restore and encode_state/decode_state.
         let mut snap = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut snap).unwrap();
-        let b = MemoryBudget::host_default();
-        codec.restore(&snap, &b.workspace("indicator checkpoint")).unwrap();
-        codec.restore(&snap, &ws).unwrap();
-        let mut record = ws.vec::<u8>(0).unwrap();
-        codec.encode_state(&state, &mut record, &ws).unwrap();
-        let decoded = codec.decode_state(record.as_slice(), &ws).unwrap();
+        {
+            let mut b = MemoryBudget::unbounded();
+            let mut s = b.scope();
+            let mut chk = s.sink("indicator checkpoint");
+            codec.restore(&snap, &mut chk).unwrap();
+            drop(chk);
+            s.commit();
+        }
+        codec.restore(&snap, &mut sink).unwrap();
+        let mut record = sink.vec::<u8>(0).unwrap();
+        codec.encode_state(&state, &mut record, &mut sink).unwrap();
+        let decoded = codec.decode_state(record.as_slice(), &mut sink).unwrap();
         assert_eq!(decoded.cursor().next_row, row + 1);
     }
+    drop(sink);
+    ws_scope.commit();
 }
 
 /// `DirectionalStage::read` accepts valid `poisoned=true, extremes=None` state under `Clock::Positions`.
 #[test]
 fn directional_stage_poisoned_without_extremes_roundtrips() {
-    let ws = workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
     let options = IndicatorOptions {
         recursive_clock: Clock::Positions,
         window_clock: Clock::Positions,
@@ -125,48 +133,58 @@ fn directional_stage_poisoned_without_extremes_roundtrips() {
     )
     .unwrap();
 
-    let mut state = codec.start(0, &ws).unwrap();
+    let mut state = codec.start(0, &mut sink).unwrap();
     // Row 0: valid bar -> sets extremes.
     codec
-        .advance_row(&mut state, 0, &[Some(10.0), Some(8.0), Some(9.0)], Clock::Positions, &ws)
+        .advance_row(&mut state, 0, &[Some(10.0), Some(8.0), Some(9.0)], Clock::Positions, &mut sink)
         .unwrap();
     // Row 1: NaN bar -> poisons DirectionalStage (seen=1, poisoned=true).
     codec
-        .advance_row(&mut state, 1, &[Some(f64::NAN), Some(8.0), Some(9.0)], Clock::Positions, &ws)
+        .advance_row(&mut state, 1, &[Some(f64::NAN), Some(8.0), Some(9.0)], Clock::Positions, &mut sink)
         .unwrap();
     // Row 2: NA bar under Clock::Positions -> clears extremes = None while poisoned stays true!
     codec
-        .advance_row(&mut state, 2, &[None, None, None], Clock::Positions, &ws)
+        .advance_row(&mut state, 2, &[None, None, None], Clock::Positions, &mut sink)
         .unwrap();
 
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut words).unwrap();
 
-    let budget = MemoryBudget::host_default();
-    codec.restore(&words, &budget.workspace("indicator checkpoint")).unwrap();
-    let mut restored = codec.restore(&words, &ws).unwrap();
+    {
+        let mut budget = MemoryBudget::unbounded();
+        let mut s = budget.scope();
+        let mut chk = s.sink("indicator checkpoint");
+        codec.restore(&words, &mut chk).unwrap();
+        drop(chk);
+        s.commit();
+    }
+    let mut restored = codec.restore(&words, &mut sink).unwrap();
 
     // Advance both original and restored with a subsequent valid bar; both must stay poisoned (NaN).
     let StepOutcome::Value(v1) = codec
-        .advance_row(&mut state, 3, &[Some(11.0), Some(9.0), Some(10.0)], Clock::Positions, &ws)
+        .advance_row(&mut state, 3, &[Some(11.0), Some(9.0), Some(10.0)], Clock::Positions, &mut sink)
         .unwrap()
     else {
         panic!("unexpected outcome");
     };
     let StepOutcome::Value(v2) = codec
-        .advance_row(&mut restored, 3, &[Some(11.0), Some(9.0), Some(10.0)], Clock::Positions, &ws)
+        .advance_row(&mut restored, 3, &[Some(11.0), Some(9.0), Some(10.0)], Clock::Positions, &mut sink)
         .unwrap()
     else {
         panic!("unexpected outcome");
     };
     assert_eq!(v1.map(f64::to_bits), v2.map(f64::to_bits));
+    drop(sink);
+    ws_scope.commit();
 }
 
 /// `stddev`/`var`/`sem`/`correl`/`Cov`/`Corr` are bit-exact between full series and
 /// fresh tail slice after out-of-window non-exact history.
 #[test]
 fn window_moments_heal_inexact_csum_for_full_vs_slice_bit_exactness() {
-    let ws = workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
     let opt = IndicatorOptions::default();
 
     // Prefix forces Csum::is_exact() == false via catastrophic scale jump, then ordinary tail.
@@ -197,8 +215,8 @@ fn window_moments_heal_inexact_csum_for_full_vs_slice_bit_exactness() {
     ];
     for (name, kernel) in single_kernels {
         let codec = IndicatorCodec::new(kernel, opt).unwrap();
-        let full_out = capture_pass_test(&codec, &[&col_fx], 0, 0..col_fx.len(), &ws).values;
-        let slice_out = capture_pass_test(&codec, &[&col_tx], prefix_len, 0..col_tx.len(), &ws).values;
+        let full_out = capture_pass_test(&codec, &[&col_fx], 0, 0..col_fx.len(), &mut sink).values;
+        let slice_out = capture_pass_test(&codec, &[&col_tx], prefix_len, 0..col_tx.len(), &mut sink).values;
         for i in (period - 1)..tail_x.len() {
             let f = full_out.get_f64(prefix_len + i);
             let s = slice_out.get_f64(i);
@@ -220,8 +238,8 @@ fn window_moments_heal_inexact_csum_for_full_vs_slice_bit_exactness() {
         opt,
     )
     .unwrap();
-    let hv_f = capture_pass_test(&hv_codec, &[&col_hv_full], 0, 0..col_hv_full.len(), &ws).values;
-    let hv_s = capture_pass_test(&hv_codec, &[&col_tx], hv_prefix, 0..col_tx.len(), &ws).values;
+    let hv_f = capture_pass_test(&hv_codec, &[&col_hv_full], 0, 0..col_hv_full.len(), &mut sink).values;
+    let hv_s = capture_pass_test(&hv_codec, &[&col_tx], hv_prefix, 0..col_tx.len(), &mut sink).values;
     for i in period..tail_x.len() {
         assert_eq!(
             hv_f.get_f64(hv_prefix + i).to_bits(),
@@ -237,8 +255,8 @@ fn window_moments_heal_inexact_csum_for_full_vs_slice_bit_exactness() {
     ];
     for (name, kernel) in pair_kernels {
         let codec = IndicatorCodec::new(kernel, opt).unwrap();
-        let full_out = capture_pass_test(&codec, &[&col_fx, &col_fy], 0, 0..col_fx.len(), &ws).values;
-        let slice_out = capture_pass_test(&codec, &[&col_tx, &col_ty], prefix_len, 0..col_tx.len(), &ws).values;
+        let full_out = capture_pass_test(&codec, &[&col_fx, &col_fy], 0, 0..col_fx.len(), &mut sink).values;
+        let slice_out = capture_pass_test(&codec, &[&col_tx, &col_ty], prefix_len, 0..col_tx.len(), &mut sink).values;
         for i in (period - 1)..tail_x.len() {
             let f = full_out.get_f64(prefix_len + i);
             let s = slice_out.get_f64(i);
@@ -249,6 +267,8 @@ fn window_moments_heal_inexact_csum_for_full_vs_slice_bit_exactness() {
             );
         }
     }
+    drop(sink);
+    ws_scope.commit();
 }
 
 /// Independent Lagrange-identity naive oracle for `S_ab = Σ_{i<j} (a_i - a_j)(b_i - b_j)`
@@ -269,8 +289,10 @@ fn naive_lagrange_comoment(xs: &[f64], ys: &[f64]) -> f64 {
 /// mixed-magnitude history, matching independent exact/rational oracles.
 #[test]
 fn second_moment_windows_are_bit_identical_after_overflow_and_mixed_magnitude_history() {
-    let mut budget = MemoryBudget::host_default();
-    let ws = workspace(4 << 20);
+    let mut budget = MemoryBudget::unbounded();
+    let mut ws_budget = MemoryBudget::with_cap(4 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
     let opt = IndicatorOptions::default();
 
     // 1. Exact rational oracle (Python `fractions.Fraction`):
@@ -295,8 +317,8 @@ fn second_moment_windows_are_bit_identical_after_overflow_and_mixed_magnitude_hi
         opt,
     )
     .unwrap();
-    let full_ring = capture_pass_test(&var_codec, &[&col_full], 0, 0..col_full.len(), &ws).values;
-    let slice_ring = capture_pass_test(&var_codec, &[&col_slice], 2, 0..col_slice.len(), &ws).values;
+    let full_ring = capture_pass_test(&var_codec, &[&col_full], 0, 0..col_full.len(), &mut sink).values;
+    let slice_ring = capture_pass_test(&var_codec, &[&col_slice], 2, 0..col_slice.len(), &mut sink).values;
     assert_eq!(full_ring.get_f64(5).to_bits(), exact_var0_bits);
     assert_eq!(slice_ring.get_f64(3).to_bits(), exact_var0_bits);
 
@@ -385,8 +407,8 @@ fn second_moment_windows_are_bit_identical_after_overflow_and_mixed_magnitude_hi
             opt,
         )
         .unwrap();
-        let f_out = capture_pass_test(&codec, &[&col_x_full], 0, 0..7, &ws).values;
-        let s_out = capture_pass_test(&codec, &[&col_x_slice], 2, 0..5, &ws).values;
+        let f_out = capture_pass_test(&codec, &[&col_x_full], 0, 0..7, &mut sink).values;
+        let s_out = capture_pass_test(&codec, &[&col_x_slice], 2, 0..5, &mut sink).values;
         assert_eq!(
             f_out.get_f64(6).to_bits(),
             s_out.get_f64(4).to_bits(),
@@ -437,8 +459,8 @@ fn second_moment_windows_are_bit_identical_after_overflow_and_mixed_magnitude_hi
             opt,
         )
         .unwrap();
-        let f_out = capture_pass_test(&codec, &[&cpx_f, &cpy_f], 0, 0..7, &ws).values;
-        let s_out = capture_pass_test(&codec, &[&cpx_s, &cpy_s], 2, 0..5, &ws).values;
+        let f_out = capture_pass_test(&codec, &[&cpx_f, &cpy_f], 0, 0..7, &mut sink).values;
+        let s_out = capture_pass_test(&codec, &[&cpx_s, &cpy_s], 2, 0..5, &mut sink).values;
         assert_eq!(
             f_out.get_f64(6).to_bits(),
             s_out.get_f64(4).to_bits(),
@@ -463,14 +485,18 @@ fn second_moment_windows_are_bit_identical_after_overflow_and_mixed_magnitude_hi
     let mix_slice = req_var1.run(&col_mix_slice, None, &mut budget).unwrap();
     assert_eq!(mix_full.get_f64(21).to_bits(), exact_var1_bits);
     assert_eq!(mix_slice.get_f64(12).to_bits(), exact_var1_bits);
+    drop(sink);
+    ws_scope.commit();
 }
 
 /// `ultosc` and `imi` preserve IEEE `±inf` across batch, resume, and bounded paths.
 #[test]
 fn ultosc_and_imi_ieee_infinity_batch_and_resume() {
-    let ws = workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
     let opt = IndicatorOptions::default();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     // ULTOSC: high[4] = +inf => tr[4] = +inf, bp[4] finite => all 3 period ratios = 0.0 => 0.0!
     let h = Column::f64(vec![12.0, 13.0, 14.0, 15.0, f64::INFINITY, 17.0, 18.0]);
@@ -482,14 +508,14 @@ fn ultosc_and_imi_ieee_infinity_batch_and_resume() {
     let ult_codec =
         IndicatorCodec::new(IndicatorKernel::UltimateOscillator { periods: [2, 3, 4] }, opt)
             .unwrap();
-    let pass_ult = capture_pass_test(&ult_codec, &[&h, &l, &c], 0, 0..7, &ws).values;
+    let pass_ult = capture_pass_test(&ult_codec, &[&h, &l, &c], 0, 0..7, &mut sink).values;
     assert_eq!(pass_ult.get_f64(4).to_bits(), 0.0_f64.to_bits());
 
     // Resume from row 3 across row 4 (+inf).
-    let before = ult_codec.capture(&[&h, &l, &c], 0, 0..3, &ws).unwrap();
+    let before = ult_codec.capture(&[&h, &l, &c], 0, 0..3, &mut sink).unwrap();
     let mut words = vec![0.0; before.word_len()];
     ult_codec.write_words(&before, &mut words).unwrap();
-    let mut state = ult_codec.restore(&words, &ws).unwrap();
+    let mut state = ult_codec.restore(&words, &mut sink).unwrap();
     for row in 3..7 {
         let StepOutcome::Value(got) = ult_codec
             .advance_row(
@@ -497,7 +523,7 @@ fn ultosc_and_imi_ieee_infinity_batch_and_resume() {
                 row,
                 &[Some(h.get_f64(row)), Some(l.get_f64(row)), Some(c.get_f64(row))],
                 Clock::Observations,
-                &ws,
+                &mut sink,
             )
             .unwrap()
         else {
@@ -519,13 +545,13 @@ fn ultosc_and_imi_ieee_infinity_batch_and_resume() {
 
     let imi_codec =
         IndicatorCodec::new(IndicatorKernel::IntradayMomentum { period: 3 }, opt).unwrap();
-    let pass_imi = capture_pass_test(&imi_codec, &[&o, &ic], 0, 0..6, &ws).values;
+    let pass_imi = capture_pass_test(&imi_codec, &[&o, &ic], 0, 0..6, &mut sink).values;
     assert_eq!(pass_imi.get_f64(3).to_bits(), 0.0_f64.to_bits());
 
-    let before = imi_codec.capture(&[&o, &ic], 0, 0..2, &ws).unwrap();
+    let before = imi_codec.capture(&[&o, &ic], 0, 0..2, &mut sink).unwrap();
     let mut words = vec![0.0; before.word_len()];
     imi_codec.write_words(&before, &mut words).unwrap();
-    let mut state = imi_codec.restore(&words, &ws).unwrap();
+    let mut state = imi_codec.restore(&words, &mut sink).unwrap();
     for row in 2..6 {
         let StepOutcome::Value(got) = imi_codec
             .advance_row(
@@ -533,7 +559,7 @@ fn ultosc_and_imi_ieee_infinity_batch_and_resume() {
                 row,
                 &[Some(o.get_f64(row)), Some(ic.get_f64(row))],
                 Clock::Observations,
-                &ws,
+                &mut sink,
             )
             .unwrap()
         else {
@@ -546,13 +572,17 @@ fn ultosc_and_imi_ieee_infinity_batch_and_resume() {
             "imi resume mismatch at row {row}"
         );
     }
+    drop(sink);
+    ws_scope.commit();
 }
 
 /// `increase` unified batch and resume produce identical Bool output and NaN errors.
 #[test]
 fn increase_unified_batch_and_resume() {
-    let ws = workspace(1 << 20);
-    let mut budget = MemoryBudget::host_default();
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
+    let mut budget = MemoryBudget::unbounded();
     let data = col_opt_f64(&[Some(1.0), Some(2.0), None, Some(3.0), Some(2.5), Some(4.0)]);
 
     for clock in [Clock::Observations, Clock::Positions] {
@@ -570,7 +600,7 @@ fn increase_unified_batch_and_resume() {
         )
         .unwrap();
         let via_codec = codec.column(&[&data], volas_core::PhysicalRow(10), &mut budget).unwrap();
-        let via_pass = capture_pass_test(&codec, &[&data], 10, 0..data.len(), &ws).values;
+        let via_pass = capture_pass_test(&codec, &[&data], 10, 0..data.len(), &mut sink).values;
         assert_eq!(via_entry.dtype(), DType::Bool);
         assert_eq!(via_codec.dtype(), DType::Bool);
         assert_eq!(via_pass.dtype(), DType::Bool);
@@ -582,6 +612,8 @@ fn increase_unified_batch_and_resume() {
             assert_eq!(a, c, "increase entry vs capture_pass mismatch at row {row} ({clock:?})");
         }
     }
+    drop(sink);
+    ws_scope.commit();
 
     // NanPolicy::Raise reports exact origin-based row without duplicate " at row " suffix.
     let raise = IndicatorOptions {
@@ -621,7 +653,7 @@ fn spill_exhausted_reports_real_budget_cap_and_source() {
     let mut hi = 1u64 << 20;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let mut b = MemoryBudget::with_cap(Some(mid));
+        let mut b = MemoryBudget::with_cap(mid);
         if codec.column(&[&ordinary], volas_core::PhysicalRow(0), &mut b).is_ok() {
             hi = mid;
         } else {
@@ -629,7 +661,7 @@ fn spill_exhausted_reports_real_budget_cap_and_source() {
         }
     }
     let cap = lo + 32;
-    let mut tight = MemoryBudget::with_cap(Some(cap));
+    let mut tight = MemoryBudget::with_cap(cap);
     let err = codec.column(&[&spanning], volas_core::PhysicalRow(0), &mut tight).unwrap_err();
     match &err {
         VolasError::Memory(msg) => {
@@ -663,29 +695,46 @@ fn pipeline_allocate_and_decode_track_resident_bytes_across_stages() {
     let l = Column::f64((0..n).map(|i| 95.0 + i as f64).collect());
     let c = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
 
-    let ample = workspace(1 << 20);
-    let pass = capture_pass_test(&codec, &[&h, &l, &c], 0, 0..n, &ample);
+    let mut ample_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ample_scope = ample_budget.scope();
+    let mut ample = ample_scope.sink("window healing and resume contracts");
+    let pass = capture_pass_test(&codec, &[&h, &l, &c], 0, 0..n, &mut ample);
     let mut pass_after = vec![0.0; pass.end.word_len()];
     codec.write_words(&pass.end, &mut pass_after).unwrap();
+    drop(ample);
+    ample_scope.commit();
     let peak = codec.peak_state_bytes_for_prefix(n).unwrap();
     assert!(peak > 0);
 
     // A workspace smaller than total pipeline stage storage must reject both capture (allocate) and restore (decode).
-    let too_small = workspace(peak / 2);
-    assert!(matches!(codec.capture(&[&h, &l, &c], 0, 0..n, &too_small), Err(VolasError::Memory(_))));
-    assert!(matches!(codec.restore(&pass_after, &too_small), Err(VolasError::Memory(_))));
+    {
+        let mut small_budget = MemoryBudget::with_cap((peak / 2) as u64);
+        let mut small_scope = small_budget.scope();
+        let mut too_small = small_scope.sink("window healing and resume contracts");
+        assert!(matches!(codec.capture(&[&h, &l, &c], 0, 0..n, &mut too_small), Err(VolasError::Memory(_))));
+        assert!(matches!(codec.restore(&pass_after, &mut too_small), Err(VolasError::Memory(_))));
+        drop(too_small);
+    }
 
     // A workspace with full peak + margin must succeed for both capture (allocate) and restore (decode).
-    let sufficient = workspace(peak + 4096);
-    assert!(codec.capture(&[&h, &l, &c], 0, 0..n, &sufficient).is_ok());
-    assert!(codec.restore(&pass_after, &sufficient).is_ok());
+    {
+        let mut suff_budget = MemoryBudget::with_cap((peak + 4096) as u64);
+        let mut suff_scope = suff_budget.scope();
+        let mut sufficient = suff_scope.sink("window healing and resume contracts");
+        assert!(codec.capture(&[&h, &l, &c], 0, 0..n, &mut sufficient).is_ok());
+        assert!(codec.restore(&pass_after, &mut sufficient).is_ok());
+        drop(sufficient);
+        suff_scope.commit();
+    }
 }
 
 /// Full series vs non-aligned `origin`-suffix slice for `correl`, `cov`, `corr`, `vwma`, `cog`,
 /// and single-series moment rings under repeated extreme scale transitions (`1e12` / `1e-8`).
 #[test]
 fn correl_and_cov_origin_suffix_slice_matches_full() {
-    let ws = workspace(4 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(4 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
     let opt = IndicatorOptions::default();
     let n = 400usize;
     let origin = 123usize;
@@ -722,8 +771,8 @@ fn correl_and_cov_origin_suffix_slice_matches_full() {
     ];
     for (name, kernel) in pair_kernels {
         let codec = IndicatorCodec::new(kernel, opt).unwrap();
-        let full = capture_pass_test(&codec, &[&col_fx, &col_fy], 0, 0..n, &ws).values;
-        let slice = capture_pass_test(&codec, &[&col_sx, &col_sy], origin, 0..(n - origin), &ws).values;
+        let full = capture_pass_test(&codec, &[&col_fx, &col_fy], 0, 0..n, &mut sink).values;
+        let slice = capture_pass_test(&codec, &[&col_sx, &col_sy], origin, 0..(n - origin), &mut sink).values;
         for i in (period - 1)..(n - origin) {
             let f = full.get_f64(origin + i);
             let s = slice.get_f64(i);
@@ -745,8 +794,8 @@ fn correl_and_cov_origin_suffix_slice_matches_full() {
     ];
     for (name, kernel) in single_kernels {
         let codec = IndicatorCodec::new(kernel, opt).unwrap();
-        let full = capture_pass_test(&codec, &[&col_fx], 0, 0..n, &ws).values;
-        let slice = capture_pass_test(&codec, &[&col_sx], origin, 0..(n - origin), &ws).values;
+        let full = capture_pass_test(&codec, &[&col_fx], 0, 0..n, &mut sink).values;
+        let slice = capture_pass_test(&codec, &[&col_sx], origin, 0..(n - origin), &mut sink).values;
         for i in (period - 1)..(n - origin) {
             let f = full.get_f64(origin + i);
             let s = slice.get_f64(i);
@@ -774,21 +823,25 @@ fn correl_and_cov_origin_suffix_slice_matches_full() {
         ("stddev", IndicatorKernel::StandardDeviation { period: 5, multiplier: 1.0 }),
     ] {
         let codec = IndicatorCodec::new(kernel, opt).unwrap();
-        let full = capture_pass_test(&codec, &[&probe_full], 0, 0..probe.len(), &ws).values;
-        let slice = capture_pass_test(&codec, &[&probe_slice], 3, 0..(probe.len() - 3), &ws).values;
+        let full = capture_pass_test(&codec, &[&probe_full], 0, 0..probe.len(), &mut sink).values;
+        let slice = capture_pass_test(&codec, &[&probe_slice], 3, 0..(probe.len() - 3), &mut sink).values;
         assert_eq!(
             full.get_f64(7).to_bits(),
             slice.get_f64(4).to_bits(),
             "{name} diverged at first post-expiry window (row 7)"
         );
     }
+    drop(sink);
+    ws_scope.commit();
 }
 
 #[test]
 fn bollinger_extreme_magnitude_batch_matches_step() {
-    let ws = workspace(4 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(4 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("window healing and resume contracts");
     let opt = IndicatorOptions::default();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let series = [
         vec![1.01508e-298, 99.871, 9.9851e-299, 98.962, 100.976, 98.402, 1.01304e-298],
         vec![1e-300, 1e300, 1e-300, 1e300, 1e150, 1e-150, 1e150, 1e-150],
@@ -802,11 +855,11 @@ fn bollinger_extreme_magnitude_batch_matches_step() {
             )
             .unwrap();
             let batch = codec.column(&[&col], volas_core::PhysicalRow(0), &mut budget).unwrap();
-            let pass = capture_pass_test(&codec, &[&col], 0, 0..data.len(), &ws).values;
-            let mut state = codec.start(0, &ws).unwrap();
+            let pass = capture_pass_test(&codec, &[&col], 0, 0..data.len(), &mut sink).values;
+            let mut state = codec.start(0, &mut sink).unwrap();
             for (row, &val) in data.iter().enumerate() {
                 let StepOutcome::Value(stepped) = codec
-                    .advance_row(&mut state, row, &[Some(val)], Clock::Observations, &ws)
+                    .advance_row(&mut state, row, &[Some(val)], Clock::Observations, &mut sink)
                     .unwrap()
                 else {
                     panic!("unexpected rescale for Bollinger {line:?} at row {row}");
@@ -830,4 +883,6 @@ fn bollinger_extreme_magnitude_batch_matches_step() {
             }
         }
     }
+    drop(sink);
+    ws_scope.commit();
 }

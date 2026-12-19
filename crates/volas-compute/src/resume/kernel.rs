@@ -410,20 +410,27 @@ impl IndicatorKernel {
                         Self::Stochastic { period, stages: prior_stages, rsi_period: None },
                         options,
                     )?;
-                    let mut scope = budget.scope();
                     let prior_output = if inputs.iter().all(|input| input.len() == rows.end) {
-                        codec.column(inputs, volas_core::PhysicalRow(0), &mut scope)?
+                        codec.column(inputs, volas_core::PhysicalRow(0), budget)?
                     } else {
-                        let high = inputs[0].slice(0, rows.end)?;
-                        let low = inputs[1].slice(0, rows.end)?;
-                        let close = inputs[2].slice(0, rows.end)?;
-                        codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), &mut scope)?
+                        let (high, low, close, _leases) = {
+                            let mut scope = budget.scope();
+                            let (high, low, close) = {
+                                let mut sink = scope.sink("stochastic prior slice");
+                                let high = inputs[0].slice_in(0, rows.end, &mut sink)?;
+                                let low = inputs[1].slice_in(0, rows.end, &mut sink)?;
+                                let close = inputs[2].slice_in(0, rows.end, &mut sink)?;
+                                (high, low, close)
+                            };
+                            let leases = scope.commit_leased();
+                            (high, low, close, leases)
+                        };
+                        codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), budget)?
                     };
                     first = crate::missing::observation_end(
                         &[&prior_output], first..rows.end, lb, options.nan_policy,
                     );
                     drop(prior_output);
-                    drop(scope);
                     if first == usize::MAX {
                         return Ok(usize::MAX);
                     }

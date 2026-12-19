@@ -3,7 +3,7 @@ use volas_io::{read_csv_reader_in, CsvReadSelection, ReadCsvOptions};
 
 fn read(input: &str) -> DataFrame {
     read_csv_reader_in(
-        input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(Some(1024 * 1024)),
+        input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(1024 * 1024),
     ).unwrap()
 }
 

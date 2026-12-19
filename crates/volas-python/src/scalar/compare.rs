@@ -57,7 +57,7 @@ impl PyTimestamp {
                 }
                 let grid = datetime::Datetime64Comparison::new(self.ns, &unit, count).map_err(pyerr)?;
                 let counts = crate::coerce::numpy_time_counts(array)?;
-                crate::sequence::admit_cells(cells, 8, "NumPy values")?;
+                let _admitted = crate::sequence::admit_cells(cells, 8, "NumPy values", &volas_core::MemoryBudget::tracked())?;
                 let flat = crate::array_like::ndarray_method(&counts, "ravel", &[], None)?;
                 let raw = crate::numpy_input::numpy_input::<i64>(&flat)?
                     .ok_or_else(|| crate::errors::type_err("datetime64 counts must read as a flat int64 array"))?;
@@ -70,7 +70,7 @@ impl PyTimestamp {
             }
             NumpyKind::Object => {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
-                crate::sequence::admit_cells(cells, crate::sequence::LIST_SLOT, "NumPy values")?;
+                let _admitted = crate::sequence::admit_cells(cells, crate::sequence::LIST_SLOT, "NumPy values", &volas_core::MemoryBudget::tracked())?;
                 let flat = crate::array_like::ndarray_method(&base, "ravel", &[], None)?;
                 let cells = cells.ok_or_else(|| {
                     pyerr(volas_core::materialization::capacity_overflow("NumPy comparison values"))

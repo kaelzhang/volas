@@ -85,7 +85,7 @@ fn epoch_parsing_is_exact_without_joining_digits() {
 }
 
 fn csv_frame(input: &str, cap: u64, options: &ReadCsvOptions) -> Result<DataFrame, volas_io::IoError> {
-    read_csv_reader_in(input.as_bytes(), options, CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(Some(cap)))
+    read_csv_reader_in(input.as_bytes(), options, CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::with_cap(cap))
 }
 
 fn assert_cap_tracks_peak(input: &str) {
@@ -100,8 +100,13 @@ fn assert_cap_tracks_peak(input: &str) {
             Err(error) => panic!("unexpected CSV error: {error}"),
         }
     }
-    let mut budget = MemoryBudget::with_cap(Some(high));
-    let _ = budget.workspace("warm").reserve(1, 0);
+    let mut budget = MemoryBudget::with_cap(high);
+    {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("warm");
+        let _ = sink.reserve(1, 0);
+        drop(sink);
+    }
     let (frame, peak) = measure(|| {
         read_csv_reader_in(input.as_bytes(), &options, CsvReadSelection { dates: &[], index: None }, &mut budget)
     });
@@ -190,7 +195,7 @@ fn quote_errors_report_the_start_of_the_record_across_reads() {
         let read = |remaining: &[u8], has_header| {
             let reader = ShortReads { remaining, max_bytes };
             let opts = ReadCsvOptions { has_header, ..Default::default() };
-            read_csv_reader_in(reader, &opts, CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::host_default())
+            read_csv_reader_in(reader, &opts, CsvReadSelection { dates: &[], index: None }, &mut MemoryBudget::unbounded())
         };
         for (tail, reason) in [
             ("\"unterminated\r\n", "unterminated quoted field"),
@@ -248,7 +253,7 @@ fn missing_markers_apply_after_record_boundaries_and_unescaping() {
                     ShortReads { remaining, max_bytes },
                     &options,
                     CsvReadSelection { dates: if enabled { &dates } else { &[] }, index: None },
-                    &mut MemoryBudget::host_default(),
+                    &mut MemoryBudget::unbounded(),
                 )
             };
             let frame = read(input.as_bytes()).unwrap();

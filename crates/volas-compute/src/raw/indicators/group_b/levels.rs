@@ -12,7 +12,7 @@ pub enum CdpLine {
 }
 
 pub(crate) fn cdp_level(values: [f64; 3], line: CdpLine) -> f64 {
-    finite_linear::project_with(values.into_iter().zip(cdp_weights(line)), 4.0, false)
+    finite_linear::project_with(values, cdp_weights(line), 4.0, false)
 }
 
 fn cdp_weights(line: CdpLine) -> [f64; 3] {
@@ -38,7 +38,7 @@ pub enum PivotLine {
 }
 
 pub(crate) fn pivot_level(values: [f64; 3], line: PivotLine) -> f64 {
-    finite_linear::project_with(values.into_iter().zip(pivot_weights(line)), 3.0, false)
+    finite_linear::project_with(values, pivot_weights(line), 3.0, false)
 }
 
 fn pivot_weights(line: PivotLine) -> [f64; 3] {

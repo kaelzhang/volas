@@ -1,6 +1,6 @@
 //! Canonical Time continuation payload. Frame fragments are owned by Core.
 
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
+use volas_core::materialization::{AdmittedVec, AllocSink};
 use volas_core::{CombineOp, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, Result, VolasError};
 
 use crate::agg::{check_display_dtype, AdmittedOverrides, AggSpec};
@@ -14,32 +14,32 @@ const FORMAT: u8 = 1;
 
 impl FormingBar {
     pub fn encode_state(
-        &self, out: &mut AdmittedVec<u8>, workspace: &AdmittedWorkspace,
+        &self, out: &mut AdmittedVec<u8>, sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
-        let mut encoded = workspace.vec(0)?;
-        encoded.try_extend_from_slice(&[FORMAT], workspace)?;
-        write_text(&mut encoded, workspace, self.time_frame.label())?;
-        write_text(&mut encoded, workspace, self.spec.default.name())?;
+        let mut encoded = sink.vec(0)?;
+        encoded.try_extend_from_slice(&[FORMAT], sink)?;
+        write_text(&mut encoded, sink, self.time_frame.label())?;
+        write_text(&mut encoded, sink, self.spec.default.name())?;
         let options = self.spec.reduction_options();
         encoded.try_extend_from_slice(&[
             u8::from(self.spec.ohlcv_defaults), u8::from(options.skipna), options.nan_policy.code(),
-        ], workspace)?;
-        write_len(&mut encoded, workspace, options.min_count)?;
-        write_len(&mut encoded, workspace, self.spec.overrides_len())?;
+        ], sink)?;
+        write_len(&mut encoded, sink, options.min_count)?;
+        write_len(&mut encoded, sink, self.spec.overrides_len())?;
         for (name, op) in self.spec.sorted_overrides() {
-            write_text(&mut encoded, workspace, name)?;
-            write_text(&mut encoded, workspace, op.name())?;
+            write_text(&mut encoded, sink, name)?;
+            write_text(&mut encoded, sink, op.name())?;
         }
         let tag = match &self.state {
             FormingState::Unseeded => 0,
             FormingState::EmptySeed(_) => 1,
             FormingState::Open { .. } => 2,
         };
-        encoded.try_push(tag, workspace)?;
+        encoded.try_push(tag, sink)?;
         if let Some(raw) = self.raw_bars_or_seed() {
-            raw.encode_record(&mut encoded, workspace)?;
+            raw.encode_record(&mut encoded, sink)?;
         }
-        out.try_extend_from_slice(encoded.as_slice(), workspace)
+        out.try_extend_from_slice(encoded.as_slice(), sink)
     }
 
     pub fn restore(
@@ -58,15 +58,19 @@ impl FormingBar {
             display.index(), true, "restored period display requires a DatetimeIndex",
         )?;
         let last_key = check_labels(tf, display_tz, labels)?;
-        let mut scope = budget.scope();
-        let spec = input.spec(&mut scope)?;
+        let spec = {
+            let mut scope = budget.scope();
+            let spec = input.spec(&mut scope)?;
+            scope.commit();
+            spec
+        };
         let state = match input.byte()? {
             0 if input.0.is_empty() && last_key.is_none() => {
                 spec.check(display)?;
                 FormingState::Unseeded
             }
             tag @ (1 | 2) => {
-                let raw = DataFrame::decode_record(input.0, &mut scope)?;
+                let raw = DataFrame::decode_record(input.0, budget)?;
                 let (_, raw_tz) = require_datetime(
                     raw.index(), true, "restored fine rows require a DatetimeIndex",
                 )?;
@@ -86,7 +90,7 @@ impl FormingBar {
                         return Err(invalid("fine rows do not match the last display period").into());
                     }
                     let aggregate = RunningAggregate::from_record(
-                        &raw, display, &spec, tf, display_tz, &mut scope,
+                        &raw, display, &spec, tf, display_tz, budget,
                     )?;
                     FormingState::open(raw, key, Some(aggregate))
                 } else {
@@ -95,6 +99,7 @@ impl FormingBar {
             }
             _ => return Err(invalid("state does not match the display").into()),
         };
+        let mut scope = budget.scope();
         let forming = Self::from_admitted(tf, spec, state);
         forming.admit_in(&mut scope)?;
         scope.commit();
@@ -102,14 +107,14 @@ impl FormingBar {
     }
 }
 
-fn write_text(out: &mut AdmittedVec<u8>, workspace: &AdmittedWorkspace, text: &str) -> Result<()> {
-    write_len(out, workspace, text.len())?;
-    out.try_extend_from_slice(text.as_bytes(), workspace)
+fn write_text(out: &mut AdmittedVec<u8>, sink: &mut AllocSink<'_, '_>, text: &str) -> Result<()> {
+    write_len(out, sink, text.len())?;
+    out.try_extend_from_slice(text.as_bytes(), sink)
 }
 
-fn write_len(out: &mut AdmittedVec<u8>, workspace: &AdmittedWorkspace, size: usize) -> Result<()> {
+fn write_len(out: &mut AdmittedVec<u8>, sink: &mut AllocSink<'_, '_>, size: usize) -> Result<()> {
     let size = u64::try_from(size).map_err(|_| volas_core::materialization::capacity_overflow("time record"))?;
-    out.try_extend_from_slice(&size.to_le_bytes(), workspace)
+    out.try_extend_from_slice(&size.to_le_bytes(), sink)
 }
 
 fn invalid(detail: &str) -> VolasError {
@@ -170,13 +175,14 @@ impl<'a> Reader<'a> {
             CombineOp::from_name(check.text()?)?;
         }
 
-        let pairs_ws = scope.workspace("aggregation override pairs");
-        let mut pairs = pairs_ws.vec::<(&'a str, CombineOp)>(count)?;
+        let mut pairs_sink = scope.sink("aggregation override pairs");
+        let mut pairs = pairs_sink.vec::<(&'a str, CombineOp)>(count)?;
         for _ in 0..count {
             let name = self.text()?;
             let op = CombineOp::from_name(self.text()?)?;
-            pairs.try_push((name, op), &pairs_ws)?;
+            pairs.try_push((name, op), &mut pairs_sink)?;
         }
+        drop(pairs_sink);
         let admitted = AdmittedOverrides::from_pairs(pairs.as_slice().iter().copied(), scope)?;
         drop(pairs);
         Ok(AggSpec::from_admitted_overrides(

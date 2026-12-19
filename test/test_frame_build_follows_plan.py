@@ -226,8 +226,8 @@ def test_strings_of_every_width_are_priced_at_their_utf8_bytes():
     cells = ['a', 'é', '\x80', '中', '😀', 'aé中😀']
     data = sum(len(cell.encode()) for cell in cells)
     setup = f'col = {cells!r}\ndef change(): col[:] = [c + "z" for c in col]'
-    assert outcome(setup) == (f'ValueError: Python list values changed from {text_bytes(0) + data} '
-                              f'to {text_bytes(1) + data} bytes after admission')
+    assert outcome(setup) == (f'ValueError: Python list values changed from {text_bytes(0, extra_data=data)} '
+                              f'to {text_bytes(1, extra_data=data)} bytes after admission')
 
 
 def test_a_long_string_held_many_times_is_priced_at_each_occurrence():

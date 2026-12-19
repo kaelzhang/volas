@@ -112,7 +112,7 @@ impl PyRow {
     /// dict, each column name and each value boxed, admitted together before
     /// the dict exists.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        self.export_dict(py, &MemoryBudget::host_default())
+        self.export_dict(py, &MemoryBudget::tracked())
     }
 
     /// Vertical repr — `column   value` lines plus a `Name: <row label>` footer.
@@ -163,7 +163,7 @@ impl PyRow {
                 fill,
                 true,
             )?,
-            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill, &volas_core::MemoryBudget::host_default())?,
+            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill, &volas_core::MemoryBudget::tracked())?,
         };
         matrix.get_item(0)
     }
@@ -203,8 +203,10 @@ fn a_wide_row_with_short_names_fits_as_numbers_but_exceeds_the_dict_budget() {
         let names = (0..width).map(|j| format!("c{j}")).collect();
         let columns = (0..width).map(|j| Column::f64(vec![j as f64 + 0.5])).collect();
         let row = PyRow::from_frame(DataFrame::new(names, columns, None).unwrap()).unwrap();
-        let budget = MemoryBudget::with_cap(Some(cap as u64));
-        assert_eq!(budget.remaining(), cap as u128);
+        let handle = volas_core::BudgetLedgerHandle::with_cap(cap as u64);
+        let budget = handle.open_budget();
+        assert_eq!(handle.limit(), cap as u128);
+        assert_eq!(handle.committed(), 0);
         let matrix = crate::numpy_export::matrix_to_numpy(py, row.inner.columns(), 1, None, &budget).unwrap();
         let matrix = matrix.cast::<numpy::PyArray2<f64>>().unwrap().readonly();
         let values = matrix.as_slice().unwrap();

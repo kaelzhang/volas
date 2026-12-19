@@ -44,8 +44,8 @@ fn a_missing_cell_payload_never_overflows() {
     assert_eq!(r.as_i64().unwrap()[1], 2);
     assert!(!a.binary(&Column::i64(vec![2, 2]), BinOp::Mul).unwrap().is_valid(0));
     // reductions / cumulatives / abs skip it too
-    assert_eq!(na_i64(&[i64::MAX, 1, 1], &[false, true, true]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(2));
-    assert_eq!(na_i64(&[i64::MAX, 2, 3], &[false, true, true]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(6));
+    assert_eq!(na_i64(&[i64::MAX, 1, 1], &[false, true, true]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(2));
+    assert_eq!(na_i64(&[i64::MAX, 2, 3], &[false, true, true]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(6));
     assert!(na_i64(&[i64::MAX, 1, 1], &[false, true, true]).cumsum().is_ok());
     assert!(na_i64(&[i64::MAX, 2, 3], &[false, true, true]).cumprod().is_ok());
     assert!(na_i64(&[i64::MIN, -2], &[false, true]).abs().is_ok());
@@ -56,14 +56,14 @@ fn a_missing_cell_payload_never_overflows() {
 
 #[test]
 fn reductions_raise_on_overflow() {
-    assert!(overflow(Column::i64(vec![i64::MAX, 1]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default())));
-    assert!(overflow(Column::i64(vec![i64::MAX, 2]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default())));
-    assert!(overflow(na_i64(&[i64::MAX, 1, 0], &[true, true, false]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default())));
-    assert!(overflow(na_i64(&[i64::MAX, 2, 0], &[true, true, false]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default())));
+    assert!(overflow(Column::i64(vec![i64::MAX, 1]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked())));
+    assert!(overflow(Column::i64(vec![i64::MAX, 2]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::tracked())));
+    assert!(overflow(na_i64(&[i64::MAX, 1, 0], &[true, true, false]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked())));
+    assert!(overflow(na_i64(&[i64::MAX, 2, 0], &[true, true, false]).reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::tracked())));
     // int32 sums accumulate in int64 (pandas), so they do not overflow at i32
-    assert_eq!(Column::i32(vec![i32::MAX, 1]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(i32::MAX as i64 + 1));
+    assert_eq!(Column::i32(vec![i32::MAX, 1]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(i32::MAX as i64 + 1));
     // floats: IEEE
-    assert_eq!(Column::f64(vec![f64::MAX, f64::MAX]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::F64(f64::INFINITY));
+    assert_eq!(Column::f64(vec![f64::MAX, f64::MAX]).reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::F64(f64::INFINITY));
 }
 
 #[test]

@@ -126,7 +126,8 @@ pub(crate) fn require_list_owned<'py>(
     // `__len__` raises `MemoryError` (or `TypeError` if its first item has the wrong kind).
     if let Some(declared) = crate::sequence::declared_len(&value)? {
         let bytes = (declared as u128).saturating_mul(item_bytes as u128);
-        if let Err(err) = MemoryBudget::host_default().workspace(role).reserve(declared, bytes) {
+        let mut host = MemoryBudget::tracked();
+        if let Err(err) = crate::frame_budget::reserve_in_budget(&mut host, declared, bytes, role) {
             if declared > 0 {
                 if let Ok(first) = value.get_item(0) {
                     if !first_item_ok(&first) {
@@ -137,7 +138,7 @@ pub(crate) fn require_list_owned<'py>(
                     }
                 }
             }
-            return Err(pyerr(err));
+            return Err(err);
         }
     }
     Err(wrong_type(field, "a list"))
@@ -338,22 +339,18 @@ fn pickle_frame_bytes(frame: &DataFrame, layout: &crate::pyheap::Layout) -> u128
 
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        self.pickle_state_in(py, &mut MemoryBudget::host_default())
+        self.pickle_state_in(py, &mut MemoryBudget::tracked())
     }
 
     pub(crate) fn pickle_state_in<'py>(&self, py: Python<'py>, budget: &mut MemoryBudget) -> PyResult<Bound<'py, PyDict>> {
-        let mut scope = budget.scope();
         let frame = self.inner.frame();
         let heap = PickleHeap::new(py)?;
         let frame_bytes = pickle_frame_bytes(frame, heap.layout());
-        let _ = scope
-            .workspace("pickle state bytes")
-            .reserve(frame.height(), frame_bytes)
-            .map_err(pyerr)?;
-        let record = self.inner.encode_continuation(&mut scope).map_err(service_pyerr)?;
+        let frame_guard = crate::frame_budget::reserve_in_budget(budget, frame.height(), frame_bytes, "pickle state bytes")?;
+        let record = self.inner.encode_continuation(budget).map_err(service_pyerr)?;
         let bytes = frame_bytes.saturating_add(heap.frame(py, frame, record.as_bytes().len())?);
-        let _transport = scope.workspace("pickle state bytes").reserve(frame.height(), bytes)
-            .map_err(pyerr)?;
+        drop(frame_guard);
+        let _transport = crate::frame_budget::reserve_in_budget(budget, frame.height(), bytes, "pickle state bytes")?;
         let state = state_of(py, "DataFrame")?;
         state.set_item("index", index_state(py, frame.index())?)?;
         let columns = PyList::empty(py);
@@ -367,14 +364,16 @@ impl PyDataFrame {
 
     pub(crate) fn from_pickle_state(state: &Bound<'_, PyDict>, budget: &mut MemoryBudget) -> PyResult<Self> {
         let record = field_bytes(state, "continuation")?;
-        let mut scope = budget.scope();
         let bytes = crate::pyheap::exact_cell_bytes(record.as_any())?;
-        let transport = scope.workspace("pickle continuation bytes")
-            .reserve(record.as_bytes().len(), bytes).map_err(pyerr)?;
-        let frame = decode_frame(state, Some(record.as_bytes()), &mut scope)?;
-        let live = LiveFrame::restore(frame, record.as_bytes(), &mut scope).map_err(service_pyerr)?;
+        let transport = crate::frame_budget::reserve_in_budget(
+            budget,
+            record.as_bytes().len(),
+            bytes,
+            "pickle continuation bytes",
+        )?;
+        let frame = decode_frame(state, Some(record.as_bytes()), budget)?;
+        let live = LiveFrame::restore(frame, record.as_bytes(), budget).map_err(service_pyerr)?;
         drop(transport);
-        scope.commit();
         Ok(Self::from_live(live))
     }
 }
@@ -430,10 +429,13 @@ impl PySeries {
         let bytes = pickle_column_bytes(self.inner.data(), layout)
             .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len(), layout))
             .saturating_add(heap.series(&self.inner));
-        let _ = MemoryBudget::host_default()
-            .workspace("pickle state bytes")
-            .reserve(self.inner.len(), bytes)
-            .map_err(pyerr)?;
+        let mut host = MemoryBudget::tracked();
+        let _transport = crate::frame_budget::reserve_in_budget(
+            &mut host,
+            self.inner.len(),
+            bytes,
+            "pickle state bytes",
+        )?;
         let state = state_of(py, "Series")?;
         state.set_item("name", self.inner.name())?;
         state.set_item("column", column_state(py, self.inner.data())?)?;
@@ -463,13 +465,13 @@ impl PyRow {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        let _ = MemoryBudget::host_default()
-            .workspace("pickle state bytes")
-            .reserve(
-                self.inner.height(),
-                pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
-            )
-            .map_err(pyerr)?;
+        let mut host = MemoryBudget::tracked();
+        let _transport = crate::frame_budget::reserve_in_budget(
+            &mut host,
+            self.inner.height(),
+            pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
+            "pickle state bytes",
+        )?;
         let state = state_of(py, "Row")?;
         frame_state(&state, &self.inner)?;
         reduced(state)
@@ -484,10 +486,13 @@ impl PyTimestamp {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        let _ = MemoryBudget::host_default()
-            .workspace("pickle state bytes")
-            .reserve(1, heap.timestamp(self.ns, &self.tz))
-            .map_err(pyerr)?;
+        let mut host = MemoryBudget::tracked();
+        let _transport = crate::frame_budget::reserve_in_budget(
+            &mut host,
+            1,
+            heap.timestamp(self.ns, &self.tz),
+            "pickle state bytes",
+        )?;
         let state = state_of(py, "Timestamp")?;
         state.set_item("ns", self.ns)?;
         state.set_item("tz", tz_state(&self.tz))?;
@@ -523,23 +528,27 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py
     if !format_ok || !version_ok {
         return Err(malformed("format or schema version does not match"));
     }
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     match kind.to_str()? {
         "DataFrame" => {
             Ok(Py::new(py, PyDataFrame::from_pickle_state(state, &mut budget)?)?.into_any())
         }
         "Series" => {
-            let mut scope = budget.scope();
             let mut total = 0u128;
-            let name = read_name(entry(state, "name")?, "series name", &mut scope)?;
-            let mut index_plan = IndexPlan::admit_budget(&entry(state, "index")?, &mut total, &scope)?;
-            let col_plan = ColumnPlan::admit_budget(&entry(state, "column")?, &mut total, &scope)?;
-            index_plan.validate(&mut total, &scope)?;
+            let name = read_name(entry(state, "name")?, "series name", &mut total, &budget)?;
+            let mut index_plan = IndexPlan::admit_budget(&entry(state, "index")?, &mut total, &budget)?;
+            let col_plan = ColumnPlan::admit_budget(&entry(state, "column")?, &mut total, &budget)?;
+            index_plan.validate(&mut total, &mut budget)?;
             col_plan.validate(index_plan.len(), None)?;
-            let index = index_plan.materialize(&mut scope)?;
-            let column = col_plan.materialize(&mut scope)?;
-            let inner = Series::new(name, column, SharedIndex::try_new(index).map_err(pyerr)?)
-                .map_err(pyerr)?;
+            let (index, column) = {
+                let mut scope = budget.scope();
+                let index = index_plan.materialize(&mut scope)?;
+                let column = col_plan.materialize(&mut scope)?;
+                scope.commit();
+                (index, column)
+            };
+            let shared = SharedIndex::try_new_in_budget(index, &mut budget).map_err(pyerr)?;
+            let inner = Series::new(name, column, shared).map_err(pyerr)?;
             Ok(Py::new(py, PySeries { inner })?.into_any())
         }
         "Row" => {

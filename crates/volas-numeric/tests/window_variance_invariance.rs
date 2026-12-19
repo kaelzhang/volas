@@ -4,7 +4,7 @@
 use volas_numeric::exact::{certified_comoment, Csum, StreamMean};
 use volas_numeric::ieee::two_prod;
 use volas_numeric::moments::{try_dispersion, Dispersion};
-use volas_numeric::wide::{Wide, WideExpansion, WideSum, try_wide_mean_in};
+use volas_numeric::wide::{FixedWide, Wide, WideExpansion, try_wide_mean_in};
 use volas_numeric::window::{
     PairStatistic, SlidingPairState, SlidingSumState, SlidingWideSums, UnanchoredVariance,
     try_repair_wide_means,
@@ -130,10 +130,10 @@ fn shifted_csum_and_residual_words_single_round_subnormals() {
 fn sliding_wide_sums_try_csum_states_reports_nan_when_channel_has_missing_rows() {
     let budget = volas_numeric::SpillBudget::new(1 << 20);
     let mut sums = SlidingWideSums::<2>::with_budget(2, &budget);
-    let rows: [[Option<WideSum>; 2]; 3] = [
-        [Some(WideSum::of(42.0)), Some(WideSum::of(10.0))],
-        [None, Some(WideSum::of(20.0))],
-        [Some(WideSum::of(8.0)), Some(WideSum::of(30.0))],
+    let rows: [[Option<FixedWide<1>>; 2]; 3] = [
+        [Some(FixedWide::of(42.0)), Some(FixedWide::of(10.0))],
+        [None, Some(FixedWide::of(20.0))],
+        [Some(FixedWide::of(8.0)), Some(FixedWide::of(30.0))],
     ];
 
     // Window [0..=1]: channel 0 has missing[0] == 1; channel 1 is complete (10 + 20 = 30).

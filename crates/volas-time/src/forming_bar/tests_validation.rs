@@ -27,39 +27,43 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
         AggSpec::new(CombineOp::Sum, []),
         FormingState::Unseeded,
     );
-    let mut budget = MemoryBudget::host_default();
+    let handle = volas_core::BudgetLedgerHandle::tracked();
+    let mut budget = handle.open_budget();
 
-    let err = {
-        let mut scope = budget.scope();
-        fb.prepare(
+    let err = fb
+        .prepare(
             FormingEdit::Append { fine: &empty(Tz::Naive), tz: &Tz::Utc, index_name: None },
-            |_, _| Ok(()), &mut scope,
-        ).err().expect("timezone mismatch")
-    };
+            |_, _| Ok(()),
+            &mut budget,
+        )
+        .err()
+        .expect("timezone mismatch");
     assert!(
         matches!(&err, TimeError::Core(VolasError::Value(m)) if m == "cannot append a tz-naive bar to a tz-aware period-aggregated DataFrame"),
         "expected tz-naive/tz-aware mismatch for empty batch, got {err:?}"
     );
 
-    let err = {
-        let mut scope = budget.scope();
-        fb.prepare(
+    let err = fb
+        .prepare(
             FormingEdit::Append { fine: &empty(Tz::Utc), tz: &Tz::Naive, index_name: None },
-            |_, _| Ok(()), &mut scope,
-        ).err().expect("timezone mismatch")
-    };
+            |_, _| Ok(()),
+            &mut budget,
+        )
+        .err()
+        .expect("timezone mismatch");
     assert!(
         matches!(&err, TimeError::Core(VolasError::Value(m)) if m == "cannot append a tz-aware bar to a tz-naive period-aggregated DataFrame"),
         "expected tz-aware/tz-naive mismatch for empty batch, got {err:?}"
     );
 
-    let err = {
-        let mut scope = budget.scope();
-        fb.prepare(
+    let err = fb
+        .prepare(
             FormingEdit::Append { fine: &single(Tz::Utc), tz: &Tz::Naive, index_name: None },
-            |_, _| Ok(()), &mut scope,
-        ).err().expect("timezone mismatch")
-    };
+            |_, _| Ok(()),
+            &mut budget,
+        )
+        .err()
+        .expect("timezone mismatch");
     assert!(
         matches!(&err, TimeError::Core(VolasError::Value(m)) if m == "cannot append a tz-aware bar to a tz-naive period-aggregated DataFrame"),
         "expected tz-aware/tz-naive mismatch for non-empty batch, got {err:?}"
@@ -67,14 +71,15 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
     assert!(fb.bars().is_none());
 
     let empty_naive = empty(Tz::Naive);
-    let mut scope = budget.scope();
-    let next = fb.prepare(
-        FormingEdit::Append { fine: &empty_naive, tz: &Tz::Naive, index_name: None },
-        |_, _| Ok(()), &mut scope,
-    ).unwrap();
+    let next = fb
+        .prepare(
+            FormingEdit::Append { fine: &empty_naive, tz: &Tz::Naive, index_name: None },
+            |_, _| Ok(()),
+            &mut budget,
+        )
+        .unwrap();
     assert!(next.rows().is_none());
     next.land();
-    scope.commit();
     assert!(fb.bars().is_none());
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
 }

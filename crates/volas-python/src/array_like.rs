@@ -620,8 +620,6 @@ impl Materializes {
         use volas_core::DType;
         let n = len as u128;
         match self {
-            Self::To(DType::F32 | DType::I32) => n.saturating_mul(4),
-            Self::To(DType::F64 | DType::I64 | DType::Datetime) => n.saturating_mul(8),
             Self::To(DType::Utf8) => {
                 let text = match kind {
                     NumpyKind::FixedText => n.saturating_mul(itemsize as u128),
@@ -638,9 +636,10 @@ impl Materializes {
                     | NumpyKind::Object
                     | NumpyKind::Other => 0,
                 };
-                n.saturating_add(1).saturating_mul(8).saturating_add(text)
+                crate::sequence::str_column_bytes(len, text, false)
             }
-            Self::To(DType::Bool) | Self::Undecided => n,
+            Self::To(dtype) => crate::frame_input::fixed_bytes(dtype, len, false),
+            Self::Undecided => n,
             Self::Refused(_) => 0,
         }
     }

@@ -16,8 +16,9 @@ impl FormingBar {
         time_frame: TimeFrame,
         spec: AggSpec,
         state: FormingState,
-        mut scope: volas_core::BudgetScope<'_>,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
+        let mut scope = budget.scope();
         let spec = spec.admitted_in(&mut scope)?;
         let next = Self::from_admitted(time_frame, spec, state);
         next.admit_in(&mut scope)?;
@@ -27,9 +28,8 @@ impl FormingBar {
 
     /// Clone the current period on the serving budget, sharing backing storage.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut scope = budget.scope();
-        let state = self.state.try_clone_in(&mut scope)?;
-        Self::from_state(self.time_frame, self.spec.clone(), state, scope)
+        let state = self.state.try_clone_in(budget)?;
+        Self::from_state(self.time_frame, self.spec.clone(), state, budget)
     }
 
     /// Construct the open period from its fine rows.
@@ -41,15 +41,18 @@ impl FormingBar {
     ) -> std::result::Result<Self, TimeError> {
         let tz = validate_open_bars_input(&bars, &spec)?;
         let key = period_key(&bars, tf, &tz)?;
-        let mut scope = budget.scope();
-        bars.admit_storage_in(&mut scope)?;
-        let aggregate = RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, None, &mut scope)?;
-        Self::from_state(tf, spec, FormingState::open(bars, key, Some(aggregate)), scope)
+        let _held = {
+            let mut scope = budget.scope();
+            bars.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
+        let aggregate = RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, None, budget)?;
+        Self::from_state(tf, spec, FormingState::open(bars, key, Some(aggregate)), budget)
             .map_err(Into::into)
     }
 
     pub(crate) fn from_admitted(time_frame: TimeFrame, spec: AggSpec, state: FormingState) -> Self {
-        Self { time_frame, spec, state }
+        Self { time_frame, spec, state, leases: volas_core::ServingLeases::default() }
     }
 
     /// Seed the open period from the last row of a display frame on the grid.
@@ -60,7 +63,9 @@ impl FormingBar {
         frame: &DataFrame,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, TimeError> {
-        Self::seed_from_display(time_frame, spec, frame, budget, |data, scope| data.try_clone_in_budget(scope))
+        Self::seed_from_display(time_frame, spec, frame, budget, |data, budget| {
+            data.try_clone_in_budget(budget)
+        })
     }
 
     fn seed_from_display(
@@ -68,19 +73,18 @@ impl FormingBar {
         spec: AggSpec,
         data: &DataFrame,
         budget: &mut MemoryBudget,
-        empty_seed: impl FnOnce(&DataFrame, &mut volas_core::BudgetScope<'_>) -> Result<DataFrame>,
+        empty_seed: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<DataFrame>,
     ) -> std::result::Result<Self, TimeError> {
         let (tz, labels) = validate_seeded_grid_input(data, &spec)?;
-        let mut scope = budget.scope();
         let state = match check_labels(tf, tz, labels)? {
-            None => FormingState::EmptySeed(empty_seed(data, &mut scope)?),
+            None => FormingState::EmptySeed(empty_seed(data, budget)?),
             Some(key) => {
                 let end = data.height();
-                let bars = data.slice_rows_in_budget(end - 1, end, SliceMode::LiveAppend, &mut scope)?;
+                let bars = data.slice_rows_in_budget(end - 1, end, SliceMode::LiveAppend, budget)?;
                 FormingState::open(bars, key, None)
             }
         };
-        Self::from_state(tf, spec, state, scope).map_err(Into::into)
+        Self::from_state(tf, spec, state, budget).map_err(Into::into)
     }
 
     /// Re-seed over derived data and keep compatible raw dtypes for an empty schema.
@@ -88,8 +92,8 @@ impl FormingBar {
     pub fn reseeded(&self, data: &DataFrame, budget: &mut MemoryBudget) -> std::result::Result<Self, TimeError> {
         let mut spec = self.spec.clone();
         spec.retain_columns(data);
-        Self::seed_from_display(self.time_frame, spec, data, budget, |empty, scope| {
-            self.empty_seed_for(empty, scope)
+        Self::seed_from_display(self.time_frame, spec, data, budget, |empty, budget| {
+            self.empty_seed_for(empty, budget)
         })
     }
 
@@ -112,18 +116,20 @@ impl FormingBar {
     #[doc(hidden)] pub fn projected(&self, data: &DataFrame, budget: &mut MemoryBudget) -> std::result::Result<Self, TimeError> {
         let mut spec = self.spec.clone();
         spec.retain_columns(data);
-        let mut scope = budget.scope();
         let row = data.height().checked_sub(1)
-            .map(|last| data.slice_rows_in_budget(last, last + 1, SliceMode::ReadOnly, &mut scope))
+            .map(|last| data.slice_rows_in_budget(last, last + 1, SliceMode::ReadOnly, budget))
             .transpose()?;
         let empty_next = (data.height() == 0).then_some(data);
-        let mut projected = self.try_clone(&mut scope)?;
-        projected.spec = spec.admitted_in(&mut scope)?;
+        let mut projected = self.try_clone(budget)?;
+        {
+            let mut scope = budget.scope();
+            projected.spec = spec.admitted_in(&mut scope)?;
+            scope.commit();
+        }
         projected.prepare(
             FormingEdit::Follow { before: row.as_ref(), after: row.as_ref(), empty_next },
-            |_, _| Ok(()), &mut scope,
+            |_, _| Ok(()), budget,
         )?.land();
-        scope.commit();
         Ok(projected)
     }
 
@@ -134,21 +140,20 @@ impl FormingBar {
         mapping: &HashMap<String, String>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let mut scope = budget.scope();
         let (state, spec) = match &self.state {
             FormingState::Unseeded => (FormingState::Unseeded, self.spec.clone()),
             FormingState::EmptySeed(raw) => {
-                let renamed = raw.rename_in_budget(mapping, &mut scope)?;
+                let renamed = raw.rename_in_budget(mapping, budget)?;
                 let spec = self.spec.renamed(raw.names(), renamed.names());
                 (FormingState::EmptySeed(renamed), spec)
             }
             FormingState::Open { bars, key, .. } => {
-                let renamed = bars.rename_in_budget(mapping, &mut scope)?;
+                let renamed = bars.rename_in_budget(mapping, budget)?;
                 let spec = self.spec.renamed(bars.names(), renamed.names());
                 (FormingState::open(renamed, *key, None), spec)
             }
         };
-        Self::from_state(self.time_frame, spec, state, scope)
+        Self::from_state(self.time_frame, spec, state, budget)
     }
 
     /// Move the open period's bars and empty seed into `data`'s timezone using `rezone`
@@ -171,32 +176,29 @@ impl FormingBar {
         {
             return Ok(None);
         }
-        let mut scope = budget.scope();
-        let state = (|scope: &mut volas_core::BudgetScope<'_>| -> std::result::Result<Option<FormingState>, TimeError> {
-            match &self.state {
-                FormingState::Unseeded => Ok(Some(FormingState::Unseeded)),
-                FormingState::EmptySeed(seed) => {
-                    Ok(Some(FormingState::EmptySeed(rezone(seed, scope)?)))
-                }
-                FormingState::Open { bars, .. } => {
-                    let Some(key) = labels.last().copied().map(InstantNs) else {
-                        return Ok(None);
-                    };
-                    let moved = rezone(bars, scope)?;
-                    let IndexKind::Datetime(ts, _) = moved.index().kind() else {
-                        return Ok(None);
-                    };
-                    if !ts.iter().all(|&t| cursor.period_start(t).ok() == Some(key.0)) {
-                        return Ok(None);
-                    }
-                    validate_open_bars_input(&moved, &self.spec)?;
-                    Ok(Some(FormingState::open(moved, key, None)))
-                }
+        let state = match &self.state {
+            FormingState::Unseeded => Some(FormingState::Unseeded),
+            FormingState::EmptySeed(seed) => {
+                Some(FormingState::EmptySeed(rezone(seed, budget)?))
             }
-        })(&mut scope)?;
+            FormingState::Open { bars, .. } => {
+                let Some(key) = labels.last().copied().map(InstantNs) else {
+                    return Ok(None);
+                };
+                let moved = rezone(bars, budget)?;
+                let IndexKind::Datetime(ts, _) = moved.index().kind() else {
+                    return Ok(None);
+                };
+                if !ts.iter().all(|&t| cursor.period_start(t).ok() == Some(key.0)) {
+                    return Ok(None);
+                }
+                validate_open_bars_input(&moved, &self.spec)?;
+                Some(FormingState::open(moved, key, None))
+            }
+        };
         let Some(state) = state else {
             return Ok(None);
         };
-        Self::from_state(self.time_frame, self.spec.clone(), state, scope).map(Some).map_err(Into::into)
+        Self::from_state(self.time_frame, self.spec.clone(), state, budget).map(Some).map_err(Into::into)
     }
 }

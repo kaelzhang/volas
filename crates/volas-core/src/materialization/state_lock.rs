@@ -1,4 +1,16 @@
 //! A small lock for state owners whose cold path has an allocation bound.
+//!
+//! # Platform rationale (V-15)
+//!
+//! On Apple targets (`target_vendor = "apple"`), `std::sync::Mutex` on older
+//! macOS / libSystem toolchains lazily heap-allocates a 64-byte boxed
+//! `pthread_mutex_t` on first lock, which violates `volas-core`'s zero-surprise
+//! allocation bound on cold ledger/admission paths and breaks strict allocator
+//! accounting tests. Wrapping `libc::os_unfair_lock` inline avoids any hidden
+//! heap allocation, provides kernel-mediated priority-inheriting sleep under
+//! contention, and keeps `StateLock<T>` small and inline. On non-Apple targets
+//! `std::sync::Mutex` is already an inline futex-backed lock (no heap box), so
+//! `StateLock<T>` delegates directly to it.
 
 use std::ops::DerefMut;
 

@@ -6,6 +6,7 @@ use super::{
 use crate::buf::{f64_column_from_admitted, missing_prefix_validity};
 use crate::missing::{classify_row, scatter_f64_column, KernelRow};
 use crate::{Clock, IndicatorOptions};
+use volas_core::materialization::{buffer_bytes, vec_bytes};
 use volas_core::{Buffer, Validity};
 
 struct ObservationPlanSummary {
@@ -78,17 +79,10 @@ impl WindowRequest {
         source: &Column,
         other: Option<&Column>,
         origin: usize,
-        budget: &mut MemoryBudget,
     ) -> Result<Option<ObservationPlanSummary>> {
         self.validate_parameters()?;
         self.validate_operand_shapes(source, other)?;
         self.require_observation_trailing(other.is_some())?;
-        let floor = self.retained_floor_bytes(source);
-        if floor > budget.remaining() {
-            let scope = budget.scope();
-            let workspace = scope.workspace("windowed column bytes");
-            drop(workspace.reserve(source.len(), floor)?);
-        }
         if !self.has_observation_gaps(source) {
             return Ok(None);
         }
@@ -131,74 +125,100 @@ impl WindowRequest {
         origin: usize,
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
-        let Some(summary) = self.prepare_observation_trailing(source, other, origin, budget)? else {
+        self.validate_parameters()?;
+        self.validate_operand_shapes(source, other)?;
+        self.require_observation_trailing(other.is_some())?;
+        let role = "windowed column bytes";
+        {
+            let mut scope = budget.scope();
+            let _floor = scope.pre_reserve(
+                role,
+                source.len(),
+                super::WindowPlan::admission_floor(self, source, None),
+            )?;
+        }
+        let Some(summary) = self.prepare_observation_trailing(source, other, origin)? else {
             return self.run_from(source, other, origin, budget);
         };
         let n = source.len();
         let count = summary.count;
-        let role = "windowed column bytes";
         if count == 0 {
-            let scope = budget.scope();
-            let workspace = scope.workspace(role);
-            let mut values = workspace.vec(n)?;
+            let mut scope = budget.scope();
+            let mut sink = scope.pre_reserve(role, n, buffer_bytes::<f64>(n))?;
+            let mut values = sink.vec(n)?;
             for _ in 0..n {
-                values.try_push(0.0, &workspace)?;
+                values.try_push(0.0, &mut sink)?;
             }
-            let validity = missing_prefix_validity(n, n, &workspace)?;
-            let out = f64_column_from_admitted(values, validity, &workspace)?;
+            let validity = missing_prefix_validity(n, n, &sink)?;
+            let out = f64_column_from_admitted(values, validity, &mut sink)?;
+            drop(sink);
             scope.commit();
             return Ok(out);
         }
         let policy = self.effective_nan_policy();
         let is_gap = |row: usize| classify_row(&[source], row, policy) == KernelRow::Gap;
+        let compact_col_bytes = match summary.compact_dtype {
+            DType::I64 => buffer_bytes::<i64>(count),
+            DType::I32 => buffer_bytes::<i32>(count),
+            DType::F32 => buffer_bytes::<f32>(count),
+            _ => buffer_bytes::<f64>(count),
+        };
+        let stage_peak = vec_bytes::<usize>(count)
+            .saturating_add(compact_col_bytes)
+            .max(buffer_bytes::<f64>(n));
         let mut scope = budget.scope();
-        let workspace = scope.workspace(role);
-        let mut positions = workspace.vec::<usize>(count)?;
-        for row in 0..n {
-            if !is_gap(row) {
-                positions.try_push(row, &workspace)?;
-            }
-        }
-        let compact_col = match summary.compact_dtype {
-            DType::I64 => {
-                let values = source.as_i64().expect("I64 column");
-                let mut compact_vals = workspace.vec::<i64>(count)?;
-                for &row in positions.as_slice() {
-                    compact_vals.try_push(values[row], &workspace)?;
+        let (positions, compact_col) = {
+            let mut sink = scope.pre_reserve(role, n, stage_peak)?;
+            let mut positions = sink.vec::<usize>(count)?;
+            for row in 0..n {
+                if !is_gap(row) {
+                    positions.try_push(row, &mut sink)?;
                 }
-                Column::from_i64_buffer(Buffer::from_admitted(compact_vals, &workspace)?, Validity::dense())?
             }
-            DType::I32 => {
-                let mut compact_vals = workspace.vec::<i32>(count)?;
-                for &row in positions.as_slice() {
-                    compact_vals.try_push(source.get_f64(row) as i32, &workspace)?;
+            let compact_col = match summary.compact_dtype {
+                DType::I64 => {
+                    let values = source.as_i64().expect("I64 column");
+                    let mut compact_vals = sink.vec::<i64>(count)?;
+                    for &row in positions.as_slice() {
+                        compact_vals.try_push(values[row], &mut sink)?;
+                    }
+                    Column::from_i64_buffer(Buffer::from_admitted(compact_vals, &mut sink)?, Validity::dense())?
                 }
-                Column::from_i32_buffer(Buffer::from_admitted(compact_vals, &workspace)?, Validity::dense())?
-            }
-            DType::F32 => {
-                let mut compact_vals = workspace.vec::<f32>(count)?;
-                for &row in positions.as_slice() {
-                    compact_vals.try_push(source.get_f64(row) as f32, &workspace)?;
+                DType::I32 => {
+                    let mut compact_vals = sink.vec::<i32>(count)?;
+                    for &row in positions.as_slice() {
+                        compact_vals.try_push(source.get_f64(row) as i32, &mut sink)?;
+                    }
+                    Column::from_i32_buffer(Buffer::from_admitted(compact_vals, &mut sink)?, Validity::dense())?
                 }
-                Column::from_f32_buffer(Buffer::from_admitted(compact_vals, &workspace)?, Validity::dense())?
-            }
-            _ => {
-                let mut compact_vals = workspace.vec::<f64>(count)?;
-                for &row in positions.as_slice() {
-                    compact_vals.try_push(source.get_f64(row), &workspace)?;
+                DType::F32 => {
+                    let mut compact_vals = sink.vec::<f32>(count)?;
+                    for &row in positions.as_slice() {
+                        compact_vals.try_push(source.get_f64(row) as f32, &mut sink)?;
+                    }
+                    Column::from_f32_buffer(Buffer::from_admitted(compact_vals, &mut sink)?, Validity::dense())?
                 }
-                f64_column_from_admitted(compact_vals, Validity::dense(), &workspace)?
-            }
+                _ => {
+                    let mut compact_vals = sink.vec::<f64>(count)?;
+                    for &row in positions.as_slice() {
+                        compact_vals.try_push(source.get_f64(row), &mut sink)?;
+                    }
+                    f64_column_from_admitted(compact_vals, Validity::dense(), &mut sink)?
+                }
+            };
+            (positions, compact_col)
         };
         let compact_out = {
-            let mut run_scope = scope.scope();
-            let out = self.run_from(&compact_col, None, 0, &mut run_scope)?;
+            let mut run_scope = scope.nested_scope();
+            let out = self.run_in_scope(&compact_col, None, 0, &mut run_scope)?;
             drop(compact_col);
             run_scope.commit();
             out
         };
-        let scatter_ws = scope.workspace(role);
-        let out = scatter_f64_column(n, positions.as_slice(), &compact_out, &scatter_ws)?;
+        let out = {
+            let mut scatter_sink = scope.sink(role);
+            scatter_f64_column(n, positions.as_slice(), &compact_out, &mut scatter_sink)?
+        };
         drop((compact_out, positions));
         scope.commit();
         Ok(out)

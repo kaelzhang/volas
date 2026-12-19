@@ -19,7 +19,8 @@ data = np.ones(n, dtype=np.float64)
 data[1] = np.nan
 missing = np.zeros(n, dtype=bool)
 missing[1] = True
-bitmap_bytes = ((n + 63) // 64) * 8
+# Materialized Validity holds its u64 words plus Validity::OWNER_BYTES (152 + 144 = 296).
+bitmap_bytes = ((n + 63) // 64) * 8 + 296
 s = volas.Series.from_arrow(pa.array(data, mask=missing), copy=False, max_bytes=bitmap_bytes)
 mask = np.arange(n) % 2 == 0
 cond = volas.Series.from_arrow(pa.array(mask))

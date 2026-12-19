@@ -43,8 +43,10 @@ fn ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 fn rolling_max_min_van_herk_fast_path_matches_separate_kernels() {
     let (_, high, low, _) = ohlc(64);
     let opt = prop_options();
-    let ws = crate::raw::codec_test_support::workspace();
-    let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, &ws, 0).unwrap();
+    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("indicator codec test");
+    let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, &mut ws, 0).unwrap();
     let want_h = values(prod_kern::rolling_max(&col(&high), 17, opt, &mut budget()).unwrap());
     let want_l = values(prod_kern::rolling_min(&col(&low), 17, opt, &mut budget()).unwrap());
     assert_f64_same(&hh, &want_h);
@@ -228,7 +230,7 @@ fn rsi_cmo_resume_one_guards_and_match_vec_resume() {
 
 #[test]
 fn scalar_continuations_admit_only_complete_compatible_activity() {
-    use crate::raw::codec_test_support::{capture_words, resume_one, workspace};
+    use crate::raw::codec_test_support::{capture_words, resume_one};
     use crate::{IndicatorCodec, IndicatorKernel};
     use crate::{Clock, IndicatorOptions};
     let d: Vec<f64> = (0..60).map(|i| 100.0 + i as f64).collect();
@@ -276,14 +278,16 @@ fn scalar_continuations_admit_only_complete_compatible_activity() {
         IndicatorOptions::default(),
     )
     .unwrap();
-    let ws = workspace();
+    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("indicator codec test");
     let hc = volas_core::Column::f64(h.clone());
     let lc = volas_core::Column::f64(l.clone());
     let cc = volas_core::Column::f64(c.clone());
-    let mut adxr_state = adxr_codec.capture(&[&hc, &lc, &cc], 0, 0..30, &ws).unwrap();
+    let mut adxr_state = adxr_codec.capture(&[&hc, &lc, &cc], 0, 0..30, &mut ws).unwrap();
     assert!(matches!(
         adxr_codec
-            .advance_row(&mut adxr_state, 30, &[Some(h[30]), Some(l[30]), Some(c[30])], Clock::Observations, &ws)
+            .advance_row(&mut adxr_state, 30, &[Some(h[30]), Some(l[30]), Some(c[30])], Clock::Observations, &mut ws)
             .unwrap(),
         crate::resume::StepOutcome::Value(Some(_))
     ));

@@ -1,7 +1,9 @@
 use volas_core::index::SharedIndex;
 use volas_core::column::selection::{Keep, Replacement, Selection};
 use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, vec_bytes};
-use volas_core::{Column, Index, IndexKind, MemoryBudget, Series, StrBuffer, VolasError};
+use volas_core::{
+    BudgetLedgerHandle, Column, Index, IndexKind, MemoryBudget, Series, StrBuffer, VolasError,
+};
 
 #[test]
 fn scalar_fill_admits_exact_bytes_and_preserves_wide_integers() {
@@ -15,12 +17,14 @@ fn scalar_fill_admits_exact_bytes_and_preserves_wide_integers() {
     ).unwrap();
     let peak = buffer_bytes::<i64>(3) as u64;
     assert_eq!(prepare().peak_bytes(), u128::from(peak));
-    let mut short = MemoryBudget::with_cap(Some(peak - 1));
+    let short_h = BudgetLedgerHandle::with_cap(peak - 1);
+    let mut short = short_h.open_budget();
     assert!(matches!(prepare().execute(&mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.committed(), 0);
-    let mut exact = MemoryBudget::with_cap(Some(peak));
+    assert_eq!(short_h.committed(), 0);
+    let exact_h = BudgetLedgerHandle::with_cap(peak);
+    let mut exact = exact_h.open_budget();
     let output = prepare().execute(&mut exact).unwrap();
-    assert_eq!(exact.committed(), u128::from(peak));
+    assert_eq!(exact_h.committed(), u128::from(peak));
     assert_eq!(output.as_i64().unwrap(), [large, 3, 7]);
     assert!(!output.has_missing());
 }
@@ -35,16 +39,18 @@ fn drop_missing_admits_positions_data_and_index_together() {
     let index_bytes = utf8_buffer_bytes(2, 2);
     let committed = data_bytes + index_bytes + SharedIndex::BYTES;
     let peak = (committed + vec_bytes::<usize>(2)) as u64;
-    let mut short = MemoryBudget::with_cap(Some(peak - 1));
+    let short_h = BudgetLedgerHandle::with_cap(peak - 1);
+    let mut short = short_h.open_budget();
     assert!(matches!(series.drop_missing(&mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.committed(), 0);
-    let mut exact = MemoryBudget::with_cap(Some(peak));
+    assert_eq!(short_h.committed(), 0);
+    let exact_h = BudgetLedgerHandle::with_cap(peak);
+    let mut exact = exact_h.open_budget();
     let out = series.drop_missing(&mut exact).unwrap();
-    assert_eq!(exact.committed(), committed);
+    assert_eq!(exact_h.committed(), committed);
     assert_eq!(out.data().as_i64().unwrap(), [large, 7]);
     assert_eq!(out.index().label_at(0).as_str(), Some("a"));
     assert_eq!(out.index().label_at(1).as_str(), Some("c"));
-    let unchanged = out.drop_missing(&mut MemoryBudget::with_cap(Some(0))).unwrap();
+    let unchanged = out.drop_missing(&mut MemoryBudget::with_cap(0)).unwrap();
     assert!(out.index().ptr_eq(unchanged.index()));
     assert_eq!(out.data().storage_identity(), unchanged.data().storage_identity());
 }

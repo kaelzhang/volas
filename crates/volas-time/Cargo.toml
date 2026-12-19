@@ -9,7 +9,9 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-exclude = ["tests/forming_fold_allocations.rs"]
 
 [dependencies]
 volas-core = { workspace = true }
+
+[dev-dependencies]
+volas-core = { workspace = true, features = ["test-support"] }

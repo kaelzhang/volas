@@ -82,7 +82,7 @@ impl Capacity {
             self.cap_source
                 .over_limit(count, role, u128::from(used).saturating_add(peak))
         } else {
-            self.cap_source.workspace_exhausted(count, role)
+            self.cap_source.workspace_exhausted(count, role, peak)
         }
     }
 

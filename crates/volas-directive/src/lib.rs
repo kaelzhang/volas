@@ -34,8 +34,9 @@ pub use types::{Ast, Continuation, Op};
 extern crate self as volas_directive;
 
 #[cfg(test)]
-#[path = "../../volas-core/tests/support/allocation.rs"]
-mod test_allocation;
+#[global_allocator]
+static ALLOCATOR: volas_core::test_support::CountingAllocator =
+    volas_core::test_support::CountingAllocator;
 
 #[cfg(test)]
 #[path = "../tests/support/memory_subprocess.rs"]

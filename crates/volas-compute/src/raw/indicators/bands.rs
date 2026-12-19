@@ -58,7 +58,7 @@ pub(crate) fn boll_band_admitted(
     period: usize,
     times: f64,
     line: BollLine,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     kernels::rolling_dispersion_projected(
         close, period, workspace,
@@ -144,7 +144,7 @@ pub fn accbands_band_pass(
     period: usize,
     upper: bool,
     within_band: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if high.len() != low.len() { return Ok(Vec::new()); }
     let (mut raw, raw_owner) = workspace.vec::<f64>(high.len())?.into_parts();
@@ -209,7 +209,7 @@ fn log_return_wide(now: f64, prior: f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn accbands_step_at(
     period: usize, upper: bool, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
-    budget: &volas_numeric::SpillBudget, workspace: &volas_core::materialization::AdmittedWorkspace,
+    budget: &volas_numeric::SpillBudget, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Option<f64>> {
     let memory = |_| workspace.over_budget_for_spill("acceleration band recovery");
     let Some(value) = kernels::sma_step(period, row, |j| {

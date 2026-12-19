@@ -133,15 +133,26 @@ impl LiveFrame {
         )?;
         self.verify_checkpoints(&anchors, &binding_key, options, since, end)?;
 
-        let mut scope = budget.scope();
-        values.admit_storage_in(&mut scope)?;
-        let workspace = scope.workspace("installed cache anchors");
-        let history = Anchors::from_checkpoints(anchors, &workspace)?;
+        let val_leases = {
+            let mut scope = budget.scope();
+            values.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
+        let history = {
+            let mut scope = budget.scope();
+            let h = {
+                let mut sink = scope.sink("installed cache anchors");
+                Anchors::from_checkpoints(anchors, &mut sink)?
+            };
+            scope.commit();
+            h
+        };
 
         if let Some(pos) = self.frame.column_pos(name) {
             self.frame.replace_column_at(pos, values)?;
+            self.column_leases = val_leases;
         } else {
-            self.frame.set_column_in_budget(name, values, &mut scope)?;
+            super::append_frame_column_leased(&mut self.frame, name, values, budget)?;
         }
         let pos = self.frame.require_column_pos(name)?;
         let mut meta = ComputedMeta::new(
@@ -157,7 +168,6 @@ impl LiveFrame {
         meta.note_written(&self.frame.columns()[pos], self.origin, 0, self.frame.height());
         self.computed.insert(Arc::from(name), meta);
         self.refresh_first_computed();
-        scope.commit();
         Ok(true)
     }
 
@@ -219,35 +229,44 @@ impl LiveFrame {
         self.verify_checkpoints(&anchors, &binding_key, options, since, end_abs)?;
 
         let pos = self.frame.require_column_pos(name)?;
+        let tail_leases = {
+            let mut scope = budget.scope();
+            tail.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
         let mut scope = budget.scope();
-        tail.admit_storage_in(&mut scope)?;
         let existing = &self.frame.columns()[pos];
         let next_col = if from == 0 && end_rel == height {
             tail
-        } else if end_rel == height {
-            Column::join_segments_in(
-                &[
-                    ColumnSegment::Slice(existing, 0..from),
-                    ColumnSegment::Slice(&tail, 0..tail.len()),
-                ],
-                &mut scope,
-            )?
         } else {
-            Column::join_segments_in(
-                &[
-                    ColumnSegment::Slice(existing, 0..from),
-                    ColumnSegment::Slice(&tail, 0..tail.len()),
-                    ColumnSegment::Slice(existing, end_rel..height),
-                ],
-                &mut scope,
-            )?
+            let mut sink = scope.sink("cache advance join");
+            if end_rel == height {
+                volas_core::column::join::join_segments_in(
+                    &[
+                        ColumnSegment::Slice(existing, 0..from),
+                        ColumnSegment::Slice(&tail, 0..tail.len()),
+                    ],
+                    &mut sink,
+                )?
+            } else {
+                volas_core::column::join::join_segments_in(
+                    &[
+                        ColumnSegment::Slice(existing, 0..from),
+                        ColumnSegment::Slice(&tail, 0..tail.len()),
+                        ColumnSegment::Slice(existing, end_rel..height),
+                    ],
+                    &mut sink,
+                )?
+            }
         };
-        let workspace = scope.workspace("cache advance anchors");
         let meta = self.computed.get_mut(name).expect("checked above");
-        if replace_anchors {
-            meta.anchors = Anchors::from_checkpoints(anchors, &workspace)?;
-        } else {
-            meta.anchors.merge_in(anchors, &workspace)?;
+        {
+            let mut sink = scope.sink("cache advance anchors");
+            if replace_anchors {
+                meta.anchors = Anchors::from_checkpoints(anchors, &mut sink)?;
+            } else {
+                meta.anchors.merge_in(anchors, &mut sink)?;
+            }
         }
         self.frame.replace_column_at(pos, next_col)?;
         meta.since = since;
@@ -259,6 +278,7 @@ impl LiveFrame {
         meta.lost = None;
         meta.note_written(&self.frame.columns()[pos], self.origin, from, end_rel);
         scope.commit();
+        self.column_leases = tail_leases;
         Ok(true)
     }
 
@@ -314,10 +334,16 @@ impl LiveFrame {
         self.verify_checkpoints(&anchors, &new_binding_key, options, since, end)?;
 
         let pos = self.frame.require_column_pos(name)?;
+        let val_leases = {
+            let mut scope = budget.scope();
+            values.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
         let mut scope = budget.scope();
-        values.admit_storage_in(&mut scope)?;
-        let workspace = scope.workspace("cache rebind anchors");
-        let history = Anchors::from_checkpoints(anchors, &workspace)?;
+        let history = {
+            let mut sink = scope.sink("cache rebind anchors");
+            Anchors::from_checkpoints(anchors, &mut sink)?
+        };
         self.frame.replace_column_at(pos, values)?;
 
         let meta = self.computed.get_mut(name).expect("checked above");
@@ -340,6 +366,7 @@ impl LiveFrame {
         }
         meta.note_written(&self.frame.columns()[pos], self.origin, 0, height);
         scope.commit();
+        self.column_leases = val_leases;
         Ok(true)
     }
 

@@ -1,9 +1,9 @@
 use std::ops::Deref;
 
 use super::Index;
-use crate::buffer::StorageCharge;
-use crate::materialization::AdmittedArc;
-use crate::Result;
+use crate::buffer::{OwnerVisit, StorageCharge};
+use crate::materialization::{AdmittedArc, AllocSink};
+use crate::{MemoryBudget, Result};
 
 struct IndexCell {
     index: Index,
@@ -30,53 +30,62 @@ impl SharedIndex {
         )?))
     }
 
-    pub(crate) fn try_new_in(index: Index, scope: &mut crate::BudgetScope<'_>) -> Result<Self> {
+    pub(crate) fn try_new_in(index: Index, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
         let name_bytes = index
             .name
             .as_ref()
             .map_or(0, |name| name.capacity() as u128);
-        let ws = scope.workspace("frame shared index");
+        let mut idx_sink = sink.with_role("frame shared index");
         let name_charge = if name_bytes > 0 {
-            let reservation = ws.reserve(1, name_bytes)?;
-            let owner = reservation.publish_from_scope(scope, name_bytes)?;
+            let owner = idx_sink.carve_owner(1, name_bytes)?;
             StorageCharge::owned(owner)
         } else {
             StorageCharge::default()
         };
         let cell = IndexCell { index, name_charge };
-        Ok(Self(AdmittedArc::try_new(cell, &ws)?))
+        Ok(Self(idx_sink.arc(cell)?))
     }
 
-    pub(crate) fn try_new_in_batch(
-        index: Index,
-        batch: &mut crate::materialization::AdmittedBatch,
-    ) -> Result<Self> {
-        let name_bytes = index
-            .name
-            .as_ref()
-            .map_or(0, |name| name.capacity() as u128);
-        let name_charge = if name_bytes > 0 {
-            let owner = batch.carve_owner(1, name_bytes, "frame shared index")?;
-            StorageCharge::owned(owner)
-        } else {
-            StorageCharge::default()
+    pub fn try_new_in_budget(index: Index, budget: &mut MemoryBudget) -> Result<Self> {
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.sink("frame shared index");
+            Self::try_new_in(index, &mut sink)?
         };
-        let cell = IndexCell { index, name_charge };
-        Ok(Self(batch.take_arc(cell, "frame shared index")?))
+        scope.commit();
+        Ok(out)
     }
 
-    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
-        self.0.owner().admit_in(scope)?;
+    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(OwnerVisit<'_>)) {
+        f(OwnerVisit::Owner {
+            owner: self.0.owner(),
+            count: 1,
+            fallback_bytes: 0,
+            role: "frame shared index",
+        });
         let name_bytes = self
             .0
             .index
             .name
             .as_ref()
             .map_or(0, |name| name.capacity() as u128);
-        self.0
-            .name_charge
-            .admit(scope, 1, name_bytes, "frame shared index")?;
-        self.0.index.admit_storage_in(scope)
+        f(OwnerVisit::StorageCharge {
+            charge: &self.0.name_charge,
+            count: 1,
+            bytes: name_bytes,
+            role: "frame shared index",
+        });
+        self.0.index.visit_owners(f);
+    }
+
+    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+        let mut res = Ok(());
+        self.visit_owners(&mut |visit| {
+            if res.is_ok() {
+                res = visit.admit_in(scope);
+            }
+        });
+        res
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {

@@ -1,31 +1,37 @@
 use volas_core::index::SharedIndex;
 use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes};
-use volas_core::{Column, ColumnView, DType, Index, IndexKind, MemoryBudget, Series, StrBuffer, Tz, UnaryOp, VolasError};
+use volas_core::{
+    BudgetLedgerHandle, Column, ColumnView, DType, Index, IndexKind, Series, StrBuffer, Tz,
+    UnaryOp, VolasError,
+};
 
 #[test]
 fn column_admission_exposes_named_operations() {
     let values = Column::i32(vec![3, 4, 5]);
     let op = UnaryOp::Shift { n: 1 };
-    let mut short = MemoryBudget::with_cap(Some(0));
+    let short_h = BudgetLedgerHandle::with_cap(0);
+    let mut short = short_h.open_budget();
     assert!(matches!(
         values.unary_in_budget(op, &mut short),
         Err(VolasError::Memory(message)) if message.message.contains("shifted values")
     ));
-    assert_eq!(short.committed(), 0);
+    assert_eq!(short_h.committed(), 0);
 
     let peak = (buffer_bytes::<i32>(3) + validity_bytes(3)) as u64;
-    let mut too_small = MemoryBudget::with_cap(Some(peak - 1));
+    let too_small_h = BudgetLedgerHandle::with_cap(peak - 1);
+    let mut too_small = too_small_h.open_budget();
     assert!(matches!(values.unary_in_budget(op, &mut too_small), Err(VolasError::Memory(_))));
-    assert_eq!(too_small.committed(), 0);
+    assert_eq!(too_small_h.committed(), 0);
 
-    let mut exact = MemoryBudget::with_cap(Some(peak));
+    let exact_h = BudgetLedgerHandle::with_cap(peak);
+    let mut exact = exact_h.open_budget();
     let output = values.unary_in_budget(op, &mut exact).unwrap();
     let ColumnView::I32(values, _) = output.view() else {
         panic!("shift must preserve int32");
     };
     assert_eq!(&values.as_slice()[1..], &[3, 4]);
     assert_eq!(output.validity_mask(true).unwrap(), [false, true, true]);
-    assert_eq!(exact.committed(), u128::from(peak));
+    assert_eq!(exact_h.committed(), u128::from(peak));
 }
 
 #[test]
@@ -96,11 +102,13 @@ fn series_drop_and_index_take_share_label_layout() {
                 (committed_expected + vec_bytes::<usize>(positions.len())) as usize
             };
             if peak > 0 {
-                let mut short = MemoryBudget::with_cap(Some(peak as u64 - 1));
+                let short_h = BudgetLedgerHandle::with_cap(peak as u64 - 1);
+                let mut short = short_h.open_budget();
                 assert!(matches!(series.drop_missing(&mut short), Err(VolasError::Memory(_))));
-                assert_eq!(short.committed(), 0);
+                assert_eq!(short_h.committed(), 0);
             }
-            let mut exact = MemoryBudget::with_cap(Some(peak as u64));
+            let exact_h = BudgetLedgerHandle::with_cap(peak as u64);
+            let mut exact = exact_h.open_budget();
             let out = series.drop_missing(&mut exact).unwrap();
             assert_eq!(out.name(), series.name());
             assert_eq!(out.index().name(), index.name());
@@ -131,11 +139,37 @@ fn series_drop_and_index_take_share_label_layout() {
                     _ => panic!("an unchanged selection keeps the index kind"),
                 }
                 assert_eq!(out.data().storage_identity(), series.data().storage_identity());
-                assert_eq!(exact.committed(), 0);
+                assert_eq!(exact_h.committed(), 0);
             } else {
                 assert_eq!(out.index().slice_bytes(0, out.len()), index_bytes as u128);
-                assert_eq!(exact.committed(), committed_expected);
+                assert_eq!(exact_h.committed(), committed_expected);
             }
         }
     }
+}
+
+#[test]
+fn tz_localize_in_budget_charges_exact_single_buffer_and_frees_on_drop() {
+    let n = 64usize;
+    let stamps: Vec<i64> = (0..n).map(|i| 1_700_000_000_000_000_000 + (i as i64) * 1_000_000_000).collect();
+    let naive = Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Naive)).unwrap();
+    let target = Tz::Offset(7200);
+    let exact = buffer_bytes::<i64>(n);
+
+    let short_h = BudgetLedgerHandle::with_cap((exact - 1) as u64);
+    let mut short = short_h.open_budget();
+    assert!(matches!(
+        naive.tz_localize_in_budget(Some(target.clone()), &mut short),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(short_h.committed(), 0);
+
+    let exact_h = BudgetLedgerHandle::with_cap(exact as u64);
+    let mut exact_budget = exact_h.open_budget();
+    let localized = naive.tz_localize_in_budget(Some(target), &mut exact_budget).unwrap();
+    assert_eq!(exact_h.committed(), exact);
+    assert_eq!(exact_h.report().peak_committed_bytes, exact);
+    assert_eq!(localized.len(), n);
+    drop(localized);
+    assert_eq!(exact_h.committed(), 0);
 }

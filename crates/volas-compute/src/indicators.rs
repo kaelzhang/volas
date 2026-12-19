@@ -758,12 +758,12 @@ mod budget_admission_tests {
         let opts = IndicatorOptions::default();
         // Old estimate was 1 line (8*n = 8192); real peak holds `up` + `out` (16*n = 16384)
         // plus bitmap/owner bookkeeping (single-allocation `dense_output`).
-        let mut under = MemoryBudget::with_cap(Some(14_000));
+        let mut under = MemoryBudget::with_cap(14_000);
         assert!(
             matches!(psy(&close, 12, 0, opts, &mut under), Err(VolasError::Memory(_))),
             "psy must refuse a budget between 1-line estimate and 2-line real peak"
         );
-        let mut exact = MemoryBudget::with_cap(Some(18_000));
+        let mut exact = MemoryBudget::with_cap(18_000);
         assert!(psy(&close, 12, 0, opts, &mut exact).is_ok());
     }
 
@@ -777,7 +777,7 @@ mod budget_admission_tests {
         let opts = IndicatorOptions::default();
         // `cdl_stalledpattern` holds `out` + 4 average series = 5 lines (40*n = 40960)
         // plus ~8608 bytes of output column + bookkeeping.
-        let mut under = MemoryBudget::with_cap(Some(30_000));
+        let mut under = MemoryBudget::with_cap(30_000);
         assert!(
             matches!(
                 cdl_stalledpattern(&open, &high, &low, &close, 0, opts, &mut under),
@@ -785,7 +785,7 @@ mod budget_admission_tests {
             ),
             "candle pattern must refuse a budget between 1-line estimate and multi-series peak"
         );
-        let mut exact = MemoryBudget::with_cap(Some(51_000));
+        let mut exact = MemoryBudget::with_cap(51_000);
         assert!(cdl_stalledpattern(&open, &high, &low, &close, 0, opts, &mut exact).is_ok());
     }
 
@@ -799,7 +799,7 @@ mod budget_admission_tests {
         let opts = IndicatorOptions::default();
         // Wide fallback holds `out` (8*n) + 4 `Vec<Wide>` (64*n) + slice `reserved` (8*n)
         // + 1 `Vec<Wide>` mean (16*n) = 96*n = 98304 plus ~8608 bytes of column + bookkeeping.
-        let mut under = MemoryBudget::with_cap(Some(50_000));
+        let mut under = MemoryBudget::with_cap(50_000);
         assert!(
             matches!(
                 cdl_doji(&open, &high, &low, &close, 0, opts, &mut under),
@@ -807,7 +807,7 @@ mod budget_admission_tests {
             ),
             "wide candle fallback must refuse a budget below its wide peak"
         );
-        let mut exact = MemoryBudget::with_cap(Some(110_000));
+        let mut exact = MemoryBudget::with_cap(110_000);
         assert!(cdl_doji(&open, &high, &low, &close, 0, opts, &mut exact).is_ok());
     }
 
@@ -822,12 +822,12 @@ mod budget_admission_tests {
         // `cdl_doji` holds `out` (8*n = 8192) + 1 average series (8*n = 8192) = 16384
         // plus workspace owner bytes (~48 B); charging the output column twice would push
         // the requirement to ~25 KB.
-        let mut under = MemoryBudget::with_cap(Some(15_000));
+        let mut under = MemoryBudget::with_cap(15_000);
         assert!(
             matches!(cdl_doji(&open, &high, &low, &close, 0, opts, &mut under), Err(VolasError::Memory(_))),
             "cdl_doji must still refuse budgets below its 2-column true peak"
         );
-        let mut tight = MemoryBudget::with_cap(Some(18_000));
+        let mut tight = MemoryBudget::with_cap(18_000);
         assert!(
             cdl_doji(&open, &high, &low, &close, 0, opts, &mut tight).is_ok(),
             "cdl_doji must not double-charge the output column"

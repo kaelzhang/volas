@@ -23,7 +23,7 @@ use crate::coerce::{
 };
 use crate::convert::borrowed;
 use crate::errors::pyerr;
-use crate::frame_budget::HeldPeak;
+use crate::frame_budget::PeakEnvelope;
 use crate::masked_array::MaskedArrayPlan;
 use crate::sequence::{
     admit_cells, declared_cells, declared_len, held_rows_with_layout, is_binary_scalar,
@@ -123,9 +123,9 @@ pub(crate) enum PyColumnPlan<'py> {
 
 /// An input inspected while its frame is planned: its plan, or a sequence of declared
 /// rows — no list, tuple, array or pandas object — read only once every input of the
-/// frame was priced ([`FrameBudget::plan`]).
+/// frame was priced ([`FrameBudget::plan_in`]).
 ///
-/// [`FrameBudget::plan`]: crate::frame_budget::FrameBudget::plan
+/// [`FrameBudget::plan_in`]: crate::frame_budget::FrameBudget::plan_in
 pub(crate) enum Inspected<'py> {
     Planned(Box<PyColumnPlan<'py>>),
     /// A sequence and the rows it declared: the rows its contract holds it to.
@@ -353,15 +353,15 @@ impl<'py> Inspected<'py> {
     /// The input's plan: a pending sequence read, once, into the list of cells and
     /// classified in the same single pass into its [`CellLayout`].
     pub(crate) fn read(
-        self, peak: impl FnOnce() -> HeldPeak, budget: &volas_core::MemoryBudget, role: &'static str,
+        self, peak: impl FnOnce() -> PeakEnvelope, budget: &volas_core::MemoryBudget, role: &'static str,
     ) -> PyResult<PyColumnPlan<'py>> {
         match self {
             Self::Planned(plan) => Ok(*plan),
             Self::Pending(v, rows, mode) => {
                 let peak = peak();
                 let (list, layout, held) =
-                    held_rows_with_layout(&v, rows, "sequence", mode, |held, payload| {
-                        peak.hold(held, payload, budget, role)
+                    held_rows_with_layout(&v, rows, "sequence", mode, budget, |held, payload| {
+                        peak.reserve(held, payload, budget, role)
                     })?;
                 Ok(PyColumnPlan::from_sequence_layout(
                     SequenceCells::Read(list),
@@ -529,10 +529,11 @@ impl ColumnPlan for PyColumnPlan<'_> {
     }
 
     fn admit_single(&self) -> PyResult<()> {
+        let mut host = volas_core::MemoryBudget::tracked();
         match self {
             Self::Masked(plan) => plan.admit_single(),
             Self::Pandas(plan) => plan.admit_single(),
-            Self::Range { len, .. } => admit_cells(Some(*len), 8, "int64 values"),
+            Self::Range { len, .. } => admit_cells(Some(*len), 8, "int64 values", &host).map(drop),
             Self::PlainNdarray {
                 list_slot,
                 contract,
@@ -540,24 +541,28 @@ impl ColumnPlan for PyColumnPlan<'_> {
             } => {
                 let budget = contract.budget();
                 if *list_slot {
-                    admit_cells(Some(budget.rows), LIST_SLOT, "NumPy values")?;
+                    let _ = admit_cells(Some(budget.rows), LIST_SLOT, "NumPy values", &host)?;
                 }
-                let _ = volas_core::MemoryBudget::host_default()
-                    .workspace("NumPy values")
-                    .reserve(budget.rows, budget.peak)
-                    .map_err(pyerr)?;
-                Ok(())
+                crate::frame_budget::reserve_in_budget(
+                    &mut host,
+                    budget.rows,
+                    budget.peak,
+                    "NumPy values",
+                )
+                .map(drop)
             }
             Self::ArrayLike { contract, .. } => {
                 let budget = contract.budget();
                 if budget.peak >= (budget.rows as u128).saturating_mul(8) {
-                    admit_cells(Some(budget.rows), 8, "NumPy values")?;
+                    let _ = admit_cells(Some(budget.rows), 8, "NumPy values", &host)?;
                 }
-                let _ = volas_core::MemoryBudget::host_default()
-                    .workspace("NumPy values")
-                    .reserve(budget.rows, budget.peak)
-                    .map_err(pyerr)?;
-                Ok(())
+                crate::frame_budget::reserve_in_budget(
+                    &mut host,
+                    budget.rows,
+                    budget.peak,
+                    "NumPy values",
+                )
+                .map(drop)
             }
             Self::Borrowed(_)
             | Self::RemaskSeries(_)
@@ -565,11 +570,13 @@ impl ColumnPlan for PyColumnPlan<'_> {
             | Self::Arrow { .. }
             | Self::ChunkedArrow { .. } => {
                 let b = self.budget();
-                let _ = volas_core::MemoryBudget::host_default()
-                    .workspace("column values")
-                    .reserve(b.rows, b.peak)
-                    .map_err(pyerr)?;
-                Ok(())
+                crate::frame_budget::reserve_in_budget(
+                    &mut host,
+                    b.rows,
+                    b.peak,
+                    "column values",
+                )
+                .map(drop)
             }
         }
     }
@@ -629,11 +636,14 @@ impl ColumnPlan for PyColumnPlan<'_> {
             }
             Self::Pandas(plan) => (*plan).materialize(budget, column_name),
             Self::Arrow { py, input, options, .. } => {
-                let mut scope = budget.scope();
-                let mut import = volas_arrow::ArrowColumnImport::new(options, &scope);
+                let mut import = volas_arrow::ArrowColumnImport::new_in(options, budget);
                 import.push(input).map_err(pyerr)?;
-                let column = py.detach(|| import.finish(&mut scope)).map_err(pyerr)?;
-                scope.commit();
+                let column = py.detach(|| {
+                    let mut scope = budget.scope();
+                    let col = import.finish(&mut scope)?;
+                    scope.commit();
+                    Ok(col)
+                }).map_err(pyerr)?;
                 Ok(column)
             }
             Self::ChunkedArrow { value, contract, .. } => {
@@ -650,7 +660,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 } else {
                     0
                 };
-                let _scratch = budget.workspace(contract.source()).reserve(array.len(), slots).map_err(pyerr)?;
+                let _scratch = crate::frame_budget::reserve_in_budget(budget, array.len(), slots, contract.source())?;
                 let contract = contract.within(budget).with_column_name(column_name);
                 plain_ndarray_to_column(&array, CoerceDepth::ROOT.descend()?, Some(&contract))
             }
@@ -658,7 +668,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 let route = route.ok_or_else(column_value_error)?;
                 let col_budget = contract.budget();
                 let scratch = col_budget.peak.saturating_sub(col_budget.retained);
-                let _scratch = budget.workspace(contract.source()).reserve(col_budget.rows, scratch).map_err(pyerr)?;
+                let _scratch = crate::frame_budget::reserve_in_budget(budget, col_budget.rows, scratch, contract.source())?;
                 route.read(
                     &v,
                     CoerceDepth::ROOT,

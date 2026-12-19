@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
-use volas_core::{datetime::NAT, Index, IndexKind, MemoryBudget, Tz, Validity};
+use volas_core::{datetime::NAT, BudgetScope, Index, IndexKind, MemoryBudget, Tz, Validity};
 use volas_directive::live::ContinuationIndexKind;
 
 use super::{
@@ -112,7 +112,7 @@ impl<'py> IndexPlan<'py> {
 
     /// Phase 1b: validate index invariants (row limits, monotonicity/duplicates, NaT,
     /// timezone, and unordered hashset budget) without materializing label buffers.
-    pub(crate) fn validate(&mut self, total: &mut u128, budget: &MemoryBudget) -> PyResult<()> {
+    pub(crate) fn validate(&mut self, total: &mut u128, budget: &mut MemoryBudget) -> PyResult<()> {
         match &mut self.kind {
             IndexPlanKind::Range { start, len } => {
                 let idx = Index::new(
@@ -145,8 +145,9 @@ impl<'py> IndexPlan<'py> {
                 match order {
                     LabelScan::Monotonic => {}
                     LabelScan::AdjacentDuplicate => {
-                        let ws = budget.workspace("pickle index validation");
-                        Index::validate_i64_slice(&[0, 0], &ws).map_err(pyerr)?;
+                        let mut scope = budget.scope();
+                        let mut sink = scope.sink("pickle index validation");
+                        Index::validate_i64_slice(&[0, 0], &mut sink).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
                         let table = volas_core::materialization::hashset_table_bytes::<&i64>(*len);
@@ -155,10 +156,12 @@ impl<'py> IndexPlan<'py> {
                                 "index label uniqueness table",
                             ))
                         })?;
-                        let _ = budget
-                            .workspace("index label uniqueness table")
-                            .reserve(*len, peak)
-                            .map_err(pyerr)?;
+                        let _table = crate::frame_budget::reserve_in_budget(
+                            budget,
+                            *len,
+                            peak,
+                            "index label uniqueness table",
+                        )?;
                     }
                 }
             }
@@ -168,8 +171,9 @@ impl<'py> IndexPlan<'py> {
                 match scan_str_order(&scan.list)? {
                     LabelScan::Monotonic => {}
                     LabelScan::AdjacentDuplicate => {
-                        let ws = budget.workspace("pickle index validation");
-                        Index::validate_str_slice(&["a", "a"], &ws).map_err(pyerr)?;
+                        let mut scope = budget.scope();
+                        let mut sink = scope.sink("pickle index validation");
+                        Index::validate_str_slice(&["a", "a"], &mut sink).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
                         let table =
@@ -179,10 +183,12 @@ impl<'py> IndexPlan<'py> {
                                 "index label uniqueness table",
                             ))
                         })?;
-                        let _ = budget
-                            .workspace("index label uniqueness table")
-                            .reserve(scan.len, peak)
-                            .map_err(pyerr)?;
+                        let _table = crate::frame_budget::reserve_in_budget(
+                            budget,
+                            scan.len,
+                            peak,
+                            "index label uniqueness table",
+                        )?;
                     }
                 }
             }
@@ -204,8 +210,9 @@ impl<'py> IndexPlan<'py> {
                     None => first_invalid_datetime(view.iter()),
                 };
                 if let Some(witness) = invalid {
-                    let ws = budget.workspace("pickle index validation");
-                    Index::validate_datetime_slice(&witness, &parsed_tz, &ws).map_err(pyerr)?;
+                    let mut scope = budget.scope();
+                    let mut sink = scope.sink("pickle index validation");
+                    Index::validate_datetime_slice(&witness, &parsed_tz, &mut sink).map_err(pyerr)?;
                 }
                 *tz = Some(parsed_tz);
             }
@@ -255,7 +262,7 @@ impl<'py> IndexPlan<'py> {
     }
 
     /// Phase 2: materialize the admitted, validated index into physical Rust storage.
-    pub(crate) fn materialize(self, budget: &mut MemoryBudget) -> PyResult<Index> {
+    pub(crate) fn materialize(self, scope: &mut BudgetScope<'_>) -> PyResult<Index> {
         let kind = match self.kind {
             IndexPlanKind::Ready(idx) => return Ok(idx),
             IndexPlanKind::Range { start, len } => IndexKind::Range { start, len },
@@ -264,11 +271,11 @@ impl<'py> IndexPlan<'py> {
             }
             IndexPlanKind::Int64 { array, len } => {
                 let labels =
-                    read_admitted_buffer::<i64>(&array, len, "pickle index labels", budget)?;
+                    read_admitted_buffer::<i64>(&array, len, "pickle index labels", scope)?;
                 IndexKind::Int64(labels)
             }
             IndexPlanKind::Str { scan } => {
-                let labels = read_strings_checked(scan, &Validity::dense(), budget)?;
+                let labels = read_strings_checked(scan, &Validity::dense(), scope)?;
                 IndexKind::Str(labels)
             }
             IndexPlanKind::Datetime {
@@ -282,11 +289,11 @@ impl<'py> IndexPlan<'py> {
                     None => tz_from_state(tz_obj.py(), &tz_obj)?,
                 };
                 let labels =
-                    read_admitted_buffer::<i64>(&array, len, "pickle datetime labels", budget)?;
+                    read_admitted_buffer::<i64>(&array, len, "pickle datetime labels", scope)?;
                 IndexKind::Datetime(labels, tz)
             }
         };
-        Index::new_in_budget(self.name, kind, budget).map_err(pyerr)
+        Index::new_in(self.name, kind, &mut scope.sink("index label uniqueness table")).map_err(pyerr)
     }
 }
 
@@ -295,7 +302,10 @@ pub(crate) fn read_index(state: &Bound<'_, PyAny>, budget: &mut MemoryBudget) ->
     let mut total = 0u128;
     let mut plan = IndexPlan::admit_budget(state, &mut total, budget)?;
     plan.validate(&mut total, budget)?;
-    plan.materialize(budget)
+    let mut scope = budget.scope();
+    let idx = plan.materialize(&mut scope)?;
+    scope.commit();
+    Ok(idx)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

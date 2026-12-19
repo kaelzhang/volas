@@ -10,7 +10,7 @@ from test.host_cap import run_capped
     "s.rolling(3).cov(s)", "s.expanding().sum()", "s.astype('int64')",
 ])
 def test_borrowed_values_are_unread_when_output_cannot_fit(operation, host_cap_library):
-    dtype = "pa.timestamp('ns')" if "astype" in operation else "pa.float64()"
+    dtype = "pa.float64()"
     code, stdout, stderr, _, killed = run_capped(f"""
         import ctypes
         import mmap

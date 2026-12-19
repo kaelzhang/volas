@@ -46,7 +46,7 @@ fn cast_str_to_numeric_reports_overflow_and_invalid_cast_value() {
 fn boolean_selection_rejects_non_boolean_numeric_replacements() {
     let src = Column::bool(vec![true, false]);
     let cond = Column::bool(vec![true, false]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     for rep in [
         Column::i64(vec![2]),
@@ -81,7 +81,7 @@ fn boolean_selection_rejects_non_boolean_numeric_replacements() {
 
 #[test]
 fn frame_row_selection_rejects_out_of_bounds_and_usize_max() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let df_str = DataFrame::new(
         vec!["s".into()],
         vec![Column::str(vec!["a".into(), "b".into(), "c".into()])],
@@ -100,7 +100,7 @@ fn frame_row_selection_rejects_out_of_bounds_and_usize_max() {
 #[test]
 fn cast_columns_rejects_out_of_bounds_position() {
     let df = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2])], None).unwrap();
-    let mut budget = volas_core::MemoryBudget::host_default();
+    let mut budget = volas_core::MemoryBudget::unbounded();
     let err = df
         .cast_columns(&[(5, CastTarget::DType(DType::F64))], &mut budget)
         .unwrap_err();
@@ -136,7 +136,7 @@ fn strptime_epoch_with_offset_overflow_reports_overflow() {
 
 #[test]
 fn dt_round_rejects_non_positive_step_on_empty_and_all_na_columns() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let empty = Column::na_of(DType::Datetime, 0).unwrap();
     let err_empty = empty.dt_round(0, Rounding::Floor, &mut budget).unwrap_err();
     assert!(matches!(err_empty, VolasError::Value(_)), "got {err_empty:?}");
@@ -224,7 +224,7 @@ fn validity_slice_and_and_validate_bounds_and_lengths() {
 #[test]
 fn integer_sum_and_prod_accumulate_widely_and_check_only_final_result() {
     use volas_core::{MemoryBudget, Reduction, ReductionOptions, Scalar};
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let opts = ReductionOptions::default();
 
     let col = Column::i64(vec![i64::MAX, 1, -1]);
@@ -263,7 +263,7 @@ fn integer_sum_and_prod_accumulate_widely_and_check_only_final_result() {
 #[test]
 fn float32_unary_reductions_return_float32_in_core() {
     use volas_core::{reduce_scalars, MemoryBudget, QuantileMethod, Reduction, ReductionOptions, Scalar};
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let opts = ReductionOptions::default();
     let col = Column::f32(vec![1.0, 2.0, 3.0, 4.0]);
     for op in [
@@ -380,9 +380,8 @@ fn scalar_fits_dtype_reports_exact_lossless_fit() {
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
-    let budget = volas_core::MemoryBudget::host_default();
-    let ws = budget.workspace("strptime");
-    Ok(volas_core::datetime::Strptime::new_in_budget(format, &ws)?
-        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
+    let mut budget = volas_core::MemoryBudget::unbounded();
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &mut budget)?
+        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut budget)?
         .expect("strict explicit parse yields an instant"))
 }

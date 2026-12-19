@@ -31,95 +31,36 @@ struct Admitted<'a, 'target> {
 }
 
 impl DataFrame {
+    /// Single-traversal owner visitor driving both [`Self::admit_storage_in`] and
+    /// [`Self::admit_storage_bytes`] (V-11).
+    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
+        f(crate::buffer::OwnerVisit::StorageCharge {
+            charge: &self.columns_charge,
+            count: self.width(),
+            bytes: self.columns.capacity() as u128 * std::mem::size_of::<Column>() as u128,
+            role: "frame columns",
+        });
+        self.visit_shared_owners(f);
+    }
+
+    pub(super) fn visit_shared_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
+        self.visit_schema_owners(f);
+        self.index.visit_owners(f);
+        for col in &self.columns {
+            col.visit_owners(f);
+        }
+    }
+
     /// Exact bytes charged when admitting this frame's storage to a fresh budget
     /// via [`DataFrame::admit_storage_in`].
     pub fn admit_storage_bytes(&self) -> u128 {
-        use crate::column::ColumnView;
-        use crate::materialization::vec_bytes;
-        use crate::{Buffer, IndexKind, Validity};
-
-        let mut total = vec_bytes::<Column>(self.columns.capacity())
-            .saturating_add(self.schema_admit_bytes())
-            .saturating_add(crate::index::SharedIndex::BYTES)
-            .saturating_add(self.index.name_capacity());
-
-        let index_bytes = match self.index.kind() {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
-            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => {
-                let b = v.allocated_bytes();
-                if b > 0 { b.saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128) } else { 0 }
+        let mut seen = crate::SeededHashSet::default();
+        let mut total = 0u128;
+        self.visit_owners(&mut |visit| {
+            if seen.insert(visit.identity()) {
+                total = total.saturating_add(visit.bytes());
             }
-            IndexKind::Str(v) => {
-                let b = v.allocated_bytes();
-                let off_owner = if v.buffers().0.allocated_bytes() > 0 {
-                    Buffer::<i64>::VEC_OWNER_BYTES as u128
-                } else {
-                    0
-                };
-                let data_owner = if v.buffers().1.allocated_bytes() > 0 {
-                    Buffer::<u8>::VEC_OWNER_BYTES as u128
-                } else {
-                    0
-                };
-                b.saturating_add(off_owner).saturating_add(data_owner)
-            }
-        };
-        total = total.saturating_add(index_bytes);
-
-        let mut seen_data = crate::SeededHashSet::default();
-        let mut seen_masks = crate::SeededHashSet::default();
-        for col in &self.columns {
-            let id = col.storage_identity();
-            if seen_data.insert(id.data_key()) {
-                let data_bytes = match col.view() {
-                    ColumnView::F64(b, _) => {
-                        let a = b.allocated_bytes();
-                        if a > 0 { a.saturating_add(Buffer::<f64>::VEC_OWNER_BYTES as u128) } else { 0 }
-                    }
-                    ColumnView::F32(b, _) => {
-                        let a = b.allocated_bytes();
-                        if a > 0 { a.saturating_add(Buffer::<f32>::VEC_OWNER_BYTES as u128) } else { 0 }
-                    }
-                    ColumnView::I64(b, _) | ColumnView::Datetime(b, _) => {
-                        let a = b.allocated_bytes();
-                        if a > 0 { a.saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128) } else { 0 }
-                    }
-                    ColumnView::I32(b, _) => {
-                        let a = b.allocated_bytes();
-                        if a > 0 { a.saturating_add(Buffer::<i32>::VEC_OWNER_BYTES as u128) } else { 0 }
-                    }
-                    ColumnView::Bool(b, _) => {
-                        let a = b.allocated_bytes();
-                        if a > 0 { a.saturating_add(Buffer::<bool>::VEC_OWNER_BYTES as u128) } else { 0 }
-                    }
-                    ColumnView::Str(b, _) => {
-                        let a = b.allocated_bytes();
-                        let off_owner = if b.buffers().0.allocated_bytes() > 0 {
-                            Buffer::<i64>::VEC_OWNER_BYTES as u128
-                        } else {
-                            0
-                        };
-                        let data_owner = if b.buffers().1.allocated_bytes() > 0 {
-                            Buffer::<u8>::VEC_OWNER_BYTES as u128
-                        } else {
-                            0
-                        };
-                        a.saturating_add(off_owner).saturating_add(data_owner)
-                    }
-                };
-                total = total.saturating_add(data_bytes);
-            }
-            if let Some(mask_id) = id.validity_key() {
-                if seen_masks.insert(mask_id) {
-                    let mask_bytes = col.validity().allocated_bytes();
-                    if mask_bytes > 0 {
-                        total = total
-                            .saturating_add(mask_bytes)
-                            .saturating_add(Validity::OWNER_BYTES as u128);
-                    }
-                }
-            }
-        }
+        });
         total
     }
 
@@ -135,7 +76,7 @@ impl DataFrame {
         budget: &mut MemoryBudget,
     ) -> Result<Cow<'a, DataFrame>> {
         let mut scope = budget.scope();
-        let admitted = self.admit_rows(rows, &mut scope)?;
+        let admitted = self.admit_rows(rows, scope.budget_mut())?;
         if admitted.leads && admitted.rows.width() == self.width() {
             scope.commit();
             return Ok(admitted.rows);
@@ -154,23 +95,21 @@ impl DataFrame {
                 };
                 acc.saturating_add(col_bytes)
             });
-        let mut batch = scope
-            .workspace("padded frame bytes")
-            .admit_batch(rows.height, pad_bytes)?;
-        let mut columns = batch.take_vec(self.width(), "padded frame columns")?;
-        for (name, target) in self.names.iter().zip(&self.columns) {
-            let column = match rows.column_pos(name) {
-                Some(pos) => rows.columns[pos].clone(),
-                None => Column::na_of_in_batch(target.dtype(), rows.height, &mut batch)?,
-            };
-            columns.push_reserved(column);
-        }
-        drop(batch);
-        let (columns, owner) = columns.into_parts();
-        let mut out = self.same_schema(columns, rows.index.clone())?;
-        out.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        let columns = {
+            let mut sink = scope.pre_reserve("padded frame bytes", rows.height, pad_bytes)?;
+            let mut columns = sink.with_role("padded frame columns").vec(self.width())?;
+            for (name, target) in self.names.iter().zip(&self.columns) {
+                let column = match rows.column_pos(name) {
+                    Some(pos) => rows.columns[pos].clone(),
+                    None => Column::na_of_in(target.dtype(), rows.height, &mut sink)?,
+                };
+                columns.push_reserved(column);
+            }
+            columns
+        };
+        let mut out = self.same_schema_admitted(columns, rows.index.clone())?;
         out.admit_storage_in(&mut scope)?;
-        scope.commit();
+        out.serving_leases = scope.commit_leased();
         Ok(Cow::Owned(out))
     }
 
@@ -212,7 +151,7 @@ impl DataFrame {
         if !convert {
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
-        let scope = budget.scope();
+        let mut scope = budget.scope();
         use crate::materialization::{utf8_buffer_bytes, validity_bytes, vec_bytes};
         let convert_bytes = rows.names.iter().zip(&rows.columns).fold(
             vec_bytes::<Column>(rows.width()),
@@ -233,21 +172,19 @@ impl DataFrame {
                 acc.saturating_add(val_bytes).saturating_add(mask_bytes)
             },
         );
-        let mut batch = scope
-            .workspace("converted row columns")
-            .admit_batch(rows.height, convert_bytes)?;
-        let mut columns = batch.take_vec(rows.width(), "converted row columns")?;
-        for (name, col) in rows.names.iter().zip(&rows.columns) {
-            let dtype = self.columns[self.name_to_idx[name]].dtype();
-            let out = col
-                .convert_for_write_in_batch(dtype, &mut batch)
-                .map_err(|e| e.with_column(name))?;
-            columns.push_reserved(out);
-        }
-        drop(batch);
-        let (columns, owner) = columns.into_parts();
-        let mut converted = rows.same_schema(columns, rows.index.clone())?;
-        converted.columns_charge = crate::buffer::StorageCharge::owned(owner);
+        let columns = {
+            let mut sink = scope.pre_reserve("converted row columns", rows.height, convert_bytes)?;
+            let mut columns = sink.vec(rows.width())?;
+            for (name, col) in rows.names.iter().zip(&rows.columns) {
+                let dtype = self.columns[self.name_to_idx[name]].dtype();
+                let out = col
+                    .convert_for_write_in(dtype, &mut sink)
+                    .map_err(|e| e.with_column(name))?;
+                columns.push_reserved(out);
+            }
+            columns
+        };
+        let converted = rows.same_schema_admitted(columns, rows.index.clone())?;
         scope.commit();
         Ok(Admitted { rows: Cow::Owned(converted), leads: prefix, index })
     }
@@ -265,7 +202,7 @@ impl DataFrame {
     /// Returns an error if schemas, dtypes, or index ordering/uniqueness are incompatible,
     /// or if growing the frame exceeds host physical memory.
     pub fn append(&mut self, other: &DataFrame) -> Result<()> {
-        self.append_in_window(other, 0, 0, &mut MemoryBudget::ephemeral_host())
+        self.append_in_window(other, 0, 0, &mut MemoryBudget::unbounded())
     }
 
     /// Admit `other` for an in-place append with bounded-window retention bounds
@@ -281,7 +218,7 @@ impl DataFrame {
     ) -> Result<(Cow<'a, DataFrame>, bool, RowPlan<'a>)> {
         self.index.check_append_window(from, shown)?;
         let mut scope = budget.scope();
-        let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
+        let Admitted { rows, leads, index } = self.admit_rows(other, scope.budget_mut())?;
         let plan = index.row_plan(from, shown)?;
         scope.commit();
         Ok((rows, leads, plan))
@@ -299,19 +236,19 @@ impl DataFrame {
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         let mut scope = budget.scope();
-        let (rows, leads, plan) = self.plan_append_in_window(other, from, shown, &mut scope)?;
-        scope.mark_transient();
+        let (rows, leads, plan) =
+            self.plan_append_in_window(other, from, shown, scope.budget_mut())?;
         let compact = plan.compact_from();
         if compact == 0 {
-            self.commit_rows(&rows, leads, plan, &mut scope)?;
+            self.commit_rows(&rows, leads, plan, scope.budget_mut())?;
         } else {
             let mut candidate = self.slice_rows_in_budget(
                 compact,
                 self.height,
                 super::SliceMode::LiveAppend,
-                &mut scope,
+                scope.budget_mut(),
             )?;
-            candidate.commit_rows(&rows, leads, plan, &mut scope)?;
+            candidate.commit_rows(&rows, leads, plan, scope.budget_mut())?;
             *self = candidate;
         }
         drop(rows);
@@ -379,10 +316,9 @@ impl DataFrame {
         budget: &mut crate::MemoryBudget,
     ) -> Result<()> {
         let mut scope = budget.scope();
-        let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
-        scope.mark_transient();
+        let Admitted { rows, leads, index } = self.admit_rows(other, scope.budget_mut())?;
         let plan = index.plan(AppendMode::NewRows)?;
-        self.push_rows_with_budget(&rows, leads, plan, &mut scope)?;
+        self.push_rows_with_budget(&rows, leads, plan, scope.budget_mut())?;
         drop(rows);
         scope.commit();
         Ok(())

@@ -80,7 +80,7 @@ fn van_herk_in(
     out: &mut [f64],
     reduce: impl Fn(f64, f64) -> f64,
     ident: f64,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _live: u128,
 ) -> volas_core::Result<()> {
     let n = src.len();
@@ -125,7 +125,7 @@ pub(crate) fn rolling_max_min_in(
     high: &[f64],
     low: &[f64],
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _live: u128,
 ) -> volas_core::Result<(Vec<f64>, Vec<f64>)> {
     let n = high.len();
@@ -216,7 +216,7 @@ fn rolling_extremum_in(
     period: usize,
     reduce: impl Fn(f64, f64) -> f64,
     ident: f64,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
     let (mut result, _result_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
@@ -234,7 +234,7 @@ fn rolling_extremum_in(
 pub(crate) fn rolling_min_in(
     data: &[f64],
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     rolling_extremum_in(data, period, f64::min, f64::INFINITY, workspace)
 }
@@ -243,7 +243,7 @@ pub(crate) fn rolling_min_in(
 pub(crate) fn rolling_max_in(
     data: &[f64],
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     rolling_extremum_in(data, period, f64::max, f64::NEG_INFINITY, workspace)
 }

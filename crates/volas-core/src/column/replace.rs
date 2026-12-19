@@ -67,15 +67,15 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
     /// plan allocates nothing.
     pub fn run_in_budget(self, budget: &mut MemoryBudget) -> Result<Column> {
         let mut scope = budget.scope();
-        let planned = self.prepare(&mut scope)?;
-        let out = planned.execute(&mut scope)?;
+        let planned = self.prepare(scope.budget_mut())?;
+        let out = planned.execute(scope.budget_mut())?;
         scope.commit();
         Ok(out)
     }
 
     /// [`run_in_budget`](Self::run_in_budget) against the host's physical memory.
     pub fn run(self) -> Result<Column> {
-        self.run_in_budget(&mut MemoryBudget::ephemeral_host())
+        self.run_in_budget(&mut MemoryBudget::unbounded())
     }
 
     pub(crate) fn prepare(mut self, budget: &mut MemoryBudget) -> Result<Self> {
@@ -142,19 +142,21 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
         }
         let mut scope = budget.scope();
         let (persistent, scratch) = self.output_and_scratch_bytes();
-        let mut batch = scope
-            .workspace("replacement values")
-            .admit_batch(self.column.len(), persistent.saturating_add(scratch))?;
-        let out = self.execute_in_batch(&mut batch, &mut scope)?;
-        drop(batch);
+        let out = {
+            let mut sink = scope.pre_reserve(
+                "replacement values",
+                self.column.len(),
+                persistent.saturating_add(scratch),
+            )?;
+            self.execute_in(&mut sink)?
+        };
         scope.commit();
         Ok(out)
     }
 
-    pub(crate) fn execute_in_batch(
+    pub(crate) fn execute_in(
         self,
-        batch: &mut crate::materialization::AdmittedBatch,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Column> {
         let Some(cell) = self.value else { return Ok(self.column.clone()) };
         if let ColumnValues::Str(src) = &self.column.data {
@@ -175,9 +177,16 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
                 .map_err(|_| crate::materialization::capacity_overflow("replacement string bytes"))?;
             let off_cap = n.checked_add(1)
                 .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-            let mut offsets = batch.take_vec::<i64>(off_cap, "string offsets")?;
-            offsets.push_reserved(0);
-            let mut data = batch.take_vec::<u8>(payload, "replacement string bytes")?;
+            let mut offsets = {
+                let mut off_sink = sink.with_role("string offsets");
+                let mut v = off_sink.vec::<i64>(off_cap)?;
+                v.push_reserved(0);
+                v
+            };
+            let mut data = {
+                let mut data_sink = sink.with_role("replacement string bytes");
+                data_sink.vec::<u8>(payload)?
+            };
             for i in 0..n {
                 let (valid, text) = if (self.hit)(i) {
                     (cell_valid, cell_text)
@@ -198,33 +207,37 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
             let validity = if all_missing {
                 Validity::missing_prefix(n, n)
             } else if has_missing {
-                let mut vb = batch.take_validity(n)?;
+                let mut vb = sink.validity(n)?;
                 vb.extend((0..n).map(|i| if (self.hit)(i) { cell_valid } else { self.column.is_valid_in_bounds(i) }))?;
                 vb.finish()?
             } else {
                 Validity::dense()
             };
             let strings = StrBuffer::try_from_buffers(
-                batch.take_buffer(offsets)?,
-                batch.take_buffer(data)?,
+                sink.buffer(offsets)?,
+                sink.buffer(data)?,
                 &validity,
             )?;
             return Column::from_str_buffer(strings, validity);
         }
-        let mut positions = batch.take_vec::<usize>(self.matched, "replacement positions")?;
-        for i in 0..self.column.len() {
-            if (self.hit)(i) {
-                positions.push_reserved(i);
+        let positions = {
+            let mut pos_sink = sink.with_role("replacement positions");
+            let mut v = pos_sink.vec::<usize>(self.matched)?;
+            for i in 0..self.column.len() {
+                if (self.hit)(i) {
+                    v.push_reserved(i);
+                }
             }
-        }
+            v
+        };
         let mut out = self.column.clone();
         if let Some(from) = positions.as_slice().iter().copied().min() {
-            let staged = out.stage_cell_scatter_in_batch(from, cell.has_missing(), batch, scope)?;
+            let staged = out.stage_cell_scatter_in(from, cell.has_missing(), sink)?;
             out.install_fixed_scatter(staged);
             out.scatter_fixed(positions.as_slice(), &cell);
             out.finish_growth();
         }
-        batch.reclaim_scratch(positions);
+        sink.reclaim_scratch(positions)?;
         Ok(out)
     }
 }

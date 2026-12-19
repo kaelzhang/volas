@@ -168,10 +168,8 @@ impl<'py> MaskedArrayPlan<'py> {
             && array.get_type().is(&ma.getattr("MaskedArray")?)
             && array.getattr("_mask")?.is(&ma.getattr("nomask")?)
         {
-            let _ = MemoryBudget::host_default()
-                .workspace("NumPy values")
-                .reserve(rows, peak)
-                .map_err(pyerr)?;
+            let mut host = MemoryBudget::tracked();
+            let _guard = crate::frame_budget::reserve_in_budget(&mut host, rows, peak, "NumPy values")?;
             let data = base_ndarray(v)?.cast_into::<PyUntypedArray>()?;
             let price = object_array_bytes(&data, mode)?;
             price
@@ -209,10 +207,13 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn admit_single(&self) -> PyResult<()> {
         let budget = self.budget();
         if budget.peak > 0 {
-            let _ = MemoryBudget::host_default()
-                .workspace("NumPy values")
-                .reserve(budget.rows, budget.peak)
-                .map_err(pyerr)?;
+            let mut host = MemoryBudget::tracked();
+            let _guard = crate::frame_budget::reserve_in_budget(
+                &mut host,
+                budget.rows,
+                budget.peak,
+                "NumPy values",
+            )?;
         }
         Ok(())
     }
@@ -229,14 +230,11 @@ impl<'py> MaskedArrayPlan<'py> {
         self.admit_single()?;
         self.check_source()?;
         let plan = self.budget();
-        let _ = budget
-            .workspace(NUMPY_MASKED)
-            .reserve(plan.rows, plan.peak)
-            .map_err(pyerr)?;
+        let peak_guard = crate::frame_budget::reserve_in_budget(budget, plan.rows, plan.peak, NUMPY_MASKED)?;
         match self.layout {
             MaskedLayout::Cells => {
                 depth.descend()?;
-                self.build_cells(budget, column_name)
+                self.build_cells(budget, column_name, peak_guard)
             }
             MaskedLayout::Direct(_) => {
                 let mask = self
@@ -246,14 +244,20 @@ impl<'py> MaskedArrayPlan<'py> {
                     .map_err(|_| pyerr(volas_core::VolasError::DType(MASK_NOT_BOOL.into())))?;
                 let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
                 let rows = self.contract.rows();
-                let _mask = budget.workspace(NUMPY_MASKED).reserve(rows, rows as u128).map_err(pyerr)?;
+                drop(peak_guard);
+                let _mask = crate::frame_budget::reserve_in_budget(budget, rows, rows as u128, NUMPY_MASKED)?;
                 MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?
                     .read(self.contract.mode(), budget)
             }
         }
     }
 
-    fn build_cells(self, budget: &mut MemoryBudget, column_name: Option<&str>) -> PyResult<Column> {
+    fn build_cells(
+        self,
+        budget: &mut MemoryBudget,
+        column_name: Option<&str>,
+        peak_guard: volas_core::MemoryReservation,
+    ) -> PyResult<Column> {
         let rows = self.contract.rows();
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
         let missing = numpy_bools(&mask)?
@@ -265,8 +269,10 @@ impl<'py> MaskedArrayPlan<'py> {
         let sentinel = crate::array_like::NaSentinel::from_attr(dtype.as_any(), "na_object")?;
         let mut cells = Vec::new();
         crate::errors::reserve_exact_vec(&mut cells, rows, "unmasked NumPy values")?;
+        drop(peak_guard);
         let py = self.v.py();
         let mut held = (rows as u128).saturating_mul(2 + LIST_SLOT as u128);
+        let mut held_guard: Option<volas_core::MemoryReservation> = None;
         for (row, masked) in missing.into_iter().enumerate() {
             let cell = if masked {
                 py.None().into_bound(py)
@@ -285,15 +291,19 @@ impl<'py> MaskedArrayPlan<'py> {
             };
             let cell = crate::cell_scalar::held_cell(cell, |bytes, payload| {
                 held = held.saturating_add(bytes).saturating_add(payload);
-                let _ = budget
-                    .workspace(NUMPY_MASKED)
-                    .reserve(rows, held.saturating_add(self.contract.budget().retained))
-                    .map_err(pyerr)?;
+                held_guard = None;
+                held_guard = Some(crate::frame_budget::reserve_in_budget(
+                    budget,
+                    rows,
+                    held.saturating_add(self.contract.budget().retained),
+                    NUMPY_MASKED,
+                )?);
                 Ok(())
             })?;
             cells.push(cell);
         }
-        let _cells = budget.workspace(NUMPY_MASKED).reserve(rows, held).map_err(pyerr)?;
+        drop(held_guard);
+        let _cells = crate::frame_budget::reserve_in_budget(budget, rows, held, NUMPY_MASKED)?;
         let planned = self
             .contract
             .within(budget)
@@ -547,218 +557,5 @@ impl<'py> DirectReader<'py> {
     }
 }
 
-/// The strided read behind [`MaskedPair::read`]; `unit` is a datetime layout's
-/// `numpy.datetime_data`.
-#[allow(clippy::too_many_arguments)]
-fn read_direct(
-    source: &str,
-    data: &Bound<'_, PyUntypedArray>,
-    mask: &Bound<'_, PyUntypedArray>,
-    layout: DirectLayout,
-    unit: Option<(String, i64)>,
-    dtype: DType,
-    mode: FloatNaNMode,
-    budget: &MemoryBudget,
-) -> PyResult<Column> {
-    let d_reader = DirectReader::open(data, layout, source)?;
-    let m_reader = NumpyInput::<u8>::from_untyped(mask, source)?;
-    let len = d_reader.len();
-    if m_reader.len() != len {
-        return Err(crate::errors::val_err(format!(
-            "missing mask has {} entries but the column has {len}",
-            m_reader.len()
-        )));
-    }
-    let is_masked = |i: usize| -> bool { m_reader.get(i) != 0 };
-    let bytes = |nullable| fixed_bytes(dtype, len, nullable);
-    let _ = budget
-        .workspace("column values")
-        .reserve(len, bytes(false))
-        .map_err(pyerr)?;
-    let instant = |i| d_reader.read_u64(i) as i64;
-    let present = (0..len).map(|i| {
-        if is_masked(i) {
-            return false;
-        }
-        if matches!(layout, DirectLayout::Datetime) {
-            return instant(i) != datetime::NAT;
-        }
-        if mode == FloatNaNMode::Preserve {
-            return true;
-        }
-        match layout {
-            DirectLayout::Float64 => !mode.is_na(f64::from_bits(d_reader.read_u64(i))),
-            DirectLayout::Float32 => !mode.is_na(f32::from_bits(d_reader.read_u32(i))),
-            DirectLayout::Float16 => {
-                !mode.is_na(volas_core::numeric::f16_bits_to_f64(d_reader.read_u16(i)))
-            }
-            _ => true,
-        }
-    });
-    let validity = if present.clone().any(|valid| !valid) {
-        let _ = budget
-            .workspace("column values")
-            .reserve(len, bytes(true))
-            .map_err(pyerr)?;
-        Validity::from_valid_iter(len, present).map_err(pyerr)?
-    } else {
-        Validity::dense()
-    };
-    fn reserve_vec<T>(n: usize) -> PyResult<Vec<T>> {
-        let mut out = Vec::new();
-        crate::errors::reserve_exact_vec(&mut out, n, "NumPy values")?;
-        Ok(out)
-    }
-    let reserve = reserve_vec::<i64>;
-
-    match layout {
-        DirectLayout::Float64 => {
-            let mut out = reserve_vec::<f64>(len)?;
-            for i in 0..len {
-                out.push(if validity.is_valid(i) {
-                    f64::from_bits(d_reader.read_u64(i))
-                } else {
-                    0.0
-                });
-            }
-            Column::f64_with(out, validity).map_err(pyerr)
-        }
-        DirectLayout::Float32 => {
-            let mut out = reserve_vec::<f32>(len)?;
-            for i in 0..len {
-                out.push(if validity.is_valid(i) {
-                    f32::from_bits(d_reader.read_u32(i))
-                } else {
-                    0.0
-                });
-            }
-            Column::f32_with(out, validity).map_err(pyerr)
-        }
-        DirectLayout::Float16 => {
-            let mut out = reserve_vec::<f64>(len)?;
-            for i in 0..len {
-                out.push(if validity.is_valid(i) {
-                    volas_core::numeric::f16_bits_to_f64(d_reader.read_u16(i))
-                } else {
-                    0.0
-                });
-            }
-            Column::f64_with(out, validity).map_err(pyerr)
-        }
-        DirectLayout::Int64 => {
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                out.push(if is_masked(i) {
-                    0
-                } else {
-                    d_reader.read_u64(i) as i64
-                });
-            }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::Int32 => {
-            let mut out = reserve_vec::<i32>(len)?;
-            for i in 0..len {
-                out.push(if is_masked(i) {
-                    0
-                } else {
-                    d_reader.read_u32(i) as i32
-                });
-            }
-            Column::from_i32_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::Int16 => {
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                out.push(if is_masked(i) {
-                    0
-                } else {
-                    i64::from(d_reader.read_u16(i) as i16)
-                });
-            }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::Int8 => {
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                out.push(if is_masked(i) {
-                    0
-                } else {
-                    i64::from(d_reader.read_u8(i) as i8)
-                });
-            }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::UInt64 => {
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                if is_masked(i) {
-                    out.push(0);
-                } else {
-                    let v = d_reader.read_u64(i);
-                    out.push(i64::try_from(v).map_err(|_| int64_overflow())?);
-                }
-            }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::UInt32 => {
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                out.push(if is_masked(i) {
-                    0
-                } else {
-                    i64::from(d_reader.read_u32(i))
-                });
-            }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::UInt16 => {
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                out.push(if is_masked(i) {
-                    0
-                } else {
-                    i64::from(d_reader.read_u16(i))
-                });
-            }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::UInt8 => {
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                out.push(if is_masked(i) {
-                    0
-                } else {
-                    i64::from(d_reader.read_u8(i))
-                });
-            }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::Bool => {
-            let mut out = reserve_vec::<bool>(len)?;
-            for i in 0..len {
-                out.push(!is_masked(i) && d_reader.read_u8(i) != 0);
-            }
-            Column::from_bool_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
-        }
-        DirectLayout::Datetime => {
-            let (unit, count) = unit.expect("a datetime layout is read with its unit");
-            let native_ns = unit == "ns" && count == 1;
-            let mut out = reserve(len)?;
-            for i in 0..len {
-                if !validity.is_valid(i) {
-                    out.push(0);
-                } else {
-                    let raw = instant(i);
-                    let ns = if native_ns {
-                        raw
-                    } else {
-                        datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr)?
-                    };
-                    out.push(ns);
-                }
-            }
-            Column::datetime_with(out, validity).map_err(pyerr)
-        }
-    }
-}
+mod direct;
+use direct::read_direct;

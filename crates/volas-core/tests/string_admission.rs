@@ -14,7 +14,7 @@ use volas_core::column::selection::{Keep, Replacement, Selection};
 
 #[test]
 fn frame_extreme_quote_matches_non_default_column_outputs() {
-    use volas_core::{MemoryBudget, NanPolicy, Reduction, ReductionOptions};
+    use volas_core::{BudgetLedgerHandle, NanPolicy, Reduction, ReductionOptions};
 
     let text = Column::str_from_options([
         Some("a long key".into()),
@@ -37,16 +37,17 @@ fn frame_extreme_quote_matches_non_default_column_outputs() {
         },
     ] {
         for operation in [Reduction::Min, Reduction::Max] {
-            let mut budget = MemoryBudget::host_default();
+            let budget_h = BudgetLedgerHandle::tracked();
+            let mut budget = budget_h.open_budget();
             let mut total_storage = 0u128;
             let bytes: u128 = columns
                 .iter()
                 .map(|column| {
-                    let before = budget.report().committed_bytes;
+                    let before = budget_h.report().committed_bytes;
                     let out = column
                         .cumulatively_reduce(operation, options, &mut budget)
                         .unwrap();
-                    let charged = budget.report().committed_bytes.saturating_sub(before);
+                    let charged = budget_h.report().committed_bytes.saturating_sub(before);
                     let mask_words = if out.has_missing() {
                         out.len().div_ceil(64) as u128 * 8
                     } else {
@@ -62,16 +63,18 @@ fn frame_extreme_quote_matches_non_default_column_outputs() {
                     charged
                 })
                 .sum();
-            assert_eq!(budget.report().committed_bytes, 0, "{options:?} {operation:?}");
+            assert_eq!(budget_h.report().committed_bytes, 0, "{options:?} {operation:?}");
             assert!(bytes >= total_storage, "{options:?} {operation:?}");
             // Pin per-row accounting via differential run on float column (+4 f64 rows = +32 bytes).
             let float_wide = Column::f64(vec![1.0, f64::NAN, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-            let mut b4 = MemoryBudget::host_default();
+            let b4_h = BudgetLedgerHandle::tracked();
+            let mut b4 = b4_h.open_budget();
             let o4 = columns[2].cumulatively_reduce(operation, options, &mut b4).unwrap();
-            let c4 = b4.report().committed_bytes;
-            let mut b8 = MemoryBudget::host_default();
+            let c4 = b4_h.report().committed_bytes;
+            let b8_h = BudgetLedgerHandle::tracked();
+            let mut b8 = b8_h.open_budget();
             let o8 = float_wide.cumulatively_reduce(operation, options, &mut b8).unwrap();
-            let c8 = b8.report().committed_bytes;
+            let c8 = b8_h.report().committed_bytes;
             assert_eq!(c8 - c4, 4 * size_of::<f64>() as u128, "{options:?} {operation:?}");
             assert_eq!(o8.storage_bytes() - o4.storage_bytes(), 4 * size_of::<f64>() as u128);
             drop((o4, o8));
@@ -93,7 +96,7 @@ fn select(
         },
         replacement,
     )?
-    .execute(&mut volas_core::MemoryBudget::host_default())
+    .execute(&mut volas_core::MemoryBudget::unbounded())
 }
 
 fn oversized_rows(cell_len: usize) -> usize {
@@ -319,10 +322,10 @@ fn compare_str_scalar_and_stage_cell_writes_string_atomicity() {
                 rows: vec![1],
                 values: Column::str(vec!["q".into()]),
             },
-        ], &mut volas_core::MemoryBudget::host_default())
+        ], &mut volas_core::MemoryBudget::unbounded())
         .unwrap();
     batch.land();
-    let after = df.slice_rows_in_budget(1, 2, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let after = df.slice_rows_in_budget(1, 2, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap();
     assert!(after
         .column("s")
         .unwrap()
@@ -356,7 +359,7 @@ fn compare_str_scalar_and_stage_cell_writes_string_atomicity() {
             rows: all_rows,
             values: Column::str(vec![big]),
         },
-    ], &mut volas_core::MemoryBudget::host_default());
+    ], &mut volas_core::MemoryBudget::unbounded());
     assert!(matches!(err, Err(VolasError::Memory(_))));
     assert_eq!(wide.column("x").unwrap().get_f64(0), 1.0);
 }
@@ -408,29 +411,33 @@ fn strftime_output_matches_the_exact_admitted_size_for_each_format() {
         "%z %Z",
         "%-Y %-m %-d %j %G %C %y %g %V %U %W %q %w %u %s",
     ];
-    let budget = volas_core::MemoryBudget::host_default();
-    let ws = budget.workspace("strftime");
+    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("strftime");
     let mut out = ws.string(64).unwrap();
     for fmt in specs {
-        let f = Strftime::new_in_budget(fmt, &ws).unwrap();
+        let f = Strftime::new_in(fmt, &mut ws).unwrap();
         for ns in [0i64, 1_704_067_200_123_456_789] {
-            f.format_into(volas_core::InstantNs(ns), &Tz::DATETIME_COLUMN, &mut out, &ws).unwrap();
+            f.format_into(volas_core::InstantNs(ns), &Tz::DATETIME_COLUMN, &mut out, &mut ws).unwrap();
             assert_eq!(
                 out.len() as u128, f.output_bytes(ns, &Tz::DATETIME_COLUMN).unwrap(),
                 "{fmt}: {:?}", out.as_str(),
             );
         }
     }
-    let f = Strftime::new_in_budget("%Y", &ws).unwrap();
-    f.format_into(volas_core::InstantNs(NAT), &Tz::DATETIME_COLUMN, &mut out, &ws).unwrap();
+    let f = Strftime::new_in("%Y", &mut ws).unwrap();
+    f.format_into(volas_core::InstantNs(NAT), &Tz::DATETIME_COLUMN, &mut out, &mut ws).unwrap();
     assert_eq!(out.as_str(), "NaT");
-    assert!(Strftime::new_in_budget("%Q", &ws).is_err());
+    assert!(Strftime::new_in("%Q", &mut ws).is_err());
+    drop(ws);
+    scope.commit();
 }
 
 #[test]
 fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
-    let budget = volas_core::MemoryBudget::host_default();
-    let ws = budget.workspace("strftime");
+    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("strftime");
     let fixed_specs = [
         "%F %T",
         "%Y-%m-%d %H:%M:%S %C %y %G %g %a %b %h %p %P %w %u %q %.3f %.6f %.9f %f %0f %e %k %l %% %n %t",
@@ -438,7 +445,7 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
     ];
     for fmt in fixed_specs {
         assert!(
-            Strftime::new_in_budget(fmt, &ws).unwrap().is_fixed_width(),
+            Strftime::new_in(fmt, &mut ws).unwrap().is_fixed_width(),
             "expected fixed-width: {fmt}"
         );
     }
@@ -448,7 +455,7 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
     ];
     for fmt in var_specs {
         assert!(
-            !Strftime::new_in_budget(fmt, &ws).unwrap().is_fixed_width(),
+            !Strftime::new_in(fmt, &mut ws).unwrap().is_fixed_width(),
             "expected variable-width: {fmt}"
         );
     }
@@ -479,25 +486,27 @@ fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
     ];
     let combined = "%+ | %Y-%m-%d %H:%M:%S %.f %-f %z %:z %::z %:::z %Z %B %A %s \
                     %-m %-d %-H %-I %-M %-S %-j %-V %-U %-W %-y %-g %-e %-k %-l";
-    let compiled = Strftime::new_in_budget(combined, &ws).unwrap();
+    let compiled = Strftime::new_in(combined, &mut ws).unwrap();
     let mut out = ws.string(128).unwrap();
     for tz in &zones {
         for &ns in &stamps {
             let exact = compiled.output_bytes(ns, tz).unwrap();
-            compiled.format_into(volas_core::InstantNs(ns), tz, &mut out, &ws).unwrap();
+            compiled.format_into(volas_core::InstantNs(ns), tz, &mut out, &mut ws).unwrap();
             assert_eq!(out.len() as u128, exact, "tz={tz:?} ns={ns} out={:?}", out.as_str());
         }
     }
     for fmt in fixed_specs.into_iter().chain(var_specs) {
-        let f = Strftime::new_in_budget(fmt, &ws).unwrap();
+        let f = Strftime::new_in(fmt, &mut ws).unwrap();
         for &ns in &[NAT, 0, 1_704_067_200_123_456_789] {
             let exact = f.output_bytes(ns, &zones[7]).unwrap();
-            f.format_into(volas_core::InstantNs(ns), &zones[7], &mut out, &ws).unwrap();
+            f.format_into(volas_core::InstantNs(ns), &zones[7], &mut out, &mut ws).unwrap();
             assert_eq!(out.len() as u128, exact, "fmt={fmt} ns={ns} out={:?}", out.as_str());
         }
     }
-    assert!(Strftime::new_in_budget("%Q", &ws).is_err());
-    assert!(Strftime::new_in_budget("%#z", &ws).is_err());
+    assert!(Strftime::new_in("%Q", &mut ws).is_err());
+    assert!(Strftime::new_in("%#z", &mut ws).is_err());
+    drop(ws);
+    scope.commit();
 }
 
 #[test]
@@ -590,25 +599,37 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     let total_bytes: u128 = cols.iter().map(Column::storage_bytes).sum();
     assert!(total_bytes > u128::from(host_memory()));
     assert!(matches!(
-        volas_core::MemoryBudget::host_default()
-            .workspace("shared frame")
-            .admit_external(3, total_bytes, || Ok::<_, VolasError>(((), total_bytes)), |e| e),
+        {
+            let mut b = volas_core::MemoryBudget::unbounded();
+            let mut s = b.scope();
+            let mut sink = s.sink("shared frame");
+            let r = sink.reserve(3, total_bytes).map(|_| ());
+            drop(sink);
+            r
+        },
         Err(VolasError::Memory(_))
     ));
 
     let mut df = DataFrame::new(names.clone(), cols, None).unwrap();
     assert!(matches!(
-        df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()),
+        df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        df.slice_rows_in_budget(0, 2, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::host_default()),
+        df.slice_rows_in_budget(0, 2, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::unbounded()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(df.slice_data(0, 2), Err(VolasError::Memory(_))));
-    assert!(matches!(df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
+    assert!(matches!(df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Memory(_))));
     assert!(matches!(
-        df.slice_data_for_execution(0, 2, &volas_core::MemoryBudget::host_default().workspace("frame slice"), 0),
+        {
+            let mut b = volas_core::MemoryBudget::unbounded();
+            let mut s = b.scope();
+            let mut sink = s.sink("frame slice");
+            let r = df.slice_data_for_execution(0, 2, &mut sink, 0);
+            drop(sink);
+            r
+        },
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
@@ -616,17 +637,17 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
             1,
             3,
             SliceMode::LiveAppend,
-            &mut volas_core::MemoryBudget::host_default()
+            &mut volas_core::MemoryBudget::unbounded()
         ),
         Err(VolasError::Memory(_))
     ));
-    assert!(matches!(df.take_in_budget(&[1, 0], &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
+    assert!(matches!(df.take_in_budget(&[1, 0], &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Memory(_))));
     assert!(matches!(
-        df.take_data_stride_in_budget(RowStride::new(1, 2, -1), &mut volas_core::MemoryBudget::host_default()),
+        df.take_data_stride_in_budget(RowStride::new(1, 2, -1), &mut volas_core::MemoryBudget::unbounded()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        df.project_in_budget(&names, 0, 2, &mut volas_core::MemoryBudget::host_default()),
+        df.project_in_budget(&names, 0, 2, &mut volas_core::MemoryBudget::unbounded()),
         Err(VolasError::Memory(_))
     ));
 
@@ -640,7 +661,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
         })
         .collect();
     assert!(matches!(
-        df.stage_cell_writes(&writes, &mut volas_core::MemoryBudget::host_default()),
+        df.stage_cell_writes(&writes, &mut volas_core::MemoryBudget::unbounded()),
         Err(VolasError::Memory(_))
     ));
 
@@ -656,7 +677,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
             col: 0,
             rows: vec![2, 0, 2],
             values: Column::str(vec!["first".into(), "zero".into(), "last".into()]),
-        }], &mut volas_core::MemoryBudget::host_default())
+        }], &mut volas_core::MemoryBudget::unbounded())
         .unwrap();
     batch.land();
     assert!(small.column("s").unwrap().equals(&Column::str(vec![

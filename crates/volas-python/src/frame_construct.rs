@@ -121,7 +121,7 @@ impl PyDataFrame {
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tz = tz_from_py(tz)?;
         self.require_fresh()?;
-        self.edit_frame(FrameEdit::Localize(Some(tz)), &mut MemoryBudget::host_default())
+        self.edit_frame(FrameEdit::Localize(Some(tz)), &mut MemoryBudget::tracked())
     }
 
     /// Change the index display / matching tz without moving any instant (pandas
@@ -129,7 +129,7 @@ impl PyDataFrame {
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tz = tz_from_py(tz)?;
         self.require_fresh()?;
-        self.edit_frame(FrameEdit::Rezone(tz), &mut MemoryBudget::host_default())
+        self.edit_frame(FrameEdit::Rezone(tz), &mut MemoryBudget::tracked())
     }
 
     /// The column names, in order.
@@ -170,7 +170,7 @@ impl PyDataFrame {
     ///     numpy.ndarray
     #[getter]
     pub(crate) fn index<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let index = self.meta().labels().index_in(&mut budget)?;
         index_values_in(py, &index, &budget)
     }
@@ -350,9 +350,9 @@ struct BuildSpec<'a, 'py> {
                 }
             };
             let cast_target = spec.dtype.map(parse_cast_target).transpose()?;
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan_in(
-            &raw_values, spec.index, cast_target, &names, spec.float_mode, &budget,
+            &raw_values, spec.index, cast_target, &names, spec.float_mode, &mut budget,
         )?;
         let (columns, labels, credits) = crate::frame_budget::materialize_plans_in(
             col_plans, index_plan, cast_target, &names, &mut budget,
@@ -360,13 +360,13 @@ struct BuildSpec<'a, 'py> {
         let height = columns.first().map_or(0, volas_core::Column::len);
         let index = if let Some((source, labels)) = spec.index.zip(labels) {
             let tz = crate::convert::labels_zone(source)?.unwrap_or(Tz::Naive);
-            volas_core::Index::from_column_tz_in_budget(&labels, tz, &budget).map_err(pyerr)?
+            volas_core::Index::from_column_tz_in_budget(&labels, tz, &mut budget).map_err(pyerr)?
         } else {
             volas_core::Index::positional(height).map_err(pyerr)?
         };
         drop(credits);
         let frame = DataFrame::new_in_budget(names, columns, index, &mut budget).map_err(pyerr)?;
-        let live = LiveFrame::new_in(frame, &mut budget).map_err(service_pyerr)?;
+        let live = LiveFrame::new_in_budget(frame, &mut budget).map_err(service_pyerr)?;
         Self::assemble(live, spec, cast_target, &mut budget)
     }
 
@@ -378,7 +378,7 @@ struct BuildSpec<'a, 'py> {
         require_directive: bool,
         mut spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let (revision, mut staged) = {
             let source = cell.try_borrow()?;
             if spec.index.is_some() || spec.dtype.is_some() || spec.has_window || spec.time_frame.is_some() {
@@ -414,7 +414,7 @@ struct BuildSpec<'a, 'py> {
         cell: &Bound<'_, PyDataFrame>,
         spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let df = {
             let source = cell.try_borrow()?;
             let remasked = source.remask_for_construction(spec.float_mode, &mut budget)?;
@@ -445,39 +445,50 @@ struct BuildSpec<'a, 'py> {
         let view = self.read()?;
         let phys = view.phys_range();
         let frame = view.view().physical_frame();
-        let flag_ws = budget.workspace("NaN column flags");
-        let mut remask = flag_ws.vec(frame.width()).map_err(pyerr)?;
-        for (pos, col) in frame.columns().iter().enumerate() {
-            if !self.inner.is_computed_at(pos) {
-                remask.try_push(
-                    col.dtype().is_float() && phys.clone().any(|row| col.is_nan_at(row)),
-                    &flag_ws,
-                ).map_err(pyerr)?;
+        let remask = {
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("NaN column flags");
+            let mut remask = sink.vec(frame.width()).map_err(pyerr)?;
+            for (pos, col) in frame.columns().iter().enumerate() {
+                if !self.inner.is_computed_at(pos) {
+                    remask.try_push(
+                        col.dtype().is_float() && phys.clone().any(|row| col.is_nan_at(row)),
+                        &mut sink,
+                    ).map_err(pyerr)?;
+                }
             }
-        }
+            drop(sink);
+            scope.commit();
+            remask
+        };
         if !remask.as_slice().iter().any(|&has_nan| has_nan) {
             return Ok(None);
         }
-        let mut scope = budget.scope();
-        let data = self.inner.data_slice_in_budget(phys.start, phys.end, &mut scope).map_err(pyerr)?;
-        let col_ws = scope.workspace("NaN reclassified columns");
-        let mut columns = col_ws.vec(data.width()).map_err(pyerr)?;
+        let data = self.inner.data_slice_in_budget(phys.start, phys.end, budget).map_err(pyerr)?;
+        let mut columns = {
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("NaN reclassified columns");
+            let cols = sink.vec(data.width()).map_err(pyerr)?;
+            drop(sink);
+            scope.commit();
+            cols
+        };
         for (col, &has_nan) in data.columns().iter().zip(remask.as_slice()) {
             let col = if has_nan {
-                col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut scope).map_err(pyerr)?
+                col.fill_nan_in_budget(volas_core::Replacement::Missing, budget).map_err(pyerr)?
             } else {
                 col.clone()
             };
-            columns.try_push(col, &col_ws).map_err(pyerr)?;
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("NaN reclassified columns");
+            columns.try_push(col, &mut sink).map_err(pyerr)?;
+            drop(sink);
+            scope.commit();
         }
-        let (columns, _cols_owner) = columns.into_parts();
-        let frame = DataFrame::new_in_budget(
-            data.names().to_vec(), columns, data.index().as_ref().clone(), &mut scope,
-        ).map_err(pyerr)?;
-        let forming = self.inner.forming_bar().map(|forming| forming.reseeded(&frame, &mut scope))
+        let frame = data.same_schema_admitted(columns, data.index().clone()).map_err(pyerr)?;
+        let forming = self.inner.forming_bar().map(|forming| forming.reseeded(&frame, budget))
             .transpose().map_err(crate::errors::time_pyerr)?;
-        let live = Self::with_display(frame, forming, &mut scope)?;
-        scope.commit();
+        let live = Self::with_display(frame, forming, budget)?;
         Ok(Some(Self::from_live(live)))
     }
 
@@ -485,16 +496,15 @@ struct BuildSpec<'a, 'py> {
         mut df: LiveFrame, spec: BuildSpec<'_, '_>, budget: &mut MemoryBudget,
     ) -> PyResult<Self> {
         if let Some(source) = spec.index {
-            let mut scope = budget.scope();
-            let (_, labels) = crate::frame_budget::FrameBudget::plan_in(&[], Some(source), None, &[], None, &scope)?;
+            let (_, labels) = crate::frame_budget::FrameBudget::plan_in(&[], Some(source), None, &[], None, budget)?;
             let (_, labels, credits) = crate::frame_budget::materialize_plans_in(
-                Vec::<crate::frame_input::PyColumnPlan<'_>>::new(), labels, None, &[], &mut scope,
+                Vec::<crate::frame_input::PyColumnPlan<'_>>::new(), labels, None, &[], budget,
             )?;
             let labels = labels.expect("explicit labels have an input plan");
             let tz = crate::convert::labels_zone(source)?.unwrap_or(Tz::Naive);
-            let labels = volas_core::Index::from_column_tz_in_budget(&labels, tz, &scope).map_err(pyerr)?;
+            let labels = volas_core::Index::from_column_tz_in_budget(&labels, tz, budget).map_err(pyerr)?;
             drop(credits);
-            let source_frame = df.data_frame_in(&mut scope).map_err(pyerr)?;
+            let source_frame = df.data_frame_in_budget(budget).map_err(pyerr)?;
             let width = source_frame.width();
             let height = source_frame.height();
             if (width != 0 || height != 0) && labels.len() != height {
@@ -503,17 +513,16 @@ struct BuildSpec<'a, 'py> {
                 ))));
             }
             let frame = DataFrame::new_in_budget(
-                source_frame.names().to_vec(), source_frame.columns().to_vec(), labels, &mut scope,
+                source_frame.names().to_vec(), source_frame.columns().to_vec(), labels, budget,
             ).map_err(pyerr)?;
             let forming = if spec.time_frame.is_none() {
-                df.forming_bar().map(|forming| forming.reseeded(&frame, &mut scope))
+                df.forming_bar().map(|forming| forming.reseeded(&frame, budget))
                     .transpose().map_err(crate::errors::time_pyerr)?
             } else {
                 None
             };
             drop(source_frame);
-            df = Self::with_display(frame, forming, &mut scope)?;
-            scope.commit();
+            df = Self::with_display(frame, forming, budget)?;
         }
         let target = spec.dtype.map(parse_cast_target).transpose()?;
         Self::assemble(df, spec, target, budget)
@@ -524,7 +533,7 @@ struct BuildSpec<'a, 'py> {
     ) -> PyResult<LiveFrame> {
         match forming {
             Some(forming) => LiveFrame::with_forming_bar(frame, forming, budget),
-            None => LiveFrame::new_in(frame, budget),
+            None => LiveFrame::new_in_budget(frame, budget),
         }.map_err(service_pyerr)
     }
 
@@ -534,28 +543,32 @@ struct BuildSpec<'a, 'py> {
         cast: Option<volas_core::CastTarget<'_>>,
         budget: &mut MemoryBudget,
     ) -> PyResult<Self> {
-        let mut scope = budget.scope();
         if spec.time_frame.is_some() {
             df.clear_forming_bar();
         } else if spec.cumulators.is_some() {
             return Err(crate::errors::val_err("cumulators requires time_frame"));
         }
         if let Some(target) = cast {
-            let ws = scope.workspace("construction casts");
-            let mut targets = ws.vec(df.frame().width()).map_err(pyerr)?;
-            for name in df.frame().names().iter().filter(|name| !df.is_computed(name)) {
-                targets.try_push((name.clone(), target), &ws).map_err(pyerr)?;
-            }
-            df = df.edit(FrameEdit::CastColumns(targets.as_slice()), &mut scope).map_err(service_pyerr)?;
+            let targets = {
+                let mut scope = budget.scope();
+                let mut sink = scope.sink("construction casts");
+                let mut targets = sink.vec(df.frame().width()).map_err(pyerr)?;
+                for name in df.frame().names().iter().filter(|name| !df.is_computed(name)) {
+                    targets.try_push((name.clone(), target), &mut sink).map_err(pyerr)?;
+                }
+                drop(sink);
+                scope.commit();
+                targets
+            };
+            df = df.edit(FrameEdit::CastColumns(targets.as_slice()), budget).map_err(service_pyerr)?;
         }
         if let Some(tf_obj) = spec.time_frame {
             let interval = resolve_time_frame(tf_obj)?;
             let agg = build_agg_spec_for(spec.cumulators, df.frame(), |name| df.is_computed(name))?
                 .with_reduction_options(spec.reduction_options);
-            df.attach_forming_bar(interval, agg, &mut scope).map_err(service_pyerr)?;
+            df.attach_forming_bar(interval, agg, budget).map_err(service_pyerr)?;
         }
-        let result = Self::from_live(df).bounded(spec.bounds, &mut scope)?;
-        scope.commit();
+        let result = Self::from_live(df).bounded(spec.bounds, budget)?;
         Ok(result)
     }
 }

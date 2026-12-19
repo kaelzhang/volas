@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use crate::quotient::{LimbRational, LimbTotals, QuotientSum, limbs};
 #[cfg(test)]
-use crate::wide::WideSum;
+use crate::wide::FixedWide;
 use crate::{SpillBudget, SpillExhausted, SpillVec};
 
 use super::shifted::NonFinite;
@@ -246,7 +246,7 @@ mod tests {
             }).unwrap();
             for divisor in [Wide::of(0.0), Wide::of(1.0), Wide::of(-3.0)] {
                 let got = sum
-                    .try_divided_by_in(WideSum::from_wide(divisor)).unwrap()
+                    .try_divided_by_in(FixedWide::<1>::from_wide(divisor)).unwrap()
                     .map(f64::to_bits);
                 let mut reference = QuotientSum::default();
                 let complete = rows[i - 2..=i].iter().enumerate().all(|(j, row)| {
@@ -276,7 +276,7 @@ mod tests {
         let budget = SpillBudget::new(1 << 20);
         let mut sum = SlidingQuotientSum::<true, _>::new(2, &budget);
         let rows = [f64::INFINITY, f64::NEG_INFINITY, 2.0, 1.0];
-        let divisor = WideSum::of(1.0);
+        let divisor = FixedWide::<1>::of(1.0);
         sum.try_step_in(0, |i, budget| tests::ratio(rows[i], 1.0, budget)).unwrap();
         assert_eq!(sum.try_divided_by_in(&divisor), Ok(Some(f64::INFINITY)));
         sum.try_step_in(1, |i, budget| tests::ratio(rows[i], 1.0, budget)).unwrap();
@@ -294,7 +294,7 @@ fn zero_divisor_retains_the_sign_of_an_exact_quotient_sum() {
     let rows = [-1.0, 1.0, -1.0, -1.0];
     let budget = SpillBudget::new(1 << 20);
     let mut sum = SlidingQuotientSum::<false, _>::new(2, &budget);
-    let zero = WideSum::default();
+    let zero = FixedWide::<0>::default();
     sum.try_step_in(0, |i, budget| tests::ratio(rows[i], 3.0, budget)).unwrap();
     assert_eq!(sum.try_divided_by_in(&zero), Ok(Some(f64::NEG_INFINITY)));
     sum.try_step_in(1, |i, budget| tests::ratio(rows[i], 3.0, budget)).unwrap();
@@ -331,15 +331,15 @@ fn sliding_quotient_sum_preserves_ieee_non_finite_divisors() {
         }).unwrap();
         for divisor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(
-                sum.try_divided_by_in(WideSum::of(divisor)).unwrap().unwrap().is_nan()
+                sum.try_divided_by_in(FixedWide::<1>::of(divisor)).unwrap().unwrap().is_nan()
             );
         }
         assert_eq!(
-            sum.try_divided_by_in(WideSum::of(-2.0)),
+            sum.try_divided_by_in(FixedWide::<1>::of(-2.0)),
             Ok(Some(-special))
         );
         assert_eq!(
-            sum.try_divided_by_in(WideSum::default()),
+            sum.try_divided_by_in(FixedWide::<0>::default()),
             Ok(Some(special))
         );
     }
@@ -350,13 +350,13 @@ fn sliding_quotient_sum_preserves_ieee_non_finite_divisors() {
         term.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(3.0), Wide::of(1.0), budget)?;
         Ok(Some(term))
     }).unwrap();
-    assert!(finite.try_divided_by_in(WideSum::of(f64::NAN)).unwrap().unwrap().is_nan());
+    assert!(finite.try_divided_by_in(FixedWide::<1>::of(f64::NAN)).unwrap().unwrap().is_nan());
     assert_eq!(
-        finite.try_divided_by_in(WideSum::of(f64::INFINITY)).unwrap().unwrap().to_bits(),
+        finite.try_divided_by_in(FixedWide::<1>::of(f64::INFINITY)).unwrap().unwrap().to_bits(),
         0.0_f64.to_bits()
     );
     assert_eq!(
-        finite.try_divided_by_in(WideSum::of(f64::NEG_INFINITY)).unwrap().unwrap().to_bits(),
+        finite.try_divided_by_in(FixedWide::<1>::of(f64::NEG_INFINITY)).unwrap().unwrap().to_bits(),
         (-0.0_f64).to_bits()
     );
 }

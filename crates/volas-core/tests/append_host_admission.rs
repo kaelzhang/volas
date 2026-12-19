@@ -2,7 +2,8 @@
 //! joint column+index growth, and forming-row fold COW.
 
 use volas_core::{
-    host_memory, CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError, MAX_ROWS,
+    host_memory, BudgetLedgerHandle, CellWrite, Column, DataFrame, Index, IndexKind, VolasError,
+    MAX_ROWS,
 };
 
 fn shared_wide_frame(nrows: usize, ncols: usize) -> DataFrame {
@@ -22,7 +23,7 @@ fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let before = target.clone();
 
-    let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
+    let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::unbounded()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 
@@ -53,7 +54,8 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
 fn append_and_replace_admit_cumulative_cross_column_growth() {
     let nrows = 1024;
     let ncols = 8;
-    let mut budget = MemoryBudget::with_cap(Some(32_000));
+    let budget_h = BudgetLedgerHandle::with_cap(32_000);
+    let mut budget = budget_h.open_budget();
 
     // 1. Empty target + shared tail of identical dtype (pad_count == 0, convert == false).
     let tail = shared_wide_frame(nrows, ncols);
@@ -68,7 +70,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
     let err = empty_target.append_in_window(&tail, 0, 0, &mut budget).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert!(empty_target.equals(&before));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 
     // 2. Shared wide frame + 1-row append COW.
     let mut wide = tail.clone();
@@ -130,7 +132,7 @@ fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
         CellWrite { col: 0, rows: vec![2], values: Column::i64(vec![99]) },
         CellWrite { col: 0, rows: vec![0], values: Column::i64_from_options([None]) },
         CellWrite { col: 1, rows: vec![1], values: Column::str_from_options([None]) },
-    ], &mut volas_core::MemoryBudget::host_default())
+    ], &mut volas_core::MemoryBudget::unbounded())
     .unwrap()
     .land();
     assert!(!df.column("i").unwrap().is_valid(0));
@@ -156,7 +158,7 @@ fn append_new_extends_a_negative_start_positional_index() {
     )
     .unwrap();
     let more_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    let mut budget = volas_core::MemoryBudget::host_default();
+    let mut budget = volas_core::MemoryBudget::unbounded();
     neg_range.append_new_with_budget(&more_range, &mut budget).unwrap();
     assert_eq!(neg_range.height(), 2);
 

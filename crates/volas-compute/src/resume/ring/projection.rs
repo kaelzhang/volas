@@ -1,6 +1,6 @@
 //! Indicator values projected from the window summary and retained samples.
 
-use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, Reduction,
+use super::{AllocSink, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
 use volas_numeric::exact::{Csum, certified_comoment};
 use volas_numeric::moments::Dispersion;
@@ -9,7 +9,7 @@ use crate::raw::{exact_average::average_factors, indicators::FiniteKind};
 impl WindowSpec {
     pub(super) fn project_bars(
         self, math: Math, newest: Sample, clock: Clock, budget: &volas_numeric::SpillBudget,
-        workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
+        workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<f64>> {
         if !self.full_window(math, newest, clock, || get(0).row) { return Ok(None); }
         if math.nans != 0 { return Ok(Some(f64::NAN)); }
@@ -34,7 +34,7 @@ impl WindowSpec {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn projection(
         self, math: Math, newest: Sample, clock: Clock, history_start: usize, auxiliary: &[f64],
-        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
+        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<crate::resume::pipeline::Projection>> {
         use crate::resume::pipeline::Projection;
         if matches!(self.kind, WindowKind::LaggedPair) {
@@ -101,13 +101,13 @@ impl WindowSpec {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project(
         self, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
-        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
+        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<f64>> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
         #[allow(clippy::too_many_arguments)]
         fn project(this: WindowSpec, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
-            budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
+            budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
         ) -> Result<Option<f64>> {
             if this.kind.extreme_minimum().is_some() {
                 return Ok(extrema::project(this, math, newest, clock, || get(0).row, |i| auxiliary[i]));
@@ -419,7 +419,8 @@ mod standard_deviation_tests {
         math.account(row(0), spec, true);
         math.account(row(1), spec, true);
         let budget = volas_numeric::SpillBudget::new(0);
-        let workspace = crate::raw::codec_test_support::workspace();
-        assert_eq!(spec.project(math, row(1), Clock::Observations, &[], &budget, &workspace, row).unwrap(), Some(0.0));
+        crate::raw::codec_test_support::with_sink(|workspace| {
+            assert_eq!(spec.project(math, row(1), Clock::Observations, &[], &budget, workspace, row).unwrap(), Some(0.0));
+        });
     }
 }

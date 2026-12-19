@@ -28,7 +28,7 @@
 //! imports take that decision alike.
 //!
 //! ## Memory budget
-//! All allocations flow through [`volas_core::materialization::AdmittedWorkspace`].
+//! All allocations flow through [`volas_core::materialization::AllocSink`].
 //! Standalone imports use host physical memory as their limit, which
 //! [`ImportOptions::max_bytes`] can lower. Imports with [`BudgetImportOptions`] use
 //! the caller's memory budget.
@@ -68,12 +68,13 @@ pub use request::{check_column_request, check_frame_request};
 pub use schema::ColumnSchema;
 pub use stream::{
     frame_to_c_stream_in_budget, import_column_stream, import_column_stream_in,
-    import_frame_stream, import_frame_stream_in, take_c_stream,
+    import_frame_stream, import_frame_stream_bytes, import_frame_stream_in, take_c_stream,
 };
 // Re-exported so the Python layer wraps these in PyCapsules without depending on
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
 pub use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 pub use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+pub use arrow_schema::Schema as ArrowSchema;
 
 /// Wraps a volas keep-alive (`Arc<dyn Any>`) so it satisfies Arrow's `Allocation`
 /// bound. The handle is only ever held to defer the drop of the backing

@@ -6,10 +6,6 @@ use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::{kernels, Clock, IndicatorOptions};
 use volas_core::{Column, MemoryBudget, Reduction};
 
-fn workspace(bytes: u64) -> volas_core::materialization::AdmittedWorkspace {
-    MemoryBudget::with_cap(Some(bytes)).workspace("oracle workspace")
-}
-
 fn assert_row_eq(name: &str, mode: &str, row: usize, got: Option<f64>, want: Option<f64>) {
     match (got, want) {
         (None, None) => {}
@@ -33,33 +29,37 @@ fn check_codec_vs_oracle(
     let refs: Vec<&Column> = cols.iter().collect();
     let opt = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, opt).unwrap();
-    let ws = workspace(8 << 20);
+    let mut budget = MemoryBudget::with_cap(8 << 20);
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("oracle workspace");
     let n = expected.len();
     let pass = codec.prepare_capture(volas_compute::CaptureRequest {
         input: volas_compute::IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
         rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
         marks: &[],
         initial: None,
-    }).unwrap().capture(&ws).unwrap();
+    }).unwrap().capture(&mut sink).unwrap();
     for (row, &want) in expected.iter().enumerate() {
         let got = pass.values.is_valid(row).then(|| pass.values.get_f64(row));
         assert_row_eq(name, "batch", row, got, want);
     }
     for split in [0, 1, n / 2, n - 1] {
-        let before = codec.capture(&refs, 0, 0..split, &ws).unwrap();
+        let before = codec.capture(&refs, 0, 0..split, &mut sink).unwrap();
         let mut words = vec![0.0; before.word_len()];
         codec.write_words(&before, &mut words).unwrap();
-        let mut state = codec.restore(&words, &ws).unwrap();
+        let mut state = codec.restore(&words, &mut sink).unwrap();
         for (row, &want) in expected.iter().enumerate().skip(split) {
             let row_in: Vec<Option<f64>> = inputs.iter().map(|v| Some(v[row])).collect();
             let StepOutcome::Value(got) =
-                codec.advance_row(&mut state, row, &row_in, Clock::Observations, &ws).unwrap()
+                codec.advance_row(&mut state, row, &row_in, Clock::Observations, &mut sink).unwrap()
             else {
                 panic!("{name} unexpected resume outcome at split={split}, row={row}");
             };
             assert_row_eq(name, &format!("resume@{split}"), row, got, want);
         }
     }
+    drop(sink);
+    scope.commit();
 }
 
 fn tr_oracle(h: &[f64], l: &[f64], c: &[f64]) -> Vec<Option<f64>> {
@@ -243,7 +243,7 @@ fn period_one_identity_oracle_all_kernels() {
             let col_c = Column::f64(c.clone());
             let col_h = Column::f64(h.clone());
             let col_l = Column::f64(l.clone());
-            let mut budget = MemoryBudget::with_cap(Some(16 << 20));
+            let mut budget = MemoryBudget::with_cap(16 << 20);
             for init in [50.0, f64::NAN, f64::INFINITY] {
                 let got = kernels::ewma_with_init(&col_c, 1, init, IndicatorOptions::default(), &mut budget).unwrap();
                 for (row, &want) in id_c.iter().enumerate() {

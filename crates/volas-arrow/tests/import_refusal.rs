@@ -206,12 +206,13 @@ fn a_wide_stream_refused_under_a_small_cap_can_be_retried() {
         FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
     };
     let options = volas_arrow::BudgetImportOptions { copy: true, nan_to_na: volas_core::FloatNaNMode::Preserve };
-    let mut budget = volas_core::MemoryBudget::with_cap(Some(128));
+    let handle = volas_core::BudgetLedgerHandle::with_cap(128);
+    let mut budget = handle.open_budget();
     let error = unsafe { volas_arrow::import_frame_stream_in(stream(), options, &mut budget) }.unwrap_err();
     assert!(matches!(error, volas_core::VolasError::Memory(_)));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
     let frame = unsafe { volas_arrow::import_frame_stream_in(
-        stream(), options, &mut volas_core::MemoryBudget::host_default(),
+        stream(), options, &mut volas_core::MemoryBudget::unbounded(),
     ) }.unwrap();
     assert_eq!((frame.width(), frame.height()), (10, 1));
 }

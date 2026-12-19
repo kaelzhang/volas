@@ -4,10 +4,9 @@
 //! mutates a single invariant in the decoded binary record, and verifies that
 //! `FormingBar::restore` returns the expected `TimeError` without leaking budget.
 
-#[path = "support/forming_record.rs"]
-mod forming_record;
-
-use forming_record::{encode_forming, FormingRecord};
+mod support;
+use support::forming_record::{encode_forming, FormingRecord};
+use support::tracked_budget;
 use volas_core::{Column, CombineOp, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{cumulate, AggSpec, Cumulator, FormingBar, TimeError, TimeFrame};
 
@@ -42,17 +41,17 @@ fn cumulated_5m(minutes: &[i64], tz: Tz, budget: &mut MemoryBudget) -> (DataFram
 fn assert_restore_refused_budget_neutral(
     display: &DataFrame,
     bytes: &[u8],
-    budget: &mut MemoryBudget,
+    _budget: &mut MemoryBudget,
     check: impl FnOnce(&TimeError),
 ) {
-    let committed = budget.committed();
-    let err = match FormingBar::restore(display, bytes, budget) {
+    let (handle, mut restore_budget) = tracked_budget();
+    let err = match FormingBar::restore(display, bytes, &mut restore_budget) {
         Ok(_) => panic!("expected FormingBar::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        budget.committed(),
-        committed,
+        handle.committed(),
+        0,
         "failed restore must not leak committed budget"
     );
     check(&err);
@@ -60,7 +59,7 @@ fn assert_restore_refused_budget_neutral(
 
 #[test]
 fn open_period_on_empty_frame_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (display, forming) = cumulated_5m(&[0, 1, 2, 3], Tz::Naive, &mut budget);
     let bytes = encode_forming(&forming, &mut budget);
     let empty_display = DataFrame::new(
@@ -80,7 +79,7 @@ fn open_period_on_empty_frame_is_refused() {
 
 #[test]
 fn non_empty_frame_missing_open_period_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (display, forming) = cumulated_5m(&[0, 1, 2, 3], Tz::Naive, &mut budget);
 
     // tag = 0 (Unseeded) on a non-empty display
@@ -114,7 +113,7 @@ fn non_empty_frame_missing_open_period_is_refused() {
 
 #[test]
 fn open_bar_schema_dtype_period_and_index_kind_mismatches_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (display, forming) = cumulated_5m(&[0, 1, 2, 3], Tz::Naive, &mut budget);
     let base = FormingRecord::from_forming(&forming, &mut budget);
 
@@ -184,7 +183,7 @@ fn open_bar_schema_dtype_period_and_index_kind_mismatches_are_refused() {
 
 #[test]
 fn open_bar_timezone_mismatches_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let utc = Tz::parse("UTC").expect("UTC");
     let shanghai = Tz::parse("Asia/Shanghai").expect("Asia/Shanghai");
     let (display, forming) = cumulated_5m(&[0, 1, 2, 3], utc, &mut budget);
@@ -205,7 +204,7 @@ fn open_bar_timezone_mismatches_are_refused() {
 
 #[test]
 fn display_without_datetime_index_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (_display, forming) = cumulated_5m(&[0, 1, 2, 3], Tz::Naive, &mut budget);
     let bytes = encode_forming(&forming, &mut budget);
 
@@ -234,7 +233,7 @@ fn display_without_datetime_index_is_refused() {
 
 #[test]
 fn display_labels_off_grid_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let tf_1m = TimeFrame::from_label("1m").expect("1m");
     for minutes in [&[0_i64, 1][..], &[1_i64, 5][..]] {
         let display = DataFrame::new(
@@ -258,7 +257,7 @@ fn display_labels_off_grid_are_refused() {
 
 #[test]
 fn aggspec_override_naming_absent_column_is_refused_under_both_ohlcv_policies() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let tf = TimeFrame::from_label("5m").expect("5m");
     let display = DataFrame::new(
         vec!["keep".into()],
@@ -293,7 +292,7 @@ fn aggspec_override_naming_absent_column_is_refused_under_both_ohlcv_policies() 
 
 #[test]
 fn unknown_default_aggregator_and_duplicate_or_unordered_overrides_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (display, forming) = cumulated_5m(&[0, 1, 2, 3], Tz::Naive, &mut budget);
     let base = FormingRecord::from_forming(&forming, &mut budget);
 
@@ -343,7 +342,7 @@ fn unknown_default_aggregator_and_duplicate_or_unordered_overrides_are_refused()
 
 #[test]
 fn empty_time_frame_raw_seed_invariants_and_roundtrip() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let tf = TimeFrame::from_label("5m").expect("5m");
     let spec = AggSpec::new(CombineOp::Count, []);
     let raw_seed = DataFrame::new(
@@ -417,7 +416,7 @@ fn empty_time_frame_raw_seed_invariants_and_roundtrip() {
 
 #[test]
 fn noncanonical_interval_and_malformed_header_fields_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (display, forming) = cumulated_5m(&[0, 1, 2, 3], Tz::Naive, &mut budget);
     let base = FormingRecord::from_forming(&forming, &mut budget);
 

@@ -112,7 +112,7 @@ fn quiet_f32(value: f32) -> f32 {
 /// without `na_value`, no callback runs and the zero-allocation borrow suffices.
 enum FillSelection<'a, 'py> {
     Borrowed(Option<&'a FillNames<'py>>),
-    Snapshot(Vec<usize>),
+    Snapshot(volas_core::AdmittedVec<usize>),
 }
 
 impl FillSelection<'_, '_> {
@@ -131,7 +131,7 @@ impl FillSelection<'_, '_> {
         match self {
             Self::Borrowed(columns) => visit_fill_columns(frame, *columns, visit),
             Self::Snapshot(indices) => {
-                for (dest, &source) in indices.iter().enumerate() {
+                for (dest, &source) in indices.as_slice().iter().enumerate() {
                     visit(dest, source)?;
                 }
                 Ok(())
@@ -255,7 +255,7 @@ impl PyDataFrame {
         window_basis: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = crate::reduction::indicator_options(nan_policy, ignore_na, window_basis)?;
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let target = dtype.as_ref().map(|dtype| {
             self.prepare_exec_target(py, directive, dtype, na_value.as_ref(), &budget)
         }).transpose()?;
@@ -288,7 +288,7 @@ impl PyDataFrame {
             let name = self
                 .column_name(key)
                 .ok_or_else(|| pyerr(VolasError::ColumnNotFound(key.to_string())))?;
-            let mut budget = MemoryBudget::host_default();
+            let mut budget = MemoryBudget::tracked();
             self.read_column_object_in(&name, &mut budget)
         })
     }
@@ -296,7 +296,7 @@ impl PyDataFrame {
     /// A copy of the frame — preserving the cached directive columns / cursor and
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyResult<PyDataFrame> {
-        self.copy_in(&mut volas_core::MemoryBudget::host_default())
+        self.copy_in(&mut volas_core::MemoryBudget::tracked())
     }
 
     /// Convert to a `pandas.DataFrame`, keeping the index and its zone.
@@ -314,7 +314,7 @@ impl PyDataFrame {
         py: Python<'py>,
         dtype_backend: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         crate::pandas_export::frame_to_pandas(py, view.as_ref(), dtype_backend, &mut budget)
     }
@@ -344,28 +344,28 @@ impl PyDataFrame {
         columns: Option<&Bound<'_, PyAny>>,
         float_format: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let (view, positions, ff, sep_byte) = {
-            let mut prep = budget.scope();
             let columns = columns.map(|cols| {
-                crate::sequence::argument_strings_in(cols, "columns", "column labels", &mut prep)
+                crate::sequence::argument_strings_held(cols, "columns", "column labels", &mut budget)
             }).transpose()?;
-            prep.mark_transient();
             // CSV emits only the visible rows. Names, positions and a copied
             // window coexist during selection.
-            let view = self.data_view(&mut prep)?;
+            let view = self.data_view(&mut budget)?;
             let ff = parse_ff(float_format)?;
             let sep_byte = crate::readers::csv_delimiter(sep)?;
-            let positions = columns.as_ref().map(|cols| {
-                let ws = prep.workspace("CSV column positions");
-                let mut positions = ws.vec(cols.len()).map_err(pyerr)?;
+            let positions = columns.as_ref().map(|(cols, _)| {
+                let mut prep = budget.scope();
+                let mut sink = prep.sink("CSV column positions");
+                let mut positions = sink.vec(cols.len()).map_err(pyerr)?;
                 for name in cols {
-                    positions.try_push(Self::column_position(&view, name)?, &ws).map_err(pyerr)?;
+                    positions.try_push(Self::column_position(&view, name)?, &mut sink).map_err(pyerr)?;
                 }
-                Ok::<_, PyErr>(positions.into_parts().0)
+                drop(sink);
+                prep.commit();
+                Ok::<_, PyErr>(positions)
             }).transpose()?;
             drop(columns);
-            prep.commit();
             (view, positions, ff, sep_byte)
         };
         let df = view.as_ref();
@@ -375,7 +375,7 @@ impl PyDataFrame {
             float_format: ff,
             header,
             index,
-            columns: positions.as_deref(),
+            columns: positions.as_ref().map(|p| p.as_slice()),
         };
         py.detach(|| match path {
             Some(p) => {
@@ -384,7 +384,7 @@ impl PyDataFrame {
             }
             None => {
                 let out = volas_io::frame_to_csv_string(df, &opts, &mut budget).map_err(pyerr)?;
-                Ok(Some(out))
+                Ok(Some(out.into_parts().0))
             }
         })
     }
@@ -401,7 +401,7 @@ impl PyDataFrame {
         py: Python<'py>,
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let df = view.as_ref();
         crate::arrow::frame_c_stream(
@@ -457,8 +457,8 @@ impl PyDataFrame {
                 .unwrap_or(volas_core::FloatNaNMode::Preserve),
         };
         let frame = crate::arrow::frame_from_arrow_obj(data, options)?;
-        let mut budget = MemoryBudget::host_default();
-        let live = volas_directive::live::LiveFrame::new_in(frame, &mut budget)
+        let mut budget = MemoryBudget::tracked();
+        let live = volas_directive::live::LiveFrame::new_in_budget(frame, &mut budget)
             .map_err(crate::errors::service_pyerr)?;
         Ok(Self::from_live(live))
     }
@@ -488,7 +488,7 @@ impl PyDataFrame {
 
     /// Export visible rows with an independent boolean mask of missing cells.
     pub(crate) fn to_masked_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let df = self.data_view(&mut budget)?;
         crate::numpy_export::to_masked_in(py, df.columns(), df.height(), true, &budget)
     }
@@ -534,16 +534,18 @@ impl PyDataFrame {
         // Resolve every requested column first (so missing names raise KeyError
         // before dtype checks). Snapshot a mutable list when `na_value` may run
         // Python callbacks; otherwise keep the zero-allocation borrow.
-        let mut budget = na_value.is_some().then(MemoryBudget::host_default);
-        let budget = budget.as_mut().map(MemoryBudget::scope);
-        let selection = if let (Some(budget), Some(FillNames::List(_))) = (budget.as_ref(), columns) {
+        let mut budget = na_value.is_some().then(MemoryBudget::tracked);
+        let selection = if let (Some(budget), Some(FillNames::List(_))) = (budget.as_mut(), columns) {
             let len = columns.map_or(0, FillNames::len);
-            let ws = budget.workspace("fill_into columns");
-            let mut indices = ws.vec(len).map_err(pyerr)?;
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("fill_into columns");
+            let mut indices = sink.vec(len).map_err(pyerr)?;
             visit_fill_columns(df, columns, |_, j| {
-                indices.try_push(j, &ws).map_err(pyerr)
+                indices.try_push(j, &mut sink).map_err(pyerr)
             })?;
-            FillSelection::Snapshot(indices.into_parts().0)
+            drop(sink);
+            scope.commit();
+            FillSelection::Snapshot(indices)
         } else {
             visit_fill_columns(df, columns, |_, _| Ok(()))?;
             FillSelection::Borrowed(columns)
@@ -570,7 +572,7 @@ impl PyDataFrame {
                 &selection,
                 out,
                 na_value,
-                budget.as_deref(),
+                budget.as_ref(),
                 volas_core::DType::F32,
                 (|x| x as f32, |col: &Column, row| match col.view() {
                     ColumnView::F32(values, _) => quiet_f32(values[row]),
@@ -584,7 +586,7 @@ impl PyDataFrame {
                 &selection,
                 out,
                 na_value,
-                budget.as_deref(),
+                budget.as_ref(),
                 volas_core::DType::F64,
                 (|x| x, crate::export_target::float_value),
             );
@@ -599,7 +601,7 @@ impl PyDataFrame {
         let Some(other) = borrowed::<PyDataFrame>(other)? else {
             return Ok(false);
         };
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let a = self.data_view(&mut budget)?;
         let b = other.data_view(&mut budget)?;
         require_comparable_indexes(a.index(), b.index())?;
@@ -625,7 +627,7 @@ impl PyDataFrame {
         #[cfg(test)]
         crate::entry_budget::record_native_matrix_start();
         let visible = self.read()?;
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let target = dtype.map(|dtype| {
             let physical = visible.physical().frame();
             ExplicitTarget::prepare(py, dtype, na_value.as_ref(), physical.columns().iter().map(Column::dtype), &budget)
@@ -669,11 +671,15 @@ impl PyDataFrame {
         budget: &mut MemoryBudget,
         present: impl FnOnce(Column, &mut MemoryBudget) -> PyResult<T>,
     ) -> PyResult<T> {
-        let mut scope = budget.scope();
         let inner = &self.inner;
-        let col = py.detach(|| inner.evaluate_visible_in(directive, bound, options, &mut scope))
+        let _leases = {
+            let mut scope = budget.scope();
+            inner.admit_storage_in(&mut scope).map_err(pyerr)?;
+            scope.commit_leased()
+        };
+        let col = py.detach(|| inner.evaluate_visible_in_budget(directive, bound, options, budget))
             .map_err(crate::errors::service_pyerr)?;
-        present(col, &mut scope)
+        present(col, budget)
     }
 }
 
@@ -725,7 +731,7 @@ mod static_export_tests {
                 IndicatorOptions::default(),
             ).unwrap();
             let live = volas_directive::live::LiveFrame::new(data).unwrap()
-                .into_bounded(options, None, &mut MemoryBudget::host_default()).unwrap();
+                .into_bounded(options, None, &mut MemoryBudget::tracked()).unwrap();
             let frame = PyDataFrame::from_live(live);
             let descrs = [("U", 42i64.into_pyobject(py).unwrap().into_any()),
                           ("float64", PyString::new(py, "invalid").into_any())];

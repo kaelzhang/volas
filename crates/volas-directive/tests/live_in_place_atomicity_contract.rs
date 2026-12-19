@@ -27,9 +27,9 @@ fn close_frame(values: &[f64]) -> DataFrame {
 
 #[test]
 fn in_place_step_falls_back_on_generation_growth_and_anchor_write() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let initial: Vec<f64> = (1..=16).map(|i| i as f64).collect();
-    let mut live = LiveFrame::new_in(close_frame(&initial), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(&initial), &mut budget).unwrap();
 
     // Install a recursive directive so anchors and generation spans are actively tracked.
     let (_vals, changed) = live
@@ -83,8 +83,8 @@ fn in_place_step_falls_back_on_generation_growth_and_anchor_write() {
 
 #[test]
 fn with_series_callback_failure_rolls_back_in_place_step_completely() {
-    let mut budget = MemoryBudget::host_default();
-    let mut live = LiveFrame::new_in(close_frame(&[10.0, 12.0, 14.0, 16.0, 18.0]), &mut budget)
+    let mut budget = MemoryBudget::unbounded();
+    let mut live = LiveFrame::new_in_budget(close_frame(&[10.0, 12.0, 14.0, 16.0, 18.0]), &mut budget)
         .unwrap();
 
     let (baseline, changed) = live
@@ -132,9 +132,9 @@ fn with_series_callback_failure_rolls_back_in_place_step_completely() {
 
 #[test]
 fn continuation_decode_propagates_oom_as_memory_error() {
-    let mut ample = MemoryBudget::host_default();
+    let mut ample = MemoryBudget::unbounded();
     let values: Vec<f64> = (1..=64).map(|i| i as f64).collect();
-    let mut live = LiveFrame::new_in(close_frame(&values), &mut ample).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(&values), &mut ample).unwrap();
     live.with_series(
         "ema:5",
         None,
@@ -159,7 +159,7 @@ fn continuation_decode_propagates_oom_as_memory_error() {
     // Restoring under a tight budget that admits the DataFrame but refuses state decoding
     // must surface `ServiceError::Core(VolasError::Memory(_))`, never `ContinuationError::History`.
     let base_bytes: u128 = live.frame().columns().iter().map(|c| c.storage_bytes()).sum();
-    let mut tight = MemoryBudget::with_cap(Some(base_bytes as u64 + 16));
+    let mut tight = MemoryBudget::with_cap(base_bytes as u64 + 16);
     let err = match LiveFrame::restore(live.frame().clone(), encoded.as_bytes(), &mut tight) {
         Err(e) => e,
         Ok(_) => panic!("tight budget must fail restore"),
@@ -172,7 +172,7 @@ fn continuation_decode_propagates_oom_as_memory_error() {
 
 #[test]
 fn f32_and_i32_single_row_steps_preserve_consistent_dtypes_in_single_and_chain() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let f32_df = DataFrame::new(
         vec!["close".into()],
         vec![Column::f32(vec![1.0, 2.0, 3.0, 4.0, 5.0])],
@@ -196,8 +196,8 @@ fn f32_and_i32_single_row_steps_preserve_consistent_dtypes_in_single_and_chain()
             DataFrame::new(vec!["close".into()], vec![Column::i32(vec![6])], None).unwrap(),
         ),
     ] {
-        let mut single = LiveFrame::new_in(df.clone(), &mut budget).unwrap();
-        let mut chain = LiveFrame::new_in(df, &mut budget).unwrap();
+        let mut single = LiveFrame::new_in_budget(df.clone(), &mut budget).unwrap();
+        let mut chain = LiveFrame::new_in_budget(df, &mut budget).unwrap();
 
         let (s0_dtype, _) = single
             .with_series("ema:3", None, &mut budget, |e| e, |s, _| Ok(s.data().dtype()))
@@ -237,7 +237,7 @@ fn f32_and_i32_single_row_steps_preserve_consistent_dtypes_in_single_and_chain()
 
 #[test]
 fn visible_view_bounds_hold_across_compacted_bounded_window() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let initial: Vec<f64> = (1..=6).map(|i| i as f64).collect();
     let mut live = LiveFrame::bounded(
         close_frame(&initial),

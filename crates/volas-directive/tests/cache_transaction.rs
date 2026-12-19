@@ -17,11 +17,11 @@ fn close(range: std::ops::Range<usize>) -> DataFrame {
 fn incremental_single_row_and_batch_refresh_match_full_batch_bit_for_bit() {
     let full = close(0..40);
     for expr in ["ema:5", "ma:5", "rsi:6", "ema:4@(ma:3)", "sum:5"] {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let node = parse(expr).unwrap();
         let expected = execute(&full, &node, IndicatorOptions::default()).unwrap();
 
-        let mut live = LiveFrame::new_in(close(0..10), &mut budget).unwrap();
+        let mut live = LiveFrame::new_in_budget(close(0..10), &mut budget).unwrap();
         let bound = bind_live_frame(&live, &node).unwrap();
         live.install_computed(expr, bound, IndicatorOptions::default(), &mut budget)
             .unwrap();

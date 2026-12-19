@@ -340,10 +340,9 @@ fn epoch_value_to_ns_and_calendar_helpers_match_contract() {
 }
 
 fn explicit_utc(text: &str, format: &str) -> crate::Result<i64> {
-    let budget = crate::MemoryBudget::host_default();
-    let ws = budget.workspace("strptime format tokens");
-    Ok(crate::datetime::Strptime::new_in_budget(format, &ws)?
-        .parse_in_budget(text, &crate::Tz::Utc, crate::DatetimeParseErrors::Raise, &budget)?
+    let mut budget = crate::MemoryBudget::unbounded();
+    Ok(crate::datetime::Strptime::new_in_budget(format, &mut budget)?
+        .parse_in_budget(text, &crate::Tz::Utc, crate::DatetimeParseErrors::Raise, &mut budget)?
         .expect("strict explicit parse yields an instant"))
 }
 
@@ -359,12 +358,12 @@ fn scalar_and_column_strftime_propagate_a_refused_format_token_reservation() {
     let (scalar, fired) = allocation::refuse_next_layout(size, align, || strftime(0, &Tz::Utc, "%Y"));
     assert!(fired);
     assert!(matches!(scalar, Err(VolasError::Memory(failure)) if failure.message.contains("strftime format tokens")));
-    let mut budget = crate::MemoryBudget::host_default();
+    let mut budget = crate::MemoryBudget::tracked();
     let (column, fired) = allocation::refuse_next_layout(size, align, || {
         source.dt_strftime("%Y", &mut budget)
     });
     assert!(fired);
     assert!(matches!(column, Err(VolasError::Memory(failure)) if failure.message.contains("strftime format tokens")));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
     assert_eq!(strftime(0, &Tz::Utc, "%Y-%m-%d %H:%M:%S %z").unwrap(), "1970-01-01 00:00:00 +0000");
 }

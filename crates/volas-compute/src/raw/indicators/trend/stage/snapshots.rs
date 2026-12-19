@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::Result;
 
 // A raw composite may feed warm-up NaNs into its next average. Only the
@@ -18,7 +18,7 @@ pub(super) enum NaNRows {
 }
 
 impl NaNRows {
-    pub(super) fn try_of(values: &[f64], workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(super) fn try_of(values: &[f64], workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
         let first = values.iter().position(|value| !value.is_nan()).unwrap_or(values.len());
         if values[first..].iter().any(|value| value.is_nan()) {
             let indices = (first..values.len()).filter(|&row| !values[row].is_nan());
@@ -33,7 +33,7 @@ impl NaNRows {
     pub(super) fn try_gather<'a>(
         &self,
         x: &'a [f64],
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Cow<'a, [f64]>> {
         match self {
             NaNRows::All => Ok(Cow::Borrowed(x)),
@@ -51,7 +51,7 @@ impl NaNRows {
         &self,
         n: usize,
         out: Vec<f64>,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Vec<f64>> {
         let len = out.len();
         match self {

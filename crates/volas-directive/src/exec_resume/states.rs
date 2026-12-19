@@ -153,20 +153,22 @@ pub(crate) fn capture_directive(
             )?
             .ok_or_else(|| VolasError::Value("indicator lacks codec".into()))?;
 
-            let scope = budget.scope();
-            let workspace = scope.workspace("capture marks");
-            let (raw_marks, _owner) = capture.marks.into_parts();
+            let mut scope = budget.scope();
             let mut state_before_last = None;
             let mut out_marks = Vec::with_capacity(marks.len());
-            for (mark_end, st) in raw_marks {
-                if before_end == Some(mark_end) {
-                    if before_was_periodic {
-                        let forked = st.fork(&workspace)?;
-                        out_marks.push((mark_end, CarriedState::Single(forked)));
+            {
+                let mut sink = scope.sink("capture marks");
+                let (raw_marks, _owner) = capture.marks.into_parts();
+                for (mark_end, st) in raw_marks {
+                    if before_end == Some(mark_end) {
+                        if before_was_periodic {
+                            let forked = st.fork(&mut sink)?;
+                            out_marks.push((mark_end, CarriedState::Single(forked)));
+                        }
+                        state_before_last = Some(CarriedState::Single(st));
+                    } else {
+                        out_marks.push((mark_end, CarriedState::Single(st)));
                     }
-                    state_before_last = Some(CarriedState::Single(st));
-                } else {
-                    out_marks.push((mark_end, CarriedState::Single(st)));
                 }
             }
             scope.commit();
@@ -191,20 +193,22 @@ pub(crate) fn capture_directive(
             };
             let (values, end_chain, raw_marks) =
                 super::chain::capture_chain(frame, node, rows.clone(), &all_marks, init, budget)?;
-            let scope = budget.scope();
-            let workspace = scope.workspace("chain marks");
+            let mut scope = budget.scope();
             let mut state_before_last = None;
             let mut out_marks = Vec::with_capacity(marks.len());
-            for (mark_end, st) in raw_marks {
-                let carried = CarriedState::Chain(st);
-                if before_end == Some(mark_end) {
-                    if before_was_periodic {
-                        let forked = carried.fork(&workspace)?;
-                        out_marks.push((mark_end, forked));
+            {
+                let mut sink = scope.sink("chain marks");
+                for (mark_end, st) in raw_marks {
+                    let carried = CarriedState::Chain(st);
+                    if before_end == Some(mark_end) {
+                        if before_was_periodic {
+                            let forked = carried.fork(&mut sink)?;
+                            out_marks.push((mark_end, forked));
+                        }
+                        state_before_last = Some(carried);
+                    } else {
+                        out_marks.push((mark_end, carried));
                     }
-                    state_before_last = Some(carried);
-                } else {
-                    out_marks.push((mark_end, carried));
                 }
             }
             scope.commit();

@@ -24,6 +24,7 @@ pub enum FrameEdit<'a> {
     Rezone(Tz),
     Localize(Option<Tz>),
     CastColumns(&'a [(String, CastTarget<'a>)]),
+    CastColumnsWithRole(&'a [(String, CastTarget<'a>)], &'static str),
 }
 
 impl LiveFrame {
@@ -31,17 +32,15 @@ impl LiveFrame {
     pub fn slice_rows(
         &self, start: usize, end: usize, budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let mut scope = budget.scope();
-        let mut next = self.slice_rows_core(start, end, volas_core::SliceMode::ReadOnly, &mut scope)?;
+        let mut next = self.slice_rows_core(start, end, volas_core::SliceMode::ReadOnly, budget)?;
         if let Some(forming) = self.forming.as_ref() {
             next.forming = if next.height() != 0 && end >= self.height() {
-                Some(Box::new(forming.try_clone(&mut scope)?))
+                Some(Box::new(forming.try_clone(budget)?))
             } else {
-                let data = next.data_frame_in(&mut scope)?;
-                forming.relabelled(&data, &mut scope)?.map(Box::new)
+                let data = next.data_frame_in_budget(budget)?;
+                forming.relabelled(&data, budget)?.map(Box::new)
             };
         }
-        scope.commit();
         Ok(next)
     }
 
@@ -97,74 +96,85 @@ impl LiveFrame {
             next.window = None;
             return Ok(next);
         }
-        let mut scope = budget.scope();
         let data = match selection {
             CoreSelection::Stride(stride) => {
                 let (first, count, step) = stride.parts();
                 let phys_first = view.phys_start().as_usize() + first;
-                self.take_data_stride_in_budget(RowStride::new(phys_first, count, step), &mut scope)?
+                self.take_data_stride_in_budget(RowStride::new(phys_first, count, step), budget)?
             }
             CoreSelection::Positions(positions) => {
-                let workspace = scope.workspace("physical row positions");
-                let mut physical = workspace.vec(positions.len())?;
-                for &row in positions {
-                    let phys = view
-                        .resolve_visible_row(VisRow(row))
-                        .ok_or_else(|| VolasError::Index("row selection is out of bounds".into()))?;
-                    physical.try_push(phys.as_usize(), &workspace)?;
-                }
-                self.take_data_in_budget(physical.as_slice(), &mut scope)?
+                let physical = {
+                    let mut scope = budget.scope();
+                    let physical = {
+                        let mut sink = scope.sink("physical row positions");
+                        let mut physical = sink.vec(positions.len())?;
+                        for &row in positions {
+                            let phys = view
+                                .resolve_visible_row(VisRow(row))
+                                .ok_or_else(|| VolasError::Index("row selection is out of bounds".into()))?;
+                            physical.try_push(phys.as_usize(), &mut sink)?;
+                        }
+                        physical
+                    };
+                    scope.commit();
+                    physical
+                };
+                self.take_data(physical.as_slice(), budget)?
             }
         };
         let forming = self.forming.as_ref()
-            .map(|forming| forming.relabelled(&data, &mut scope))
+            .map(|forming| forming.relabelled(&data, budget))
             .transpose()?.flatten();
-        let mut next = Self::new_in(data, &mut scope)?;
+        let mut next = Self::new_in_budget(data, budget)?;
         next.forming = forming.map(Box::new);
-        scope.commit();
         Ok(next)
     }
 
     pub fn project_columns(
         &self, columns: &[&str], budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let mut scope = budget.scope();
         let frame = {
-            let workspace = scope.workspace("projected column names");
-            let mut names = workspace.vec(columns.len())?;
-            let mut text_owners = workspace.vec(columns.len())?;
-            for &name in columns {
-                let mut text = workspace.string(name.len())?;
-                text.try_push_str(name, &workspace)?;
-                let (name, owner) = text.into_parts();
-                names.try_push(name, &workspace)?;
-                text_owners.try_push(owner, &workspace)?;
-            }
+            let (names, _text_owners) = {
+                let mut scope = budget.scope();
+                let res = {
+                    let mut sink = scope.sink("projected column names");
+                    let mut names = sink.vec(columns.len())?;
+                    let mut text_owners = sink.vec(columns.len())?;
+                    for &name in columns {
+                        let mut text = sink.string(name.len())?;
+                        text.try_push_str(name, &mut sink)?;
+                        let (name, owner) = text.into_parts();
+                        names.try_push(name, &mut sink)?;
+                        text_owners.try_push(owner, &mut sink)?;
+                    }
+                    (names, text_owners)
+                };
+                scope.commit();
+                res
+            };
             if columns.iter().all(|name| {
                 self.frame.has_column(name) && !self.stale_computed_names().any(|stale| stale == *name)
             }) {
                 let phys = self.visible_view().phys_range();
                 self.frame
-                    .project_in_budget(names.as_slice(), phys.start, phys.end, &mut scope)
+                    .project_in_budget(names.as_slice(), phys.start, phys.end, budget)
                     .map_err(ServiceError::from)?
             } else {
-                let mut staged = self.clone_untracked_in(&mut scope)?;
-                staged.materialize_projection(names.as_slice(), None, &mut scope)?.0
+                let mut staged = self.clone_untracked(budget)?;
+                staged.materialize_projection(names.as_slice(), None, budget)?.0
             }
         };
         let forming = self.forming.as_ref()
-            .map(|forming| forming.projected(&frame, &mut scope))
+            .map(|forming| forming.projected(&frame, budget))
             .transpose()?;
-        let mut next = Self::new_in(frame, &mut scope)?;
+        let mut next = Self::new_in_budget(frame, budget)?;
         next.forming = forming.map(Box::new);
-        scope.commit();
         Ok(next)
     }
 
     pub fn edit(
         &self, edit: FrameEdit<'_>, budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let mut scope = budget.scope();
         if let FrameEdit::DropColumns(names) = edit {
             if let Some(cause) = self.stale_cause() {
                 if !names.iter().any(|name| self.stale_computed_names().any(|stale| stale == *name)) {
@@ -175,26 +185,25 @@ impl LiveFrame {
                     }));
                 }
             }
-            let mut source = self.clone_untracked_in(&mut scope)?;
+            let mut source = self.clone_untracked(budget)?;
             for name in self.frame.names() {
                 if self.is_computed(name) && !names.contains(&name.as_str()) {
-                    source.refresh_cached(Some(name), &mut scope)?;
+                    source.refresh_cached(Some(name), budget)?;
                 }
             }
-            let selected = source.drop_columns(names, &mut scope)?;
+            let selected = source.drop_columns(names, budget)?;
             let phys = selected.visible_view().phys_range();
-            let mut next = selected.slice_rows(phys.start, phys.end, &mut scope)?;
+            let mut next = selected.slice_rows(phys.start, phys.end, budget)?;
             next.window = None;
             if let Some(forming) = self.forming.as_ref() {
-                let data = next.data_frame_in(&mut scope)?;
-                next.forming = Some(Box::new(forming.projected(&data, &mut scope)?));
+                let data = next.data_frame_in_budget(budget)?;
+                next.forming = Some(Box::new(forming.projected(&data, budget)?));
             }
-            scope.commit();
             return Ok(next);
         }
 
         let phys = self.visible_view().phys_range();
-        let base = self.data_slice_in_budget(phys.start, phys.end, &mut scope)?;
+        let base = self.data_slice_in_budget(phys.start, phys.end, budget)?;
         let resolve = |name: &str| {
             super::namespace::data_column_name_in(&base, name, false)
                 .ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))
@@ -209,34 +218,34 @@ impl LiveFrame {
                         }
                     }
                 }
-                let frame = base.rename_in_budget(&mapping, &mut scope)?;
+                let frame = base.rename_in_budget(&mapping, budget)?;
                 let forming = self.forming.as_ref()
-                    .map(|forming| forming.renamed(&mapping, &mut scope)).transpose()?;
+                    .map(|forming| forming.renamed(&mapping, budget)).transpose()?;
                 (frame, forming)
             }
             FrameEdit::SetIndex(name) => {
-                let frame = base.set_index_in_budget(&resolve(name)?, &mut scope)?;
-                let forming = self.relabel_forming(&frame, &mut scope)?;
+                let frame = base.set_index_in_budget(&resolve(name)?, budget)?;
+                let forming = self.relabel_forming(&frame, budget)?;
                 (frame, forming)
             }
             FrameEdit::ResetIndex { label } => {
-                let frame = base.reset_index_in_budget(label, &mut scope)?;
-                let forming = self.relabel_forming(&frame, &mut scope)?;
+                let frame = base.reset_index_in_budget(label, budget)?;
+                let forming = self.relabel_forming(&frame, budget)?;
                 (frame, forming)
             }
             FrameEdit::Rezone(tz) => {
                 let frame = base.tz_convert(tz.clone())?;
                 let forming = if let Some(forming) = self.forming.as_ref() {
-                    forming.rezoned(&frame, &mut scope, |bars, _| bars.tz_convert(tz.clone()))?
+                    forming.rezoned(&frame, budget, |bars, _| bars.tz_convert(tz.clone()))?
                 } else {
                     None
                 };
                 (frame, forming)
             }
             FrameEdit::Localize(tz) => {
-                let frame = base.tz_localize(tz.clone(), &mut scope)?;
+                let frame = base.tz_localize(tz.clone(), budget)?;
                 let forming = if let Some(forming) = self.forming.as_ref() {
-                    forming.rezoned(&frame, &mut scope, |bars, budget| {
+                    forming.rezoned(&frame, budget, |bars, budget| {
                         bars.tz_localize(tz.clone(), budget)
                     })?
                 } else {
@@ -244,22 +253,33 @@ impl LiveFrame {
                 };
                 (frame, forming)
             }
-            FrameEdit::CastColumns(targets) => {
-                let workspace = scope.workspace("cast column selections");
-                let mut selected = workspace.vec(targets.len())?;
-                for (name, target) in targets {
-                    let name = resolve(name)?;
-                    selected.try_push((base.require_column_pos(&name)?, *target), &workspace)?;
-                }
-                let frame = base.cast_columns(selected.as_slice(), &mut scope)?;
-                let forming = self.relabel_forming(&frame, &mut scope)?;
+            FrameEdit::CastColumns(targets) | FrameEdit::CastColumnsWithRole(targets, _) => {
+                let role = match edit {
+                    FrameEdit::CastColumnsWithRole(_, role) => role,
+                    _ => "cast columns",
+                };
+                let selected = {
+                    let mut scope = budget.scope();
+                    let selected = {
+                        let mut sink = scope.sink("cast column selections");
+                        let mut selected = sink.vec(targets.len())?;
+                        for (name, target) in targets {
+                            let name = resolve(name)?;
+                            selected.try_push((base.require_column_pos(&name)?, *target), &mut sink)?;
+                        }
+                        selected
+                    };
+                    scope.commit();
+                    selected
+                };
+                let frame = base.cast_columns_with_role(selected.as_slice(), role, budget)?;
+                let forming = self.relabel_forming(&frame, budget)?;
                 (frame, forming)
             }
             FrameEdit::DropColumns(_) => unreachable!("drop continues the existing series"),
         };
-        let mut live = Self::new_in(frame, &mut scope)?;
+        let mut live = Self::new_in_budget(frame, budget)?;
         live.forming = forming.map(Box::new);
-        scope.commit();
         Ok(live)
     }
 
@@ -273,9 +293,8 @@ impl LiveFrame {
     pub fn cumulate(
         &self, target: TimeFrame, spec: AggSpec, budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let mut scope = budget.scope();
         let phys = self.visible_view().phys_range();
-        let data = self.data_slice_in_budget(phys.start, phys.end, &mut scope)?;
+        let data = self.data_slice_in_budget(phys.start, phys.end, budget)?;
         spec.check(&data)?;
         if let Some(forming) = self.forming.as_ref() {
             forming.check_coarsen(target)?;
@@ -287,13 +306,12 @@ impl LiveFrame {
                         "cannot cumulate to the same time frame with different cumulators".into(),
                     ).into());
                 }
-                (data, Some(forming.try_clone(&mut scope)?))
+                (data, Some(forming.try_clone(budget)?))
             }
-            _ => Cumulator::from_frame_in_budget(&data, target, spec, &mut scope)?.into_parts(&mut scope)?,
+            _ => Cumulator::from_frame_in_budget(&data, target, spec, budget)?.into_parts(budget)?,
         };
-        let mut next = Self::new_in(frame, &mut scope)?;
+        let mut next = Self::new_in_budget(frame, budget)?;
         next.forming = forming.map(Box::new);
-        scope.commit();
         Ok(next)
     }
 }

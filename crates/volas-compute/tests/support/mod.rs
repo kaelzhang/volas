@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 //! Shared support for `IndicatorCodec::decode_state` decoder-boundary tests.
 //!
@@ -11,7 +11,10 @@
 use std::ops::Range;
 
 use volas_compute::resume::{IndicatorCodec, IndicatorState, MavpSource};
-use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
+use volas_core::materialization::AllocSink;
+pub use volas_core::test_support::{
+    assert_reclaimed, capped_budget, tracked_budget, unbounded_budget,
+};
 use volas_core::{Column, Validity, VolasError};
 
 pub const MAGIC: &[u8; 8] = b"VOLASIS1";
@@ -110,7 +113,7 @@ impl StateRecord {
     }
 }
 
-pub fn encode_record(codec: &IndicatorCodec, state: &IndicatorState, ws: &AdmittedWorkspace) -> StateRecord {
+pub fn encode_record(codec: &IndicatorCodec, state: &IndicatorState, ws: &mut AllocSink<'_, '_>) -> StateRecord {
     let mut bytes = ws.vec::<u8>(0).expect("alloc record vec");
     codec.encode_state(state, &mut bytes, ws).expect("encode state");
     StateRecord::unpack(bytes.as_slice())
@@ -121,7 +124,7 @@ pub fn capture_record(
     columns: &[&Column],
     origin: usize,
     rows: Range<usize>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> StateRecord {
     let state = codec.capture(columns, origin, rows, ws).expect("capture state");
     encode_record(codec, &state, ws)
@@ -134,7 +137,7 @@ pub fn capture_mavp_covered_record(
     coverage: Range<usize>,
     keep_from: usize,
     rows: Range<usize>,
-    ws: &AdmittedWorkspace,
+    ws: &mut AllocSink<'_, '_>,
 ) -> StateRecord {
     let source = MavpSource::new(prices, periods, coverage.clone(), keep_from).expect("mavp source");
     let mut captured = codec
@@ -183,13 +186,17 @@ pub fn assert_invalid_state<T>(result: volas_core::Result<T>, context: &str) {
     }
 }
 
-pub fn with_budget<R>(cap_bytes: Option<u64>, f: impl FnOnce(&AdmittedWorkspace) -> R) -> R {
-    let budget = MemoryBudget::with_cap(cap_bytes);
-    let result = {
-        let ws = budget.workspace("continuation decode test");
-        f(&ws)
+pub fn with_budget<R>(cap_bytes: Option<u64>, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
+    let (handle, mut budget) = match cap_bytes {
+        Some(cap) => capped_budget(cap),
+        None => tracked_budget(),
     };
-    assert_eq!(budget.committed(), 0, "memory budget leaked debit after decode test");
+    let result = {
+        let mut scope = budget.scope();
+        let mut ws = scope.sink("continuation decode test");
+        f(&mut ws)
+    };
+    assert_eq!(handle.committed(), 0, "memory budget leaked debit after decode test");
     result
 }
 

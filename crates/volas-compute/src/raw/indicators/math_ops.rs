@@ -1,4 +1,4 @@
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
 
@@ -20,8 +20,7 @@ pub(crate) fn sum_without_recovery_into(data: &[f64], period: usize, out: &mut [
 /// skips the leading NaNs on the fast path while preserving generated infinities
 /// on the window-local careful fallback, matching [`try_sum_row_with_terms`] bit for bit.
 pub(crate) fn sum_internal(
-    data: &[f64], period: usize,
-    workspace: &AdmittedWorkspace, _live: u128,
+    data: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>, _live: u128,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
     let (reserved, _owner) = workspace.vec::<f64>(n)?.into_parts();
@@ -64,8 +63,7 @@ pub(crate) fn sum_internal(
 /// A failed proof of finiteness can also mean finite-input overflow.
 pub(crate) fn sum_pass_with_finiteness(
     data: &[f64],
-    period: usize,
-    workspace: &AdmittedWorkspace,
+    period: usize, workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<(Vec<f64>, bool)> {
     let (out, finite) = sum_with(data, period, workspace)?;
     if finite {
@@ -79,8 +77,7 @@ pub(crate) fn sum_pass_with_finiteness(
 /// The sliding sum under a row guard; also returns whether the total stayed finite.
 fn sum_with(
     data: &[f64],
-    period: usize,
-    workspace: &AdmittedWorkspace,
+    period: usize, workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<(Vec<f64>, bool)> {
     let n = data.len();
     let (mut out, _owner) = crate::buf::alloc_filled(workspace, n, f64::NAN)?.into_parts();
@@ -120,10 +117,12 @@ pub(crate) const SUM_STATE: usize = crate::guard::Slide::<1>::STATE;
 
 /// A sum step whose producing term and exact re-sum can share one spill ledger.
 pub(super) fn try_sum_row_with_terms<'a>(
-    period: usize, row: usize, term: impl Fn(usize) -> volas_core::Result<f64>,
-    state: &[f64], next: &mut [f64],
-    workspace: &volas_core::materialization::AdmittedWorkspace,
-    budget: impl Fn() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
+    period: usize,
+    row: usize,
+    term: impl Fn(usize, &mut volas_core::materialization::AllocSink<'_, '_>) -> volas_core::Result<f64>,
+    state: &[f64],
+    next: &mut [f64], workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    budget: impl Fn(&mut volas_core::materialization::AllocSink<'_, '_>) -> volas_core::Result<&'a volas_numeric::SpillBudget>,
 ) -> volas_core::Result<Option<f64>> {
     use crate::guard::{Order, Slide, Window};
     if period == 0 || row == usize::MAX || next.len() != SUM_STATE {
@@ -132,56 +131,83 @@ pub(super) fn try_sum_row_with_terms<'a>(
     let Some(slide) = Slide::<1>::from_state(state) else { return Ok(None); };
     // Validate both sides of the slide before any fallible recovery. A later
     // memory error must not change whether the outgoing row was present.
-    let entering = term(row)?;
-    let leaving = (row + 1).checked_sub(period).filter(|&j| j < row).map(&term).transpose()?;
+    let entering = term(row, workspace)?;
+    let leaving = match (row + 1).checked_sub(period).filter(|&j| j < row) {
+        Some(j) => Some(term(j, workspace)?),
+        None => None,
+    };
     let sample = |j| if j == row { entering } else { leaving.expect("outgoing row") };
     let present = f64::is_finite;
     let Some(mut slide) = slide.counting(Order::AddReadDrop, period, row, |j| present(sample(j))) else { return Ok(None); };
-    let failed = std::cell::RefCell::new(None);
-    let recover_term = |j| {
-        if failed.borrow().is_some() {
-            return f64::NAN;
-        }
-        term(j).unwrap_or_else(|error| {
-            *failed.borrow_mut() = Some(error);
-            f64::NAN
-        })
-    };
-    let retained = std::cell::Cell::new(None);
+    let mut failed: Option<volas_core::VolasError> = None;
+    let mut retained: Option<volas_numeric::exact::Csum> = None;
     let value = match slide.row_with_recovery(Order::AddReadDrop, period, row, |j| {
         let x = sample(j);
         ([x], present(x))
     }, |rows| {
-        let result = budget().and_then(|budget| {
-            let memory = |_| workspace.over_budget_for_spill("indicator sum recovery");
+        let result = budget(workspace).and_then(|budget| {
             let first = *rows.start();
-            let sum = Csum::try_of(rows.map(&recover_term).filter(|&x| present(x)), budget).map_err(memory)?;
+            let sum_terms = |range: std::ops::RangeInclusive<usize>, ws: &mut volas_core::materialization::AllocSink<'_, '_>| -> volas_core::Result<volas_numeric::exact::Csum> {
+                let err_cell = std::cell::RefCell::new(None);
+                let ws_cell = std::cell::RefCell::new(ws);
+                let res = Csum::try_of(
+                    range.filter_map(|j| {
+                        if err_cell.borrow().is_some() {
+                            return None;
+                        }
+                        match term(j, &mut ws_cell.borrow_mut()) {
+                            Ok(v) if present(v) => Some(v),
+                            Ok(_) => None,
+                            Err(e) => {
+                                *err_cell.borrow_mut() = Some(e);
+                                None
+                            }
+                        }
+                    }),
+                    budget,
+                );
+                let ws = ws_cell.into_inner();
+                if let Some(e) = err_cell.into_inner() {
+                    return Err(e);
+                }
+                res.map_err(|_| ws.over_budget_for_spill("indicator sum recovery"))
+            };
+            let sum = sum_terms(rows, workspace)?;
             if !sum.is_exact() {
                 // A rounded, inexact full sum cannot drop an outgoing term.
                 // Capture the retained window from its original terms instead.
-                retained.set(Some(Csum::try_of(
-                    (first + 1..=row).map(&recover_term).filter(|&x| present(x)), budget,
-                ).map_err(memory)?));
+                retained = Some(sum_terms(first + 1..=row, workspace)?);
             }
             Ok(sum)
         });
         match result {
             Ok(sum) => [sum],
             Err(error) => {
-                failed.borrow_mut().get_or_insert(error);
+                failed.get_or_insert(error);
                 [Csum::default()]
             }
         }
     }) {
         Window::Partial => f64::NAN,
         Window::Sums([total]) => total.value(),
-        Window::Bad => crate::guard::own_sums(row + 1 - period..=row, |j| [recover_term(j)])[0],
+        Window::Bad => crate::guard::own_sums(row + 1 - period..=row, |j| {
+            if failed.is_some() {
+                return [f64::NAN];
+            }
+            match term(j, workspace) {
+                Ok(v) => [v],
+                Err(e) => {
+                    failed = Some(e);
+                    [f64::NAN]
+                }
+            }
+        })[0],
     };
-    if let Some(error) = failed.into_inner() {
+    if let Some(error) = failed {
         return Err(error);
     }
     slide.write_state(next);
-    if let Some(sum) = retained.get() {
+    if let Some(sum) = retained {
         next[..Csum::STATE].copy_from_slice(&sum.state());
     }
     Ok(Some(value))
@@ -254,8 +280,10 @@ mod tests {
         // (1e35, 1e20, 1.3) whose running Csum loses exactness and re-sums inside
         // the fast loop, plus a non-finite window that falls back to sum_nonfinite.
         let clean = [f64::NAN, 1e35, 1e20, 1.3, -1e35, 2.0];
-        let ws = crate::raw::codec_test_support::workspace();
-        let got = sum_internal(&clean, 3, &ws, 0).unwrap();
+        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_scope = _ws_budget.scope();
+        let mut ws = _ws_scope.sink("indicator codec test");
+        let got = sum_internal(&clean, 3, &mut ws, 0).unwrap();
         assert!(got[..3].iter().all(|x| x.is_nan()));
         assert_eq!(got[3], 1e35 + 1e20 + 1.3);
         assert_eq!(got[4], 1e20 + 1.3 - 1e35);
@@ -263,15 +291,15 @@ mod tests {
         // Three scales entering and leaving a 2-row window: exact re-sum recovers
         // exactness once the spike leaves without leaving the fast loop.
         let spike = [f64::NAN, 1e35, 1e20, 1.3, 2.5];
-        let got_spike = sum_internal(&spike, 2, &ws, 0).unwrap();
+        let got_spike = sum_internal(&spike, 2, &mut ws, 0).unwrap();
         assert!(got_spike[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_spike[2], 1e35 + 1e20);
         assert_eq!(got_spike[3], 1e20 + 1.3);
         assert_eq!(got_spike[4], 3.8);
-        assert!(sum_internal(&clean, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
-        assert!(sum_internal(&clean, 6, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 0, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 6, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
         let with_inf = [f64::NAN, 1.0, f64::INFINITY, 2.0, 3.0];
-        let got_inf = sum_internal(&with_inf, 2, &ws, 0).unwrap();
+        let got_inf = sum_internal(&with_inf, 2, &mut ws, 0).unwrap();
         assert!(got_inf[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_inf[2], f64::INFINITY);
         assert_eq!(got_inf[3], f64::INFINITY);

@@ -1,6 +1,6 @@
 //! Kernel publication storage and admitted output buffer helpers.
 
-use volas_core::materialization::{AdmittedWorkspace, AllocationOwner};
+use volas_core::materialization::{AllocSink, AllocationOwner};
 use volas_core::{Column, Result, VolasError, materialization::capacity_overflow};
 
 use crate::state_words::StateWordWriter;
@@ -31,27 +31,27 @@ impl KernelPoints {
     }
 
     /// Reserve metadata and all words once for a fixed-width producing pass.
-    pub fn try_with_uniform_workspace(
+    pub fn try_with_uniform_in(
         count: usize,
         width: usize,
-        workspace: AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> volas_core::Result<Self> {
         let words = count.checked_mul(width).ok_or_else(|| capacity_overflow("kernel snapshots"))?;
-        let mut points = Self::try_with_workspace(count, words, workspace)?;
+        let mut points = Self::try_with_in(count, words, sink)?;
         points.uniform_width = Some(width);
         Ok(points)
     }
 
     /// Reserve the complete capture plan before any encoder runs.
-    pub fn try_with_workspace(
+    pub fn try_with_in(
         count: usize,
         words: usize,
-        workspace: AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         crate::state_words::validate_checkpoint_layout::<(usize, std::ops::Range<usize>)>(count)?;
         crate::state_words::validate_checkpoint_layout::<f64>(words)?;
-        let (rows, rows_owner) = workspace.vec(count)?.into_parts();
-        let (words_buffer, words_owner) = workspace.vec(words)?.into_parts();
+        let (rows, rows_owner) = sink.vec(count)?.into_parts();
+        let (words_buffer, words_owner) = sink.vec(words)?.into_parts();
         Ok(Self {
             rows,
             words: words_buffer,
@@ -149,13 +149,14 @@ impl KernelPass {
 mod tests {
     use super::*;
 
-    fn test_host_workspace() -> AdmittedWorkspace {
-        volas_core::MemoryBudget::host_default().workspace("kernel pass test")
-    }
-
     #[test]
     fn a_publication_that_exceeds_its_reserved_words_leaves_no_snapshot() {
-        let mut points = KernelPoints::try_with_workspace(1, 1, test_host_workspace()).unwrap();
+        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("kernel pass test");
+        let mut points = KernelPoints::try_with_in(1, 1, &mut sink).unwrap();
+        drop(sink);
+        scope.commit();
         let bytes = (size_of::<(usize, std::ops::Range<usize>)>() + size_of::<f64>()) as u128;
         assert!(matches!(
             points.try_capture_if(1, 1, |words| {
@@ -210,8 +211,12 @@ mod checkpoint_publication_tests {
 
     #[test]
     fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
-        let ws = crate::raw::codec_test_support::workspace();
-        let mut points = KernelPoints::try_with_workspace(3, 8, ws).unwrap();
+        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("indicator codec test");
+        let mut points = KernelPoints::try_with_in(3, 8, &mut sink).unwrap();
+        drop(sink);
+        scope.commit();
         assert!(points.is_empty());
         points.try_capture(512, 2, |out| out.copy_from_slice(&[1.0, f64::NAN])).unwrap();
         points.try_capture_if(1024, 1, |out| { out.push(99.0)?; Ok(false) }).unwrap();
@@ -237,13 +242,21 @@ mod checkpoint_publication_tests {
 
     #[test]
     fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_errors() {
-        let ws = || volas_core::MemoryBudget::host_default().workspace("snapshot test");
+        let mut budget = volas_core::MemoryBudget::unbounded();
         let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
-        assert!(matches!(
-            KernelPoints::try_with_workspace(1, over_words, ws()),
-            Err(volas_core::VolasError::Memory(_))
-        ));
-        let mut points = KernelPoints::try_with_workspace(2, 4, ws()).unwrap();
+        {
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("snapshot test");
+            assert!(matches!(
+                KernelPoints::try_with_in(1, over_words, &mut sink),
+                Err(volas_core::VolasError::Memory(_))
+            ));
+        }
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("snapshot test");
+        let mut points = KernelPoints::try_with_in(2, 4, &mut sink).unwrap();
+        drop(sink);
+        scope.commit();
         let before = points.allocated_bytes();
         assert!(matches!(
             points.try_capture(1, over_words, |_| panic!("overwide encoder ran")),

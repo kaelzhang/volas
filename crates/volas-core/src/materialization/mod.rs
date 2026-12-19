@@ -12,13 +12,16 @@ mod state_lock;
 #[cfg(test)]
 mod ownership_tests;
 
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
 #[cfg(test)]
 pub(crate) use alloc::fail_next_alloc_vec;
-pub use alloc::AdmittedWorkspace;
+pub use alloc::AllocSink;
 pub use arc::AdmittedArc;
-pub use budget::{BudgetScope, MemoryBudget, MemoryReport};
+pub use budget::{BudgetLedgerHandle, BudgetScope, MemoryBudget, MemoryReport};
 pub use containers::{AdmittedDeque, AdmittedHashMap, AdmittedHashSet, AdmittedString};
-pub use ownership::{AdmittedBatch, AdmittedVec, AllocationOwner, MemoryReservation};
+pub use ownership::{AdmittedVec, AllocationOwner, MemoryReservation, ServingLeases};
 pub(crate) use state::try_box;
 #[doc(hidden)]
 pub use state_lock::StateLock;
@@ -57,10 +60,10 @@ pub const fn validity_bytes(len: usize) -> u128 {
     }
 }
 
-/// Exact header byte cost of attaching a wide spill budget via [`AdmittedWorkspace::admit_wide_spill`].
+/// Exact header byte cost of attaching a wide spill budget via [`AllocSink::admit_wide_spill`].
 #[inline]
 pub const fn wide_spill_bytes() -> u128 {
-    AdmittedWorkspace::WIDE_SPILL_HEADER_BYTES
+    AllocSink::WIDE_SPILL_HEADER_BYTES
 }
 
 /// Exact byte footprint of one [`AdmittedArc<T>`] allocation.
@@ -104,7 +107,18 @@ const fn hashbrown_buckets(entries: usize) -> u128 {
 /// `slot_bytes` bytes with `slot_align`-byte alignment.
 #[inline]
 const fn hashbrown_table_bytes(entries: usize, slot_bytes: usize, slot_align: usize) -> u128 {
-    let buckets = hashbrown_buckets(entries);
+    if entries == 0 {
+        return 0;
+    }
+    // `hashbrown 0.15.5` enforces a minimum capacity for small slots so control
+    // groups stay at least one SIMD group wide relative to slot storage.
+    let min_cap = match (HASH_GROUP_WIDTH, slot_bytes) {
+        (16, 0..=1) => 14,
+        (16, 2..=3) | (8, 0..=1) => 7,
+        _ => 3,
+    };
+    let effective = if entries < min_cap { min_cap } else { entries };
+    let buckets = hashbrown_buckets(effective);
     if buckets == 0 {
         return 0;
     }
@@ -144,18 +158,18 @@ pub const fn hashmap_table_bytes<K, V>(count: usize) -> u128 {
 }
 
 /// Shared growth target for `AdmittedVec`, `AdmittedString`, and `AdmittedDeque`:
-/// doubles `cap` up to the remaining workspace capacity, while always satisfying `needed`.
+/// doubles `cap` up to the remaining sink capacity, while always satisfying `needed`.
 #[inline]
 pub(super) fn growth_target(
     cap: usize,
     needed: usize,
     elem_size: usize,
-    ws: &AdmittedWorkspace,
+    sink: &AllocSink<'_, '_>,
 ) -> usize {
     if elem_size == 0 {
         return needed;
     }
-    let max = (ws.capacity().min(isize::MAX as u128) as usize) / elem_size;
+    let max = (sink.capacity().min(isize::MAX as u128) as usize) / elem_size;
     needed.max(cap.saturating_mul(2).min(max))
 }
 

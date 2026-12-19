@@ -271,7 +271,10 @@ impl From<DirectiveError> for BoundedError {
 
 impl From<ServiceError> for BoundedError {
     fn from(error: ServiceError) -> Self {
-        Self::Service(error)
+        match error {
+            ServiceError::Core(err) => Self::Core(err),
+            other => Self::Service(other),
+        }
     }
 }
 

@@ -114,13 +114,13 @@ impl FoldTargetPlan {
             crate::bounds::check_pos(dst, frame.width(), "column position")?;
         }
         let mut guard = FoldCleanup { frame, ops, staged: Vec::new(), active: !self.slots.is_empty() };
-        let ws = scope.workspace("staged fold columns");
-        let mut staged = ws.vec(self.slots.len())?;
+        let mut sink = scope.sink("staged fold columns");
+        let mut staged = sink.vec(self.slots.len())?;
         for &(dst, text_bytes, missing) in &self.slots {
             if let Some(column) = guard.frame.columns[dst]
-                .stage_fold_growth(0, text_bytes, missing, Some(!missing), scope)?
+                .stage_fold_growth(0, text_bytes, missing, Some(!missing), sink.scope_mut())?
             {
-                staged.try_push((dst, column), &ws)?;
+                staged.try_push((dst, column), &mut sink)?;
             }
         }
         guard.staged = staged.into_parts().0;
@@ -178,7 +178,7 @@ impl DataFrame {
     /// use volas_core::{Column, DataFrame, MemoryBudget};
     /// let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
     /// let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2])], None).unwrap();
-    /// let mut budget = MemoryBudget::host_default();
+    /// let mut budget = MemoryBudget::tracked();
     /// let (rows, leads, plan) = target.plan_append_in_window(&rows, 0, 0, &mut budget).unwrap();
     /// let prepared = target.prepare_row_append(&rows, leads, plan, &mut budget).unwrap();
     /// prepared.land();
@@ -189,7 +189,7 @@ impl DataFrame {
     /// use volas_core::{Column, DataFrame, MemoryBudget};
     /// let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
     /// let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2])], None).unwrap();
-    /// let mut budget = MemoryBudget::host_default();
+    /// let mut budget = MemoryBudget::tracked();
     /// let (rows, leads, plan) = target.plan_append_in_window(&rows, 0, 0, &mut budget).unwrap();
     /// let prepared = target.prepare_row_append(&rows, leads, plan, &mut budget).unwrap();
     /// assert_eq!(target.height(), 1);
@@ -282,28 +282,26 @@ impl DataFrame {
         } else {
             "column growth"
         };
-        let mut batch = scope
-            .workspace(role)
-            .admit_batch(self.height.saturating_add(added), peak)?;
+        let mut sink = scope.pre_reserve(role, self.height.saturating_add(added), peak)?;
         let mut columns = None;
         if !cols_ready {
             let mut staged = None;
             for (pos, column) in self.columns.iter().enumerate() {
                 let source = Self::source_of(&self.names[pos], pos, rows, leads)
                     .map(|index| &rows.columns[index]);
-                if let Some(candidate) = column.stage_row_growth_in_batch(
+                if let Some(candidate) = column.stage_row_growth_in(
                     added,
                     source,
                     replaces,
-                    &mut batch,
-                    &mut scope,
+                    &mut sink,
                 )? {
                     if staged.is_none() {
                         let dir_bytes = crate::materialization::vec_bytes::<(usize, crate::Column)>(
                             staged_count,
                         );
-                        batch.reserve_more(staged_count, dir_bytes, "staged frame columns")?;
-                        staged = Some(batch.take_vec(staged_count, "staged frame columns")?);
+                        let mut dir_sink = sink.with_role("staged frame columns");
+                        dir_sink.extend_credit(staged_count, dir_bytes)?;
+                        staged = Some(dir_sink.vec(staged_count)?);
                     }
                     staged
                         .as_mut()
@@ -316,10 +314,11 @@ impl DataFrame {
         let index = if let Some(plan) = append {
             if stage_index || shared_index {
                 let mut candidate = (*self.index).clone();
-                let prepared = candidate.prepare_append_in_batch(plan, &mut batch, &mut scope)?;
+                let prepared = candidate.prepare_append_in(plan, &mut sink)?;
                 let index_bytes = SharedIndex::BYTES.saturating_add(candidate.name_capacity());
-                batch.reserve_more(1, index_bytes, "shared index")?;
-                PreparedFrameIndex::Staged(SharedIndex::try_new_in_batch(candidate, &mut batch)?, prepared)
+                let mut idx_sink = sink.with_role("shared index");
+                idx_sink.extend_credit(1, index_bytes)?;
+                PreparedFrameIndex::Staged(SharedIndex::try_new_in(candidate, &mut idx_sink)?, prepared)
             } else {
                 PreparedFrameIndex::InPlace(PreparedIndex::InPlace)
             }
@@ -327,8 +326,9 @@ impl DataFrame {
             let candidate = if shared_index {
                 let cloned = (*self.index).clone();
                 let index_bytes = SharedIndex::BYTES.saturating_add(cloned.name_capacity());
-                batch.reserve_more(1, index_bytes, "shared index")?;
-                Some(SharedIndex::try_new_in_batch(cloned, &mut batch)?)
+                let mut idx_sink = sink.with_role("shared index");
+                idx_sink.extend_credit(1, index_bytes)?;
+                Some(SharedIndex::try_new_in(cloned, &mut idx_sink)?)
             } else {
                 None
             };
@@ -336,7 +336,7 @@ impl DataFrame {
         } else {
             PreparedFrameIndex::Unchanged
         };
-        drop(batch);
+        drop(sink);
         scope.commit();
         Ok(PreparedRowStorage { index, columns })
     }

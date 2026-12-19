@@ -1,4 +1,4 @@
-use volas_core::{AdmittedValidityBuilder, Column, MemoryBudget, Result};
+use volas_core::{Column, MemoryBudget, Result};
 use crate::IndicatorOptions;
 
 use crate::buf::f64_column_from_admitted;
@@ -34,30 +34,31 @@ impl HilbertLine {
             KernelClock::Recursive,
             options.nan_policy,
         )?;
-        let scope = budget.scope();
-        let workspace = scope.workspace("indicator column bytes");
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("indicator column bytes");
         let mut stage = HilbertActivity::new(self);
         let mut values: [Option<volas_core::materialization::AdmittedVec<f64>>; N] = std::array::from_fn(|_| None);
         for slot in &mut values {
-            *slot = Some(workspace.vec(len)?);
+            *slot = Some(sink.vec(len)?);
         }
         let mut values = values.map(|slot| slot.expect("initialized Hilbert values"));
-        let mut validity = AdmittedValidityBuilder::new(len, &workspace)?;
+        let mut validity = crate::buf::SinkValidity::new(len);
         for row in 0..len {
             let value = match classify_row(&[price], row, options.nan_policy) {
                 KernelRow::Gap => None,
                 _ => stage.advance(price.get_f64(row)),
             };
-            validity.push(value.is_some())?;
+            validity.push(value.is_some(), &mut sink)?;
             for (destination, line) in values.iter_mut().zip(lines) {
-                destination.try_push(value.map_or(0.0, |value| value[line]), &workspace)?;
+                destination.try_push(value.map_or(0.0, |value| value[line]), &mut sink)?;
             }
         }
-        let validity = validity.finish()?;
+        let validity = validity.finish(&mut sink)?;
         let mut result: [Option<Column>; N] = std::array::from_fn(|_| None);
         for (destination, values) in result.iter_mut().zip(values) {
-            *destination = Some(f64_column_from_admitted(values, validity.clone(), &workspace)?);
+            *destination = Some(f64_column_from_admitted(values, validity.clone(), &mut sink)?);
         }
+        drop(sink);
         scope.commit();
         Ok(result.map(|column| column.expect("each Hilbert line was written")))
     }

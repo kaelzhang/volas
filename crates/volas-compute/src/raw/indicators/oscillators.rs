@@ -77,7 +77,7 @@ pub(crate) fn cog_window(
     prices: impl Iterator<Item = f64> + Clone,
     period: usize,
     budget: &volas_numeric::SpillBudget,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<f64> {
     let [num, den] = cog_sums_newest_first(prices.clone(), budget)
         .map_err(|_| workspace.over_budget_for_spill("center of gravity recovery"))?;
@@ -97,7 +97,7 @@ fn cog_recover(
     prices: impl Iterator<Item = f64> + Clone,
     period: usize,
     budget: &volas_numeric::SpillBudget,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<f64> {
     use volas_numeric::ieee::{shift, unbiased_exponent};
     use volas_numeric::wide::{try_wide_mean_in, Wide};
@@ -134,9 +134,9 @@ fn cog_seed[P: Iterator<Item = f64>]::[P](prices: P) -> [Csum; 2] {
 }
 
 /// Fallible workspace-admitted version of [`rci`].
-pub(crate) fn rci_with_workspace(
+pub(crate) fn rci_in(
     close: &[f64], period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
     let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;

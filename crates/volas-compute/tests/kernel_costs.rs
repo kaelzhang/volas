@@ -118,9 +118,8 @@ fn prices(n: usize) -> Vec<f64> {
     (0..n).map(|i| 100.0 + (i as f64 * 0.1).sin()).collect()
 }
 
-fn test_ws(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
-    let cap = u64::try_from(bytes).ok();
-    MemoryBudget::with_cap(cap).workspace("kernel_costs")
+fn test_budget(bytes: u128) -> MemoryBudget {
+    u64::try_from(bytes).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap)
 }
 
 fn checksum(x: &[f64]) -> u64 {
@@ -156,8 +155,13 @@ fn low_variance_has_no_per_window_heap_allocation() {
                 .collect(),
         ] {
             let data = Column::f64(data);
-            let mut budget = MemoryBudget::host_default();
-            let _ = budget.workspace("warm");
+            let mut budget = MemoryBudget::unbounded();
+            {
+                let mut scope = budget.scope();
+                let sink = scope.sink("warm");
+                drop(sink);
+                scope.commit();
+            }
             let (_, count, _) = counted(|| {
                 window::var(&data, 20, 20, 1, options(), &mut budget).unwrap()
             });
@@ -168,7 +172,9 @@ fn low_variance_has_no_per_window_heap_allocation() {
 
 #[test]
 fn directional_capture_allocates_only_the_terminal_state() {
-    let ws = test_ws(1 << 16);
+    let mut ws_budget = test_budget(1 << 16);
+    let mut ws_scope = ws_budget.scope();
+    let mut ws = ws_scope.sink("kernel_costs");
     for n in [100, 10_000] {
         let c = Column::f64(prices(n));
         let h = Column::f64(c.as_f64().unwrap().iter().map(|x| x + 1.0).collect());
@@ -179,10 +185,12 @@ fn directional_capture_allocates_only_the_terminal_state() {
                 ind_opts(),
             )
             .unwrap();
-            let s = codec.capture(&[&h, &l, &c], 0, 0..n, &ws).unwrap();
+            let s = codec.capture(&[&h, &l, &c], 0, 0..n, &mut ws).unwrap();
             assert!(s.word_len() > 0, "n={n}");
         }
     }
+    drop(ws);
+    ws_scope.commit();
 }
 
 #[test]
@@ -196,7 +204,9 @@ fn an_unseeded_signal_line_publishes_no_period_sized_terminal_state() {
         ind_opts(),
     )
     .unwrap();
-    let ws = test_ws(1 << 16);
+    let mut ws_budget = test_budget(1 << 16);
+    let mut ws_scope = ws_budget.scope();
+    let mut ws = ws_scope.sink("kernel_costs");
     let (pass, _, bytes) = counted(|| {
         codec
             .prepare_capture(volas_compute::CaptureRequest {
@@ -209,9 +219,11 @@ fn an_unseeded_signal_line_publishes_no_period_sized_terminal_state() {
                 initial: None,
             })
             .unwrap()
-            .capture(&ws)
+            .capture(&mut ws)
             .unwrap()
     });
+    drop(ws);
+    ws_scope.commit();
     assert_eq!(pass.values.len(), 3);
     assert!((0..3).all(|row| !pass.values.is_valid(row)));
     assert!(bytes < 8192 * 8, "{bytes} bytes for three rows");
@@ -224,7 +236,7 @@ fn single_output_kernels_allocate_one_column() {
     let one_col_bytes = n * size_of::<f64>();
     let bitmap_bytes = n.div_ceil(64) * size_of::<u64>();
     let single_limit = one_col_bytes + bitmap_bytes + 1024;
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for (name, kernel) in [
         ("wma", ind::wma as fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>),
         ("boll", volas_compute::kernels::sma),
@@ -265,7 +277,7 @@ fn mike_strong_lines_need_only_one_window_of_extrema_scratch() {
     let close = Column::f64(raw_close);
     let bitmap_bytes = close.len().div_ceil(64) * size_of::<u64>();
     let budget_limit = (4 * close.len() + 2 * PERIOD) * size_of::<f64>() + bitmap_bytes + 1024;
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for line in [ind::MikeLine::StrongR, ind::MikeLine::StrongS] {
         let (out, _, bytes) = counted(|| {
             ind::mike(&high, &low, &close, PERIOD, line, 0, ind_opts(), &mut budget).unwrap()
@@ -281,7 +293,7 @@ fn short_aroon_lines_need_only_the_output_allocation() {
     let one_col_bytes = values.len() * size_of::<f64>();
     let bitmap_bytes = values.len().div_ceil(64) * size_of::<u64>();
     let limit = 2 * one_col_bytes + bitmap_bytes + 512;
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for kernel in [ind::aroon_up, ind::aroon_down] {
         let (out, _, bytes) = counted(|| {
             kernel(&values, &values, 14, 0, ind_opts(), &mut budget).unwrap()
@@ -301,7 +313,7 @@ fn midpoint_prices_need_only_one_window_of_extrema_scratch() {
     let budget_limit = (3 * high.len() + 2 * period) * size_of::<f64>()
         + bitmap_bytes
         + 1280;
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for low_col in [&high, &low] {
         let (out, _, bytes) = counted(|| {
             ind::midprice(&high, low_col, period, 0, ind_opts(), &mut budget).unwrap()
@@ -319,7 +331,7 @@ fn three_line_strike_without_candidates_does_not_allocate_candle_averages() {
     let one_col_bytes = close.len() * size_of::<f64>();
     let bitmap_bytes = close.len().div_ceil(64) * size_of::<u64>();
     let limit = 2 * one_col_bytes + bitmap_bytes + 512;
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (out, _, bytes) = counted(|| {
         ind::cdl_3linestrike(&open, &close, &open, &close, 0, ind_opts(), &mut budget).unwrap()
     });
@@ -332,7 +344,7 @@ fn obv_does_not_zero_the_output_before_writing_it() {
     let close = Column::f64(prices(10_000));
     let volume = Column::f64(vec![5.0; close.len()]);
     let bitmap_bytes = close.len().div_ceil(64) * size_of::<u64>();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (out, _, bytes, zeroed) = counted_with_zeroed(|| {
         ind::obv(&close, &volume, ind_opts(), &mut budget).unwrap()
     });
@@ -345,8 +357,13 @@ fn obv_does_not_zero_the_output_before_writing_it() {
 fn finite_moments_borrow_the_windows() {
     let c = Column::f64(prices(10_000));
     for kernel in [window::skew, window::kurt] {
-        let mut budget = MemoryBudget::host_default();
-        let _ = budget.workspace("warm");
+        let mut budget = MemoryBudget::unbounded();
+        {
+            let mut scope = budget.scope();
+            let sink = scope.sink("warm");
+            drop(sink);
+            scope.commit();
+        }
         let (_, count, bytes) = counted(|| {
             kernel(&c, 2000, 2000, options(), &mut budget)
         });
@@ -371,13 +388,13 @@ fn measure_kernel_costs() {
                 .collect(),
         );
         let mut cases: Vec<CostCase<'_>> = vec![
-            ("var_flat", Box::new(|| window::var(&flat, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
-            ("var_low", Box::new(|| window::var(&low, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
-            ("wma", Box::new(|| ind::wma(&c, 20, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
-            ("macd", Box::new(|| ind::macd(&c, 12, 26, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
-            ("boll_upper", Box::new(|| ind::boll_upper(&c, 20, 2.0, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
-            ("linearreg", Box::new(|| ind::linearreg(&c, 20, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
-            ("slope", Box::new(|| ind::linearreg_slope(&c, 20, 0, ind_opts(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("var_flat", Box::new(|| window::var(&flat, 20, 20, 1, options(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())),
+            ("var_low", Box::new(|| window::var(&low, 20, 20, 1, options(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())),
+            ("wma", Box::new(|| ind::wma(&c, 20, 0, ind_opts(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())),
+            ("macd", Box::new(|| ind::macd(&c, 12, 26, ind_opts(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())),
+            ("boll_upper", Box::new(|| ind::boll_upper(&c, 20, 2.0, 0, ind_opts(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())),
+            ("linearreg", Box::new(|| ind::linearreg(&c, 20, 0, ind_opts(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())),
+            ("slope", Box::new(|| ind::linearreg_slope(&c, 20, 0, ind_opts(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())),
         ];
         if n <= 100_000 {
             for p in [20, 200, 2000] {
@@ -387,7 +404,7 @@ fn measure_kernel_costs() {
                     _ => "skew2000",
                 };
                 let data = &c;
-                cases.push((name, Box::new(move || window::skew(data, p, p, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())));
+                cases.push((name, Box::new(move || window::skew(data, p, p, options(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())));
             }
         }
         for (name, f) in cases {

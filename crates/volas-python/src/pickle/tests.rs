@@ -55,7 +55,7 @@ fn pickle_state_prices_shared_columns_per_allocated_array() {
         let cols = vec![shared; 8];
         let df = PyDataFrame::plain(DataFrame::new(names, cols, None).unwrap()).unwrap();
         // 1 column is 32 KiB, 8 fresh NumPy arrays are 256 KiB; a 128 KiB cap must refuse.
-        let mut tight = MemoryBudget::with_cap(Some(128 * 1024));
+        let mut tight = MemoryBudget::with_cap(128 * 1024);
         let err = df
             .pickle_state_in(py, &mut tight)
             .expect_err("shared columns must be priced per allocated array");

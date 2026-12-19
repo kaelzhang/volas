@@ -339,7 +339,7 @@ fn c_stream_roundtrips_a_named_frame() {
         Column::i64_with(vec![1, 2, 3], na_at(3, &[1])).unwrap(),
         Column::str_with(vec!["x".into(), "y".into(), "z".into()], Validity::dense()).unwrap(),
     ];
-    let stream = frame_to_c_stream_in_budget(&names, &cols, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let stream = frame_to_c_stream_in_budget(&names, &cols, 3, &mut volas_core::MemoryBudget::unbounded()).unwrap();
     // SAFETY: `stream` is a fresh, valid C-Stream; the import moves it out.
     let frame = unsafe { import_frame_stream(stream, ImportOptions::default()) }.unwrap();
     assert_eq!(frame.names(), names);
@@ -350,9 +350,9 @@ fn c_stream_roundtrips_a_named_frame() {
 #[test]
 fn c_stream_export_rejects_names_it_cannot_carry() {
     let cols = vec![Column::f64(vec![1.0])];
-    let err = frame_to_c_stream_in_budget(&["a\0b".to_string()], &cols, 1, &mut volas_core::MemoryBudget::host_default()).err().unwrap();
+    let err = frame_to_c_stream_in_budget(&["a\0b".to_string()], &cols, 1, &mut volas_core::MemoryBudget::unbounded()).err().unwrap();
     assert!(err.to_string().contains("NUL"), "{err}");
-    let err = frame_to_c_stream_in_budget(&[], &cols, 1, &mut volas_core::MemoryBudget::host_default()).err().unwrap();
+    let err = frame_to_c_stream_in_budget(&[], &cols, 1, &mut volas_core::MemoryBudget::unbounded()).err().unwrap();
     assert!(err.to_string().contains("0 names for 1 columns"), "{err}");
 }
 

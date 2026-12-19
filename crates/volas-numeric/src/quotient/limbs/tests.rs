@@ -222,6 +222,7 @@ fn rolling_limb_rationals_refusal_preserves_state_on_add_and_remove() {
 
 #[test]
 fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
+    use crate::FixedWide;
     use crate::quotient::{centered_quotient_ratio, Quotient};
 
     let budget = SpillBudget::new(1 << 20);
@@ -230,7 +231,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
     let mut z = SpillVec::try_with_capacity(0, &budget).unwrap();
     assert_eq!(strip_twos(&mut z), 0);
     assert!(sum_limb_ratios(&[], &budget).unwrap().is_zero());
-    assert!(Dyadic::sum(&budget, WideSum::default())
+    assert!(Dyadic::sum(&budget, FixedWide::<0>::default())
         .unwrap()
         .magnitude
         .is_empty());
@@ -238,9 +239,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
         .unwrap()
         .magnitude
         .is_empty());
-    let mut cancel_ws = WideSum::default();
-    cancel_ws.add(Wide::new(1.0, 100));
-    cancel_ws.add(Wide::new(-1.0, 100));
+    let cancel_ws = FixedWide::<2>::from_terms([Wide::new(1.0, 100), Wide::new(-1.0, 100)]);
     assert!(Dyadic::sum(&budget, &cancel_ws)
         .unwrap()
         .magnitude

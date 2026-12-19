@@ -3,15 +3,16 @@ use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions};
 use volas_compute::{Clock, IndicatorOptions};
 
-fn admitted_math(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
-    let cap = u64::try_from(bytes).ok();
-    MemoryBudget::with_cap(cap).workspace("indicator test workspace")
+fn budget_with(bytes: u128) -> MemoryBudget {
+    u64::try_from(bytes).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap)
 }
 
 #[test]
 fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() {
-    let workspace = admitted_math(1 << 22);
-    let mut budget = MemoryBudget::host_default();
+    let mut ws_budget = budget_with(1 << 22);
+    let mut ws_scope = ws_budget.scope();
+    let mut workspace = ws_scope.sink("indicator test workspace");
+    let mut budget = MemoryBudget::unbounded();
     let options = IndicatorOptions::default();
 
     let small_scale = 2.0_f64.powi(-600);
@@ -52,12 +53,12 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
                     assert_eq!(col.get_f64(row).to_bits(), batch.get_f64(row).to_bits(), "corr bits at row {row}");
                 }
             }
-            let state = codec.capture(&[&x, &y], 0, 0..4, &workspace).unwrap();
+            let state = codec.capture(&[&x, &y], 0, 0..4, &mut workspace).unwrap();
             let mut words = vec![0.0; state.word_len()];
             codec.write_words(&state, &mut words).unwrap();
-            let mut restored = codec.restore(&words, &workspace).unwrap();
+            let mut restored = codec.restore(&words, &mut workspace).unwrap();
             let StepOutcome::Value(Some(next)) = codec
-                .advance_row(&mut restored, 4, &[Some(x_vals[4]), Some(y_vals[4])], Clock::Observations, &workspace)
+                .advance_row(&mut restored, 4, &[Some(x_vals[4]), Some(y_vals[4])], Clock::Observations, &mut workspace)
                 .unwrap()
             else {
                 panic!("expected numeric value at row 4");
@@ -95,12 +96,12 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
                 }
             }
         }
-        let state = codec.capture(&[&x_sub, &y_sub], 0, 0..4, &workspace).unwrap();
+        let state = codec.capture(&[&x_sub, &y_sub], 0, 0..4, &mut workspace).unwrap();
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
-        let mut restored = codec.restore(&words, &workspace).unwrap();
+        let mut restored = codec.restore(&words, &mut workspace).unwrap();
         let StepOutcome::Value(Some(next)) = codec
-            .advance_row(&mut restored, 4, &[Some(sub[4]), Some(sub[4])], Clock::Observations, &workspace)
+            .advance_row(&mut restored, 4, &[Some(sub[4]), Some(sub[4])], Clock::Observations, &mut workspace)
             .unwrap()
         else {
             panic!("expected numeric value at row 4");
@@ -129,6 +130,8 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
         let col = codec.column(&[&x_orth, &y_orth], volas_core::PhysicalRow(0), &mut budget).unwrap();
         assert_eq!(col.get_f64(3).to_bits(), batch_orth.get_f64(3).to_bits());
     }
+    drop(workspace);
+    ws_scope.commit();
 }
 
 
@@ -139,7 +142,7 @@ mod technical_indicator_participation {
     use volas_compute::{Clock, IndicatorOptions};
 
     fn budget() -> MemoryBudget {
-        MemoryBudget::host_default()
+        MemoryBudget::unbounded()
     }
 
     fn col_opt_f64(vals: &[Option<f64>]) -> Column {
@@ -386,13 +389,15 @@ fn native_increase_compares_mixed_scalars_exactly_in_owned_and_word_states() {
     use volas_compute::{Clock, IndicatorCodec, IndicatorKernel, IndicatorOptions};
     use volas_core::MemoryBudget;
 
-    let workspace = MemoryBudget::with_cap(Some(1 << 20)).workspace("native increase");
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut workspace = ws_scope.sink("native increase");
     for window_clock in [Clock::Positions, Clock::Observations] {
         let codec = IndicatorCodec::new(
             IndicatorKernel::Increase { repeat: 1, direction: -1 },
             IndicatorOptions { window_clock, ..Default::default() },
         ).unwrap();
-        let mut state = codec.start(0, &workspace).unwrap();
+        let mut state = codec.start(0, &mut workspace).unwrap();
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
         let bound = 1_i64 << 53;
@@ -405,12 +410,12 @@ fn native_increase_compares_mixed_scalars_exactly_in_owned_and_word_states() {
         ].into_iter().enumerate() {
             let input = volas_compute::IndicatorInput { columns: &[col], origin: volas_core::PhysicalRow(row) };
             assert_eq!(
-                codec.step(&mut state, input, volas_core::PhysicalRow(row), &workspace).unwrap(),
+                codec.step(&mut state, input, volas_core::PhysicalRow(row), &mut workspace).unwrap(),
                 volas_compute::IndicatorStep::Value(expected),
             );
-            let mut restored = codec.restore(&words, &workspace).unwrap();
+            let mut restored = codec.restore(&words, &mut workspace).unwrap();
             assert_eq!(
-                codec.step(&mut restored, input, volas_core::PhysicalRow(row), &workspace).unwrap(),
+                codec.step(&mut restored, input, volas_core::PhysicalRow(row), &mut workspace).unwrap(),
                 volas_compute::IndicatorStep::Value(expected),
             );
             words.resize(restored.word_len(), 0.0);
@@ -423,4 +428,6 @@ fn native_increase_compares_mixed_scalars_exactly_in_owned_and_word_states() {
             );
         }
     }
+    drop(workspace);
+    ws_scope.commit();
 }

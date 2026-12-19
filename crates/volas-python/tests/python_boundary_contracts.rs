@@ -2,10 +2,13 @@
 //! - `DuplicateIndexLabel::detail()` carries no redundant `"value error: "` prefix.
 //! - `DuplicateKeep::from_name("none")` is accepted alongside `"first"` / `"last"`.
 //! - Arrow text export flows through `volas-arrow` under a `MemoryBudget` and refunds on drop.
-//! - DLPack copy allocations via `AdmittedWorkspace::vec` obey `MemoryBudget` and refund on drop.
+//! - DLPack copy allocations via `AllocSink::vec` obey `MemoryBudget` and refund on drop.
 //! - `ContinuationIndexKind` and `VisibleView` provide typed boundaries without raw wire tags or offsets.
 
-use volas_core::{Column, DataFrame, DuplicateKeep, Index, IndexKind, MemoryBudget, VolasError};
+mod support;
+
+use support::{assert_reclaimed, capped_budget, tracked_budget};
+use volas_core::{Column, DataFrame, DuplicateKeep, Index, IndexKind, VolasError};
 use volas_directive::live::{ContinuationIndexKind, LiveFrame, VisRow};
 
 #[test]
@@ -33,27 +36,38 @@ fn duplicate_keep_from_name_accepts_none() {
 #[test]
 fn arrow_text_export_runs_through_volas_arrow_and_refunds_budget() {
     let col = Column::str_from_options([Some("alpha".into()), None, Some("beta".into())]);
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let exported = volas_arrow::column_to_c_data_in(&col, &mut budget).unwrap();
     drop(exported);
-    assert_eq!(budget.report().committed_bytes, 0);
+    assert_eq!(handle.report().committed_bytes, 0);
 }
 
 #[test]
-fn dlpack_copy_workspace_obeys_memory_budget_and_refunds_on_drop() {
-    let tight = MemoryBudget::with_cap(Some(64));
-    let ws = tight.workspace("DLPack copy cells");
-    let err = ws.vec::<f64>(1024).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight.report().committed_bytes, 0);
+fn dlpack_copy_sink_obeys_memory_budget_and_refunds_on_drop() {
+    let (tight_handle, mut tight) = capped_budget(64);
+    {
+        let mut scope = tight.scope();
+        let mut sink = scope.sink("DLPack copy cells");
+        let err = sink.vec::<f64>(1024).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
+    }
+    assert_eq!(tight_handle.report().committed_bytes, 0);
 
-    let ample = MemoryBudget::host_default();
-    let ws = ample.workspace("DLPack copy cells");
-    let mut buf = ws.vec::<f64>(16).unwrap();
-    buf.try_extend_from_slice(&[1.5; 16], &ws).unwrap();
-    assert!(ample.report().committed_bytes > 0);
+    let (ample_handle, mut ample) = tracked_budget();
+    let buf = {
+        let mut scope = ample.scope();
+        let buf = {
+            let mut sink = scope.sink("DLPack copy cells");
+            let mut buf = sink.vec::<f64>(16).unwrap();
+            buf.try_extend_from_slice(&[1.5; 16], &mut sink).unwrap();
+            buf
+        };
+        scope.commit();
+        buf
+    };
+    assert!(ample_handle.report().committed_bytes > 0);
     drop(buf);
-    assert_eq!(ample.report().committed_bytes, 0);
+    assert_reclaimed(&ample_handle, 16 * std::mem::size_of::<f64>() as u128);
 }
 
 #[test]
@@ -110,10 +124,12 @@ fn multi_column_unary_transforms_enforce_shared_memory_budget() {
     ];
 
     for op in ops {
-        let mut tight = MemoryBudget::with_cap(Some(tight_cap));
-        let res = df.map_columns("unary frame op", &mut tight, |_, col, budget| {
-            col.unary_in_budget(op, budget)
-        });
+        let (tight_handle, mut tight) = capped_budget(tight_cap);
+        let res = {
+            let mut scope = tight.scope();
+            let mut sink = scope.sink("unary frame op");
+            df.map_columns_in(&mut sink, |_, col, sink| col.unary_in(op, sink))
+        };
         let err = match res {
             Err(e) | Ok(Err(e)) => e,
             Ok(Ok(_)) => panic!("expected Memory refusal for {op:?} under tight cap {tight_cap}"),
@@ -122,17 +138,50 @@ fn multi_column_unary_transforms_enforce_shared_memory_budget() {
             matches!(err, VolasError::Memory(_)),
             "expected VolasError::Memory for {op:?}, got {err:?}"
         );
-        assert_eq!(tight.report().committed_bytes, 0);
+        assert_eq!(tight_handle.report().committed_bytes, 0);
 
-        let mut ample = MemoryBudget::host_default();
-        let cols = df
-            .map_columns("unary frame op", &mut ample, |_, col, budget| {
-                col.unary_in_budget(op, budget)
-            })
-            .unwrap()
-            .unwrap();
+        let (ample_handle, mut ample) = tracked_budget();
+        let cols = {
+            let mut scope = ample.scope();
+            let cols = {
+                let mut sink = scope.sink("unary frame op");
+                df.map_columns_in(&mut sink, |_, col, sink| col.unary_in(op, sink))
+                    .unwrap()
+                    .unwrap()
+            };
+            scope.commit();
+            cols
+        };
         assert_eq!(cols.len(), 4);
         drop(cols);
-        assert_eq!(ample.report().committed_bytes, 0);
+        assert_reclaimed(&ample_handle, per_col * 4);
     }
+}
+
+#[test]
+fn python_ingress_and_html_hold_reservations_under_cap() {
+    let cap = 2048u64;
+    let (handle, mut budget) = capped_budget(cap);
+    let prior = {
+        let mut scope = budget.scope();
+        let guard = {
+            let mut sink = scope.sink("existing committed bytes");
+            sink.reserve(1, 1536).unwrap()
+        };
+        scope.commit();
+        guard
+    };
+    assert_eq!(handle.committed(), 1536);
+
+    // Any additional reservation whose committed + next > limit must be refused even when next < limit.
+    {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("formatted HTML");
+        let err = sink.reserve(1, 1024).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "expected Memory refusal, got {err:?}");
+    }
+    assert_eq!(handle.committed(), 1536);
+
+    drop(prior);
+    assert_reclaimed(&handle, 1536);
 }

@@ -6,7 +6,7 @@ use crate::raw::indicators as raw;
 use crate::raw::kernels::clock;
 use crate::resume::activity::{Deferred, RowInput, read_deferred};
 use crate::resume::{IndicatorCursor, read_optional_row, write_optional_row};
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::{NanPolicy, Result};
 use crate::Clock;
 
@@ -261,14 +261,14 @@ impl Rolling {
     pub(super) fn step(
         self, spec: WindowSpec, previous: Math, next: Math, newest: Sample, clock: Clock,
         history_start: usize, get: impl Fn(usize) -> Sample, current: &[f64], candidate: &mut [f64],
-        workspace: &AdmittedWorkspace, resident: u128,
+        workspace: &mut AllocSink<'_, '_>, resident: u128,
     ) -> Result<Option<f64>> {
         volas_numeric::fma_dispatch! {
         #[allow(clippy::too_many_arguments)]
         fn step_rolling(
             rolling: Rolling, spec: WindowSpec, previous: Math, next: Math, newest: Sample, clock: Clock,
             history_start: usize, get: impl Fn(usize) -> Sample, current: &[f64], candidate: &mut [f64],
-            workspace: &AdmittedWorkspace, resident: u128,
+            workspace: &mut AllocSink<'_, '_>, resident: u128,
         ) -> Result<Option<f64>> {
         let physical = clock == Clock::Positions && !matches!(rolling, Rolling::Beta(_));
         let row = if physical { newest.row - history_start } else { previous.seen };
@@ -408,15 +408,16 @@ mod tests {
         let clock = Clock::Positions;
         let options = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
         let codec = IndicatorCodec::new(IndicatorKernel::Beta { period: 2 }, options).unwrap();
-        let budget = MemoryBudget::host_default();
-        let storage = budget.workspace("beta position jump");
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut storage = scope.sink("beta position jump");
 
-        let mut live = codec.start(0, &storage).unwrap();
+        let mut live = codec.start(0, &mut storage).unwrap();
         for row in 0..14 {
             let x = row as f64;
-            codec.advance_row(&mut live, row, &[Some(1.0 + x * x), Some(2.0 + x)], clock, &storage).unwrap();
+            codec.advance_row(&mut live, row, &[Some(1.0 + x * x), Some(2.0 + x)], clock, &mut storage).unwrap();
         }
-        let mut fresh = codec.start(40, &storage).unwrap();
+        let mut fresh = codec.start(40, &mut storage).unwrap();
         let xs = [10.0, 17.0, 26.0];
         let ys = [5.0, 6.0, 7.0];
         let [a, b] = [xs[1] / xs[0] - 1.0, xs[2] / xs[1] - 1.0];
@@ -424,10 +425,10 @@ mod tests {
         let slope = (c - d) / (a - b);
         for (row, x) in (40..43).zip([3.0, 4.0, 5.0]) {
             let bar = [Some(1.0 + x * x), Some(2.0 + x)];
-            let crate::resume::StepOutcome::Value(actual) = codec.advance_row(&mut live, row, &bar, clock, &storage).unwrap() else {
+            let crate::resume::StepOutcome::Value(actual) = codec.advance_row(&mut live, row, &bar, clock, &mut storage).unwrap() else {
                 panic!("unexpected rescale decline");
             };
-            let crate::resume::StepOutcome::Value(expected) = codec.advance_row(&mut fresh, row, &bar, clock, &storage).unwrap() else {
+            let crate::resume::StepOutcome::Value(expected) = codec.advance_row(&mut fresh, row, &bar, clock, &mut storage).unwrap() else {
                 panic!("unexpected rescale decline");
             };
             assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits), "row {row}");

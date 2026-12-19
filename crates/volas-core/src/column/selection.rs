@@ -98,6 +98,19 @@ impl<'a> Selection<'a> {
         if self.retained == 0 {
             return Ok(self.source.clone());
         }
+        let mut scope = budget.scope();
+        let output = {
+            let mut sink = scope.pre_reserve("selected column bytes", self.source.len(), self.retained)?;
+            self.execute_in(&mut sink)?
+        };
+        scope.commit();
+        Ok(output)
+    }
+
+    pub fn execute_in(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+        if self.retained == 0 {
+            return Ok(self.source.clone());
+        }
         let rows = self.source.len();
         let source = self.source;
         let replacement = &self.replacement;
@@ -110,10 +123,7 @@ impl<'a> Selection<'a> {
                 keep_at(i)
             }))
         };
-        let mut scope = budget.scope();
-        let output = build_in(self.target, rows, cells, &mut scope)?;
-        scope.commit();
-        Ok(output)
+        build_in_sink(self.target, rows, cells, sink)
     }
 }
 
@@ -348,44 +358,64 @@ fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
         }
     }
     let all_missing = missing && !present;
-    let workspace = scope.workspace("selected column bytes");
     let peak = admitted_peak_bytes(target, rows, missing, all_missing, payload_bytes);
-    if peak > 0 {
-        drop(workspace.reserve(rows, peak)?);
+    let mut sink = scope.pre_reserve("selected column bytes", rows, peak)?;
+    build_in_sink(target, rows, cells, &mut sink)
+}
+
+fn build_in_sink<'a, I: Iterator<Item = Cell<'a>>>(
+    target: DType,
+    rows: usize,
+    cells: impl Fn() -> I,
+    sink: &mut crate::AllocSink<'_, '_>,
+) -> Result<Column> {
+    let mut missing = false;
+    let mut present = false;
+    let mut payload_bytes = 0u128;
+    for cell in cells() {
+        if matches!(cell, Cell::Missing) {
+            missing = true;
+        } else {
+            present = true;
+        }
+        if let Cell::Text(text) = cell {
+            payload_bytes += text.len() as u128;
+        }
     }
+    let all_missing = missing && !present;
     let valid = if all_missing {
         Validity::missing_prefix(rows, rows)
     } else if missing {
-        let words_ws = workspace.with_role("validity words");
+        let mut words_sink = sink.with_role("validity words");
         let count = crate::validity::words_for(rows);
-        let mut words = words_ws.vec(count)?;
+        let mut words = words_sink.vec(count)?;
         for _ in 0..count {
-            words.try_push(0u64, &words_ws)?;
+            words.try_push(0u64, &mut words_sink)?;
         }
         for (row, cell) in cells().enumerate() {
             if !matches!(cell, Cell::Missing) {
                 words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
             }
         }
-        Validity::from_admitted_words(words, rows, &words_ws)?
+        Validity::from_admitted_words(words, rows, &mut words_sink)?
     } else {
         Validity::dense()
     };
     macro_rules! values {
         ($variant:ident, $ty:ty, $missing:expr, $map:expr) => {{
-            let mut output = workspace.vec::<$ty>(rows)?;
+            let mut output = sink.vec::<$ty>(rows)?;
             for cell in cells() {
                 let val = match cell.cast(target)? {
                     Cell::$variant(value) => ($map)(value),
                     Cell::Missing => $missing,
                     _ => unreachable!("selected cell converted to the output dtype"),
                 };
-                output.try_push(val, &workspace)?;
+                output.try_push(val, sink)?;
             }
-            Buffer::from_admitted(output, &workspace)?
+            sink.buffer(output)?
         }};
     }
-    Ok(match target {
+    let out = match target {
         DType::F64 => Column { data: ColumnValues::F64(values!(Float, f64, 0.0, std::convert::identity)), validity: valid },
         DType::F32 => Column { data: ColumnValues::F32(values!(Float32, f32, 0.0, std::convert::identity)), validity: valid },
         DType::Datetime => Column::from_datetime_buffer(values!(Instant, i64, 0, std::convert::identity), valid)?,
@@ -395,27 +425,39 @@ fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
         DType::Utf8 => {
             let payload = usize::try_from(payload_bytes)
                 .map_err(|_| crate::materialization::capacity_overflow("selected string bytes"))?;
-            let off_ws = workspace.with_role("string offsets");
-            let data_ws = workspace.with_role("selected string bytes");
             let off_cap = rows.checked_add(1)
                 .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-            let mut offsets = off_ws.vec::<i64>(off_cap)?;
-            offsets.try_push(0, &off_ws)?;
-            let mut data = data_ws.vec::<u8>(payload)?;
+            let mut offsets = {
+                let mut off_sink = sink.with_role("string offsets");
+                let mut v = off_sink.vec::<i64>(off_cap)?;
+                v.try_push(0, &mut off_sink)?;
+                v
+            };
+            let mut data = {
+                let mut data_sink = sink.with_role("selected string bytes");
+                data_sink.vec::<u8>(payload)?
+            };
             for cell in cells() {
                 let text = match cell.cast(target)? {
                     Cell::Text(value) => value,
                     Cell::Missing => "",
                     _ => unreachable!("selected string cell"),
                 };
-                data.try_extend_from_slice(text.as_bytes(), &data_ws)?;
+                {
+                    let mut data_sink = sink.with_role("selected string bytes");
+                    data.try_extend_from_slice(text.as_bytes(), &mut data_sink)?;
+                }
                 let offset = i64::try_from(data.len())
                     .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-                offsets.try_push(offset, &off_ws)?;
+                {
+                    let mut off_sink = sink.with_role("string offsets");
+                    offsets.try_push(offset, &mut off_sink)?;
+                }
             }
-            Column { data: ColumnValues::Str(StrBuffer::from_admitted_parts(offsets, data, &workspace)?), validity: valid }
+            Column { data: ColumnValues::Str(StrBuffer::from_admitted_parts_in(offsets, data, sink)?), validity: valid }
         }
-    })
+    };
+    Ok(out)
 }
 
 impl Column {
@@ -453,6 +495,20 @@ impl Column {
         )?;
         scope.commit();
         Ok(out)
+    }
+
+    pub(crate) fn optional_gather_in_sink(
+        &self,
+        positions: impl ExactSizeIterator<Item = Option<usize>> + Clone,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Column> {
+        crate::bounds::check_optional_positions(positions.clone(), self.len(), "column gather position")?;
+        build_in_sink(
+            self.dtype(),
+            positions.len(),
+            || positions.clone().map(|i| i.map_or(Cell::Missing, |i| Cell::read(self, i))),
+            sink,
+        )
     }
 }
 

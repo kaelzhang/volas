@@ -14,7 +14,7 @@ fn bar(t: i64, v: f64) -> DataFrame {
 fn admitted_push_and_correction_match_the_raw_period() {
     let seed = bar(0, 1.);
     let spec = AggSpec::ohlcv();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = FormingBar::from_bars(seed.clone(), TimeFrame::Min5, spec, &mut budget).unwrap();
     assert_eq!(forming.projected(&seed, &mut budget).unwrap().bars().unwrap().width(), 1);
     let mut last_row = forming.refold(&mut budget).unwrap();
@@ -36,7 +36,7 @@ fn admitted_push_and_correction_match_the_raw_period() {
 fn first_correction_and_invalid_time_or_spec_preserve_checkpoints() {
     let seed = bar(0, 1.);
     let mut spec = AggSpec::ohlcv();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = FormingBar::from_bars(seed, TimeFrame::Min5, spec.clone(), &mut budget).unwrap();
     let rows = bar(0, 4.);
     let FoldOutcome::Updated { row, replaced_last_fine } = forming.fold_bar(&rows, 0, &mut budget).unwrap() else {
@@ -67,7 +67,7 @@ fn first_correction_and_invalid_time_or_spec_preserve_checkpoints() {
 #[test]
 fn rollover_consumes_the_existing_bar_and_grid_admissions() {
     let seed = bar(0, 1.);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = FormingBar::from_bars(seed, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
     let rows = bar(5 * MIN, f64::INFINITY);
     let rolled = forming.rollover(&rows, 0, &mut budget).unwrap();
@@ -86,7 +86,7 @@ fn rollover_rejects_schema_changes_before_touching_either_frame() {
         (vec!["volume".into()], vec![Column::str(vec!["bad".into()])]),
         (vec!["volume".into()], vec![Column::i64(vec![i64::MAX])]),
     ] {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let mut forming = FormingBar::from_bars(seed.clone(), TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
         let source = DataFrame::new(names, columns, Some((**rows.index()).clone())).unwrap();
         let before = forming.refold(&mut budget).unwrap();
@@ -100,7 +100,7 @@ fn rollover_rejects_schema_changes_before_touching_either_frame() {
 #[test]
 fn admitted_cumulator_rejects_late_bars_before_rollover_or_fold() {
     for timestamp in [-MIN, MIN] {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let mut cumulator = volas_time::Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
         cumulator.append(&bar(0, 1.), &mut budget).unwrap();
         cumulator.append(&bar(2 * MIN, 2.), &mut budget).unwrap();
@@ -123,7 +123,7 @@ fn starting_a_period_uses_the_destination_index_name() {
         Some(Index::new(Some("target".into()), IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = restore_raw_period(TimeFrame::Min5, AggSpec::ohlcv(), &empty_target, &mut budget).unwrap();
     let rows = named_bar(5 * MIN, None);
     let FoldOutcome::Updated { row, .. } = forming.fold_bar(&rows, 0, &mut budget).unwrap() else {
@@ -135,7 +135,7 @@ fn starting_a_period_uses_the_destination_index_name() {
 
 #[test]
 fn restarting_with_an_admitted_bar_retains_the_aggregates_index_name() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = FormingBar::from_bars(named_bar(0, Some("aggregate")), TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
     let rows = named_bar(5 * MIN, None);
     let rolled = forming.rollover(&rows, 0, &mut budget).unwrap();
@@ -145,7 +145,7 @@ fn restarting_with_an_admitted_bar_retains_the_aggregates_index_name() {
 
 #[test]
 fn checking_a_restart_retains_the_aggregates_index_name() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = FormingBar::from_bars(named_bar(0, Some("aggregate")), TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
     let rows = named_bar(5 * MIN, Some("fine"));
     let rolled = forming.rollover(&rows, 0, &mut budget).unwrap();

@@ -46,28 +46,28 @@ fn na_is_valid_and_null_count() {
 #[test]
 fn na_reductions_skip_missing() {
     let c = na_i64(&[1, 0, 3], &[true, false, true]); // 1, NA, 3
-    assert_eq!(c.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(4));
-    assert_eq!(c.reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(3));
-    assert_eq!(c.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(1));
-    assert_eq!(c.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(3));
+    assert_eq!(c.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(4));
+    assert_eq!(c.reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(3));
+    assert_eq!(c.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(1));
+    assert_eq!(c.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(3));
     // all-NA int -> NaN
-    assert!(matches!(na_i64(&[0, 0], &[false, false]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::NA(DType::I64)));
+    assert!(matches!(na_i64(&[0, 0], &[false, false]).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::NA(DType::I64)));
     // i32 / bool skip NA, promote to i64
     let i = Column::i32_masked(
         vec![5, 0, 7],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
-    assert_eq!(i.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(12));
-    assert_eq!(i.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I32(5));
+    assert_eq!(i.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(12));
+    assert_eq!(i.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I32(5));
     let b = Column::bool_masked(
         vec![true, false, false],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     );
-    assert_eq!(b.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::I64(1)); // present trues: pos0
-    assert_eq!(b.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::Bool(true)); // any present
-    assert_eq!(b.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(), Scalar::Bool(false)); // all present (true && false)
+    assert_eq!(b.reduce(crate::Reduction::Sum, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::I64(1)); // present trues: pos0
+    assert_eq!(b.reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::Bool(true)); // any present
+    assert_eq!(b.reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::Bool(false)); // all present (true && false)
     assert!(matches!(
-        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false]).unwrap()).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(),
+        Column::bool_masked(vec![false], Validity::from_valid_iter(1, [false]).unwrap()).reduce(crate::Reduction::Max, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(),
         Scalar::NA(DType::Bool)
     ));
     // the f64-funnel (mean / std / …) skips NA because to_f64_vec maps it to
@@ -300,7 +300,7 @@ fn na_take_slice_append_preserve_validity() {
 fn fill_missing_cells(source: &Column, replacement: &Column) -> crate::Result<Column> {
     use super::selection::{Keep, Replacement, Selection};
     Selection::new(source, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(replacement))?
-        .execute(&mut crate::MemoryBudget::host_default())
+        .execute(&mut crate::MemoryBudget::tracked())
 }
 
 #[test]
@@ -395,7 +395,7 @@ fn write_rows_copies_a_shared_full_bitmap_word() {
     let present = std::array::from_fn::<_, 65, _>(|row| row != 0);
     let snapshot = na_i64(&[7; 65], &present);
     let mut column = snapshot.clone();
-    column.write_rows(0, &Column::i64(vec![9]), &crate::MemoryBudget::host_default()).unwrap();
+    column.write_rows(0, &Column::i64(vec![9]), &mut crate::MemoryBudget::tracked()).unwrap();
 
     let mut expected = [7.0; 65];
     expected[0] = 9.0;
@@ -676,7 +676,7 @@ fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
     let na_f64 = Column::na_of(DType::F64, 1).unwrap();
 
     // True division of int32 by missing scalar yields float64, not int32.
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let div_out = i32_col
         .arith_in_budget(Operand::Cell { cell: &na_i32, reflected: false }, ArithOp::Div, &mut budget)
         .unwrap();
@@ -713,18 +713,18 @@ fn cumulative_raise_waits_until_a_nan_participates_in_an_emitted_prefix() {
     let options = crate::ReductionOptions {
         skipna: true, min_count: 3, nan_policy: crate::NanPolicy::Raise,
     };
-    let mut budget = crate::MemoryBudget::with_cap(Some(4096));
+    let mut budget = crate::MemoryBudget::with_cap(4096);
     for operation in [crate::Reduction::Sum, crate::Reduction::Prod, crate::Reduction::Min, crate::Reduction::Max] {
         let below = nullable_f64([Some(7.0), Some(f64::NAN), None]);
         let out = below.cumulatively_reduce(operation, options, &mut budget).unwrap();
         assert_eq!(out.null_count(), 3);
-        let before = budget.committed();
+        let before = budget.shared_handle().unwrap().committed();
         let qualifies = nullable_f64([Some(7.0), Some(f64::NAN), Some(8.0)]);
         assert!(matches!(
             qualifies.cumulatively_reduce(operation, options, &mut budget),
             Err(crate::VolasError::Value(message)) if message == "reduction input contains NaN",
         ));
-        assert_eq!(budget.committed(), before);
+        assert_eq!(budget.shared_handle().unwrap().committed(), before);
         let blocked = nullable_f64([None, Some(f64::NAN), Some(8.0), Some(9.0)]);
         let strict = crate::ReductionOptions { skipna: false, ..options };
         assert_eq!(blocked.cumulatively_reduce(operation, strict, &mut budget).unwrap().null_count(), 4);

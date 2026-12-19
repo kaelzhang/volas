@@ -10,10 +10,13 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 volas-numeric = { workspace = true }
 foldhash = "0.2.0"
-hashbrown = { version = "0.15.5", default-features = false, features = ["allocator-api2", "inline-more"] }
+hashbrown = { version = "=0.15.5", default-features = false, features = ["allocator-api2", "inline-more"] }
 allocator-api2 = { version = "0.2.21", default-features = false, features = ["alloc"] }
 
 # The materialization budget: the host's physical memory (`sysconf`).

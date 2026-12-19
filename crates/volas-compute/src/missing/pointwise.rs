@@ -30,31 +30,31 @@ pub(crate) fn map_terms_in<const K: usize>(
     len: usize,
     warmup: usize,
     complete: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    sink: &mut volas_core::materialization::AllocSink<'_, '_>,
     reads: impl Fn(usize) -> [f64; K],
     value: impl Fn(usize, [f64; K]) -> f64,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    let mut out = workspace.vec(len)?;
+    let mut out = sink.vec(len)?;
     if warmup >= len {
         for _ in 0..len {
-            out.try_push(f64::NAN, workspace)?;
+            out.try_push(f64::NAN, sink)?;
         }
         return Ok(out);
     }
     for _ in 0..warmup {
-        out.try_push(f64::NAN, workspace)?;
+        out.try_push(f64::NAN, sink)?;
     }
     let mut missing = false;
     if complete {
         for i in warmup..len {
-            out.try_push(value(i, reads(i)), workspace)?;
+            out.try_push(value(i, reads(i)), sink)?;
         }
     } else {
         for i in warmup..len {
             let inputs = reads(i);
             let witness = inputs.into_iter().reduce(|a, b| a + b).unwrap_or(0.0);
             missing |= !witness.is_finite();
-            out.try_push(value(i, inputs), workspace)?;
+            out.try_push(value(i, inputs), sink)?;
         }
     }
     if missing {

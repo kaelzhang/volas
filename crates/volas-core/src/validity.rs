@@ -11,9 +11,9 @@
 //! a snapshot or export can read copy the buffer first.
 
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
-use crate::buffer::{try_alloc_host_vec, Buffer};
+use crate::buffer::{try_alloc_host_vec, Buffer, OwnerVisit};
 use crate::error::{Result, VolasError};
-use crate::materialization::{AdmittedArc, AdmittedWorkspace};
+use crate::materialization::{AdmittedArc, AllocSink};
 
 mod selection;
 
@@ -68,25 +68,25 @@ impl Bitmap {
 
     pub(super) fn into_admitted_arc(
         full: Buffer<u64>, last: u64, len: usize, nulls: usize,
-        prepared: bool, keep_capacity: bool, workspace: &AdmittedWorkspace,
+        prepared: bool, keep_capacity: bool, sink: &mut AllocSink<'_, '_>,
     ) -> Result<AdmittedArc<Bitmap>> {
         let bitmap = Bitmap { full, last, len, nulls, fact_version: OnceLock::new(), prepared, keep_capacity };
-        AdmittedArc::try_new(bitmap, &workspace.with_role("validity owner"))
+        sink.with_role("validity owner").arc(bitmap)
     }
 
     pub(super) fn build_funded_arc(
         mut flags: impl ExactSizeIterator<Item = bool>, nulls: usize,
-        capacity: usize, prepared: bool, workspace: &AdmittedWorkspace,
+        capacity: usize, prepared: bool, sink: &mut AllocSink<'_, '_>,
     ) -> Result<AdmittedArc<Bitmap>> {
         let len = flags.len();
-        let words_ws = workspace.with_role("validity words");
-        let mut words = words_ws.vec(capacity)?;
+        let mut words_sink = sink.with_role("validity words");
+        let mut words = words_sink.vec(capacity)?;
         for _ in 0..words_for(len) {
             let word = flags.by_ref().take(64).enumerate().fold(0u64, |w, (b, v)| w | (u64::from(v) << b));
-            words.try_push(word, &words_ws)?;
+            words.try_push(word, &mut words_sink)?;
         }
-        let full = Buffer::from_admitted(words, &words_ws)?;
-        Self::into_admitted_arc(full, 0, len, nulls, prepared, false, workspace)
+        let full = words_sink.buffer(words)?;
+        Self::into_admitted_arc(full, 0, len, nulls, prepared, false, &mut words_sink)
     }
 
     /// A mask of `len` bits from all of its packed words (the last one included).
@@ -260,11 +260,6 @@ impl ValidityBuilder {
     }
 }
 
-enum ValidityFunding<'a> {
-    Workspace(&'a AdmittedWorkspace),
-    Batch(&'a mut crate::materialization::AdmittedBatch),
-}
-
 enum AdmittedValidityState {
     Dense,
     Prefix { missing: usize, seen_valid: bool },
@@ -272,29 +267,22 @@ enum AdmittedValidityState {
 }
 
 /// Budget-admitted validity mask builder with lazy `Dense` / `Prefix` / `Packed` storage.
-pub struct AdmittedValidityBuilder<'a> {
+pub struct AdmittedValidityBuilder<'s, 'b> {
     len: usize,
     written: usize,
     state: AdmittedValidityState,
-    funding: ValidityFunding<'a>,
+    sink: AllocSink<'s, 'b>,
 }
 
-impl<'a> AdmittedValidityBuilder<'a> {
-    /// Create a lazy validity builder funded from `ws`.
-    pub fn new(len: usize, ws: &'a AdmittedWorkspace) -> Result<Self> {
-        Ok(Self { len, written: 0, state: AdmittedValidityState::Dense, funding: ValidityFunding::Workspace(ws) })
-    }
-
-    pub(crate) fn from_batch(len: usize, batch: &'a mut crate::materialization::AdmittedBatch) -> Result<Self> {
-        Ok(Self { len, written: 0, state: AdmittedValidityState::Dense, funding: ValidityFunding::Batch(batch) })
+impl<'s, 'b> AdmittedValidityBuilder<'s, 'b> {
+    /// Create a lazy validity builder funded from `sink`.
+    pub fn new(len: usize, sink: AllocSink<'s, 'b>) -> Result<Self> {
+        Ok(Self { len, written: 0, state: AdmittedValidityState::Dense, sink })
     }
 
     fn alloc_packed(&mut self, valid_start: usize, valid_end: usize) -> Result<()> {
         let count = words_for(self.len);
-        let mut words = match &mut self.funding {
-            ValidityFunding::Workspace(ws) => ws.with_role("validity words").vec::<u64>(count)?,
-            ValidityFunding::Batch(batch) => batch.take_vec::<u64>(count, "validity words")?,
-        };
+        let mut words = self.sink.with_role("validity words").vec::<u64>(count)?;
         words.resize_within_capacity(count, 0);
         set_bit_range(words.as_mut_slice(), valid_start, valid_end);
         self.state = AdmittedValidityState::Packed(words);
@@ -355,23 +343,9 @@ impl<'a> AdmittedValidityBuilder<'a> {
         match self.state {
             AdmittedValidityState::Dense => Ok(Validity::dense()),
             AdmittedValidityState::Prefix { missing, .. } => Ok(Validity::missing_prefix(self.len, missing)),
-            AdmittedValidityState::Packed(mut words) => match self.funding {
-                ValidityFunding::Workspace(ws) => Validity::from_admitted_words(words, self.len, ws),
-                ValidityFunding::Batch(batch) => {
-                    if !self.len.is_multiple_of(64) {
-                        if let Some(last) = words.as_mut_slice().last_mut() { *last &= (1u64 << (self.len % 64)) - 1; }
-                    }
-                    let nulls = self.len - present_bits(words.as_slice());
-                    if nulls == 0 { return Ok(Validity::dense()); }
-                    if nulls == self.len { return Ok(Validity::missing_prefix(self.len, nulls)); }
-                    let full = batch.take_buffer(words)?;
-                    let bitmap = batch.take_arc(
-                        Bitmap { full, last: 0, len: self.len, nulls, fact_version: OnceLock::new(), prepared: false, keep_capacity: false },
-                        "validity owner",
-                    )?;
-                    Ok(Validity(ValidityStorage::Packed(bitmap)))
-                }
-            },
+            AdmittedValidityState::Packed(words) => {
+                Validity::from_admitted_words(words, self.len, &mut self.sink)
+            }
         }
     }
 }
@@ -421,23 +395,26 @@ impl Validity {
     /// Exact byte cost of the shared owner control blocks for a materialized validity bitmap.
     pub const OWNER_BYTES: usize = Buffer::<u64>::VEC_OWNER_BYTES + Bitmap::SHARED_BYTES;
 
-    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(OwnerVisit<'_>)) {
         if let Some(bitmap) = self.packed() {
-            bitmap.owner().admit_in(scope)?;
-            bitmap.full.admit_storage_in(scope)?;
+            f(OwnerVisit::Owner {
+                owner: bitmap.owner(),
+                count: 1,
+                fallback_bytes: 0,
+                role: "validity owner",
+            });
+            bitmap.full.visit_owners(f);
         }
-        Ok(())
     }
 
-    pub(crate) fn from_record_flags(flags: &[u8], scope: &mut crate::BudgetScope<'_>) -> Result<Self> {
-        Self::from_flags_in(flags.iter().map(|&flag| flag != 0), false, scope)
-    }
-
-    pub(crate) fn from_flags_in(
-        flags: impl ExactSizeIterator<Item = bool> + Clone, prepared: bool, scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Self> {
-        let workspace = scope.workspace("validity words");
-        Self::from_flags_workspace_with(flags, prepared, &workspace)
+    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+        let mut res = Ok(());
+        self.visit_owners(&mut |visit| {
+            if res.is_ok() {
+                res = visit.admit_in(scope);
+            }
+        });
+        res
     }
 
     fn packed(&self) -> Option<&AdmittedArc<Bitmap>> {
@@ -450,15 +427,16 @@ impl Validity {
 
     #[cfg(test)]
     pub(crate) fn all_missing(len: usize) -> Result<Self> {
-        let mut budget = crate::MemoryBudget::host_default();
-        let scope = budget.scope();
-        let workspace = scope.workspace("validity words");
+        let mut budget = crate::MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("validity words");
         let count = words_for(len);
-        let mut words = workspace.vec(count)?;
+        let mut words = sink.vec(count)?;
         for _ in 0..count {
-            words.try_push(0, &workspace)?;
+            words.try_push(0, &mut sink)?;
         }
-        let out = Self::from_admitted_words(words, len, &workspace)?;
+        let out = Self::from_admitted_words(words, len, &mut sink)?;
+        drop(sink);
         scope.commit();
         Ok(out)
     }
@@ -752,7 +730,7 @@ impl Validity {
 
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, len: usize, added: usize, missing: bool) -> Result<()> {
-        let mut budget = crate::MemoryBudget::host_default();
+        let mut budget = crate::MemoryBudget::unbounded();
         let mut scope = budget.scope();
         self.prepare_growth_funded(len, added, missing, None, &mut scope)?;
         scope.commit();
@@ -769,7 +747,9 @@ impl Validity {
         let total = len.checked_add(added)
             .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         if let Some(arc) = self.packed_mut() {
-            let bitmap = AdmittedArc::try_make_mut(arc, &scope.workspace("validity owner"))?;
+            let mut owner_sink = scope.sink("validity owner");
+            let bitmap = AdmittedArc::try_make_mut(arc, &mut owner_sink)?;
+            drop(owner_sink);
             if let Some((from, add)) = bitmap.growth_range(total, replacement) {
                 bitmap.full.try_reserve_from_funded(from, add, scope)?;
             }
@@ -777,10 +757,11 @@ impl Validity {
         } else {
             let target = crate::materialization::growth_capacity(words_for(len), words_for(total));
             let nulls = self.null_count();
-            let workspace = scope.workspace("validity words");
+            let mut sink = scope.sink("validity words");
             let mut bitmap = Bitmap::build_funded_arc(
-                (0..len).map(|row| self.is_valid_in_bounds(row)), nulls, target, true, &workspace,
+                (0..len).map(|row| self.is_valid_in_bounds(row)), nulls, target, true, &mut sink,
             )?;
+            drop(sink);
             AdmittedArc::get_mut(&mut bitmap).expect("new bitmap").split_tail();
             self.0 = ValidityStorage::Packed(bitmap);
         }

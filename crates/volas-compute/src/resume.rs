@@ -1,6 +1,6 @@
 //! Typed indicator activity and the current mathematical checkpoint format.
 
-use volas_core::materialization::{AdmittedWorkspace, capacity_overflow};
+use volas_core::materialization::{AllocSink, capacity_overflow};
 use volas_core::{Column, DType, NanPolicy, PhysicalRow, Reduction, Result, Scalar, VolasError};
 use crate::{Clock, IndicatorOptions};
 
@@ -197,6 +197,32 @@ pub enum IndicatorKernel {
     TtmSqueeze { period: usize, bb_mult: f64, kc_mult: f64, on: bool },
 }
 
+/// Canonical specification of a parameterless [`IndicatorKernel`] published for
+/// downstream command tables and arity checks.
+#[derive(Clone)]
+pub struct KernelSpec {
+    pub id: IndicatorKernel,
+    pub name: &'static str,
+    pub arity: usize,
+}
+
+/// Canonical table of parameterless [`IndicatorKernel`]s and their input arities.
+pub const KERNEL_SPECS: &[KernelSpec] = &[
+    KernelSpec { id: IndicatorKernel::TrueRange, name: "tr", arity: 3 },
+    KernelSpec { id: IndicatorKernel::AveragePrice, name: "avgprice", arity: 4 },
+    KernelSpec { id: IndicatorKernel::MedianPrice, name: "medprice", arity: 2 },
+    KernelSpec { id: IndicatorKernel::TypicalPrice, name: "typprice", arity: 3 },
+    KernelSpec { id: IndicatorKernel::WeightedClosePrice, name: "wclprice", arity: 3 },
+    KernelSpec { id: IndicatorKernel::BalanceOfPower, name: "bop", arity: 4 },
+    KernelSpec { id: IndicatorKernel::Kst, name: "kst", arity: 1 },
+    KernelSpec { id: IndicatorKernel::CumulativeVolume(CumulativeVolume::Obv), name: "obv", arity: 2 },
+    KernelSpec { id: IndicatorKernel::CumulativeVolume(CumulativeVolume::Ad), name: "ad", arity: 4 },
+    KernelSpec { id: IndicatorKernel::CumulativeVolume(CumulativeVolume::Pvt), name: "pvt", arity: 2 },
+    KernelSpec { id: IndicatorKernel::CumulativeVolume(CumulativeVolume::Nvi), name: "nvi", arity: 2 },
+    KernelSpec { id: IndicatorKernel::CumulativeVolume(CumulativeVolume::Pvi), name: "pvi", arity: 2 },
+    KernelSpec { id: IndicatorKernel::CumulativeVolume(CumulativeVolume::Wad), name: "wad", arity: 3 },
+];
+
 impl IndicatorKernel {
     /// Output column dtype produced by this kernel (`DType::Bool` for `Increase`, `DType::F64` otherwise).
     pub fn output_dtype(&self) -> volas_core::DType {
@@ -317,12 +343,12 @@ impl IndicatorCodec {
         Ok(Self { kernel, options, binding })
     }
 
-    pub fn start(&self, history_start: usize, workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
-        self.start_prefix(history_start, 0, workspace)
+    pub fn start(&self, history_start: usize, sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
+        self.start_prefix(history_start, 0, sink)
     }
 
-    fn start_prefix(&self, history_start: usize, rows: usize, workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
-        let body = self.start_body(rows, workspace)?;
+    fn start_prefix(&self, history_start: usize, rows: usize, sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
+        let body = self.start_body(rows, sink)?;
         Ok(self.assemble(IndicatorCursor::new(history_start), body))
     }
 
@@ -330,30 +356,30 @@ impl IndicatorCodec {
         IndicatorState { kernel: self.kernel.clone(), options: self.options, binding: self.binding, cursor, body }
     }
 
-    fn start_body(&self, rows: usize, workspace: &AdmittedWorkspace) -> Result<Body> {
+    fn start_body(&self, rows: usize, sink: &mut AllocSink<'_, '_>) -> Result<Body> {
         match self.kernel.dispatch()? {
             KernelDispatch::TtmSqueeze => Ok(Body::TtmSqueeze),
             KernelDispatch::Activity => Ok(Body::Activity(Box::new(Activity::new(&self.kernel).expect("activity kernel")))),
-            KernelDispatch::Pipeline(spec) => Ok(Body::Pipeline(Box::new(Pipeline::start(spec, rows, workspace)?))),
+            KernelDispatch::Pipeline(spec) => Ok(Body::Pipeline(Box::new(Pipeline::start(spec, rows, sink)?))),
             KernelDispatch::Direction { line, period } => Ok(Body::Direction(Box::new(Direction::new(line, period, rows)))),
             KernelDispatch::Window(spec) => {
-                Ok(Body::Window(Box::new(Window::new(spec.for_prefix(rows), self.kernel.composition(), workspace)?)))
+                Ok(Body::Window(Box::new(Window::new(spec.for_prefix(rows), self.kernel.composition(), sink)?)))
             }
             KernelDispatch::Volatility(codec) => {
-                Ok(Body::Volatility(Box::new(VolatilityActivity::new(codec, rows, workspace)?)))
+                Ok(Body::Volatility(Box::new(VolatilityActivity::new(codec, rows, sink)?)))
             }
-            KernelDispatch::Stages(StageSpecs::One(spec)) => Ok(Body::Stage(Box::new(spec.start(workspace)?))),
+            KernelDispatch::Stages(StageSpecs::One(spec)) => Ok(Body::Stage(Box::new(spec.start(sink)?))),
             KernelDispatch::Stages(StageSpecs::Mavp { .. }) => Ok(Body::MavpWarmup(mavp::Warmup::default())),
-            KernelDispatch::Stages(specs) => specs.start_bank(rows, workspace),
+            KernelDispatch::Stages(specs) => specs.start_bank(rows, sink),
         }
     }
-    /// Restore a serialized checkpoint under the caller's admitted workspace.
-    pub fn restore(&self, words: &[f64], workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+    /// Restore a serialized checkpoint under the caller's admitted sink.
+    pub fn restore(&self, words: &[f64], sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
         let at = |i| words[i];
-        self.decode_words(Words { at: &at, start: 0, len: words.len() }, workspace)
+        self.decode_words(Words { at: &at, start: 0, len: words.len() }, sink)
     }
 
-    fn decode_words(&self, reader: Words<'_>, workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+    fn decode_words(&self, reader: Words<'_>, sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
         if let Some(codec) = self.kernel.smoothing() {
             let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
             let (cursor, stage) = smoothing::read(spec, codec, self.options, reader)?;
@@ -361,11 +387,11 @@ impl IndicatorCodec {
         }
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
             if mavp::covered::Covered::is_record(reader) {
-                let (cursor, state) = mavp::covered::Covered::decode(self, specs, reader, None, workspace)?;
+                let (cursor, state) = mavp::covered::Covered::decode(self, specs, reader, None, sink)?;
                 return Ok(self.assemble(cursor, Body::MavpCovered(state)));
             }
             if mavp::Warmup::is_record(reader) {
-                let (cursor, warmup) = mavp::Warmup::decode(specs, self.options, reader, workspace)?;
+                let (cursor, warmup) = mavp::Warmup::decode(specs, self.options, reader, sink)?;
                 return Ok(self.assemble(cursor, Body::MavpWarmup(warmup)));
             }
         }
@@ -379,24 +405,24 @@ impl IndicatorCodec {
                 Body::Activity(Box::new(Activity::read(&self.kernel, body, cursor).ok_or_else(invalid_state)?))
             }
             KernelDispatch::Pipeline(spec) => {
-                Body::Pipeline(Box::new(Pipeline::decode(spec, body, cursor, workspace)?))
+                Body::Pipeline(Box::new(Pipeline::decode(spec, body, cursor, sink)?))
             }
             KernelDispatch::Direction { line, period } => {
-                Body::Direction(Box::new(Direction::decode(line, period, body, cursor, workspace)?))
+                Body::Direction(Box::new(Direction::decode(line, period, body, cursor, sink)?))
             }
             KernelDispatch::Window(spec) => {
                 let spec = spec.for_prefix(cursor.range().len());
-                Body::Window(Box::new(Window::decode(spec, self.kernel.composition(), body, cursor, self.clock(), workspace)?))
+                Body::Window(Box::new(Window::decode(spec, self.kernel.composition(), body, cursor, self.clock(), sink)?))
             }
             KernelDispatch::Volatility(codec) => {
-                Body::Volatility(Box::new(VolatilityActivity::decode(codec, body, cursor, workspace)?))
+                Body::Volatility(Box::new(VolatilityActivity::decode(codec, body, cursor, sink)?))
             }
-            KernelDispatch::Stages(StageSpecs::One(spec)) => Body::Stage(Box::new(spec.decode(body, cursor, workspace)?)),
+            KernelDispatch::Stages(StageSpecs::One(spec)) => Body::Stage(Box::new(spec.decode(body, cursor, sink)?)),
             KernelDispatch::Stages(specs @ StageSpecs::Mavp { .. }) => {
-                specs.decode_bank(usize::MAX, body, cursor, workspace)?
+                specs.decode_bank(usize::MAX, body, cursor, sink)?
             }
             KernelDispatch::Stages(specs @ StageSpecs::Ppo(_)) => {
-                specs.decode_bank(cursor.range().len(), body, cursor, workspace)?
+                specs.decode_bank(cursor.range().len(), body, cursor, sink)?
             }
         };
         Ok(self.assemble(cursor, decoded))
@@ -525,7 +551,7 @@ impl IndicatorCodec {
         state: &mut IndicatorState,
         input: IndicatorInput<'_>,
         row: PhysicalRow,
-        ws: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<IndicatorStep> {
         let origin = input.origin.0;
         let row = row.0;
@@ -565,11 +591,11 @@ impl IndicatorCodec {
                 origin..origin + len,
                 keep_from,
             )?;
-            let value = self.advance_mavp(state, &source, ws)?;
+            let value = self.advance_mavp(state, &source, sink)?;
             let scalar = value.map_or(Scalar::NA(DType::F64), Scalar::F64);
             return Ok(IndicatorStep::Value(scalar));
         }
-        match state.step_input(row, RowInput::Columns { inputs: input.columns, row: local_row }, self.clock(), ws) {
+        match state.step_input(row, RowInput::Columns { inputs: input.columns, row: local_row }, self.clock(), sink) {
             Ok(value) => {
                 let scalar = match self.output_dtype() {
                     DType::Bool => value.map_or(Scalar::NA(DType::Bool), |word| Scalar::Bool(decode_bool_word(word))),
@@ -583,9 +609,9 @@ impl IndicatorCodec {
     }
 
     pub fn advance_row(&self, state: &mut IndicatorState, absolute: usize, values: &[Option<f64>],
-        clock: Clock, workspace: &AdmittedWorkspace) -> Result<StepOutcome> {
+        clock: Clock, sink: &mut AllocSink<'_, '_>) -> Result<StepOutcome> {
         self.require_state(state)?;
-        into_step_outcome(state.step(absolute, values, clock, workspace))
+        into_step_outcome(state.step(absolute, values, clock, sink))
     }
 
     /// Advance `state` by one absolute row from native numeric scalars without allocating columns.
@@ -595,7 +621,7 @@ impl IndicatorCodec {
         absolute: usize,
         values: &[Scalar],
         clock: Clock,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<StepOutcome> {
         self.require_state(state)?;
         if matches!(&state.body, Body::TtmSqueeze | Body::MavpCovered(_)) {
@@ -606,7 +632,7 @@ impl IndicatorCodec {
         if !matches!(self.kernel, IndicatorKernel::Increase { .. }) {
             input.validate_f64(absolute)?;
         }
-        into_step_outcome(state.step_input(absolute, input, clock, workspace))
+        into_step_outcome(state.step_input(absolute, input, clock, sink))
             .map_err(|error| crate::missing::input_error_at_row(error, absolute))
     }
 

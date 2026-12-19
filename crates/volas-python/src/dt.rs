@@ -40,7 +40,7 @@ impl PyDt {
     ) -> PyResult<PySeries> {
         let series = self.column(py)?;
         let inner = &series.inner;
-        let data = py.detach(|| f(inner.data(), &mut MemoryBudget::host_default())).map_err(pyerr)?;
+        let data = py.detach(|| f(inner.data(), &mut MemoryBudget::tracked())).map_err(pyerr)?;
         Ok(PySeries {
             inner: Series::new(inner.name().map(str::to_owned), data, inner.index().clone()).map_err(pyerr)?,
         })
@@ -208,7 +208,7 @@ impl PyDt {
     fn isocalendar(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
         let series = self.column(py)?;
         let inner = &series.inner;
-        let df = py.detach(|| inner.dt_isocalendar(&mut MemoryBudget::host_default())).map_err(pyerr)?;
+        let df = py.detach(|| inner.dt_isocalendar(&mut MemoryBudget::tracked())).map_err(pyerr)?;
         PyDataFrame::plain(df)
     }
 
@@ -252,7 +252,7 @@ pub(crate) fn convert_to_datetime(
         errors,
         nan_to_na: mode.unwrap_or(FloatNaNMode::Preserve),
     };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let (input, name, index, _credits) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
         (
             source.inner.data().clone(),
@@ -261,7 +261,8 @@ pub(crate) fn convert_to_datetime(
             Vec::new(),
         )
     } else {
-        let (plans, labels) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target), &[], mode)?;
+        let (plans, labels) =
+            FrameBudget::plan_in(std::slice::from_ref(obj), None, Some(target), &[], mode, &mut budget)?;
         let (mut columns, _, credits) = materialize_plans_in(plans, labels, Some(target), &[], &mut budget)?;
         let input = columns.pop().expect("one datetime input");
         let rows = input.len();

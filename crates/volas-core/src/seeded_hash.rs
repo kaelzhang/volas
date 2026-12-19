@@ -6,15 +6,15 @@
 //! that stays faster than unseeded `FxHash` on short OHLCV / indicator names
 //! while preventing adversarial hash-flooding collisions.
 
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 /// Randomly seeded [`std::hash::BuildHasher`] for maps keyed by user-supplied strings.
 pub type SeededHashBuilder = foldhash::fast::RandomState;
 
-/// A [`HashMap`] using [`SeededHashBuilder`] for user-derived keys.
+/// A [`hashbrown::HashMap`] using [`SeededHashBuilder`] for user-derived keys.
 pub type SeededHashMap<K, V> = HashMap<K, V, SeededHashBuilder>;
 
-/// A [`HashSet`] using [`SeededHashBuilder`] for user-derived keys.
+/// A [`hashbrown::HashSet`] using [`SeededHashBuilder`] for user-derived keys.
 pub type SeededHashSet<K> = HashSet<K, SeededHashBuilder>;
 
 #[cfg(test)]
@@ -179,11 +179,11 @@ mod tests {
         assert_eq!(dropped.width(), 15);
         assert!(!dropped.has_column(&names[1]));
 
-        let cast = df.cast_columns(&[(0, crate::CastTarget::DType(DType::F32))], &mut crate::MemoryBudget::host_default()).unwrap();
+        let cast = df.cast_columns(&[(0, crate::CastTarget::DType(DType::F32))], &mut crate::MemoryBudget::unbounded()).unwrap();
         assert_eq!(cast.column(&names[0]).unwrap().dtype(), DType::F32);
 
-        let reset = df.reset_index_in_budget(Some("idx"), &mut crate::MemoryBudget::host_default()).unwrap();
+        let reset = df.reset_index_in_budget(Some("idx"), &mut crate::MemoryBudget::unbounded()).unwrap();
         assert!(reset.has_column("idx"));
-        assert!(df.reset_index_in_budget(Some(&names[0]), &mut crate::MemoryBudget::host_default()).is_err());
+        assert!(df.reset_index_in_budget(Some(&names[0]), &mut crate::MemoryBudget::unbounded()).is_err());
     }
 }

@@ -55,12 +55,13 @@ fn resumed_boll_upper(data: &[f64], period: usize, times: f64, cut: usize) -> Ve
         crate::IndicatorOptions::default(),
     )
     .unwrap();
-    let budget = volas_core::MemoryBudget::host_default();
-    let ws = budget.workspace("range_scale boll");
+    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = budget.scope();
+    let mut ws = _ws_scope.sink("range_scale boll");
     let col = volas_core::Column::f64(data.to_vec());
-    let mut state = codec.capture(&[&col], 0, 0..cut, &ws).unwrap();
+    let mut state = codec.capture(&[&col], 0, 0..cut, &mut ws).unwrap();
     (cut..data.len())
-        .map(|row| match codec.advance_row(&mut state, row, &[Some(data[row])], crate::Clock::Observations, &ws).unwrap() {
+        .map(|row| match codec.advance_row(&mut state, row, &[Some(data[row])], crate::Clock::Observations, &mut ws).unwrap() {
             crate::resume::StepOutcome::Value(Some(v)) => v,
             crate::resume::StepOutcome::Value(None) => f64::NAN,
             crate::resume::StepOutcome::RescaleDeclined => panic!("unexpected rescale decline"),

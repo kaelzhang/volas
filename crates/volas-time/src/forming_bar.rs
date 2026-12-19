@@ -83,6 +83,7 @@ pub struct FormingBar {
     time_frame: TimeFrame,
     spec: AggSpec,
     state: FormingState,
+    pub(super) leases: volas_core::ServingLeases,
 }
 
 impl FormingBar {
@@ -170,10 +171,8 @@ impl FormingBar {
 
     /// Rebuild the open aggregate and return an allocation-owned snapshot.
     pub fn refold(&mut self, budget: &mut MemoryBudget) -> std::result::Result<DataFrame, TimeError> {
-        let mut scope = budget.scope();
-        let transition = self.prepare(FormingEdit::Refold, |_, _| Ok(()), &mut scope)?;
+        let transition = self.prepare(FormingEdit::Refold, |_, _| Ok(()), budget)?;
         let row = transition.land_with_rows().expect("refold emits one row");
-        scope.commit();
         Ok(row)
     }
 
@@ -214,10 +213,8 @@ impl FormingBar {
     #[doc(hidden)]
     pub fn type_empty_display(&self, frame: &mut DataFrame) -> Result<()> {
         if let Some(seed) = self.empty_raw_seed() {
-            let mut budget = MemoryBudget::host_default();
-            let mut scope = budget.scope();
-            *frame = self.spec.retype_empty_frame(seed, frame, &mut scope)?;
-            scope.commit();
+            let mut budget = MemoryBudget::unbounded();
+            *frame = self.spec.retype_empty_frame(seed, frame, &mut budget)?;
         }
         Ok(())
     }

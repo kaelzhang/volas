@@ -15,7 +15,7 @@ fn prices(start: usize, end: usize) -> DataFrame {
 
 #[test]
 fn bounded_window_compaction_matches_full_batch_across_appends() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let exprs = ["ema:5", "ma:4", "rsi:4"];
     let mut live = LiveFrame::bounded(
         prices(0, 8),
@@ -54,7 +54,7 @@ fn bounded_window_compaction_matches_full_batch_across_appends() {
 
 #[test]
 fn bounded_compaction_refusal_leaves_origin_rows_and_budget_unchanged() {
-    let mut owner = MemoryBudget::host_default();
+    let mut owner = MemoryBudget::unbounded();
     let mut live = LiveFrame::bounded(
         prices(0, 6),
         4,
@@ -65,10 +65,11 @@ fn bounded_compaction_refusal_leaves_origin_rows_and_budget_unchanged() {
     .unwrap();
     let prev_origin = live.origin();
     let prev_height = live.height();
-    let mut tiny = MemoryBudget::with_cap(Some(1));
+    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(1);
+    let mut tiny = tiny_handle.open_budget();
     let err = live.append_rows(&prices(6, 20), &mut tiny).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))));
-    assert_eq!(tiny.committed(), 0);
+    assert_eq!(tiny_handle.committed(), 0);
     assert_eq!(live.origin(), prev_origin);
     assert_eq!(live.height(), prev_height);
 }

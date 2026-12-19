@@ -35,18 +35,32 @@ def make(dtype, rows, missing):
         ] {
             for (rows, missing) in [(67u64, true), (67, false), (0, false)] {
                 let array = samples.call_method1("make", (name, rows, missing)).unwrap();
-                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::host_default()).unwrap();
-                let validity_bound = rows.div_ceil(64) * 8;
-                let cap = rows * width + if missing { validity_bound } else { 0 };
-                let col = inspect().materialize(&mut volas_core::MemoryBudget::with_cap(Some(cap)), None).unwrap();
+                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::tracked()).unwrap();
+                let rows_usize = rows as usize;
+                let value_bytes = match dtype {
+                    DType::I32 => volas_core::materialization::buffer_bytes::<i32>(rows_usize),
+                    DType::I64 => volas_core::materialization::buffer_bytes::<i64>(rows_usize),
+                    DType::F32 => volas_core::materialization::buffer_bytes::<f32>(rows_usize),
+                    DType::F64 => volas_core::materialization::buffer_bytes::<f64>(rows_usize),
+                    DType::Bool => volas_core::materialization::buffer_bytes::<bool>(rows_usize),
+                    _ => unreachable!(),
+                };
+                let validity_bytes = if missing {
+                    volas_core::materialization::validity_bytes(rows_usize)
+                } else {
+                    0
+                };
+                let cap = (value_bytes + validity_bytes) as u64;
+                let payload_cap = rows * width + if missing { rows.div_ceil(64) * 8 } else { 0 };
+                let col = inspect().materialize(&mut volas_core::MemoryBudget::with_cap(cap), None).unwrap();
                 if cap > 0 {
-                    let error = inspect().materialize(&mut volas_core::MemoryBudget::with_cap(Some(cap - 1)), None).unwrap_err();
+                    let error = inspect().materialize(&mut volas_core::MemoryBudget::with_cap(cap - 1), None).unwrap_err();
                     assert!(error.is_instance_of::<PyMemoryError>(py), "{name}: {error}");
                 }
                 let budget = inspect().budget();
-                assert_eq!(budget.peak, u128::from(rows * width), "{name}");
+                assert_eq!(budget.peak, value_bytes, "{name}");
                 assert_eq!(budget.retained, budget.peak, "{name}");
-                assert_eq!(col.storage_bytes(), u128::from(cap), "{name}");
+                assert_eq!(col.storage_bytes(), u128::from(payload_cap), "{name}");
                 assert_eq!(col.dtype(), dtype);
                 assert_eq!(col.len() as u64, rows);
                 assert_eq!(col.validity().bitmap().is_some(), missing, "{name}");
@@ -87,14 +101,14 @@ arr.tolist = public_values
         ).unwrap();
         let array = samples.getattr("arr").unwrap();
         let calls = samples.getattr("calls").unwrap();
-        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::host_default()).unwrap();
+        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::tracked()).unwrap();
         let short = inspect();
         let enough = inspect();
         array.delattr("_mask").unwrap();
 
         let peak = (3 * crate::sequence::LIST_SLOT + 3 * (8 + 4) + 2 * 8) as u64;
         for (plan, cap) in [(short, peak - 1), (enough, peak)] {
-            let error = plan.build(&mut volas_core::MemoryBudget::with_cap(Some(cap)), None).unwrap_err();
+            let error = plan.build(&mut volas_core::MemoryBudget::with_cap(cap), None).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py), "{error}");
             assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), "pandas masked array is missing its _mask buffer");
             assert_eq!(calls.len().unwrap(), 0);
@@ -118,14 +132,17 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
 "#), c_str!("nullable_nan.py"), c_str!("nullable_nan"),
         ).unwrap();
         let array = module.getattr("source").unwrap();
-        let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode, &MemoryBudget::host_default()).unwrap();
+        let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode, &MemoryBudget::tracked()).unwrap();
 
-        let dense = inspect(None).materialize(&mut volas_core::MemoryBudget::with_cap(Some(8)), None).unwrap();
+        let dense_cap = volas_core::materialization::buffer_bytes::<f32>(2) as u64;
+        let masked_cap = (volas_core::materialization::buffer_bytes::<f32>(2)
+            + volas_core::materialization::validity_bytes(2)) as u64;
+        let dense = inspect(None).materialize(&mut volas_core::MemoryBudget::with_cap(dense_cap), None).unwrap();
         assert_eq!(dense.null_count(), 0);
         assert_eq!(dense.nan_count(), 1);
-        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(Some(15)), None).unwrap_err();
+        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(masked_cap - 1), None).unwrap_err();
         assert!(error.is_instance_of::<PyMemoryError>(py));
-        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(Some(16)), None).unwrap();
+        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(masked_cap), None).unwrap();
         assert_eq!(masked.null_count(), 1);
         assert_eq!(masked.nan_count(), 0);
         assert_eq!(masked.get_f64(1), f64::INFINITY);
@@ -189,7 +206,7 @@ fn unchanged_arrow_source_propagates_its_allocation_failure() {
             c_str!("arrow_source"),
         ).unwrap();
         let source = fixture.getattr("source").unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let inspected = PandasColumnPlan::inspect(&ctx, &source, false, None, &budget).unwrap();
         let (result, fired) = crate::entry_budget::refuse_next_layout(
             137 * size_of::<i64>(), align_of::<i64>(), || inspected.build(&mut budget, None),

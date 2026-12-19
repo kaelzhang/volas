@@ -6,6 +6,7 @@
 //! 3. Endpoint-only continuation promotion when re-windowing a truncated frame
 //!    (`test_na_model_execution.py:137-146`).
 
+mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 #[path = "support/chain_and_payload.rs"]
@@ -69,13 +70,16 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let committed = budget.committed();
+    let handle = budget
+        .shared_handle()
+        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let committed = handle.committed();
     let err = match LiveFrame::restore(data.clone(), record, budget) {
         Ok(_) => panic!("case {label}: expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        budget.committed(),
+        handle.committed(),
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -107,7 +111,7 @@ fn assert_f64_bits_and_validity_equal(actual: &Column, expected: &Column) {
 
 #[test]
 fn raw_warmup_checkpoint_keeps_native_columns_resumes_and_refuses_corrupt_payloads() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
 
     for directive in ["ema:4", "ema:4@(1)"] {
         let ast = parse(directive).unwrap();
@@ -117,7 +121,7 @@ fn raw_warmup_checkpoint_keeps_native_columns_resumes_and_refuses_corrupt_payloa
             &[1.0, 0.0, 3.0, 4.0, 5.0],
             &[true, false, true, true, true],
         );
-        let mut frame = LiveFrame::new_in(init_df, &mut budget).unwrap();
+        let mut frame = LiveFrame::new_in_budget(init_df, &mut budget).unwrap();
         frame
             .install_computed(&canonical, (*ast).clone(), Default::default(), &mut budget)
             .unwrap();
@@ -283,11 +287,11 @@ fn raw_warmup_checkpoint_keeps_native_columns_resumes_and_refuses_corrupt_payloa
 
 #[test]
 fn invalid_source_history_missing_section_and_column_dtype_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let directive = "ema:3";
     let ast = parse(directive).unwrap();
     let mut live =
-        LiveFrame::new_in(close_f64_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0]), &mut budget).unwrap();
+        LiveFrame::new_in_budget(close_f64_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0]), &mut budget).unwrap();
     live.install_computed(directive, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
@@ -369,11 +373,11 @@ fn invalid_source_history_missing_section_and_column_dtype_are_refused() {
 
 #[test]
 fn invalid_computed_binding_history_phase_endpoint_and_words_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let directive = "ema:3";
     let ast = parse(directive).unwrap();
     let mut live =
-        LiveFrame::new_in(close_f64_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0]), &mut budget).unwrap();
+        LiveFrame::new_in_budget(close_f64_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0]), &mut budget).unwrap();
     live.install_computed(directive, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
@@ -512,7 +516,7 @@ fn invalid_computed_binding_history_phase_endpoint_and_words_are_refused() {
 
 #[test]
 fn endpoint_only_continuation_promotes_to_checkpoint_when_rewindowed() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let directive = "ema:3";
     let ast = parse(directive).unwrap();
     let options = IndicatorOptions {

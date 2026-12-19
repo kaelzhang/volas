@@ -1,4 +1,3 @@
-use crate::buffer::Buffer;
 use crate::column::ColumnValues;
 use crate::{Column, DType, MemoryBudget, NanPolicy, Result, Scalar, VolasError};
 use volas_numeric::{exact::SliceSum, moments, QuantileMethod};
@@ -99,10 +98,20 @@ impl Column {
     ) -> Result<Column> {
         if matches!(self.dtype(), DType::Utf8 | DType::Datetime) {
             let selected = self.arg_extreme_with_options(want_max, options)?;
+            let peak = match selected {
+                Some(row) => self.slice_with_spare_batch_bytes(row, row + 1, 0)?,
+                None => match self.dtype() {
+                    DType::Utf8 => crate::materialization::utf8_buffer_bytes(1, 0),
+                    dtype => crate::column::capacity::fixed_buffer_bytes(dtype, 1),
+                },
+            };
             let mut scope = budget.scope();
-            let value = match selected {
-                Some(row) => self.slice_in(row, row + 1, &mut scope)?,
-                None => Self::na_of_funded(self.dtype(), 1, &mut scope)?,
+            let value = {
+                let mut sink = scope.pre_reserve("column extreme", 1, peak)?;
+                match selected {
+                    Some(row) => self.slice_in(row, row + 1, &mut sink)?,
+                    None => Self::na_of_in(self.dtype(), 1, &mut sink)?,
+                }
             };
             scope.commit();
             return Ok(value);
@@ -132,24 +141,29 @@ impl Column {
         check_operation(operation)?;
         let dtype = result_dtype(self.dtype(), operation);
         let policy = options.nan_policy;
-        if paired && policy == NanPolicy::Raise {
-            let other = other.expect("paired reduction has right operand");
-            let valid_pairs = (0..self.len())
-                .filter(|&row| self.is_valid_in_bounds(row) && other.is_valid_in_bounds(row))
-                .count();
-            if valid_pairs > 0 {
+        if let Some(other) = other {
+            let mut scope = budget.scope();
+            let valid_pairs = if policy == NanPolicy::Raise {
+                (0..self.len())
+                    .filter(|&row| self.is_valid_in_bounds(row) && other.is_valid_in_bounds(row))
+                    .count()
+            } else {
+                0
+            };
+            let mut sink = if valid_pairs > 0 {
                 let ws_bytes = (valid_pairs as u128)
                     .saturating_mul(2)
                     .saturating_mul(std::mem::size_of::<f64>() as u128);
-                drop(budget.workspace("paired reduction workspace").reserve(valid_pairs, ws_bytes)?);
+                scope.pre_reserve("paired reduction workspace", valid_pairs, ws_bytes)?
+            } else {
+                scope.sink("paired reduction values")
+            };
+            let mut participation = Participation::default();
+            for row in 0..self.len() {
+                participation.add(classify_row(self, Some(other), row, policy));
             }
-        }
-        let mut participation = Participation::default();
-        for row in 0..self.len() {
-            participation.add(classify_row(self, other, row, policy));
-        }
-        if let Some(other) = other {
             if let Some(result) = participation.special(dtype, operation, options)? {
+                drop(sink);
                 // A missing statistic still requires its participating integers to
                 // be valid inputs to float64 arithmetic.
                 if matches!(result, Scalar::NA(_))
@@ -166,27 +180,34 @@ impl Column {
                 return Ok(result);
             }
             let count = participation.count;
-            let scope = budget.scope();
-            let ws = scope.workspace("paired reduction values");
-            let mut left = ws.vec::<f64>(count)?;
-            let mut right = ws.vec::<f64>(count)?;
+            let mut left = sink.vec::<f64>(count)?;
+            let mut right = sink.vec::<f64>(count)?;
             for row in 0..self.len() {
                 if matches!(classify_row(self, Some(other), row, policy), Row::Value | Row::Infinite) {
-                    left.try_push(as_f64(self.numeric_scalar_at(row)?)?, &ws)?;
-                    right.try_push(as_f64(other.numeric_scalar_at(row)?)?, &ws)?;
+                    left.try_push(as_f64(self.numeric_scalar_at(row)?)?, &mut sink)?;
+                    right.try_push(as_f64(other.numeric_scalar_at(row)?)?, &mut sink)?;
                 }
             }
-            let spill = scope.workspace("paired reduction spill").admit_wide_spill()?;
-            let spill_err = |_| scope.spill_over_budget(count, "paired reduction spill");
-            let value = match operation {
-                // An infinite observation participates. Centering its coordinate produces
-                // NaN, whether its mean is infinite or already NaN from opposite signs.
-                _ if participation.infinity => f64::NAN,
-                Reduction::Corr => moments::try_corr(left.as_slice(), right.as_slice(), &spill).map_err(spill_err)?,
-                Reduction::Cov { ddof } => moments::try_cov(left.as_slice(), right.as_slice(), ddof, &spill).map_err(spill_err)?,
-                _ => unreachable!(),
+            let value = {
+                let mut spill_sink = sink.scope_mut().sink("paired reduction spill");
+                let spill = spill_sink.admit_wide_spill()?;
+                let spill_err = |_| spill_sink.over_budget_for_spill("paired reduction spill");
+                match operation {
+                    // An infinite observation participates. Centering its coordinate produces
+                    // NaN, whether its mean is infinite or already NaN from opposite signs.
+                    _ if participation.infinity => f64::NAN,
+                    Reduction::Corr => moments::try_corr(left.as_slice(), right.as_slice(), &spill).map_err(spill_err)?,
+                    Reduction::Cov { ddof } => moments::try_cov(left.as_slice(), right.as_slice(), ddof, &spill).map_err(spill_err)?,
+                    _ => unreachable!(),
+                }
             };
+            drop(left);
+            drop(right);
             return Ok(Scalar::F64(value));
+        }
+        let mut participation = Participation::default();
+        for row in 0..self.len() {
+            participation.add(classify_row(self, None, row, policy));
         }
 
         finish_unpaired_reduction(
@@ -224,6 +245,59 @@ impl Column {
         }
     }
 
+    /// Exact peak bytes that [`Self::cumulatively_reduce_in`] reserves from a caller's `AllocSink`.
+    #[doc(hidden)]
+    pub fn cumulatively_reduce_peak_bytes(
+        &self,
+        operation: Reduction,
+        options: ReductionOptions,
+    ) -> Result<u128> {
+        let rows = self.len();
+        if matches!(self.dtype(), DType::Utf8 | DType::Datetime)
+            && matches!(operation, Reduction::Min | Reduction::Max)
+        {
+            let positions = self.cumulative_extreme_positions(operation == Reduction::Max, options);
+            let mut has_missing = false;
+            let mut payload = 0u128;
+            let str_buf = match &self.data {
+                ColumnValues::Str(v) => Some(v),
+                _ => None,
+            };
+            for pos in positions {
+                match pos {
+                    Some(i) => {
+                        if let Some(v) = str_buf {
+                            payload = payload.saturating_add(v.get(i).len() as u128);
+                        }
+                    }
+                    None => has_missing = true,
+                }
+            }
+            let text_bytes = usize::try_from(payload)
+                .map_err(|_| crate::materialization::capacity_overflow("cumulative reduction values"))?;
+            return Ok(super::selection::admitted_peak_bytes(
+                self.dtype(),
+                rows,
+                has_missing,
+                false,
+                text_bytes as u128,
+            ));
+        }
+        self.require_numeric()?;
+        if !matches!(operation, Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max) {
+            return Err(VolasError::Value("operation has no cumulative reduction".into()));
+        }
+        if rows == 0 {
+            return Ok(0);
+        }
+        let dtype = match (self.dtype(), operation) {
+            (DType::Bool, Reduction::Sum | Reduction::Prod) => DType::I64,
+            (dtype, _) => dtype,
+        };
+        let masked = self.cumulative_mask(options);
+        Ok(super::selection::admitted_peak_bytes(dtype, rows, masked, false, 0))
+    }
+
     #[doc(hidden)]
     pub fn cumulatively_reduce(
         &self,
@@ -235,6 +309,38 @@ impl Column {
             && matches!(operation, Reduction::Min | Reduction::Max)
         {
             return self.cumulative_extreme_in_budget(operation == Reduction::Max, options, budget);
+        }
+        let peak = self.cumulatively_reduce_peak_bytes(operation, options)?;
+        let dtype = match (self.dtype(), operation) {
+            (DType::Bool, Reduction::Sum | Reduction::Prod) => DType::I64,
+            (dtype, _) => dtype,
+        };
+        let rows = self.len();
+        if rows == 0 {
+            return Column::na_of(dtype, 0);
+        }
+        const ROLE: &str = "cumulative reduction values";
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.pre_reserve(ROLE, rows, peak)?;
+            self.cumulatively_reduce_in(operation, options, &mut sink)?
+        };
+        scope.commit();
+        Ok(out)
+    }
+
+    #[doc(hidden)]
+    pub fn cumulatively_reduce_in(
+        &self,
+        operation: Reduction,
+        options: ReductionOptions,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Column> {
+        if matches!(self.dtype(), DType::Utf8 | DType::Datetime)
+            && matches!(operation, Reduction::Min | Reduction::Max)
+        {
+            let positions = self.cumulative_extreme_positions(operation == Reduction::Max, options);
+            return self.optional_gather_in_sink(positions, sink);
         }
         self.require_numeric()?;
         if !matches!(operation, Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max) {
@@ -248,23 +354,16 @@ impl Column {
         if rows == 0 {
             return Column::na_of(dtype, 0);
         }
-        const ROLE: &str = "cumulative reduction values";
         let masked = self.cumulative_mask(options);
-        let mut scope = budget.scope();
-        let workspace = scope.workspace(ROLE);
-        let peak = super::selection::admitted_peak_bytes(dtype, rows, masked, false, 0);
-        if peak > 0 {
-            drop(workspace.reserve(rows, peak)?);
-        }
         let mut sum = SliceSum::default();
         let mut fold = FoldAccumulator::temporary(self.dtype(), operation, options, &mut sum)?;
         fold.dtype = dtype;
-        let words_ws = workspace.with_role("validity words");
         let mut mask_words = if masked {
+            let mut words_sink = sink.with_role("validity words");
             let count = crate::validity::words_for(rows);
-            let mut words = words_ws.vec(count)?;
+            let mut words = words_sink.vec(count)?;
             for _ in 0..count {
-                words.try_push(0u64, &words_ws)?;
+                words.try_push(0u64, &mut words_sink)?;
             }
             Some(words)
         } else {
@@ -272,15 +371,15 @@ impl Column {
         };
         macro_rules! build {
             ($ty:ty, $variant:ident, $col_variant:ident, $convert:expr) => {{
-                let mut values = workspace.vec::<$ty>(rows)?;
+                let mut values = sink.vec::<$ty>(rows)?;
                 for row in 0..rows {
                     let value = self.numeric_scalar_at(row)?;
                     let class = classify(value, options.nan_policy);
-                    fold.push(value, &mut scope)?;
+                    fold.push_in(value, sink)?;
                     let result = if matches!(class, Row::NA | Row::Omitted) {
                         Scalar::NA(dtype)
                     } else {
-                        fold.finish_in_budget(&scope)?
+                        fold.finish_in(sink)?
                     };
                     if let Some(words) = &mut mask_words {
                         if !matches!(result, Scalar::NA(_)) {
@@ -292,13 +391,16 @@ impl Column {
                         Scalar::NA(_) => <$ty>::default(),
                         _ => unreachable!("cumulative result dtype"),
                     };
-                    values.try_push(cell, &workspace)?;
+                    values.try_push(cell, sink)?;
                 }
                 let validity = match mask_words.take() {
                     None => crate::Validity::dense(),
-                    Some(words) => crate::Validity::from_admitted_words(words, rows, &words_ws)?,
+                    Some(words) => {
+                        let mut words_sink = sink.with_role("validity words");
+                        crate::Validity::from_admitted_words(words, rows, &mut words_sink)?
+                    }
                 };
-                Column { data: ColumnValues::$col_variant(Buffer::from_admitted(values, &workspace)?), validity }
+                Column { data: ColumnValues::$col_variant(sink.buffer(values)?), validity }
             }};
         }
         let out = match dtype {
@@ -309,12 +411,38 @@ impl Column {
             DType::Bool => build!(bool, Bool, Bool, std::convert::identity),
             _ => unreachable!("numeric input checked above"),
         };
-        scope.commit();
         Ok(out)
     }
 
+    pub(super) fn cumulative_unary_in(
+        &self,
+        op: UnaryOp,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Column> {
+        let (reduction, dense): (_, fn(&Self, &mut crate::AllocSink<'_, '_>) -> Result<Self>) = match op {
+            UnaryOp::CumSum => (Reduction::Sum, Self::cumsum_kernel),
+            UnaryOp::CumProd => (Reduction::Prod, Self::cumprod_kernel),
+            UnaryOp::CumMin => (Reduction::Min, Self::cummin_kernel),
+            UnaryOp::CumMax => (Reduction::Max, Self::cummax_kernel),
+            _ => unreachable!("cumulative operation"),
+        };
+        match self.dtype() {
+            DType::Utf8 | DType::Datetime if matches!(reduction, Reduction::Min | Reduction::Max) => {
+                return self.cumulatively_reduce_in(reduction, Default::default(), sink);
+            }
+            dtype if (dtype.is_numeric() || dtype == DType::Bool) && self.has_missing() => {
+                return self.cumulatively_reduce_in(reduction, Default::default(), sink);
+            }
+            dtype if dtype.is_float() && self.has_nan() => {
+                return self.cumulatively_reduce_in(reduction, Default::default(), sink);
+            }
+            _ => {}
+        }
+        dense(self, sink)
+    }
+
     pub(super) fn cumulative_unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
-        let (reduction, dense): (_, fn(&Self) -> Result<Self>) = match op {
+        let (reduction, dense): (_, fn(&Self, &mut crate::AllocSink<'_, '_>) -> Result<Self>) = match op {
             UnaryOp::CumSum => (Reduction::Sum, Self::cumsum_kernel),
             UnaryOp::CumProd => (Reduction::Prod, Self::cumprod_kernel),
             UnaryOp::CumMin => (Reduction::Min, Self::cummin_kernel),
@@ -328,29 +456,27 @@ impl Column {
             dtype if (dtype.is_numeric() || dtype == DType::Bool) && self.has_missing() => {
                 return self.cumulatively_reduce(reduction, Default::default(), budget);
             }
-            dtype if dtype.is_float() => {
-                if self.has_nan() {
-                    return self.cumulatively_reduce(reduction, Default::default(), budget);
-                }
-                if !self.is_empty() && !budget.is_ephemeral() {
-                    let peak = super::selection::admitted_peak_bytes(dtype, self.len(), false, false, 0);
-                    drop(budget.workspace("cumulative reduction values").reserve(self.len(), peak)?);
-                }
-                return self.admitted(budget, dense);
-            }
-            dtype if dtype.is_numeric() || dtype == DType::Bool => {
-                let out_dtype = match (dtype, reduction) {
-                    (DType::Bool, Reduction::Sum | Reduction::Prod) => DType::I64,
-                    (d, _) => d,
-                };
-                if !self.is_empty() && !budget.is_ephemeral() {
-                    let peak = super::selection::admitted_peak_bytes(out_dtype, self.len(), false, false, 0);
-                    drop(budget.workspace("cumulative reduction values").reserve(self.len(), peak)?);
-                }
+            dtype if dtype.is_float() && self.has_nan() => {
+                return self.cumulatively_reduce(reduction, Default::default(), budget);
             }
             _ => {}
         }
-        self.admitted(budget, dense)
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = if op == UnaryOp::CumSum && self.dtype().is_float() {
+                scope.pre_reserve(
+                    "cumulative reduction values",
+                    self.len(),
+                    crate::column::capacity::fixed_buffer_bytes(self.dtype(), self.len()),
+                )?
+            } else {
+                scope.sink("cumulative reduction values")
+            };
+            dense(self, &mut sink)?
+        };
+        out.admit_new_storage_in(self, None, &mut scope)?;
+        scope.commit();
+        Ok(out)
     }
 
     pub(super) fn cumulative_extreme_in_budget(
@@ -522,16 +648,21 @@ fn finish_unpaired_reduction(
     // Buffered statistics release their input workspace as soon as the scalar is returned.
     let mut scope = budget.scope();
     let mut sum = SliceSum::default();
-    let _acc_guard = scope.workspace("exact reduction accumulator").reserve(1, sum_workspace(source, operation))?;
+    let _acc_guard = {
+        let mut sink = scope.sink("exact reduction accumulator");
+        sink.reserve(1, sum_workspace(source, operation))?
+    };
     let mut fold = FoldAccumulator::temporary(source, operation, options, &mut sum)?;
     for value in values {
         let value = value?;
         if matches!(classify(value, options.nan_policy), Row::Value | Row::Infinite) {
-            fold.accumulate(value, &mut scope)?;
+            fold.accumulate(value, scope.budget_mut())?;
         }
     }
     fold.participation = participation;
-    fold.finish_in_budget(&scope)
+    let result = fold.finish_in_budget(scope.budget_mut());
+    drop(_acc_guard);
+    result
 }
 
 fn promote(source: &mut Option<DType>, dtype: DType) {

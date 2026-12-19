@@ -32,7 +32,7 @@ pub struct PyEwmFrame {
 
 fn frame_window(py: Python<'_>, frame: &DataFrame, request: WindowRequest) -> PyResult<PyDataFrame> {
     let output = py
-        .detach(|| request.run_frame(frame, &mut MemoryBudget::host_default()))
+        .detach(|| request.run_frame(frame, &mut MemoryBudget::tracked()))
         .map_err(pyerr)?;
     PyDataFrame::plain(output)
 }

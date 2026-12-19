@@ -1,7 +1,8 @@
 //! A cast priced before its column is built — from the column's rows and its dtype when
 //! known — never needs less than the same cast of the column once built.
+use volas_core::column::CastPlan;
 use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes};
-use volas_core::{CastTarget, Column, ColumnView, DType, MemoryBudget};
+use volas_core::{BudgetLedgerHandle, CastTarget, Column, ColumnView, DType, MemoryBudget};
 
 /// Columns of every dtype holding their widest cells, with and without a missing one.
 fn built() -> Vec<Column> {
@@ -24,23 +25,25 @@ fn built() -> Vec<Column> {
 fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
     for col in built() {
         for target in DType::ALL {
-            let mut budget = MemoryBudget::host_default();
+            let budget_h = BudgetLedgerHandle::tracked();
+            let mut budget = budget_h.open_budget();
             let cast_target = CastTarget::DType(target);
             let at = format!("{} -> {target}", col.dtype());
             if cast_target.check(col.dtype()).is_ok() {
                 let res = col.astype_in_budget(cast_target, &mut budget);
                 match res {
                     Ok(out) => {
-                        let report = budget.report();
+                        let report = budget_h.report();
                         if col.dtype() == target || (col.dtype() == DType::Datetime && target == DType::I64) {
-                            let mut admitted = MemoryBudget::host_default();
+                            let admitted_h = BudgetLedgerHandle::tracked();
+                            let mut admitted = admitted_h.open_budget();
                             let mut scope = admitted.scope();
                             col.admit_storage_in(&mut scope).unwrap();
                             scope.commit();
-                            let before = admitted.report().committed_bytes;
+                            let before = admitted_h.report().committed_bytes;
                             let reused = col.astype_in_budget(cast_target, &mut admitted).unwrap();
-                            assert_eq!(admitted.report().committed_bytes, before, "{at}");
-                            assert_eq!(admitted.report().peak_committed_bytes, before, "{at}");
+                            assert_eq!(admitted_h.report().committed_bytes, before, "{at}");
+                            assert_eq!(admitted_h.report().peak_committed_bytes, before, "{at}");
                             if col.dtype() == target {
                                 assert_eq!(reused.storage_identity(), col.storage_identity(), "{at}");
                             }
@@ -55,12 +58,18 @@ fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
                                 ColumnView::Str(buf, _) => utf8_buffer_bytes(n, buf.buffers().1.len()),
                             };
                             let new_validity = col.dtype() == DType::Utf8 && target.is_numeric() && out.has_missing();
-                            let peak = (out_bytes + if new_validity { validity_bytes(n) } else { 0 }) as u64;
+                            let peak = CastPlan::for_column_target(&col, cast_target).unwrap().peak_bytes() as u64;
+                            assert_eq!(
+                                u128::from(peak),
+                                out_bytes + if new_validity { validity_bytes(n) } else { 0 },
+                                "{at}"
+                            );
                             assert_eq!(report.peak_committed_bytes, u128::from(peak), "{at}");
-                            let mut exact = MemoryBudget::with_cap(Some(peak));
+                            let mut exact = MemoryBudget::with_cap(peak);
                             let admitted = col.astype_in_budget(cast_target, &mut exact).unwrap();
                             assert_eq!(admitted.storage_bytes(), out.storage_bytes(), "{at}");
-                            let mut short = MemoryBudget::with_cap(Some(peak - 1));
+                            let short_h = BudgetLedgerHandle::with_cap(peak - 1);
+                            let mut short = short_h.open_budget();
                             assert!(
                                 matches!(
                                     col.astype_in_budget(cast_target, &mut short),
@@ -68,9 +77,9 @@ fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
                                 ),
                                 "{at}"
                             );
-                            assert_eq!(short.report().committed_bytes, 0, "{at}");
+                            assert_eq!(short_h.report().committed_bytes, 0, "{at}");
                             drop(out);
-                            assert_eq!(budget.report().committed_bytes, 0, "{at}");
+                            assert_eq!(budget_h.report().committed_bytes, 0, "{at}");
                         }
                     }
                     Err(
@@ -79,7 +88,7 @@ fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
                         | volas_core::VolasError::Overflow(_)
                         | volas_core::VolasError::Value(_),
                     ) => {
-                        assert_eq!(budget.report().committed_bytes, 0, "{at}");
+                        assert_eq!(budget_h.report().committed_bytes, 0, "{at}");
                     }
                     Err(other) => panic!("{at}: unexpected error {other:?}"),
                 }

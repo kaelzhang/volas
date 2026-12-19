@@ -1,7 +1,7 @@
 //! Typed column entry points for candlestick pattern recognizers.
 
 
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 use crate::IndicatorOptions;
 
@@ -20,9 +20,9 @@ pub enum CandleColumnPattern {
 fn evaluate_candle(
     inputs: [&Column; 4], reach: usize, origin: usize, options: IndicatorOptions,
     budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; 4], &AdmittedWorkspace) -> Result<Vec<f64>>,
+    kernel: impl FnOnce([&[f64]; 4], &mut AllocSink<'_, '_>) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    evaluate(inputs, reach, origin, options, budget, |slices, workspace| kernel(slices, &workspace))
+    evaluate(inputs, reach, origin, options, budget, kernel)
 }
 
 macro_rules! candle_column {
@@ -31,8 +31,8 @@ macro_rules! candle_column {
             o: &Column, h: &Column, l: &Column, c: &Column, origin: usize,
             options: IndicatorOptions, budget: &mut MemoryBudget,
         ) -> Result<Column> {
-            evaluate_candle([o, h, l, c], $reach, origin, options, budget, |[o, h, l, c], workspace| {
-                raw::$entry(o, h, l, c, origin, workspace)
+            evaluate_candle([o, h, l, c], $reach, origin, options, budget, |[o, h, l, c], sink| {
+                raw::$entry(o, h, l, c, origin, sink)
             })
         }
     };
@@ -45,8 +45,8 @@ macro_rules! candle_column {
             if !pen.is_finite() {
                 return Err(VolasError::Value("indicator parameters must be finite".into()));
             }
-            evaluate_candle([o, h, l, c], $reach, origin, options, budget, |[o, h, l, c], workspace| {
-                raw::$entry(o, h, l, c, pen, origin, workspace)
+            evaluate_candle([o, h, l, c], $reach, origin, options, budget, |[o, h, l, c], sink| {
+                raw::$entry(o, h, l, c, pen, origin, sink)
             })
         }
     };

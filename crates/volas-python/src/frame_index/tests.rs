@@ -10,13 +10,14 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
     Python::attach(|py| {
         let values = [2., 3., 5., 7., 11.];
         let labels = [10_i64, 11, 20, 40, 45];
-        let mut source = MemoryBudget::host_default();
+        let source_handle = volas_core::BudgetLedgerHandle::tracked();
+        let mut source = source_handle.open_budget();
         let data = DataFrame::new(
             vec!["price".into(), "volume".into()],
             vec![Column::f64(values.to_vec()), Column::i32(vec![1; values.len()])],
             Some(Index::new(None, IndexKind::Int64(labels.to_vec().into())).unwrap()),
         ).unwrap();
-        let parent = PyDataFrame::from_live(LiveFrame::new_in(data, &mut source).unwrap());
+        let parent = PyDataFrame::from_live(LiveFrame::new_in_budget(data, &mut source).unwrap());
         let select = |budget: &mut MemoryBudget| {
             let cols = fund_positions(&[0], "selected column positions", budget)?;
             select_2d(
@@ -24,12 +25,14 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
                 ColumnAxis::Projection(cols), budget,
             )
         };
-        let before = source.committed();
-        let mut refused = MemoryBudget::with_cap(Some(0));
+        let before = source_handle.committed();
+        let refused_handle = volas_core::BudgetLedgerHandle::with_cap(0);
+        let mut refused = refused_handle.open_budget();
         assert!(select(&mut refused).unwrap_err().is_instance_of::<PyMemoryError>(py));
-        assert_eq!(source.committed(), before);
-        assert_eq!(refused.committed(), 0);
-        let mut budget = MemoryBudget::host_default();
+        assert_eq!(source_handle.committed(), before);
+        assert_eq!(refused_handle.committed(), 0);
+        let budget_handle = volas_core::BudgetLedgerHandle::tracked();
+        let mut budget = budget_handle.open_budget();
         let child = select(&mut budget).unwrap();
         drop(parent);
         {
@@ -40,7 +43,7 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
             }
         }
         drop(child);
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(budget_handle.committed(), 0);
     });
 }
 
@@ -58,15 +61,15 @@ fn assign_columns_returns_memory_error_when_allocator_refuses() {
             .unwrap(),
         )
         .unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let raw_positions: Vec<usize> = (0..n).collect();
-        let positions = fund_positions(&raw_positions, "cell-write positions", &budget).unwrap();
-        let cols = fund_positions(&[0, 1], "selected column positions", &budget).unwrap();
+        let positions = fund_positions(&raw_positions, "cell-write positions", &mut budget).unwrap();
+        let cols = fund_positions(&[0, 1], "selected column positions", &mut budget).unwrap();
         let val = 9i64.into_pyobject(py).unwrap().into_any();
         let (res, fired) = crate::entry_budget::refuse_next_layout(
             n * std::mem::size_of::<usize>(),
             std::mem::align_of::<usize>(),
-            || df.assign_columns(AssignmentColumns::Many(cols), positions, &val, &mut budget.scope()),
+            || df.assign_columns(AssignmentColumns::Many(cols), positions, &val, &mut budget),
         );
         assert!(fired, "expected assign_columns positions clone to hit refusal");
         assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
@@ -86,7 +89,7 @@ fn period_rows_returns_stride_without_allocating_position_vector() {
         let (res, fired) = crate::entry_budget::refuse_next_layout(
             n * std::mem::size_of::<usize>(),
             std::mem::align_of::<usize>(),
-            || period_rows(&key, &labels, &MemoryBudget::host_default()),
+            || period_rows(&key, &labels, &mut MemoryBudget::tracked()),
         );
         assert!(!fired, "monotonic datetime index period_rows must not allocate a positions Vec");
         assert!(matches!(res, Ok(Some(RowSel::Stride(_) | RowSel::Contiguous(_)))));
@@ -105,10 +108,98 @@ fn iloc_position_list_returns_memory_error_when_allocator_refuses() {
         let (res, fired) = crate::entry_budget::refuse_next_layout(
             n * std::mem::size_of::<usize>(),
             std::mem::align_of::<usize>(),
-            || iloc_row_axis_labels_in(list.as_any(), &Labels::whole(&index), false, &mut MemoryBudget::host_default()),
+            || iloc_row_axis_labels_in(list.as_any(), &Labels::whole(&index), false, &mut MemoryBudget::tracked()),
         );
         assert!(fired, "expected iloc position list normalization to hit refusal");
         let Err(err) = res else { panic!("expected MemoryError") };
         assert!(err.is_instance_of::<PyMemoryError>(py));
+    });
+}
+
+#[test]
+fn iloc_selector_positions_stay_charged_through_derive_rows_and_refund_on_drop() {
+    use std::mem::size_of;
+    use volas_core::VolasError;
+
+    const ROWS: usize = 256;
+    const COUNT: usize = ROWS / 2;
+    let pos_bytes = (COUNT * size_of::<usize>()) as u128;
+
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let df = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64((0..ROWS).map(|i| i as f64).collect())],
+            None,
+        )
+        .unwrap();
+        let pf = PyDataFrame::plain(df).unwrap();
+        let sel = pyo3::types::PyList::new(py, (0..ROWS).step_by(2)).unwrap();
+
+        // Measure peak through the actual volas-python selector + derive_rows_in path.
+        let tracked_handle = volas_core::BudgetLedgerHandle::tracked();
+        let mut tracked = tracked_handle.open_budget();
+        let sample_positions = iloc_positions(sel.as_any(), &pf.meta().labels(), &mut tracked).unwrap();
+        assert_eq!(sample_positions.len(), COUNT);
+        assert_eq!(tracked_handle.report().committed_bytes, pos_bytes);
+        let sample_derived = pf
+            .derive_rows_in(&pf.read().unwrap(), &RowSel::Positions(sample_positions), &mut tracked)
+            .unwrap();
+        let derive_peak = tracked_handle.report().peak_committed_bytes;
+        assert!(derive_peak > pos_bytes);
+        drop(sample_derived);
+        assert_eq!(tracked_handle.report().committed_bytes, 0);
+
+        // Under a tight cap equal to `derive_peak`, positions stay charged until dropped.
+        let tight_handle = volas_core::BudgetLedgerHandle::with_cap(derive_peak as u64);
+        let mut tight = tight_handle.open_budget();
+        let positions = iloc_positions(sel.as_any(), &pf.meta().labels(), &mut tight).unwrap();
+        assert_eq!(tight_handle.report().committed_bytes, pos_bytes);
+
+        let headroom = (derive_peak - pos_bytes) as usize;
+        {
+            let mut scope = tight.scope();
+            let mut sink = scope.sink("concurrent scratch");
+            let err = sink.vec::<u8>(headroom + 1).unwrap_err();
+            assert!(matches!(err, VolasError::Memory(_)), "expected Memory refusal, got {err:?}");
+        }
+        assert_eq!(tight_handle.report().committed_bytes, pos_bytes);
+
+        let row_sel = RowSel::Positions(positions);
+        let derived = pf.derive_rows_in(&pf.read().unwrap(), &row_sel, &mut tight).unwrap();
+        assert_eq!(derived.inner.visible_view().height(), COUNT);
+        let live_with_positions = tight_handle.report().committed_bytes;
+        assert!(live_with_positions >= pos_bytes);
+
+        drop(row_sel);
+        assert_eq!(tight_handle.report().committed_bytes, live_with_positions - pos_bytes);
+        drop(derived);
+        assert_eq!(tight_handle.report().committed_bytes, 0);
+    });
+}
+
+#[test]
+fn row_at_single_row_frame_admits_via_from_admitted_parts_and_refunds() {
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let df = DataFrame::new(
+            vec!["price".into(), "volume".into()],
+            vec![Column::f64(vec![42.5]), Column::i64(vec![100])],
+            None,
+        )
+        .unwrap();
+
+        let tight_handle = volas_core::BudgetLedgerHandle::with_cap(0);
+        let mut tight = tight_handle.open_budget();
+        let err = super::accessors::row_at_in(&df, 0, &mut tight).err().unwrap();
+        assert!(err.is_instance_of::<PyMemoryError>(py));
+        assert_eq!(tight_handle.report().committed_bytes, 0);
+
+        let tracked_handle = volas_core::BudgetLedgerHandle::tracked();
+        let mut tracked = tracked_handle.open_budget();
+        let row = super::accessors::row_at_in(&df, 0, &mut tracked).unwrap();
+        assert!(tracked_handle.report().committed_bytes > 0);
+        drop(row);
+        assert_eq!(tracked_handle.report().committed_bytes, 0);
     });
 }

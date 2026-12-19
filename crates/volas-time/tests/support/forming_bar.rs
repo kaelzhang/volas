@@ -14,7 +14,7 @@ pub(crate) fn restore_raw_period(
         return FormingBar::seeded(interval, spec, data, budget);
     }
     let display = aggregate_period(data, &spec, interval, &data.index().tz())?;
-    let mut source = MemoryBudget::host_default();
+    let mut source = MemoryBudget::unbounded();
     let forming = FormingBar::from_bars(data.try_clone()?, interval, spec, &mut source)?;
     checkpoint(&forming, &display, budget)
 }
@@ -25,10 +25,15 @@ pub(crate) fn checkpoint(
     display: &DataFrame,
     budget: &mut MemoryBudget,
 ) -> Result<FormingBar, TimeError> {
-    let scratch = MemoryBudget::host_default();
-    let workspace = scratch.workspace("time checkpoint fixture");
-    let mut encoded = workspace.vec(0)?;
-    forming.encode_state(&mut encoded, &workspace)?;
+    let mut scratch = MemoryBudget::unbounded();
+    let mut scope = scratch.scope();
+    let encoded = {
+        let mut sink = scope.sink("time checkpoint fixture");
+        let mut encoded = sink.vec(0)?;
+        forming.encode_state(&mut encoded, &mut sink)?;
+        encoded
+    };
+    scope.commit();
     FormingBar::restore(display, encoded.as_slice(), budget)
 }
 
@@ -41,14 +46,12 @@ pub(crate) fn capture_checked(
     budget: &mut MemoryBudget,
     check: impl FnMut(&str, i64) -> CoreResult<()>,
 ) -> Result<(DataFrame, bool), TimeError> {
-    let mut scope = budget.scope();
-    let next = bar.prepare(FormingEdit::Append { fine, tz, index_name }, check, &mut scope)?;
+    let next = bar.prepare(FormingEdit::Append { fine, tz, index_name }, check, budget)?;
     let result = (
-        next.rows().expect("a nonempty fine batch publishes rows").try_clone_in_budget(&mut scope)?,
+        next.rows().expect("a nonempty fine batch publishes rows").try_clone_in_budget(budget)?,
         next.replaces_last(),
     );
     next.land();
-    scope.commit();
     Ok(result)
 }
 

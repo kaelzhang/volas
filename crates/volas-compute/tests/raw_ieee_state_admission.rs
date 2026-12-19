@@ -4,16 +4,11 @@
 use volas_compute::metadata::DirectionalLine;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
+use volas_core::materialization::MemoryBudget;
 use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
 
 const SENTINEL: f64 = 12345.6789;
-
-fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let cap = u64::try_from(bytes).ok();
-    MemoryBudget::with_cap(cap).workspace("raw ieee state admission")
-}
 
 fn assert_bits_opt(got: Option<f64>, want: Option<f64>, label: &str) {
     match (got, want) {
@@ -63,7 +58,9 @@ fn directional_family_raw_ieee_states_resume() {
         15.0,
     ]);
     let from = 7usize;
-    let ws = workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("raw ieee state admission");
     let options = IndicatorOptions::default();
 
     let cases: [(&str, DirectionalLine, Vec<&Column>); 7] = [
@@ -87,7 +84,7 @@ fn directional_family_raw_ieee_states_resume() {
     for (name, line, inputs) in cases {
         let codec = IndicatorCodec::new(IndicatorKernel::Directional { line, period: 2 }, options)
             .expect(name);
-        let mut budget = MemoryBudget::with_cap(None);
+        let mut budget = MemoryBudget::tracked();
         let full = codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget).expect(name);
         let head_cols: Vec<Column> = inputs
             .iter()
@@ -100,12 +97,12 @@ fn directional_family_raw_ieee_states_resume() {
             .iter()
             .map(|col| col.is_valid(from).then(|| col.get_f64(from)))
             .collect();
-        if let Ok(captured) = codec.capture(&head_refs, 0, 0..from, &ws) {
+        if let Ok(captured) = codec.capture(&head_refs, 0, 0..from, &mut sink) {
             let mut words = vec![0.0; captured.word_len()];
             codec.write_words(&captured, &mut words).expect(name);
             let mut next = vec![SENTINEL; words.len()];
-            let step_res = codec.restore(&words, &ws).and_then(|mut s| {
-                let out = codec.advance_row(&mut s, from, &row_vals, Clock::Observations, &ws)?;
+            let step_res = codec.restore(&words, &mut sink).and_then(|mut s| {
+                let out = codec.advance_row(&mut s, from, &row_vals, Clock::Observations, &mut sink)?;
                 codec.write_words(&s, &mut next)?;
                 Ok(out)
             });
@@ -127,12 +124,17 @@ fn directional_family_raw_ieee_states_resume() {
                     *first = bad;
                 }
                 let mut cand = vec![SENTINEL; words.len()];
-                assert!(
-                    codec.restore(&forged, &budget.workspace("indicator checkpoint")).is_err(),
-                    "{name}: forged header {bad} must fail restore"
-                );
-                let bad_res = codec.restore(&forged, &ws).and_then(|mut s| {
-                    let out = codec.advance_row(&mut s, from, &row_vals, Clock::Observations, &ws)?;
+                {
+                    let mut chk_scope = budget.scope();
+                    let mut chk_sink = chk_scope.sink("indicator checkpoint");
+                    assert!(
+                        codec.restore(&forged, &mut chk_sink).is_err(),
+                        "{name}: forged header {bad} must fail restore"
+                    );
+                    drop(chk_sink);
+                }
+                let bad_res = codec.restore(&forged, &mut sink).and_then(|mut s| {
+                    let out = codec.advance_row(&mut s, from, &row_vals, Clock::Observations, &mut sink)?;
                     codec.write_words(&s, &mut cand)?;
                     Ok(out)
                 });
@@ -144,4 +146,6 @@ fn directional_family_raw_ieee_states_resume() {
             }
         }
     }
+    drop(sink);
+    ws_scope.commit();
 }

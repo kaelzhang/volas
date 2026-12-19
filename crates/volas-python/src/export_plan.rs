@@ -153,12 +153,12 @@ impl ExportPlan {
     /// Admit the peak against the host under `role`, before any buffer exists;
     /// then build by the plan.
     pub(crate) fn admit(self, role: &'static str) -> PyResult<Build> {
-        self.admit_in(role, &volas_core::MemoryBudget::host_default())
+        self.admit_in(role, &volas_core::MemoryBudget::tracked())
     }
 
     /// Admit the same plan against the caller's export budget.
     pub(crate) fn admit_in(self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<Build> {
-        let credit = budget.workspace(role).reserve(self.cells, self.peak()).map_err(crate::pyerr)?;
+        let credit = crate::frame_budget::reserve_shared(budget, self.cells, self.peak(), role)?;
         let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
         let mut listed = Vec::new();
         crate::errors::reserve_exact_vec(&mut listed, count, "export plan entries")?;

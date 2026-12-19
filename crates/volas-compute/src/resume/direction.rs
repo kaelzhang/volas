@@ -6,7 +6,7 @@ use volas_numeric::state_words::decode_unsigned;
 use super::activity::RowInput;
 use super::directional::DirectionalStage;
 use super::{
-    capacity_error, invalid_state, read_integer, write_integer, AdmittedWorkspace,
+    capacity_error, invalid_state, read_integer, write_integer, AllocSink,
     Clock, IndicatorCursor, IndicatorOptions, Result, Words,
 };
 use crate::raw::indicators::DirectionalLine;
@@ -150,7 +150,7 @@ impl Direction {
         period: usize,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         let parsed = Self::parse_header(line, period, words, cursor)?;
         let Some((lag_view, count)) = parsed.lag else {
@@ -180,7 +180,7 @@ impl Direction {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<(bool, Option<f64>)> {
         let mut core = self.core;
         let (observed, mut value) = core.advance(absolute, input, options)?;
@@ -299,9 +299,14 @@ mod tests {
     use crate::resume::IndicatorKernel;
     use volas_core::{MemoryBudget, VolasError};
 
-    fn make_workspace(bytes: u128) -> AdmittedWorkspace {
-        let cap = u64::try_from(bytes).ok();
-        MemoryBudget::with_cap(cap).workspace("direction decode test")
+    fn with_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
+        let mut budget = match u64::try_from(bytes) {
+            Ok(cap) => MemoryBudget::with_cap(cap),
+            Err(_) => MemoryBudget::tracked(),
+        };
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("direction decode test");
+        f(&mut sink)
     }
 
     fn capture_directional_words(
@@ -314,17 +319,19 @@ mod tests {
             IndicatorOptions::default(),
         )
         .unwrap();
-        let workspace = make_workspace(64 * 1024);
-        let mut state = codec.start(0, &workspace).unwrap();
-        for row in 0..rows {
-            let base = 100.0 + row as f64;
-            let values = [Some(base + 2.0), Some(base - 1.0), Some(base + 0.5)];
-            codec
-                .advance_row(&mut state, row, &values, codec.clock(), &workspace)
-                .unwrap();
-        }
-        let mut words = vec![0.0; state.word_len()];
-        codec.write_words(&state, &mut words).unwrap();
+        let words = with_sink(64 * 1024, |workspace| {
+            let mut state = codec.start(0, workspace).unwrap();
+            for row in 0..rows {
+                let base = 100.0 + row as f64;
+                let values = [Some(base + 2.0), Some(base - 1.0), Some(base + 0.5)];
+                codec
+                    .advance_row(&mut state, row, &values, codec.clock(), workspace)
+                    .unwrap();
+            }
+            let mut words = vec![0.0; state.word_len()];
+            codec.write_words(&state, &mut words).unwrap();
+            words
+        });
         (codec, words)
     }
 
@@ -332,8 +339,10 @@ mod tests {
     fn directional_decode_rejects_corrupt_core_without_panicking() {
         let (codec, mut words) = capture_directional_words(DirectionalLine::Adx, 3, 8);
         words[super::super::HEADER] = f64::NAN;
-        let budget = MemoryBudget::host_default();
-        let err = codec.restore(&words, &budget.workspace("indicator checkpoint")).err();
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("indicator checkpoint");
+        let err = codec.restore(&words, &mut sink).err();
         assert!(matches!(err, Some(VolasError::Value(_))));
     }
 
@@ -347,12 +356,15 @@ mod tests {
             "need populated ADXR lag for regression coverage"
         );
 
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("indicator checkpoint");
+
         // 1. Invalid rating position word must return Err instead of panicking in .expect.
         let mut bad_pos = valid.clone();
         bad_pos[lag_start + COUNT] = -1.0;
-        let budget = MemoryBudget::host_default();
         assert!(matches!(
-            codec.restore(&bad_pos, &budget.workspace("indicator checkpoint")),
+            codec.restore(&bad_pos, &mut sink),
             Err(VolasError::Value(_))
         ));
 
@@ -360,7 +372,7 @@ mod tests {
         let mut truncated = valid[..lag_start + COUNT].to_vec();
         write_integer(0, &mut truncated[lag_start..lag_start + COUNT]);
         assert!(matches!(
-            codec.restore(&truncated, &budget.workspace("indicator checkpoint")),
+            codec.restore(&truncated, &mut sink),
             Err(VolasError::Value(_))
         ));
 
@@ -368,7 +380,7 @@ mod tests {
         let mut bad_count = valid.clone();
         write_integer(count - 1, &mut bad_count[lag_start..lag_start + COUNT]);
         assert!(matches!(
-            codec.restore(&bad_count, &budget.workspace("indicator checkpoint")),
+            codec.restore(&bad_count, &mut sink),
             Err(VolasError::Value(_))
         ));
 
@@ -376,7 +388,7 @@ mod tests {
         let mut non_mono = valid.clone();
         non_mono[lag_start + COUNT + 1] = non_mono[lag_start + COUNT];
         assert!(matches!(
-            codec.restore(&non_mono, &budget.workspace("indicator checkpoint")),
+            codec.restore(&non_mono, &mut sink),
             Err(VolasError::Value(_))
         ));
 
@@ -384,7 +396,7 @@ mod tests {
         let mut bad_latest = valid.clone();
         bad_latest[lag_start + COUNT + 2 * count - 1] += 1.0;
         assert!(matches!(
-            codec.restore(&bad_latest, &budget.workspace("indicator checkpoint")),
+            codec.restore(&bad_latest, &mut sink),
             Err(VolasError::Value(_))
         ));
 
@@ -392,11 +404,11 @@ mod tests {
         let mut bad_bitmap = valid.clone();
         *bad_bitmap.last_mut().unwrap() = 0.0;
         assert!(matches!(
-            codec.restore(&bad_bitmap, &budget.workspace("indicator checkpoint")),
+            codec.restore(&bad_bitmap, &mut sink),
             Err(VolasError::Value(_))
         ));
 
         // Sanity: valid checkpoint still decodes cleanly.
-        assert!(codec.restore(&valid, &budget.workspace("indicator checkpoint")).is_ok());
+        assert!(codec.restore(&valid, &mut sink).is_ok());
     }
 }

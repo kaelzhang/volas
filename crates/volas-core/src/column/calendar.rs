@@ -66,14 +66,16 @@ impl Column {
         let n = ns.len();
         let source_validity = &self.validity;
         let mut scope = budget.scope();
-        let workspace = scope.workspace(role);
-        let mut out = workspace.vec::<T>(n)?;
+        let mut sink = scope.sink(role);
+        let mut out = sink.vec::<T>(n)?;
         for (row, &instant) in ns.iter().enumerate() {
             let value = if source_validity.is_valid(row) { f(instant)? } else { T::default() };
-            out.try_push(value, &workspace)?;
+            out.try_push(value, &mut sink)?;
         }
+        let buf = sink.buffer(out)?;
+        drop(sink);
         source_validity.admit_storage_in(&mut scope)?;
-        let col = build(Buffer::from_admitted(out, &workspace)?, source_validity.clone())?;
+        let col = build(buf, source_validity.clone())?;
         scope.commit();
         Ok(col)
     }
@@ -153,10 +155,12 @@ impl Column {
         let data_len = usize::try_from(total_bytes)
             .map_err(|_| crate::materialization::capacity_overflow("datetime name bytes"))?;
         let mut scope = budget.scope();
+        let mut sink = scope.sink("datetime name bytes");
         let cells = ns.iter().enumerate().map(|(row, &instant)| {
             Ok(if source_validity.is_valid(row) { eval(instant, &Tz::DATETIME_COLUMN) } else { "" })
         });
-        let strbuf = StrBuffer::build_in_budget(n, data_len, cells, &mut scope)?;
+        let strbuf = StrBuffer::build_in(n, data_len, cells, &mut sink)?;
+        drop(sink);
         source_validity.admit_storage_in(&mut scope)?;
         let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
         scope.commit();
@@ -204,28 +208,27 @@ impl Column {
         let source_validity = &self.validity;
         let present = self.count();
         let mut scope = budget.scope();
-        let workspace = scope.workspace("string bytes");
         let count = n.checked_add(1)
             .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         if present == 0 {
-            let mut batch = workspace.admit_batch(count, utf8_buffer_bytes(n, 0))?;
-            let off_ws = workspace.with_role("string offsets");
-            let mut offsets = batch.take_vec::<i64>(count, "string offsets")?;
+            let mut sink = scope.pre_reserve("string bytes", count, utf8_buffer_bytes(n, 0))?;
+            let mut off_sink = sink.with_role("string offsets");
+            let mut offsets = off_sink.vec::<i64>(count)?;
             for _ in 0..count {
-                offsets.try_push(0, &off_ws)?;
+                offsets.try_push(0, &mut off_sink)?;
             }
-            let data = batch.take_vec::<u8>(0, "string bytes")?;
+            let offsets_buf = off_sink.buffer(offsets)?;
+            drop(off_sink);
+            let data = sink.vec::<u8>(0)?;
+            let data_buf = sink.buffer(data)?;
+            drop(sink);
             source_validity.admit_storage_in(&mut scope)?;
-            let strbuf = StrBuffer::try_from_buffers(
-                batch.take_buffer(offsets)?,
-                batch.take_buffer(data)?,
-                source_validity,
-            )?;
+            let strbuf = StrBuffer::try_from_buffers(offsets_buf, data_buf, source_validity)?;
             let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
             scope.commit();
             return Ok(col);
         }
-        let formatter = datetime::Strftime::new_in_budget(fmt, &workspace)?;
+        let formatter = datetime::Strftime::new_in_budget(fmt, scope.budget_mut())?;
         let (total_bytes, scratch_bytes) = if formatter.is_fixed_width() {
             let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
             let per_row = formatter.output_bytes(ns[sample], &Tz::DATETIME_COLUMN)?;
@@ -247,31 +250,39 @@ impl Column {
         let scratch_len = usize::try_from(scratch_bytes)
             .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
         let peak = vec_bytes::<u8>(scratch_len).saturating_add(utf8_buffer_bytes(n, data_len));
-        let mut batch = workspace.admit_batch(count, peak)?;
-        let scratch_vec = batch.take_vec::<u8>(scratch_len, "strftime bytes")?;
+        let mut sink = scope.pre_reserve("string bytes", count, peak)?;
+        let scratch_vec = {
+            let mut s = sink.with_role("strftime bytes");
+            s.vec::<u8>(scratch_len)?
+        };
         let (scratch_raw, _scratch_owner) = scratch_vec.into_parts();
         let mut scratch = String::from_utf8(scratch_raw).expect("empty UTF-8 scratch");
-        let off_ws = workspace.with_role("string offsets");
-        let mut offsets = batch.take_vec::<i64>(count, "string offsets")?;
-        offsets.try_push(0, &off_ws)?;
-        let mut data = batch.take_vec::<u8>(data_len, "string bytes")?;
+        let mut offsets = {
+            let mut off_sink = sink.with_role("string offsets");
+            let mut v = off_sink.vec::<i64>(count)?;
+            v.try_push(0, &mut off_sink)?;
+            drop(off_sink);
+            v
+        };
+        let mut data = sink.vec::<u8>(data_len)?;
         for (row, &instant) in ns.iter().enumerate() {
             if source_validity.is_valid(row) {
                 formatter.write_prepared(instant, &Tz::DATETIME_COLUMN, &mut scratch);
-                data.try_extend_from_slice(scratch.as_bytes(), &workspace)?;
+                data.try_extend_from_slice(scratch.as_bytes(), &mut sink)?;
             }
             let offset = i64::try_from(data.len())
                 .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-            offsets.try_push(offset, &off_ws)?;
+            let mut off_sink = sink.with_role("string offsets");
+            offsets.try_push(offset, &mut off_sink)?;
+            drop(off_sink);
         }
         drop(scratch);
         drop(_scratch_owner);
+        let offsets_buf = sink.buffer(offsets)?;
+        let data_buf = sink.buffer(data)?;
+        drop(sink);
         source_validity.admit_storage_in(&mut scope)?;
-        let strbuf = StrBuffer::try_from_buffers(
-            batch.take_buffer(offsets)?,
-            batch.take_buffer(data)?,
-            source_validity,
-        )?;
+        let strbuf = StrBuffer::try_from_buffers(offsets_buf, data_buf, source_validity)?;
         let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
         scope.commit();
         Ok(col)
@@ -285,28 +296,29 @@ impl Column {
         let n = ns.len();
         let source_validity = &self.validity;
         let mut scope = budget.scope();
-        let workspace = scope.workspace("isocalendar frame bytes");
-        let mut years = workspace.vec::<i64>(n)?;
-        let mut weeks = workspace.vec::<i64>(n)?;
-        let mut days = workspace.vec::<i64>(n)?;
+        let mut sink = scope.sink("isocalendar frame bytes");
+        let mut years = sink.vec::<i64>(n)?;
+        let mut weeks = sink.vec::<i64>(n)?;
+        let mut days = sink.vec::<i64>(n)?;
         for (row, &instant) in ns.iter().enumerate() {
             if !source_validity.is_valid(row) {
-                years.try_push(0, &workspace)?;
-                weeks.try_push(0, &workspace)?;
-                days.try_push(0, &workspace)?;
+                years.try_push(0, &mut sink)?;
+                weeks.try_push(0, &mut sink)?;
+                days.try_push(0, &mut sink)?;
             } else {
                 let (y, w, d) = datetime::isocalendar_ns(instant, &Tz::DATETIME_COLUMN);
-                years.try_push(i64::from(y), &workspace)?;
-                weeks.try_push(i64::from(w), &workspace)?;
-                days.try_push(i64::from(d), &workspace)?;
+                years.try_push(i64::from(y), &mut sink)?;
+                weeks.try_push(i64::from(w), &mut sink)?;
+                days.try_push(i64::from(d), &mut sink)?;
             }
         }
-        source_validity.admit_storage_in(&mut scope)?;
         let cols = [
-            Column { data: ColumnValues::I64(Buffer::from_admitted(years, &workspace)?), validity: source_validity.clone() },
-            Column { data: ColumnValues::I64(Buffer::from_admitted(weeks, &workspace)?), validity: source_validity.clone() },
-            Column { data: ColumnValues::I64(Buffer::from_admitted(days, &workspace)?), validity: source_validity.clone() },
+            Column { data: ColumnValues::I64(sink.buffer(years)?), validity: source_validity.clone() },
+            Column { data: ColumnValues::I64(sink.buffer(weeks)?), validity: source_validity.clone() },
+            Column { data: ColumnValues::I64(sink.buffer(days)?), validity: source_validity.clone() },
         ];
+        drop(sink);
+        source_validity.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(cols)
     }

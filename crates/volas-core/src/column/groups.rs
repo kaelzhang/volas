@@ -71,12 +71,18 @@ impl<'a> RowGroups<'a> {
         Self { source_len: self.source_len, rows }
     }
 
-    fn len(self) -> usize {
+    #[doc(hidden)]
+    pub fn len(self) -> usize {
         match self.rows {
             Groups::Nested(rows) => rows.len(),
             Groups::Flat(_, offsets) => offsets.len() - 1,
             Groups::Single(_) => 1,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
     }
 
     /// Whether the only group selects the only source row exactly once.
@@ -107,7 +113,7 @@ impl<'a> RowGroups<'a> {
 
     fn reduce_inner(&self, source: &Column, op: CombineOp, spare: usize, bytes: usize, headroom: bool) -> GroupResult<Column> {
         let capacity = FoldCapacity { spare, bytes, headroom };
-        let mut budget = MemoryBudget::ephemeral_host();
+        let mut budget = MemoryBudget::unbounded();
         let fold = self.plan_fold_inner(source, op, ReductionOptions::default(), capacity)?;
         fold.execute(&mut budget)
     }
@@ -221,36 +227,56 @@ pub struct FoldPlan<'g, 'c> {
 }
 
 impl FoldPlan<'_, '_> {
-    /// Lower-bound byte footprint of materializing this column's fold output.
+    /// Byte footprint of materializing this column's fold output (buffers,
+    /// owner headers, and validity).
     #[doc(hidden)]
     pub fn output_bytes(&self) -> u128 {
         let output = self.op.result_dtype(self.source.dtype());
         let cap = &self.capacity;
-        match output {
+        let values = match output {
             DType::Utf8 => {
-                let offsets = (cap.rows as u128)
-                    .saturating_add(cap.spare_rows as u128)
-                    .saturating_add(1)
-                    .saturating_mul(std::mem::size_of::<i64>() as u128);
-                cap.payload_bytes
-                    .saturating_add(cap.spare_bytes)
-                    .saturating_add(offsets)
+                let total_rows = cap
+                    .rows
+                    .saturating_add(cap.spare_rows)
+                    .saturating_add(1);
+                let total_bytes = cap.payload_bytes.saturating_add(cap.spare_bytes);
+                let offsets = crate::materialization::buffer_bytes::<i64>(total_rows);
+                let data = match usize::try_from(total_bytes) {
+                    Ok(bytes) => crate::materialization::buffer_bytes::<u8>(bytes),
+                    Err(_) => total_bytes.saturating_add(Buffer::<u8>::VEC_OWNER_BYTES as u128),
+                };
+                offsets.saturating_add(data)
             }
-            DType::Bool => cap.rows as u128,
-            DType::F32 | DType::I32 => (cap.rows as u128).saturating_mul(4),
-            DType::F64 | DType::I64 | DType::Datetime => (cap.rows as u128).saturating_mul(8),
-        }
+            DType::Bool => crate::materialization::buffer_bytes::<bool>(cap.rows),
+            DType::F32 => crate::materialization::buffer_bytes::<f32>(cap.rows),
+            DType::I32 => crate::materialization::buffer_bytes::<i32>(cap.rows),
+            DType::F64 => crate::materialization::buffer_bytes::<f64>(cap.rows),
+            DType::I64 | DType::Datetime => crate::materialization::buffer_bytes::<i64>(cap.rows),
+        };
+        let validity = if cap.has_nulls {
+            crate::materialization::validity_bytes(self.groups.len())
+        } else {
+            0
+        };
+        values.saturating_add(validity)
     }
 
     /// Execute the operation and fund its output on `budget`.
     pub fn execute(self, budget: &mut MemoryBudget) -> GroupResult<Column> {
-        let Self { groups, source, op, options, capacity } = self;
         let mut scope = budget.scope();
-        let workspace = scope.workspace("column values");
-        let output = super::fold::FoldOutput { capacity, workspace };
-        let result = source.reduce_groups_in(op, options, groups.selections(), output, &mut scope)?;
+        let result = {
+            let mut sink = scope.sink("fold output");
+            self.execute_in(&mut sink)?
+        };
         scope.commit();
         Ok(result)
+    }
+
+    /// Execute the operation and fund its output from `sink`.
+    pub fn execute_in(self, sink: &mut crate::AllocSink<'_, '_>) -> GroupResult<Column> {
+        let Self { groups, source, op, options, capacity } = self;
+        let output = super::fold::FoldOutput { capacity };
+        source.reduce_groups_in(op, options, groups.selections(), output, sink)
     }
 }
 

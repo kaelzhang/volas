@@ -4,7 +4,7 @@ use volas_numeric::state_words::decode_unsigned;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use volas_core::materialization::{AdmittedWorkspace, AllocationOwner};
+use volas_core::materialization::{AllocSink, AllocationOwner};
 use volas_core::{Reduction, Result};
 use crate::Clock;
 use volas_numeric::exact::Csum;
@@ -430,16 +430,16 @@ impl WindowGrowth {
 }
 
 impl Window {
-    pub(super) fn new(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(super) fn new(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
         Self::allocate(spec, composition, workspace, false)
     }
 
-    pub(super) fn scalar_capture(spec: WindowSpec, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(super) fn scalar_capture(spec: WindowSpec, workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
         debug_assert!(matches!(spec.kind, WindowKind::ScalarExtrema));
         Self::allocate(spec, None, workspace, true)
     }
 
-    fn allocate(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &AdmittedWorkspace,
+    fn allocate(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &mut AllocSink<'_, '_>,
         packed: bool,
     ) -> Result<Self> {
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
@@ -496,10 +496,10 @@ impl Window {
     }
 
     pub(super) fn stage_extent(
-        &self, spec: WindowSpec, workspace: &AdmittedWorkspace, resident: u128,
+        &self, spec: WindowSpec, workspace: &mut AllocSink<'_, '_>, resident: u128,
     ) -> Result<Option<WindowGrowth>> {
         if spec.extent <= self.extent { return Ok(None); }
-        let _resident_hold = (resident > 0 && !self.rows._positions_owner.shares_workspace(workspace))
+        let _resident_hold = (resident > 0 && !self.rows._positions_owner.shares_ledger(workspace))
             .then(|| workspace.reserve(self.extent.max(1), resident))
             .transpose()?;
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
@@ -637,7 +637,7 @@ impl Window {
     pub(super) fn advance_ultimate(
         &mut self, spec: WindowSpec, cursor: IndicatorCursor, absolute: usize,
         input: super::activity::RowInput<'_>, options: crate::IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<(IndicatorCursor, Option<f64>)> {
         cursor.candidate(absolute, false)?;
         let clock = options.window_clock;
@@ -673,7 +673,7 @@ impl Window {
     pub(super) fn preview(
         &self, spec: WindowSpec, cursor: IndicatorCursor, absolute: usize, values: &[Option<f64>],
         clock: Clock, recursive_clock: Clock, budget: &volas_numeric::SpillBudget,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<WindowUpdate>> {
         let clock = spec.clock(clock);
         if clock == Clock::Observations && values.iter().any(Option::is_none) { return Ok(None); }
@@ -686,7 +686,7 @@ impl Window {
 
     pub(super) fn project_update(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace,
+        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<super::pipeline::Projection>> {
         let WindowUpdate { math, expired, newest } = *update;
         spec.projection(math, newest, spec.clock(clock), history_start, self.auxiliary.fixed(), budget, workspace, |i| {
@@ -696,7 +696,7 @@ impl Window {
 
     pub(super) fn project_pending(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace,
+        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<super::pipeline::Projection>> {
         if !spec.kind.has_extrema_pair() {
             return self.project_update(spec, update, clock, history_start, budget, workspace);
@@ -747,7 +747,7 @@ impl Window {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(&mut self, spec: WindowSpec, kernel: Option<&FiniteComposition>, cursor: IndicatorCursor,
         absolute: usize, values: &[Option<f64>], clock: Clock, recursive_clock: Clock,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<f64>> {
         let resident = self.allocated_bytes();
         let inline_spill = volas_numeric::SpillBudget::new(0);
@@ -782,17 +782,17 @@ impl Window {
             self.auxiliary.fixed_mut().copy_from_slice(next);
             value
         } else if spec.kind.bar_window() {
-            let run = |budget: &volas_numeric::SpillBudget| {
-                spec.project_bars(update.math, update.newest, clock, budget, workspace, |i| {
+            let run = |budget: &volas_numeric::SpillBudget, ws: &mut AllocSink<'_, '_>| {
+                spec.project_bars(update.math, update.newest, clock, budget, ws, |i| {
                     if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
                 })
             };
-            match run(spill.as_ref().unwrap_or(&inline_spill)) {
+            match run(spill.as_ref().unwrap_or(&inline_spill), workspace) {
                 Err(volas_core::VolasError::Memory(_))
                     if spill.is_none() && inline_spill.report().refusal_count > 0 =>
                 {
                     let admitted = spill.insert(workspace.admit_wide_spill()?);
-                    run(admitted)?
+                    run(admitted, workspace)?
                 }
                 other => other?,
             }
@@ -800,17 +800,17 @@ impl Window {
             let auxiliary = growth.as_mut().and_then(|growth| growth.auxiliary.as_mut().map(Auxiliary::fixed_mut))
                 .unwrap_or_else(|| self.auxiliary.fixed_mut());
             storage.advance_auxiliary(auxiliary, self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
-            let run = |budget: &volas_numeric::SpillBudget| {
-                storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, budget, workspace, |i| {
+            let run = |budget: &volas_numeric::SpillBudget, ws: &mut AllocSink<'_, '_>| {
+                storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, budget, ws, |i| {
                     if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
                 })
             };
-            match run(spill.as_ref().unwrap_or(&inline_spill)) {
+            match run(spill.as_ref().unwrap_or(&inline_spill), workspace) {
                 Err(volas_core::VolasError::Memory(_))
                     if spill.is_none() && inline_spill.report().refusal_count > 0 =>
                 {
                     let admitted = spill.insert(workspace.admit_wide_spill()?);
-                    run(admitted)?
+                    run(admitted, workspace)?
                 }
                 other => other?,
             }

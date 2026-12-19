@@ -30,16 +30,16 @@ use operands::Operands;
 pub fn execute(
     frame: &DataFrame, directive: &Ast, options: IndicatorOptions,
 ) -> std::result::Result<Column, ServiceError> {
-    execute_in(frame, directive, options, &mut MemoryBudget::ephemeral_host())
+    execute_in(frame, directive, options, &mut MemoryBudget::unbounded())
 }
 
 pub fn execute_in(
     frame: &DataFrame, directive: &Ast, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> std::result::Result<Column, ServiceError> {
-    let mut scope = budget.scope();
     let node = crate::bind::bind_for_execution(frame, directive)?;
-    let values = execute_frame_in(Frame::new(frame).with_options(options), &node, &mut scope)
+    let values = execute_frame_in(Frame::new(frame).with_options(options), &node, budget)
         .map_err(ServiceError::map_missing_input)?;
+    let mut scope = budget.scope();
     values.admit_storage_in(&mut scope)?;
     scope.commit();
     Ok(values)
@@ -167,11 +167,8 @@ pub(crate) fn preflight_directive_output(
 ) -> Result<()> {
     let bytes = working_set_bytes(data, node, rows);
     if bytes > 0 {
-        let scope = budget.scope();
-        let workspace = scope.workspace("directive output");
-        let batch = workspace.admit_batch(rows, bytes)?;
-        drop(batch);
-        scope.commit();
+        let mut scope = budget.scope();
+        let _sink = scope.pre_reserve("directive output", rows, bytes)?;
     }
     Ok(())
 }
@@ -189,11 +186,8 @@ pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, budget: &mut Memory
         } else {
             "directive output"
         };
-        let scope = budget.scope();
-        let workspace = scope.workspace(role);
-        let batch = workspace.admit_batch(frame.height(), bytes)?;
-        drop(batch);
-        scope.commit();
+        let mut scope = budget.scope();
+        let _sink = scope.pre_reserve(role, frame.height(), bytes)?;
     }
     evaluate_node(frame, node.node(), budget)
 }
@@ -249,13 +243,16 @@ fn repeat_literal<T: volas_core::Element>(
     budget: &mut MemoryBudget,
     column: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
 ) -> Result<Column> {
-    let scope = budget.scope();
-    let workspace = scope.workspace("literal values");
-    let mut out = workspace.vec::<T>(count)?;
-    for _ in 0..count {
-        out.try_push(value, &workspace)?;
-    }
-    let col = column(Buffer::from_admitted(out, &workspace)?, Validity::dense())?;
+    let mut scope = budget.scope();
+    let buf = {
+        let mut sink = scope.sink("literal values");
+        let mut out = sink.vec::<T>(count)?;
+        for _ in 0..count {
+            out.try_push(value, &mut sink)?;
+        }
+        Buffer::from_admitted(out, &mut sink)?
+    };
+    let col = column(buf, Validity::dense())?;
     scope.commit();
     Ok(col)
 }
@@ -313,7 +310,16 @@ pub(crate) fn slice_operand(
     if start > end || end > column.len() {
         return Err(VolasError::Index(format!("column slice {start}..{end} is outside {} rows", column.len())));
     }
-    Column::join_segments_in(&[ColumnSegment::Slice(column, start..end)], budget)
+    let mut scope = budget.scope();
+    let out = {
+        let mut sink = scope.sink("operand slice");
+        volas_core::column::join::join_segments_in(
+            &[ColumnSegment::Slice(column, start..end)],
+            &mut sink,
+        )?
+    };
+    scope.commit();
+    Ok(out)
 }
 
 // --- argument accessors -----------------------------------------------------
@@ -370,14 +376,14 @@ mod workspace_tests {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(values.to_vec())], None).unwrap();
         let frame = Frame::new(&df);
         let column = df.column("close").unwrap();
-        let mut short = MemoryBudget::with_cap(Some(16));
+        let mut short = MemoryBudget::with_cap(16);
         assert!(matches!(ma_complete(frame, column, 2, 0, 0, &mut short), Err(VolasError::Memory(_))));
 
-        let mut host = MemoryBudget::host_default();
+        let mut host = MemoryBudget::unbounded();
         assert!(matches!(ma_complete(frame, column, 2, 99, 0, &mut host), Err(VolasError::Value(_))));
         let expected = [None, Some(1.5_f64.to_bits()), Some(3.0_f64.to_bits())];
         let plain = ma_complete(frame, column, 2, 0, 0, &mut host).unwrap();
-        let mut capped = MemoryBudget::with_cap(Some(1024 * 1024));
+        let mut capped = MemoryBudget::with_cap(1024 * 1024);
         let admitted = ma_complete(frame, column, 2, 0, 0, &mut capped).unwrap();
         assert_eq!(plain.len(), expected.len());
         assert_eq!(admitted.len(), expected.len());
@@ -393,7 +399,7 @@ mod workspace_tests {
         let frame = Frame::new(&df);
         for text in ["-close", "~close", "close + close", "close == close"] {
             let node = crate::parse(text).unwrap();
-            let mut empty = MemoryBudget::with_cap(Some(0));
+            let mut empty = MemoryBudget::with_cap(0);
             assert!(matches!(evaluate_node(frame, node.node(), &mut empty), Err(ServiceError::Core(VolasError::Memory(_)))), "{text}");
         }
         assert!(df.column("close").unwrap().as_f64().unwrap()[1].is_nan());

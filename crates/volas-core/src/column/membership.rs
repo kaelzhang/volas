@@ -1,7 +1,7 @@
 //! Exact comparison probes for columns and frames.
 
 use super::{pair::check_comparable_dtypes, CellKey, Column, DType, Scalar};
-use crate::materialization::{AdmittedHashSet, AdmittedWorkspace, BudgetScope, MemoryBudget};
+use crate::materialization::{AdmittedHashSet, AllocSink, BudgetScope, MemoryBudget};
 use crate::Result;
 
 pub enum MembershipValue<'a> {
@@ -39,8 +39,11 @@ impl<'a> Membership<'a> {
     pub(crate) fn new(
         dtype: DType, candidates: &[MembershipInput<'a>], scope: &mut BudgetScope<'_>,
     ) -> Result<Self> {
-        let workspace = scope.workspace("isin membership set");
-        let mut set = Self { keys: workspace.hash_set(0)?, has_na: false };
+        let mut sink = scope.sink("isin membership set");
+        let mut set = Self {
+            keys: sink.hash_set::<CellKey<'a>, crate::SeededHashBuilder>(0)?,
+            has_na: false,
+        };
         for source in candidates {
             match *source {
                 MembershipInput::Column(column) => {
@@ -54,20 +57,20 @@ impl<'a> Membership<'a> {
                             Some(CellKey::Str(text)) if parse_text => datetime_text(text)?,
                             Some(key) => Probe::Key(key.comparable()),
                         };
-                        set.insert(probe, &workspace)?;
+                        set.insert(probe, &mut sink)?;
                     }
                 }
                 MembershipInput::Values(values) => {
                     for value in values {
-                        set.insert(probe_value(dtype, value)?, &workspace)?;
+                        set.insert(probe_value(dtype, value)?, &mut sink)?;
                     }
                 }
                 MembershipInput::U64s { values, has_na } => {
                     if has_na {
-                        set.insert(Probe::Na, &workspace)?;
+                        set.insert(Probe::Na, &mut sink)?;
                     }
                     for &value in values {
-                        set.insert(probe_value(dtype, &MembershipValue::U64(value))?, &workspace)?;
+                        set.insert(probe_value(dtype, &MembershipValue::U64(value))?, &mut sink)?;
                     }
                 }
             }
@@ -75,7 +78,7 @@ impl<'a> Membership<'a> {
         Ok(set)
     }
 
-    fn insert(&mut self, probe: Probe<'a>, workspace: &AdmittedWorkspace) -> Result<()> {
+    fn insert(&mut self, probe: Probe<'a>, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         let key = match probe {
             Probe::Na => {
                 self.has_na = true;
@@ -84,29 +87,30 @@ impl<'a> Membership<'a> {
             Probe::Key(key) if !self.keys.contains(&key) => key,
             _ => return Ok(()),
         };
-        self.keys.try_insert(key, workspace)?;
+        self.keys.try_insert(key, sink)?;
         Ok(())
     }
 
     pub(crate) fn apply(&self, input: &Column, scope: &mut BudgetScope<'_>) -> Result<Column> {
         let peak = crate::materialization::buffer_bytes::<bool>(input.len());
-        let mut batch = scope.workspace("isin result").admit_batch(input.len(), peak)?;
-        self.apply_in_batch(input, &mut batch)
+        let mut sink = scope.pre_reserve("isin result", input.len(), peak)?;
+        self.apply_in(input, &mut sink)
     }
 
-    pub(crate) fn apply_in_batch(
+    pub(crate) fn apply_in(
         &self,
         input: &Column,
-        batch: &mut crate::materialization::AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
-        let mut values = batch.take_vec::<bool>(input.len(), "isin result")?;
+        let mut res_sink = sink.with_role("isin result");
+        let mut values = res_sink.vec::<bool>(input.len())?;
         for row in 0..input.len() {
             let present = input
                 .cell_key(row)
                 .map_or(self.has_na, |key| self.keys.contains(&key.comparable()));
-            values.push_reserved(present);
+            values.try_push(present, &mut res_sink)?;
         }
-        let data = super::ColumnValues::Bool(batch.take_buffer(values)?);
+        let data = super::ColumnValues::Bool(res_sink.buffer(values)?);
         Ok(Column { data, validity: crate::Validity::dense() })
     }
 }

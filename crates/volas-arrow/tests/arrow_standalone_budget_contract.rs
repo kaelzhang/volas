@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use arrow_array::ffi::to_ffi;
 use arrow_array::{Array, Float64Array};
 use volas_arrow::{ArrowColumnImport, ArrowInput, BudgetImportOptions, ImportOptions};
-use volas_core::{ColumnView, FloatNaNMode, MemoryBudget, VolasError};
+use volas_core::{ColumnView, FloatNaNMode, VolasError};
 
 fn make_input(array: &dyn Array) -> ArrowInput {
     let (mut ffi_array, ffi_schema) = to_ffi(&array.to_data()).expect("export to FFI");
@@ -69,7 +69,8 @@ fn budgeted_borrow_refuses_under_tight_cap_and_refunds_to_zero_on_drop() {
     };
 
     // Tight cap: refusal must leave committed_bytes == 0.
-    let mut tight = MemoryBudget::with_cap(Some(16));
+    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(16);
+    let mut tight = tight_handle.open_budget();
     let mut import = ArrowColumnImport::new_in(options, &tight);
     let result = import.push(make_input(&array)).and_then(|()| {
         let mut scope = tight.scope();
@@ -82,13 +83,14 @@ fn budgeted_borrow_refuses_under_tight_cap_and_refunds_to_zero_on_drop() {
         "expected memory refusal under tight cap, got: {result:?}"
     );
     assert_eq!(
-        tight.report().committed_bytes,
+        tight_handle.report().committed_bytes,
         0,
         "refused budgeted import must refund to zero"
     );
 
     // Sufficient cap: committed_bytes rises while column lives and returns to zero on drop.
-    let mut ample = MemoryBudget::with_cap(Some(256 * 1024));
+    let ample_handle = volas_core::BudgetLedgerHandle::with_cap(256 * 1024);
+    let mut ample = ample_handle.open_budget();
     let mut import = ArrowColumnImport::new_in(options, &ample);
     import.push(make_input(&array)).expect("push chunk");
     let col = {
@@ -98,13 +100,13 @@ fn budgeted_borrow_refuses_under_tight_cap_and_refunds_to_zero_on_drop() {
         col
     };
     assert!(
-        ample.report().committed_bytes > 0,
+        ample_handle.report().committed_bytes > 0,
         "rebuilt validity bitmap must remain charged while column lives"
     );
     assert!(!col.is_valid(10));
     drop(col);
     assert_eq!(
-        ample.report().committed_bytes,
+        ample_handle.report().committed_bytes,
         0,
         "dropping imported column must return committed_bytes to zero"
     );

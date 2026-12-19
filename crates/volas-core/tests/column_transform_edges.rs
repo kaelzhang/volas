@@ -7,7 +7,7 @@ use volas_core::column::selection::{Keep, Replacement, Selection};
 fn select(source: &Column, condition: &[bool], replacement: Replacement<'_>) -> volas_core::Result<Column> {
     let values = Column::bool(condition.to_vec());
     Selection::new(source, Keep::Condition { values: &values, keep_on_true: true }, replacement)?
-        .execute(&mut volas_core::MemoryBudget::host_default())
+        .execute(&mut volas_core::MemoryBudget::unbounded())
 }
 
 #[test]

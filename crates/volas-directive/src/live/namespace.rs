@@ -232,7 +232,7 @@ mod tests {
             "close*change",
             bound,
             IndicatorOptions::default(),
-            &mut MemoryBudget::host_default(),
+            &mut MemoryBudget::unbounded(),
         )
         .unwrap();
 

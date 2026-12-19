@@ -8,7 +8,7 @@ use crate::frame::PyDataFrame;
 
 impl PyDataFrame {
     pub(crate) fn refresh_computed(&mut self, only: Option<&str>) -> PyResult<()> {
-        self.refresh_computed_in(only, &mut MemoryBudget::host_default())
+        self.refresh_computed_in(only, &mut MemoryBudget::tracked())
     }
 
     pub(crate) fn refresh_computed_in(&mut self, only: Option<&str>, budget: &mut MemoryBudget) -> PyResult<()> {

@@ -21,8 +21,9 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
         Validity::from_valid_iter(10, [true, false, true, true, true, true, false, true, true, true]).unwrap(),
     )
     .unwrap();
-    let budget = MemoryBudget::host_default();
-    let ws = budget.workspace("resume parity");
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("resume parity");
     let kernels = [
         ("ema3", IndicatorKernel::Smoothing(SmoothingCodec::ema(3))),
         ("sma3", IndicatorKernel::MovingAverage(MaStage::new(3, 0).unwrap())),
@@ -37,7 +38,7 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
                     recursive_clock: clock,
                 };
                 let codec = IndicatorCodec::new(kernel.clone(), options).unwrap();
-                let batch = codec.column(&[&prices], volas_core::PhysicalRow(0), &mut MemoryBudget::host_default()).unwrap();
+                let batch = codec.column(&[&prices], volas_core::PhysicalRow(0), &mut MemoryBudget::unbounded()).unwrap();
                 for cut in [0, 3, 5, 7] {
                     let cap = codec
                         .prepare_capture(CaptureRequest {
@@ -47,14 +48,14 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
                             initial: None,
                         })
                         .unwrap()
-                        .capture(&ws)
+                        .capture(&mut ws)
                         .unwrap();
                     let mut encoded = ws.vec(0).unwrap();
-                    codec.encode_state(&cap.end, &mut encoded, &ws).unwrap();
-                    let mut state = codec.decode_state(encoded.as_slice(), &ws).unwrap();
+                    codec.encode_state(&cap.end, &mut encoded, &mut ws).unwrap();
+                    let mut state = codec.decode_state(encoded.as_slice(), &mut ws).unwrap();
                     for row in cut..prices.len() {
                         let IndicatorStep::Value(got) = codec
-                            .step(&mut state, IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &ws)
+                            .step(&mut state, IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &mut ws)
                             .unwrap()
                         else {
                             panic!("unexpected ReplayRequired for {name} at row {row}");
@@ -70,4 +71,6 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
             }
         }
     }
+    drop(ws);
+    scope.commit();
 }

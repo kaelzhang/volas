@@ -3,7 +3,7 @@
 use std::ops::{Range, RangeInclusive};
 
 use crate::Clock;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{FixedWide, Wide};
 
 use crate::raw::kernels::clock;
 use crate::state_words::{
@@ -60,15 +60,13 @@ fn update_seed_residual(
     if !prior.is_finite() || !incoming.is_finite() || !next.is_finite() {
         return Wide::default();
     }
-    let mut total = WideSum::from_wide(prior);
-    if !previous_residual.is_zero() {
-        total.add(previous_residual);
-    }
-    total.add(incoming);
-    if !next.is_zero() {
-        total.add(-next);
-    }
-    total.rounded_wide()
+    FixedWide::<4>::from_terms([
+        prior,
+        if previous_residual.is_zero() { Wide::of(0.0) } else { previous_residual },
+        incoming,
+        if next.is_zero() { Wide::of(0.0) } else { -next },
+    ])
+    .rounded_wide()
 }
 
 #[derive(Clone, Copy)]

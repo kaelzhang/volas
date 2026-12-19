@@ -69,7 +69,7 @@ pub fn mama_pass(
     fast_limit: f64,
     slow_limit: f64,
     want_fama: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = price.len();
     let (values, _values_owner) = workspace.vec(n)?.into_parts();

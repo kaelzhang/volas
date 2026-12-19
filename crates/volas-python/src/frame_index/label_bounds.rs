@@ -166,7 +166,7 @@ pub(super) fn label_bounds<'py>(
 fn label_sequence_positions<'py>(
     sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
-    budget: &MemoryBudget,
+    budget: &mut MemoryBudget,
 ) -> Result<Option<AdmittedVec<usize>>, crate::array_like::DeferredError<'py>> {
     if !crate::sequence::is_sequence(sel)? {
         return Ok(None);
@@ -199,8 +199,7 @@ pub(crate) fn loc_row_axis_labels<'py>(
     budget: &mut MemoryBudget,
 ) -> Result<RowAxis, crate::array_like::DeferredError<'py>> {
     if let Ok(slice) = sel.cast::<PySlice>() {
-        let mut scope = budget.scope();
-        return Ok(RowAxis::Rows(label_rows(&*labels.index_in(&mut scope)?, slice)?));
+        return Ok(RowAxis::Rows(label_rows(&*labels.index_in(budget)?, slice)?));
     }
     if let Some(positions) = as_bool_mask(sel, height, "row", writing, budget, |scope| labels.index_in(scope))? {
         return Ok(RowAxis::Rows(RowSel::Positions(positions)));
@@ -231,7 +230,7 @@ pub(crate) fn loc_positions<'py>(
 /// any other key. A period no row falls in is a `KeyError`. The one reading of a period
 /// key, for every `.loc` read and write.
 pub(crate) fn period_rows(
-    key: &Bound<'_, PyAny>, labels: &Labels<'_>, budget: &MemoryBudget,
+    key: &Bound<'_, PyAny>, labels: &Labels<'_>, budget: &mut MemoryBudget,
 ) -> PyResult<Option<RowSel>> {
     let Ok(text) = key.extract::<String>() else {
         return Ok(None);

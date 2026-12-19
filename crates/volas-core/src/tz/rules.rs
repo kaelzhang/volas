@@ -70,11 +70,15 @@ impl ZoneRules {
         // years independently of the record. Include its events and sorting.
         let metadata = key.len() as u128 + source.len() as u128 + release.map_or(0, |text| text.len()) as u128;
         let peak = metadata + bytes.len() as u128 * 512 + 512 * 1024;
-        let reservation = scope.workspace("record timezone rules").reserve(1, peak)?;
+        let reservation = scope.sink("record timezone rules").reserve(1, peak)?;
         let mut rules = Self::compile(key.to_owned(), bytes.to_vec(), source.to_owned(), release.map(str::to_owned))?;
         let owner = reservation.publish_from_scope(scope, rules.storage_bytes())?;
         rules.charge = crate::materialization::StateLock::new(Some(owner));
         Ok(Arc::new(rules))
+    }
+
+    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
+        f(crate::buffer::OwnerVisit::ZoneRules(self));
     }
 
     pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
@@ -86,12 +90,12 @@ impl ZoneRules {
         if let Some(owner) = slot.as_ref() {
             return owner.admit_in(scope);
         }
-        let reservation = scope.workspace("timezone rules").reserve(1, bytes)?;
+        let reservation = scope.sink("timezone rules").reserve(1, bytes)?;
         *slot = Some(reservation.publish_from_scope(scope, bytes)?);
         Ok(())
     }
 
-    fn storage_bytes(&self) -> u128 {
+    pub(crate) fn storage_bytes(&self) -> u128 {
         let strings = self.key.capacity() as u128 + self.source.capacity() as u128
             + self.version.as_ref().map_or(0, |value| value.capacity()) as u128
             + self.types.iter().map(|kind| kind.abbr.capacity() as u128).sum::<u128>();

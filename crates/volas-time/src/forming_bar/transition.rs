@@ -3,14 +3,21 @@
 use std::borrow::Cow;
 
 use volas_core::dataframe::PreparedRowAppend;
-use volas_core::{BudgetScope, DataFrame, InstantNs, MemoryBudget, Result, SliceMode, Tz, VolasError};
+use volas_core::{
+    DataFrame, InstantNs, MemoryBudget, Result, ServingLeases, SliceMode, Tz, VolasError,
+};
 
 use crate::error::TimeError;
-use crate::fold_input::{single_row_slice, CheckpointFold};
-use crate::fold_plan::{check_column_i64, own_slice, slice_copy_bytes, CheckI64, ROLE};
+use crate::fold_input::single_row_slice;
+use crate::fold_plan::{
+    check_column_i64, own_slice, own_slice_bytes, own_slice_parts_in, row_positions, CheckI64, ROLE,
+};
 use crate::time_frame::require_datetime;
 
-use super::{check_tz_awareness, FoldOutcome, FormingBar, FormingState, RunningAggregate};
+use super::{
+    check_tz_awareness, FoldOutcome, FormingBar, FormingState, RunningAggregate,
+    RunningAggregatePlan,
+};
 
 /// A proposed change to the retained fine rows.
 pub enum FormingEdit<'a> {
@@ -29,14 +36,24 @@ pub struct FormingTransition<'a, 'e> {
     publication: Publication<'a, 'e>,
     rows: Option<DataFrame>,
     replaces_last: bool,
+    leases: ServingLeases,
 }
 
 enum Publication<'a, 'e> {
-    State { destination: &'a mut FormingState, next: Option<FormingState> },
-    Refold { aggregate: &'a mut Option<RunningAggregate>, next: RunningAggregate },
+    State {
+        destination: &'a mut FormingState,
+        leases_dst: &'a mut ServingLeases,
+        next: Option<FormingState>,
+    },
+    Refold {
+        aggregate: &'a mut Option<RunningAggregate>,
+        leases_dst: &'a mut ServingLeases,
+        next: RunningAggregate,
+    },
     Tail {
         append: PreparedRowAppend<'a, 'e>,
         aggregate: &'a mut RunningAggregate,
+        leases_dst: &'a mut ServingLeases,
         next: RunningAggregate,
     },
 }
@@ -58,12 +75,19 @@ impl FormingTransition<'_, '_> {
 
     pub(super) fn land_with_rows(self) -> Option<DataFrame> {
         match self.publication {
-            Publication::State { destination, next: Some(next) } => *destination = next,
+            Publication::State { destination, leases_dst, next: Some(next) } => {
+                *destination = next;
+                *leases_dst = self.leases;
+            }
             Publication::State { next: None, .. } => {}
-            Publication::Refold { aggregate, next } => *aggregate = Some(next),
-            Publication::Tail { append, aggregate, next } => {
+            Publication::Refold { aggregate, leases_dst, next } => {
+                *aggregate = Some(next);
+                *leases_dst = self.leases;
+            }
+            Publication::Tail { append, aggregate, leases_dst, next } => {
                 append.land();
                 *aggregate = next;
+                *leases_dst = self.leases;
             }
         }
         self.rows
@@ -75,44 +99,62 @@ impl FormingBar {
         &'a mut self,
         edit: FormingEdit<'e>,
         check_integer: impl FnMut(&str, i64) -> Result<()>,
-        scope: &mut BudgetScope<'_>,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<FormingTransition<'a, 'e>, TimeError> {
         let mut check = check_integer;
         let transition = match edit {
             FormingEdit::Append { fine, tz, index_name } => {
-                let (timestamps, zone) = self.validate_fine_batch(fine, tz, scope)?;
+                let (timestamps, zone) = self.validate_fine_batch(fine, tz, budget)?;
                 if timestamps.is_empty() {
                     self.transition(None, None, false)
                 } else {
-                    self.stage_append(fine, timestamps, zone, tz, index_name, &mut check, scope)?
+                    self.stage_append(fine, timestamps, zone, tz, index_name, &mut check, budget)?
                 }
             }
             FormingEdit::Follow { before, after, empty_next } => {
-                self.admit_in(scope)?;
-                let state = self.follow_state(before, after, empty_next, scope)?;
+                let _held = {
+                    let mut scope = budget.scope();
+                    self.admit_in(&mut scope)?;
+                    scope.commit_leased()
+                };
+                let state = self.follow_state(before, after, empty_next, budget)?;
                 if let Some(after) = after.filter(|_| before.is_some()) {
                     for (name, column) in after.names().iter().zip(after.columns()) {
                         check_column_i64(name, column, &mut check)?;
                     }
                 }
-                if let Some(state) = &state {
-                    state.admit_in(scope)?;
-                }
-                self.transition(state, None, false)
+                let leases = {
+                    let mut scope = budget.scope();
+                    self.admit_in(&mut scope)?;
+                    if let Some(state) = &state {
+                        state.admit_in(&mut scope)?;
+                    }
+                    scope.commit_leased()
+                };
+                self.transition_with_leases(state, None, false, leases)
             }
             FormingEdit::Refold => {
-                self.admit_in(scope)?;
+                let leases = {
+                    let mut scope = budget.scope();
+                    self.admit_in(&mut scope)?;
+                    scope.commit_leased()
+                };
                 let FormingState::Open { bars, aggregate, .. } = &mut self.state else {
                     return Err(VolasError::Value("cumulation period has no bars".into()).into());
                 };
                 let next = RunningAggregate::new_in_budget(
-                    bars, &self.spec, self.time_frame, &bars.index().tz(), Some(&mut check), scope,
+                    bars, &self.spec, self.time_frame, &bars.index().tz(), Some(&mut check), budget,
                 )?;
-                let row = next.current().try_clone_in_budget(scope)?;
+                let row = next.current().try_clone_in_budget(budget)?;
                 FormingTransition {
-                    publication: Publication::Refold { aggregate, next },
+                    publication: Publication::Refold {
+                        aggregate,
+                        leases_dst: &mut self.leases,
+                        next,
+                    },
                     rows: Some(row),
                     replaces_last: true,
+                    leases,
                 }
             }
         };
@@ -125,10 +167,25 @@ impl FormingBar {
         rows: Option<DataFrame>,
         replaces_last: bool,
     ) -> FormingTransition<'a, 'e> {
+        self.transition_with_leases(state, rows, replaces_last, ServingLeases::default())
+    }
+
+    fn transition_with_leases<'a, 'e>(
+        &'a mut self,
+        state: Option<FormingState>,
+        rows: Option<DataFrame>,
+        replaces_last: bool,
+        leases: ServingLeases,
+    ) -> FormingTransition<'a, 'e> {
         FormingTransition {
-            publication: Publication::State { destination: &mut self.state, next: state },
+            publication: Publication::State {
+                destination: &mut self.state,
+                leases_dst: &mut self.leases,
+                next: state,
+            },
             rows,
             replaces_last,
+            leases,
         }
     }
 
@@ -141,9 +198,13 @@ impl FormingBar {
         target_tz: &Tz,
         index_name: Option<&str>,
         check: &mut CheckI64<'_>,
-        scope: &mut BudgetScope<'_>,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<FormingTransition<'a, 'e>, TimeError> {
-        self.admit_in(scope)?;
+        let leases = {
+            let mut scope = budget.scope();
+            self.admit_in(&mut scope)?;
+            scope.commit_leased()
+        };
         let raw = self.raw_bars_or_seed();
         let tz = raw.map_or_else(|| target_tz.clone(), |raw| raw.index().tz());
         check_tz_awareness(source_tz, &tz)?;
@@ -158,7 +219,7 @@ impl FormingBar {
             }
         }
         let admitted = match raw {
-            Some(raw) => raw.admit_data_rows_in_budget(fine, scope)?,
+            Some(raw) => raw.admit_data_rows_in_budget(fine, budget)?,
             None => {
                 self.spec.check(fine)?;
                 Cow::Borrowed(fine)
@@ -177,14 +238,20 @@ impl FormingBar {
             let FormingState::Open { bars, aggregate: Some(aggregate), .. } = &mut self.state else {
                 unreachable!("checked open aggregate");
             };
-            let next = aggregate.advance(borrowed, &self.spec, replace_fine, check, scope)?;
-            let row = next.current().try_clone_in_budget(scope)?;
+            let next = aggregate.advance(borrowed, &self.spec, replace_fine, check, budget)?;
+            let row = next.current().try_clone_in_budget(budget)?;
             let plan = bars.index().admit_input(borrowed.index())?.row_plan(0, 0)?;
-            let append = bars.prepare_row_append(borrowed, true, plan, scope)?;
+            let append = bars.prepare_row_append(borrowed, true, plan, budget)?;
             return Ok(FormingTransition {
-                publication: Publication::Tail { append, aggregate, next },
+                publication: Publication::Tail {
+                    append,
+                    aggregate,
+                    leases_dst: &mut self.leases,
+                    next,
+                },
                 rows: Some(row),
                 replaces_last: true,
+                leases,
             });
         }
         let name = match &self.state {
@@ -211,50 +278,72 @@ impl FormingBar {
             let run = if start == 0 && end == timestamps.len() {
                 Cow::Borrowed(fine)
             } else {
-                Cow::Owned(fine.slice_rows_in_budget(start, end, SliceMode::ReadOnly, scope)?)
+                Cow::Owned(fine.slice_rows_in_budget(start, end, SliceMode::ReadOnly, budget)?)
             };
             let stamps = &timestamps[start..end];
             let (bars, aggregate) = if start == 0 && replaces {
                 let FormingState::Open { bars, aggregate, .. } = &self.state else {
                     unreachable!("a replacement belongs to an open period");
                 };
-                let mut next = bars.try_clone_in_budget(scope)?;
+                let mut next = bars.try_clone_in_budget(budget)?;
                 let replace_fine = Some(stamps[0]) == last_ts;
                 let aggregate = if let (1, Some(aggregate)) = (stamps.len(), aggregate) {
-                    let aggregate = aggregate.advance(&run, &self.spec, replace_fine, check, scope)?;
-                    append_raw(&mut next, &run, scope)?;
+                    let aggregate = aggregate.advance(&run, &self.spec, replace_fine, check, budget)?;
+                    append_raw(&mut next, &run, budget)?;
                     aggregate
                 } else {
-                    append_raw(&mut next, &run, scope)?;
+                    append_raw(&mut next, &run, budget)?;
                     RunningAggregate::new_in_budget(
-                        &next, &self.spec, self.time_frame, &tz, Some(check), scope,
+                        &next, &self.spec, self.time_frame, &tz, Some(check), budget,
                     )?
                 };
                 (next, aggregate)
-            } else {
-                let run_bytes = slice_copy_bytes(&run, 0..run.height());
-                let seed_bytes = if run.height() == 1 {
-                    CheckpointFold::seed_bytes(&run, &[0], &self.spec)
-                } else {
-                    0
-                };
-                let mut prefund = scope
-                    .workspace(ROLE)
-                    .admit_batch(run.width(), run_bytes.saturating_add(seed_bytes))?;
-                prefund.release(run_bytes);
-                let bars = own_run(&run, stamps, name, &tz, scope)?;
-                prefund.release(seed_bytes);
-                let aggregate = RunningAggregate::new_in_budget(
-                    &bars, &self.spec, self.time_frame, &tz, Some(check), scope,
+            } else if stamps.windows(2).all(|pair| pair[0] < pair[1]) {
+                let key_arr = [key.0];
+                let positions = row_positions(run.height(), budget)?;
+                let plan = RunningAggregatePlan::new(
+                    &run,
+                    positions.as_slice(),
+                    &key_arr,
+                    &self.spec,
+                    budget,
                 )?;
-                drop(prefund);
+                let run_bytes = own_slice_bytes(&run, 0..run.height(), stamps);
+                let agg_bytes = plan.output_bytes(&self.spec);
+                let total_bytes = run_bytes.saturating_add(agg_bytes);
+                let mut scope = budget.scope();
+                let ((bar_names, bar_cols, bar_index), (agg_names, agg_cols, agg_index, checkpoint)) = {
+                    let mut sink = scope.pre_reserve(ROLE, run.width(), total_bytes)?;
+                    let (bar_names, bar_cols, bar_index) =
+                        own_slice_parts_in(&run, 0..run.height(), stamps, name, &tz, &mut sink)?;
+                    let agg = plan.execute_parts_in(
+                        &self.spec,
+                        name,
+                        &tz,
+                        Some(check),
+                        Some(bar_cols.as_slice()),
+                        &mut sink,
+                    ).map_err(VolasError::from)?;
+                    ((bar_names, bar_cols, bar_index), agg)
+                };
+                let bars = DataFrame::from_admitted_parts(bar_names, bar_cols, bar_index, &mut scope)?;
+                let aggregate = RunningAggregate::from_parts(
+                    agg_names, agg_cols, agg_index, checkpoint, &mut scope,
+                )?;
+                scope.commit();
+                drop(positions);
+                (bars, aggregate)
+            } else {
+                let bars = own_run(&run, stamps, name, &tz, budget)?;
+                let aggregate = RunningAggregate::new_in_budget(
+                    &bars, &self.spec, self.time_frame, &tz, Some(check), budget,
+                )?;
                 (bars, aggregate)
             };
-            bars.admit_storage_in(scope)?;
             if let Some(output) = &mut rows {
-                output.append_new_with_budget(aggregate.current(), scope)?;
+                output.append_new_with_budget(aggregate.current(), budget)?;
             } else {
-                rows = Some(aggregate.current().try_clone_in_budget(scope)?);
+                rows = Some(aggregate.current().try_clone_in_budget(budget)?);
             }
             state = Some(FormingState::open(bars, key, Some(aggregate)));
             start = end;
@@ -263,7 +352,7 @@ impl FormingBar {
             }
         }
         drop(admitted);
-        Ok(self.transition(state, rows, replaces))
+        Ok(self.transition_with_leases(state, rows, replaces, leases))
     }
 
     pub(crate) fn fold_bar_checked(
@@ -285,16 +374,19 @@ impl FormingBar {
         check: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> std::result::Result<FoldOutcome, TimeError> {
         let (_, incoming_tz) = require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
-        let mut scope = budget.scope();
         if row >= bar.height() {
-            self.validate_fine_bar(bar, &mut scope)?;
+            self.validate_fine_bar(bar, budget)?;
         }
-        let fine = single_row_slice(bar, row, &mut scope)?;
+        let fine = single_row_slice(bar, row, budget)?;
         let (timestamps, _) = require_datetime(fine.index(), false, "an open period needs a DatetimeIndex")?;
         let tz = self.raw_bars_or_seed().map_or_else(|| incoming_tz.clone(), |raw| raw.index().tz());
         let closed = self.open_key_ns();
         let replace_fine = self.last_ts() == Some(timestamps[0]);
-        self.admit_in(&mut scope)?;
+        let _held = {
+            let mut scope = budget.scope();
+            self.admit_in(&mut scope)?;
+            scope.commit_leased()
+        };
         let key = InstantNs(self.time_frame.period_start(timestamps[0], &tz)?);
         if rollover_only && closed.is_some_and(|closed| key <= closed) {
             return Err(VolasError::Value(
@@ -302,10 +394,9 @@ impl FormingBar {
             ).into());
         }
         let transition = self.prepare(
-            FormingEdit::Append { fine: &fine, tz: &tz, index_name: bar.index().name() }, check, &mut scope,
+            FormingEdit::Append { fine: &fine, tz: &tz, index_name: bar.index().name() }, check, budget,
         )?;
         let row = transition.land_with_rows().expect("a fine bar produces a coarse row");
-        scope.commit();
         Ok(match closed.filter(|closed| *closed != key) {
             Some(closed_key) => FoldOutcome::RolledOver { closed_key: closed_key.0, new_row: row },
             None => FoldOutcome::Updated { row, replaced_last_fine: replace_fine },
@@ -322,17 +413,13 @@ fn own_run(
 ) -> Result<DataFrame> {
     let strict = timestamps.windows(2).all(|pair| pair[0] < pair[1]);
     let end = if strict { fine.height() } else { 1 };
-    let mut scope = budget.scope();
-    let mut bars = own_slice(fine, 0..end, &timestamps[..end], name, tz, &mut scope)?;
+    let mut bars = own_slice(fine, 0..end, &timestamps[..end], name, tz, budget)?;
     if !strict {
         for row in 1..fine.height() {
-            let mut scratch = scope.scope();
-            let incoming = single_row_slice(fine, row, &mut scratch)?;
-            bars.append_in_window(&incoming, 0, 0, &mut scratch)?;
-            scratch.commit();
+            let incoming = single_row_slice(fine, row, budget)?;
+            bars.append_in_window(&incoming, 0, 0, budget)?;
         }
     }
-    scope.commit();
     Ok(bars)
 }
 
@@ -341,10 +428,8 @@ fn append_raw(bars: &mut DataFrame, fine: &DataFrame, budget: &mut MemoryBudget)
         return bars.append_in_window(fine, 0, 0, budget);
     }
     for row in 0..fine.height() {
-        let mut scope = budget.scope();
-        let incoming = single_row_slice(fine, row, &mut scope)?;
-        bars.append_in_window(&incoming, 0, 0, &mut scope)?;
-        scope.commit();
+        let incoming = single_row_slice(fine, row, budget)?;
+        bars.append_in_window(&incoming, 0, 0, budget)?;
     }
     Ok(())
 }

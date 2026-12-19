@@ -5,7 +5,7 @@ use volas_compute::resume::{
     input_error_at_row, IndicatorCodec, IndicatorKernel, RetentionPolicy,
     StepOutcome,
 };
-use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
+use volas_core::materialization::MemoryBudget;
 use volas_core::{Column, VolasError};
 use volas_compute::IndicatorOptions;
 
@@ -74,8 +74,11 @@ fn trace_allocations<T>(fail_at: Option<usize>, run: impl FnOnce() -> T) -> (T, 
     (result, trace)
 }
 
-fn workspace(bytes: u128) -> AdmittedWorkspace {
-    MemoryBudget::with_cap(Some(bytes as u64)).workspace("compute resume test")
+fn with_sink<R>(bytes: u128, f: impl FnOnce(&mut volas_core::materialization::AllocSink<'_, '_>) -> R) -> R {
+    let mut budget = MemoryBudget::with_cap(bytes as u64);
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("compute resume test");
+    f(&mut sink)
 }
 
 #[test]
@@ -87,7 +90,9 @@ fn recursive_ppo_checkpoints_preserve_both_ema_legs_on_a_ramp() {
     assert_ne!(kernel.retention_policy(), RetentionPolicy::CoveredPrefix);
 
     let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
-    let ws = workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut ws = ws_scope.sink("compute resume test");
     let prices = Column::f64((0..12).map(|i| 100.0 + (i as f64) * 1.25).collect());
 
     // Capture on either side of the slow seed.
@@ -106,7 +111,7 @@ fn recursive_ppo_checkpoints_preserve_both_ema_legs_on_a_ramp() {
             initial: None,
         })
         .unwrap()
-        .capture(&ws)
+        .capture(&mut ws)
         .unwrap();
     assert_eq!(pass.marks.len(), 3);
     assert_eq!(pass.end.word_len(), codec.state_words_for_prefix(10).unwrap());
@@ -114,10 +119,9 @@ fn recursive_ppo_checkpoints_preserve_both_ema_legs_on_a_ramp() {
     // The ramp EMAs lag by 1.5 and 2.5 input steps, respectively.
     let mut after_words = vec![0.0; pass.end.word_len()];
     codec.write_words(&pass.end, &mut after_words).unwrap();
-    let budget = MemoryBudget::with_cap(Some(1 << 20));
-    let mut decoded = codec.restore(&after_words, &budget.workspace("indicator checkpoint")).unwrap();
+    let mut decoded = with_sink(1 << 20, |sink| codec.restore(&after_words, sink)).unwrap();
     let step = codec
-        .advance_row(&mut decoded, 10, &[Some(112.5)], codec.clock(), &ws)
+        .advance_row(&mut decoded, 10, &[Some(112.5)], codec.clock(), &mut ws)
         .unwrap();
     let StepOutcome::Value(Some(val)) = step else {
         panic!("expected numeric value from resumed RecursivePpo");
@@ -128,8 +132,8 @@ fn recursive_ppo_checkpoints_preserve_both_ema_legs_on_a_ramp() {
     let mark5 = &pass.marks.as_slice().iter().find(|(row, _)| *row == 5).unwrap().1;
     let mut mark5_words = vec![0.0; mark5.word_len()];
     codec.write_words(mark5, &mut mark5_words).unwrap();
-    let mut early = codec.restore(&mark5_words, &ws).unwrap();
-    let step = codec.advance_row(&mut early, 5, &[Some(106.25)], codec.clock(), &ws).unwrap();
+    let mut early = codec.restore(&mark5_words, &mut ws).unwrap();
+    let step = codec.advance_row(&mut early, 5, &[Some(106.25)], codec.clock(), &mut ws).unwrap();
     assert_eq!(step, StepOutcome::Value(Some((104.375 - 103.125) / 103.125 * 100.0)));
 }
 
@@ -181,7 +185,7 @@ fn recursive_ppo_column_recovers_kama_windows_spanning_many_binades() {
             IndicatorOptions::default(),
         ).unwrap();
         let input = Column::f64(prices.clone());
-        let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut MemoryBudget::with_cap(Some(1 << 20))).unwrap();
+        let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut MemoryBudget::with_cap(1 << 20)).unwrap();
         assert_eq!(output.len(), prices.len());
         assert!((0..period).all(|row| !output.is_valid(row)));
         for row in period..period + 8 {
@@ -198,11 +202,11 @@ fn recursive_ppo_column_recovers_kama_windows_spanning_many_binades() {
         // and the workspace owner fit exactly, leaving no room during the slow pass.
         let cap = volas_core::materialization::vec_bytes::<f64>(prices.len())
             + volas_core::materialization::wide_spill_bytes();
-        let mut budget = MemoryBudget::with_cap(Some(cap as u64));
+        let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap as u64);
         let error = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget).unwrap_err();
         assert!(matches!(&error, VolasError::Memory(_)),
             "period {period}: {error}");
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(budget_h.committed(), 0);
     }
 }
 
@@ -239,10 +243,10 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
         let input = Column::f64(rows.to_vec());
         let output_bytes = volas_core::materialization::vec_bytes::<f64>(rows.len());
         let admitted = stage_bytes + output_bytes + volas_core::materialization::wide_spill_bytes();
-        let mut budget = MemoryBudget::with_cap(Some(admitted as u64));
+        let (budget_h, mut budget) = volas_core::test_support::capped_budget(admitted as u64);
         let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget);
         if output.is_err() {
-            assert_eq!(budget.committed(), 0);
+            assert_eq!(budget_h.committed(), 0);
         }
         output
     };
@@ -254,7 +258,9 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
 
 #[test]
 fn restore_rejects_malformed_words_without_panicking() {
-    let ws = workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut ws = ws_scope.sink("compute resume test");
     let prices = Column::f64((0..12).map(|i| 100.0 + (i as f64) * 1.25).collect());
     let options = IndicatorOptions::default();
     let cases: [(IndicatorCodec, Vec<&Column>); 3] = [
@@ -274,22 +280,24 @@ fn restore_rejects_malformed_words_without_panicking() {
     ];
 
     for (codec, inputs) in &cases {
-        let budget = MemoryBudget::with_cap(Some(1 << 20));
+        let mut budget = MemoryBudget::with_cap(1 << 20);
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("indicator checkpoint");
         // Empty and truncated slices must return Err, never panic.
-        assert!(codec.restore(&[], &budget.workspace("indicator checkpoint")).is_err());
-        assert!(codec.restore(&[0.0; 4], &budget.workspace("indicator checkpoint")).is_err());
+        assert!(codec.restore(&[], &mut sink).is_err());
+        assert!(codec.restore(&[0.0; 4], &mut sink).is_err());
 
-        let state = codec.capture(inputs, 0, 0..8, &ws).unwrap();
+        let state = codec.capture(inputs, 0, 0..8, &mut ws).unwrap();
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
 
         // Valid round-trip succeeds.
-        assert!(codec.restore(&words, &budget.workspace("indicator checkpoint")).is_ok());
+        assert!(codec.restore(&words, &mut sink).is_ok());
 
         // Corrupted schema word returns Err.
         let mut bad_schema = words.clone();
         bad_schema[0] = -1.0;
-        assert!(codec.restore(&bad_schema, &budget.workspace("indicator checkpoint")).is_err());
+        assert!(codec.restore(&bad_schema, &mut sink).is_err());
 
         // Negative zero injected into integer/count slots returns Err.
         let mut neg_zero = words.clone();
@@ -299,11 +307,11 @@ fn restore_rejects_malformed_words_without_panicking() {
                 break;
             }
         }
-        assert!(codec.restore(&neg_zero, &budget.workspace("indicator checkpoint")).is_err());
+        assert!(codec.restore(&neg_zero, &mut sink).is_err());
 
         // NaN payload injected across the whole slice returns Err.
         let all_nan = vec![f64::NAN; words.len()];
-        assert!(codec.restore(&all_nan, &budget.workspace("indicator checkpoint")).is_err());
+        assert!(codec.restore(&all_nan, &mut sink).is_err());
     }
 }
 
@@ -320,17 +328,19 @@ fn step_outcome_distinguishes_value_and_rescale_declined() {
         IndicatorOptions::default(),
     )
     .unwrap();
-    let ws = workspace(64 * 1024);
-    let mut state = codec.start(0, &ws).unwrap();
+    let mut ws_budget = MemoryBudget::with_cap(64 * 1024);
+    let mut ws_scope = ws_budget.scope();
+    let mut ws = ws_scope.sink("compute resume test");
+    let mut state = codec.start(0, &mut ws).unwrap();
     assert_eq!(
         codec
-            .advance_row(&mut state, 0, &[Some(10.0)], codec.clock(), &ws)
+            .advance_row(&mut state, 0, &[Some(10.0)], codec.clock(), &mut ws)
             .unwrap(),
         StepOutcome::Value(None)
     );
     assert_eq!(
         codec
-            .advance_row(&mut state, 1, &[Some(20.0)], codec.clock(), &ws)
+            .advance_row(&mut state, 1, &[Some(20.0)], codec.clock(), &mut ws)
             .unwrap(),
         StepOutcome::Value(Some(15.0))
     );
@@ -353,12 +363,16 @@ fn row_offset_and_retention_helpers_expose_locked_contracts() {
     );
     let prices = Column::f64((1..=32).map(|i| i as f64).collect());
     let ema_peak = ema.peak_state_bytes_for_prefix(32).unwrap() as u64;
-    let ema_exact = MemoryBudget::with_cap(Some(ema_peak));
-    let _ = ema.capture(&[&prices], 0, 0..32, &ema_exact.workspace("ema exact")).unwrap();
+    let mut ema_exact = MemoryBudget::with_cap(ema_peak);
+    let mut ema_exact_scope = ema_exact.scope();
+    let mut ema_exact_sink = ema_exact_scope.sink("ema exact");
+    let _ = ema.capture(&[&prices], 0, 0..32, &mut ema_exact_sink).unwrap();
     if ema_peak > 0 {
-        let ema_tight = MemoryBudget::with_cap(Some(ema_peak - 1));
+        let mut ema_tight = MemoryBudget::with_cap(ema_peak - 1);
+        let mut ema_tight_scope = ema_tight.scope();
+        let mut ema_tight_sink = ema_tight_scope.sink("ema tight");
         assert!(matches!(
-            ema.capture(&[&prices], 0, 0..32, &ema_tight.workspace("ema tight")),
+            ema.capture(&[&prices], 0, 0..32, &mut ema_tight_sink),
             Err(VolasError::Memory(_))
         ));
     }
@@ -372,11 +386,15 @@ fn row_offset_and_retention_helpers_expose_locked_contracts() {
     assert_eq!(mavp.retention_policy(), RetentionPolicy::CoveredPrefix);
     let periods = Column::f64(vec![3.0; 32]);
     let mavp_peak = mavp.peak_state_bytes_for_prefix(32).unwrap() as u64;
-    let mavp_exact = MemoryBudget::with_cap(Some(mavp_peak));
-    let _ = mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_exact.workspace("mavp exact")).unwrap();
-    let mavp_tight = MemoryBudget::with_cap(Some(0));
+    let mut mavp_exact = MemoryBudget::with_cap(mavp_peak);
+    let mut mavp_exact_scope = mavp_exact.scope();
+    let mut mavp_exact_sink = mavp_exact_scope.sink("mavp exact");
+    let _ = mavp.capture(&[&prices, &periods], 0, 0..32, &mut mavp_exact_sink).unwrap();
+    let mut mavp_tight = MemoryBudget::with_cap(0);
+    let mut mavp_tight_scope = mavp_tight.scope();
+    let mut mavp_tight_sink = mavp_tight_scope.sink("mavp tight");
     assert!(matches!(
-        mavp.capture(&[&prices, &periods], 0, 0..32, &mavp_tight.workspace("mavp tight")),
+        mavp.capture(&[&prices, &periods], 0, 0..32, &mut mavp_tight_sink),
         Err(VolasError::Memory(_))
     ));
 }
@@ -385,38 +403,35 @@ fn row_offset_and_retention_helpers_expose_locked_contracts() {
 mod checkpoint_validation {
     use volas_compute::metadata::RecursivePpo;
     use volas_compute::{IndicatorCodec, IndicatorKernel};
-    use volas_core::materialization::AdmittedWorkspace;
     use volas_core::{Column, MemoryBudget, NanPolicy};
     use volas_compute::IndicatorOptions;
 
-    fn budget() -> MemoryBudget {
-        MemoryBudget::host_default()
-    }
-
-    fn ample_workspace() -> AdmittedWorkspace {
-        MemoryBudget::with_cap(Some(64 * 1024 * 1024)).workspace("resume window test")
-    }
-
     #[test]
     fn tillson_checkpoint_roundtrips_underflowing_cascade_state() {
-        let b = budget();
+        let mut b = MemoryBudget::unbounded();
+        let mut b_scope = b.scope();
+        let mut b_sink = b_scope.sink("indicator checkpoint");
         let codec = IndicatorCodec::new(
             IndicatorKernel::Tillson { period: 5, vfactor: 0.7 },
             IndicatorOptions::default(),
         )
         .unwrap();
         let data = Column::f64(vec![f64::from_bits(1), 0.0, 0.0, 0.0, 0.0]);
-        let ws = ample_workspace();
-        let state = codec.capture(&[&data], 0, 0..5, &ws).unwrap();
+        let mut ws_budget = MemoryBudget::with_cap(64 * 1024 * 1024);
+        let mut ws_scope = ws_budget.scope();
+        let mut ws = ws_scope.sink("resume window test");
+        let state = codec.capture(&[&data], 0, 0..5, &mut ws).unwrap();
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
-        let decoded = codec.restore(&words, &b.workspace("indicator checkpoint"));
+        let decoded = codec.restore(&words, &mut b_sink);
         assert!(decoded.is_ok(), "Tillson checkpoint must roundtrip: {:?}", decoded.err());
     }
 
     #[test]
     fn smi_checkpoint_roundtrips_after_scale_switch() {
-        let b = budget();
+        let mut b = MemoryBudget::unbounded();
+        let mut b_scope = b.scope();
+        let mut b_sink = b_scope.sink("indicator checkpoint");
         let codec = IndicatorCodec::new(
             IndicatorKernel::StochasticMomentum { period: 1, smoothing: 3, signal: None },
             IndicatorOptions::default(),
@@ -425,11 +440,13 @@ mod checkpoint_validation {
         let high = Column::f64(vec![5e-324, 1e308]);
         let low = Column::f64(vec![0.0, -1e308]);
         let close = Column::f64(vec![5e-324, 0.0]);
-        let ws = ample_workspace();
-        let state = codec.capture(&[&high, &low, &close], 0, 0..2, &ws).unwrap();
+        let mut ws_budget = MemoryBudget::with_cap(64 * 1024 * 1024);
+        let mut ws_scope = ws_budget.scope();
+        let mut ws = ws_scope.sink("resume window test");
+        let state = codec.capture(&[&high, &low, &close], 0, 0..2, &mut ws).unwrap();
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
-        let decoded = codec.restore(&words, &b.workspace("indicator checkpoint"));
+        let decoded = codec.restore(&words, &mut b_sink);
         assert!(decoded.is_ok(), "SMI checkpoint must roundtrip: {:?}", decoded.err());
     }
 
@@ -441,8 +458,10 @@ mod checkpoint_validation {
         )
         .unwrap();
         let data = Column::f64(vec![1.0, 2.0, 3.0]);
-        let ws = ample_workspace();
-        let state = codec.capture(&[&data], 0, 0..2, &ws).unwrap();
+        let mut ws_budget = MemoryBudget::with_cap(64 * 1024 * 1024);
+        let mut ws_scope = ws_budget.scope();
+        let mut ws = ws_scope.sink("resume window test");
+        let state = codec.capture(&[&data], 0, 0..2, &mut ws).unwrap();
         let width = state.word_len();
         let mut current = vec![0.0; width];
         codec.write_words(&state, &mut current).unwrap();
@@ -450,8 +469,8 @@ mod checkpoint_validation {
         current[width - 1] = f64::NAN;
         let sentinel = vec![42.5; width];
         let mut candidate = sentinel.clone();
-        let res = codec.restore(&current, &ws).and_then(|mut live| {
-            codec.advance_row(&mut live, 2, &[Some(3.0)], codec.clock(), &ws)?;
+        let res = codec.restore(&current, &mut ws).and_then(|mut live| {
+            codec.advance_row(&mut live, 2, &[Some(3.0)], codec.clock(), &mut ws)?;
             codec.write_words(&live, &mut candidate)?;
             Ok(())
         });
@@ -467,8 +486,7 @@ fn regression_recovery_fits_the_admitted_column_peak_during_allocation() {
     let input = Column::f64((0..16).map(|i| if i % 2 == 0 { f64::MAX } else { -f64::MAX }).collect());
     let cap = (volas_core::materialization::vec_bytes::<f64>(2 * 16)
         + volas_core::materialization::wide_spill_bytes()) as usize;
-    let mut budget = MemoryBudget::with_cap(Some(cap as u64));
-    let _ = budget.workspace("warm");
+    let mut budget = MemoryBudget::with_cap(cap as u64);
     let (result, trace) = trace_allocations(None, || {
         linearreg_slope(&input, 4, 0, IndicatorOptions::default(), &mut budget)
     });
@@ -478,13 +496,13 @@ fn regression_recovery_fits_the_admitted_column_peak_during_allocation() {
     // The centered dot product is -2·MAX and the squared abscissae sum to 5.
     assert_eq!(column.get_f64(3), -2.0 * (f64::MAX / 5.0));
 
-    let mut budget = MemoryBudget::with_cap(Some(cap as u64));
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap as u64);
     let (failure, trace) = trace_allocations(Some(1), || {
         linearreg_slope(&input, 4, 0, IndicatorOptions::default(), &mut budget)
     });
     assert!(matches!(failure, Err(VolasError::Memory(_))));
     assert_eq!(trace.refusals, 1);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[test]
@@ -496,8 +514,7 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     let input = Column::f64(prices);
     let cap = (volas_core::materialization::vec_bytes::<f64>(32 + 2 * ppo.state_len())
         + volas_core::materialization::wide_spill_bytes()) as usize;
-    let mut budget = MemoryBudget::with_cap(Some(cap as u64));
-    let _ = budget.workspace("warm");
+    let mut budget = MemoryBudget::with_cap(cap as u64);
     let (result, trace) = trace_allocations(None, || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
     let column = result.unwrap();
     assert!(trace.peak <= cap + 512, "{} > {cap} + 512", trace.peak);
@@ -507,11 +524,11 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     let expected = (35.0 - slow) / slow * 100.0;
     assert!((column.get_f64(15) - expected).abs() < 1e-13);
 
-    let mut budget = MemoryBudget::with_cap(Some(cap as u64));
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap as u64);
     let (failure, trace) = trace_allocations(Some(2), || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
     assert!(matches!(failure, Err(VolasError::Memory(_))));
     assert_eq!(trace.refusals, 1);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[cfg(volas_test_work)]
@@ -521,7 +538,9 @@ fn wide_ppo_updates_a_constant_number_of_tail_slots_and_retains_capture_words() 
     use volas_core::PhysicalRow;
 
     const ROWS: usize = 768;
-    let storage = workspace(1 << 20);
+    let mut storage_budget = MemoryBudget::with_cap(1 << 20);
+    let mut storage_scope = storage_budget.scope();
+    let mut storage = storage_scope.sink("compute resume test");
     let normalized: Vec<_> = (0..ROWS).map(|row| 1.0 + (row % 2) as f64).collect();
     let prices = Column::f64(normalized.iter().map(|price| price * 2.0_f64.powi(-920)).collect());
     for period in [32, 256] {
@@ -530,7 +549,7 @@ fn wide_ppo_updates_a_constant_number_of_tail_slots_and_retains_capture_words() 
             Default::default(),
         ).unwrap();
         let output = codec
-            .column(&[&prices], PhysicalRow(0), &mut MemoryBudget::with_cap(Some(1 << 20)))
+            .column(&[&prices], PhysicalRow(0), &mut MemoryBudget::with_cap(1 << 20))
             .unwrap();
         let row = ROWS - 1;
         let fast = naive_kama(&normalized, 2);
@@ -548,7 +567,7 @@ fn wide_ppo_updates_a_constant_number_of_tail_slots_and_retains_capture_words() 
                 initial: None,
             })
             .unwrap()
-            .capture(&storage)
+            .capture(&mut storage)
             .unwrap();
         assert_eq!(pass.marks.len(), marks.len());
         for (mark, (end, state)) in marks.iter().zip(pass.marks.as_slice().iter()) {
@@ -556,7 +575,7 @@ fn wide_ppo_updates_a_constant_number_of_tail_slots_and_retains_capture_words() 
             let mut words = vec![0.0; state.word_len()];
             codec.write_words(state, &mut words).unwrap();
             assert_eq!(words.len(), codec.state_words_for_prefix(*end).unwrap());
-            assert_eq!(codec.restore(&words, &storage).unwrap().cursor().next_row, *end);
+            assert_eq!(codec.restore(&words, &mut storage).unwrap().cursor().next_row, *end);
         }
     }
 }

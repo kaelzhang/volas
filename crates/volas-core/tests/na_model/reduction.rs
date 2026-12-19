@@ -1,7 +1,7 @@
 use super::{mask, scalars};
 use volas_core::{
-    reduce_scalars, Column, CombineOp, DType, MemoryBudget, NanPolicy, NumericFold, Reduction,
-    ReductionOptions, Scalar, VolasError,
+    reduce_scalars, BudgetLedgerHandle, Column, CombineOp, DType, MemoryBudget, NanPolicy,
+    NumericFold, Reduction, ReductionOptions, Scalar, VolasError,
 };
 
 #[test]
@@ -9,7 +9,7 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
     let text = Column::str_from_options([Some("b"), Some("a"), None, Some("a"), Some("c")].map(|v| v.map(str::to_owned)));
     let epoch = 9_007_199_254_740_992;
     let dates = Column::datetime_with(vec![epoch + 1, epoch, i64::MIN, epoch, epoch + 2], mask(&[true, true, false, true, true])).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let defaults = ReductionOptions::default();
     let skip_none = ReductionOptions { skipna: false, ..defaults };
     let min_two = ReductionOptions { min_count: 2, ..defaults };
@@ -48,9 +48,10 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
         assert_eq!(maximum.validity_mask(true).unwrap(), [true, true, false, false, false]);
         assert!(maximum.equals(&expected));
 
-        let mut tight = MemoryBudget::with_cap(Some(0));
+        let tight_h = BudgetLedgerHandle::with_cap(0);
+        let mut tight = tight_h.open_budget();
         assert!(matches!(source.cumulatively_reduce(Reduction::Max, defaults, &mut tight), Err(VolasError::Memory(_))));
-        assert_eq!(tight.committed(), 0);
+        assert_eq!(tight_h.committed(), 0);
     }
 }
 
@@ -81,7 +82,7 @@ fn arg_extreme_with_options_propagates_valid_nan_and_ignores_masked_nan() {
 
 #[test]
 fn reductions_distinguish_empty_identity_nan_and_exact_integer_results() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let defaults = ReductionOptions::default();
     let empty = Column::na_of(DType::F32, 2).unwrap();
     assert_eq!(empty.reduce(Reduction::Sum, None, defaults, &mut budget).unwrap(), Scalar::NA(DType::F32));
@@ -106,15 +107,15 @@ fn reductions_distinguish_empty_identity_nan_and_exact_integer_results() {
     let mut fold = NumericFold::new(DType::F64, Reduction::Sum, raise, &mut budget).unwrap();
     fold.push(Scalar::F64(3.0), &mut budget).unwrap();
     assert_eq!(fold.count(), 1);
-    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::F64(3.0));
+    assert_eq!(fold.finish_in_budget(&mut budget).unwrap(), Scalar::F64(3.0));
     fold.push(Scalar::F64(f64::NAN), &mut budget).unwrap();
     assert_eq!(fold.count(), 2);
-    assert!(matches!(fold.finish_in_budget(&budget), Err(VolasError::Value(_))));
+    assert!(matches!(fold.finish_in_budget(&mut budget), Err(VolasError::Value(_))));
 }
 
 #[test]
 fn reduction_matrix_preserves_na_and_applies_nan_policy_to_valid_values() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let defaults = ReductionOptions::default();
     let ints = Column::i64_with(vec![1, 7, 3], mask(&[true, false, true])).unwrap();
     let floats = Column::f64_with(vec![3.0, 2.0, f64::NAN, 1.0], mask(&[true, false, true, true])).unwrap();
@@ -146,36 +147,38 @@ fn reduction_matrix_preserves_na_and_applies_nan_policy_to_valid_values() {
 #[test]
 fn cloned_fold_resumes_from_exact_state_under_the_budget() {
     let options = ReductionOptions { min_count: 3, ..ReductionOptions::default() };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let mut fold = NumericFold::new(DType::F64, Reduction::Sum, options, &mut budget).unwrap();
     fold.push(Scalar::F64(1e308), &mut budget).unwrap();
     fold.push(Scalar::F64(3.0), &mut budget).unwrap();
-    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::NA(DType::F64));
+    assert_eq!(fold.finish_in_budget(&mut budget).unwrap(), Scalar::NA(DType::F64));
 
     let bytes = u64::try_from(fold.clone_bytes()).unwrap();
-    let mut too_small = MemoryBudget::with_cap(Some(bytes - 1));
+    let too_small_h = BudgetLedgerHandle::with_cap(bytes - 1);
+    let mut too_small = too_small_h.open_budget();
     assert!(matches!(fold.try_clone_in(&mut too_small), Err(VolasError::Memory(_))));
-    assert_eq!(too_small.committed(), 0);
+    assert_eq!(too_small_h.committed(), 0);
 
-    let mut exact_budget = MemoryBudget::with_cap(Some(bytes));
+    let exact_h = BudgetLedgerHandle::with_cap(bytes);
+    let mut exact_budget = exact_h.open_budget();
     let mut copy = fold.try_clone_in(&mut exact_budget).unwrap();
-    assert_eq!(exact_budget.committed(), u128::from(bytes));
+    assert_eq!(exact_h.committed(), u128::from(bytes));
     assert_eq!(copy.count(), 2);
     copy.push(Scalar::F64(-1e308), &mut exact_budget).unwrap();
-    assert_eq!(copy.finish_in_budget(&exact_budget).unwrap(), Scalar::F64(3.0));
+    assert_eq!(copy.finish_in_budget(&mut exact_budget).unwrap(), Scalar::F64(3.0));
     assert_eq!(fold.count(), 2);
-    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::NA(DType::F64));
+    assert_eq!(fold.finish_in_budget(&mut budget).unwrap(), Scalar::NA(DType::F64));
 }
 
 #[test]
 fn cloned_extremes_preserve_the_candidate_and_its_missing_states() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let defaults = ReductionOptions::default();
     let mut min = NumericFold::new(DType::I64, Reduction::Min, defaults, &mut budget).unwrap();
     min.push(Scalar::I64(i64::MIN), &mut budget).unwrap();
     let mut copy = min.try_clone_in(&mut budget).unwrap();
     copy.push(Scalar::I64(0), &mut budget).unwrap();
-    assert_eq!(copy.finish_in_budget(&budget).unwrap(), Scalar::I64(i64::MIN));
+    assert_eq!(copy.finish_in_budget(&mut budget).unwrap(), Scalar::I64(i64::MIN));
 
     for (missing, options) in [
         (Scalar::NA(DType::F32), ReductionOptions { skipna: false, ..defaults }),
@@ -188,11 +191,11 @@ fn cloned_extremes_preserve_the_candidate_and_its_missing_states() {
         match missing {
             Scalar::NA(_) => {
                 assert_eq!(copy.count(), 1);
-                assert_eq!(copy.finish_in_budget(&budget).unwrap(), Scalar::NA(DType::F32));
+                assert_eq!(copy.finish_in_budget(&mut budget).unwrap(), Scalar::NA(DType::F32));
             }
             _ => {
                 assert_eq!(copy.count(), 2);
-                assert!(matches!(copy.finish_in_budget(&budget).unwrap(), Scalar::F32(x) if x.is_nan()));
+                assert!(matches!(copy.finish_in_budget(&mut budget).unwrap(), Scalar::F32(x) if x.is_nan()));
             }
         }
     }
@@ -200,28 +203,30 @@ fn cloned_extremes_preserve_the_candidate_and_its_missing_states() {
 
 #[test]
 fn cloned_buffered_fold_prices_values_and_keeps_the_buffers_independent() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let mut fold = NumericFold::new(DType::F64, Reduction::Median, ReductionOptions::default(), &mut budget).unwrap();
     fold.push(Scalar::F64(2.0), &mut budget).unwrap();
     fold.push(Scalar::F64(4.0), &mut budget).unwrap();
 
     let bytes = u64::try_from(fold.clone_bytes()).unwrap();
-    let mut too_small = MemoryBudget::with_cap(Some(bytes - 1));
+    let too_small_h = BudgetLedgerHandle::with_cap(bytes - 1);
+    let mut too_small = too_small_h.open_budget();
     assert!(matches!(fold.try_clone_in(&mut too_small), Err(VolasError::Memory(_))));
-    assert_eq!(too_small.committed(), 0);
-    let mut exact_budget = MemoryBudget::with_cap(Some(bytes));
+    assert_eq!(too_small_h.committed(), 0);
+    let mut exact_budget = MemoryBudget::with_cap(bytes);
     let copy = fold.try_clone_in(&mut exact_budget).unwrap();
-    let finish_budget = MemoryBudget::with_cap(Some(bytes + 80));
-    assert_eq!(copy.finish_in_budget(&finish_budget).unwrap(), Scalar::F64(3.0));
+    let mut finish_budget = MemoryBudget::with_cap(bytes + 80);
+    assert_eq!(copy.finish_in_budget(&mut finish_budget).unwrap(), Scalar::F64(3.0));
     fold.push(Scalar::F64(9.0), &mut budget).unwrap();
-    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::F64(4.0));
+    assert_eq!(fold.finish_in_budget(&mut budget).unwrap(), Scalar::F64(4.0));
     assert_eq!(copy.count(), 2);
-    assert_eq!(copy.finish_in_budget(&finish_budget).unwrap(), Scalar::F64(3.0));
+    assert_eq!(copy.finish_in_budget(&mut finish_budget).unwrap(), Scalar::F64(3.0));
 }
 
 #[test]
 fn scalar_reductions_classify_na_and_nan_before_precision_checks() {
-    let mut budget = MemoryBudget::with_cap(Some(0));
+    let budget_h = BudgetLedgerHandle::with_cap(0);
+    let mut budget = budget_h.open_budget();
     let defaults = ReductionOptions::default();
     let large = Scalar::I64(i64::MAX);
     let missing = Scalar::NA(DType::F64);
@@ -251,19 +256,20 @@ fn scalar_reductions_classify_na_and_nan_before_precision_checks() {
         reduce_scalars(&[large, Scalar::F64(f64::INFINITY)], Reduction::Var { ddof: 1 }, defaults, &mut budget).unwrap(),
         Scalar::F64(x) if x.is_nan()
     ));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[test]
 fn scalar_reductions_promote_participants_and_check_required_conversions() {
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     let options = ReductionOptions::default();
     let narrow = [Scalar::F32(3.0), Scalar::NA(DType::F64)];
     assert_eq!(reduce_scalars(&narrow, Reduction::Sum, options, &mut budget).unwrap(), Scalar::F32(3.0));
     let mixed = [Scalar::I32(7), Scalar::F32(3.5)];
     assert_eq!(reduce_scalars(&mixed, Reduction::Sum, options, &mut budget).unwrap(), Scalar::F64(10.5));
     assert_eq!(reduce_scalars(&mixed, Reduction::Median, options, &mut budget).unwrap(), Scalar::F64(5.25));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
     let large = [Scalar::I64(i64::MAX), Scalar::F32(1.0)];
     assert!(matches!(reduce_scalars(&large, Reduction::Sum, options, &mut budget), Err(VolasError::PrecisionLoss(_))));
     assert_eq!(reduce_scalars(&large, Reduction::Min, options, &mut budget).unwrap(), Scalar::F64(1.0));
@@ -299,14 +305,16 @@ fn moment_reductions_refuse_when_spill_exceeds_budget() {
     // Paired reductions (Corr, Cov): exact cap for left+right (36 * 2 * 8 = 576B) leaves 0B for spill.
     let paired_cap = (col.len() * 2 * size_of::<f64>()) as u64;
     for op in [Reduction::Corr, Reduction::Cov { ddof: 1 }] {
-        let mut tight = MemoryBudget::with_cap(Some(paired_cap));
+        let tight_h = BudgetLedgerHandle::with_cap(paired_cap);
+        let mut tight = tight_h.open_budget();
         let err = col.reduce(op, Some(&rev), opts, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "{op:?}: unexpected {err:?}");
-        assert_eq!(tight.committed(), 0, "{op:?} leaked budget on spill refusal");
+        assert_eq!(tight_h.committed(), 0, "{op:?} leaked budget on spill refusal");
 
-        let mut ample = MemoryBudget::host_default();
+        let ample_h = BudgetLedgerHandle::tracked();
+        let mut ample = ample_h.open_budget();
         assert!(matches!(col.reduce(op, Some(&rev), opts, &mut ample).unwrap(), Scalar::F64(_)));
-        assert_eq!(ample.committed(), 0);
+        assert_eq!(ample_h.committed(), 0);
     }
 
     // Unary moment reductions: capacity grows 0->4->8->16->32->64 (64 * 2 * 8 = 1024B) leaving 0B for spill.
@@ -318,13 +326,15 @@ fn moment_reductions_refuse_when_spill_exceeds_budget() {
         Reduction::Skew,
         Reduction::Kurt,
     ] {
-        let mut tight = MemoryBudget::with_cap(Some(unary_cap));
+        let tight_h = BudgetLedgerHandle::with_cap(unary_cap);
+        let mut tight = tight_h.open_budget();
         let err = col.reduce(op, None, opts, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "{op:?}: unexpected {err:?}");
-        assert_eq!(tight.committed(), 0, "{op:?} leaked budget on spill refusal");
+        assert_eq!(tight_h.committed(), 0, "{op:?} leaked budget on spill refusal");
 
-        let mut ample = MemoryBudget::host_default();
+        let ample_h = BudgetLedgerHandle::tracked();
+        let mut ample = ample_h.open_budget();
         assert!(matches!(col.reduce(op, None, opts, &mut ample).unwrap(), Scalar::F64(_)));
-        assert_eq!(ample.committed(), 0);
+        assert_eq!(ample_h.committed(), 0);
     }
 }

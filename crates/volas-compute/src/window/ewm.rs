@@ -551,7 +551,7 @@ impl EwmMetric {
 pub(super) fn evaluate(
     x: &[f64], y: &[f64], rows: &ObservationPlan,
     alpha: f64, adjust: bool, clock: Clock, minimum: usize, metric: EwmMetric,
-    out: &mut [f64], validity: &mut volas_core::AdmittedValidityBuilder<'_>,
+    out: &mut [f64], validity: &mut volas_core::AdmittedValidityBuilder<'_, '_>,
 ) -> volas_core::Result<()> {
     let paired = metric.paired();
     let finite = (0..x.len()).find(|&row| match rows.row(row) {

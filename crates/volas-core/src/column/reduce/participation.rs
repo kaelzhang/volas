@@ -119,22 +119,37 @@ enum FoldState<S> {
 }
 
 impl NumericFold {
+    pub(in crate::column) fn new_in(
+        source_dtype: DType,
+        operation: Reduction,
+        options: ReductionOptions,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Self> {
+        let mut sum_owner = None;
+        let mut fold = Self::new_with_sum(source_dtype, operation, options, || {
+            const ROLE: &str = "exact reduction accumulator";
+            let bytes = size_of::<SliceSum>() as u128;
+            let owner = sink.with_role(ROLE).reserve(1, bytes)?.into_owner(bytes)?;
+            let sum = crate::materialization::try_box(SliceSum::default(), ROLE)?;
+            sum_owner = Some(owner);
+            Ok(sum)
+        })?;
+        fold._owner = sum_owner;
+        Ok(fold)
+    }
+
     pub fn new(
         source_dtype: DType,
         operation: Reduction,
         options: ReductionOptions,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let mut sum_owner = None;
-        let mut fold = Self::new_with_sum(source_dtype, operation, options, || {
-            const ROLE: &str = "exact reduction accumulator";
-            let bytes = size_of::<SliceSum>() as u128;
-            let owner = budget.workspace(ROLE).reserve(1, bytes)?.into_owner(bytes)?;
-            let sum = crate::materialization::try_box(SliceSum::default(), ROLE)?;
-            sum_owner = Some(owner);
-            Ok(sum)
-        })?;
-        fold._owner = sum_owner;
+        let mut scope = budget.scope();
+        let fold = {
+            let mut sink = scope.sink("exact reduction accumulator");
+            Self::new_in(source_dtype, operation, options, &mut sink)?
+        };
+        scope.commit();
         Ok(fold)
     }
 
@@ -153,17 +168,23 @@ impl NumericFold {
     /// Copy the current accumulator and reserve budget for the independent state.
     pub fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let bytes = size_of::<Self>() as u128;
-        let copy_owner = budget
-            .workspace("reduction state copy")
-            .reserve(1, bytes)?
-            .into_owner(bytes)?;
-        let mut copy = self.try_clone_payload_in(budget)?;
-        copy._copy_owner = Some(copy_owner);
+        let mut scope = budget.scope();
+        let copy = {
+            let mut sink = scope.sink("reduction state copy");
+            let copy_owner = sink.reserve(1, bytes)?.into_owner(bytes)?;
+            let mut copy = self.try_clone_payload_in_sink(&mut sink)?;
+            copy._copy_owner = Some(copy_owner);
+            copy
+        };
+        scope.commit();
         Ok(copy)
     }
 
     /// Copy allocations whose enclosing fold slot has already been admitted.
-    pub(in crate::column) fn try_clone_payload_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+    pub(in crate::column) fn try_clone_payload_in_sink(
+        &self,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Self> {
         const ROLE: &str = "reduction state copy";
         let buffered = match &self.state {
             FoldState::Values(values) => values.len(),
@@ -175,7 +196,7 @@ impl NumericFold {
             _ => buffered as u128 * 2 * size_of::<f64>() as u128,
         };
         let payload_owner = if bytes != 0 {
-            Some(budget.workspace(ROLE).reserve(1, bytes)?.into_owner(bytes)?)
+            Some(sink.with_role(ROLE).reserve(1, bytes)?.into_owner(bytes)?)
         } else {
             None
         };
@@ -259,20 +280,48 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         })
     }
 
-    pub fn push(&mut self, value: Scalar, budget: &mut MemoryBudget) -> Result<()> {
+    pub(in crate::column) fn push_in(
+        &mut self,
+        value: Scalar,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<()> {
         let dtype = value.dtype();
         if dtype != self.source {
             return Err(VolasError::DType(format!("expected a {} reduction value, got {dtype}", self.source)));
         }
         let class = classify(value, self.options.nan_policy);
         if matches!(class, Row::Value | Row::Infinite) && !self.participation.nan {
-            self.accumulate(value, budget)?;
+            self.accumulate_in(value, sink)?;
         }
         self.participation.add(class);
         Ok(())
     }
 
+    pub fn push(&mut self, value: Scalar, budget: &mut MemoryBudget) -> Result<()> {
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("reduction values");
+            self.push_in(value, &mut sink)?;
+        }
+        scope.commit();
+        Ok(())
+    }
+
     pub(super) fn accumulate(&mut self, value: Scalar, budget: &mut MemoryBudget) -> Result<()> {
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("reduction values");
+            self.accumulate_in(value, &mut sink)?;
+        }
+        scope.commit();
+        Ok(())
+    }
+
+    pub(super) fn accumulate_in(
+        &mut self,
+        value: Scalar,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<()> {
         match &mut self.state {
             FoldState::Sum(sum) => sum.add(as_f64(value)?),
             FoldState::Product(product) => product.multiply(as_f64(value)?),
@@ -304,8 +353,8 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                     let next_cap = values.capacity().saturating_add(increment);
                     let total_bytes = reduction_values_bytes(next_cap);
                     // Charge space for the buffered values and the statistics' working copy.
-                    let owner = budget
-                        .workspace("reduction values")
+                    let owner = sink
+                        .with_role("reduction values")
                         .reserve(values.len() + 1, total_bytes)?
                         .into_owner(total_bytes)?;
                     values.try_reserve_exact(increment).map_err(|_| {
@@ -319,7 +368,10 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         Ok(())
     }
 
-    pub fn finish_in_budget(&self, budget: &MemoryBudget) -> Result<Scalar> {
+    pub(in crate::column) fn finish_in(
+        &self,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Scalar> {
         if let Some(result) = self.participation.special(self.dtype, self.operation, self.options)? {
             return Ok(result);
         }
@@ -344,7 +396,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             }
             FoldState::Extreme(best) => best.unwrap_or(Scalar::NA(self.dtype)),
             FoldState::Values(values) => {
-                let stat = self.statistic(values, budget)?;
+                let stat = self.statistic_in(values, sink)?;
                 if self.dtype == DType::F32 {
                     Scalar::F32(stat as f32)
                 } else {
@@ -354,13 +406,24 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         })
     }
 
-    fn statistic(&self, values: &[f64], budget: &MemoryBudget) -> Result<f64> {
+    pub fn finish_in_budget(&self, budget: &mut MemoryBudget) -> Result<Scalar> {
+        let mut scope = budget.scope();
+        let result = {
+            let mut sink = scope.sink("reduction moment spill");
+            self.finish_in(&mut sink)?
+        };
+        scope.commit();
+        Ok(result)
+    }
+
+    fn statistic_in(&self, values: &[f64], sink: &mut crate::AllocSink<'_, '_>) -> Result<f64> {
         if self.participation.undefined_moment(self.operation) {
             return Ok(f64::NAN);
         }
         let n = values.len();
-        let spill = budget.workspace("reduction moment spill").admit_wide_spill()?;
-        let spill_err = |_| budget.spill_over_budget(n, "reduction moment spill");
+        let mut spill_sink = sink.with_role("reduction moment spill");
+        let spill = spill_sink.admit_wide_spill()?;
+        let spill_err = |_| spill_sink.over_budget_for_spill("reduction moment spill");
         let result = match self.operation {
             Reduction::Mean => moments::mean(values),
             Reduction::Var { ddof } => moments::try_dispersion(values, ddof, Dispersion::Variance, &spill).map_err(spill_err)?,
@@ -369,23 +432,27 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             Reduction::Skew => moments::try_skew(values, &spill).map_err(spill_err)?,
             Reduction::Kurt => moments::try_kurt(values, &spill).map_err(spill_err)?,
             Reduction::Median | Reduction::Quantile { .. } => {
-                let q_ws = budget.workspace("quantile values");
-                let mut sorted = q_ws.vec::<f64>(n)?;
-                sorted.try_extend_from_slice(values, &q_ws)?;
-                let sorted = sorted.as_mut_slice();
-                match self.operation {
+                drop(spill);
+                let mut q_sink = spill_sink.with_role("quantile values");
+                let mut sorted = q_sink.vec::<f64>(n)?;
+                sorted.try_extend_from_slice(values, &mut q_sink)?;
+                let sorted_slice = sorted.as_mut_slice();
+                let res = match self.operation {
                     Reduction::Quantile { q, interpolation } => {
-                        sorted.sort_unstable_by(f64::total_cmp);
-                        interpolation.project_sorted(n, q, |rank| sorted[rank])
+                        sorted_slice.sort_unstable_by(f64::total_cmp);
+                        interpolation.project_sorted(n, q, |rank| sorted_slice[rank])
                     }
                     _ => {
-                        sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                        return Ok(moments::sorted_median(sorted));
+                        sorted_slice.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                        moments::sorted_median(sorted_slice)
                     }
-                }
+                };
+                drop(sorted);
+                return Ok(res);
             }
             _ => unreachable!("buffered statistic"),
         };
+        drop(spill);
         Ok(result)
     }
 

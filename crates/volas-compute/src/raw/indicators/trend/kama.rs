@@ -10,7 +10,7 @@ use crate::raw::smoothing;
 pub fn kama_pass(
     data: &[f64],
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if volas_core::missing::input_fact(data).is_bounded() {
         kama_pass_rows::<true>(data, period, workspace)
@@ -22,7 +22,7 @@ pub fn kama_pass(
 fn kama_pass_rows<const BOUNDED: bool>(
     data: &[f64],
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
     let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;

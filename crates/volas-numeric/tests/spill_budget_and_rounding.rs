@@ -10,17 +10,16 @@ use volas_numeric::quotient::{
     Quotient, QuotientSum, centered_quotient_ratio, interpolate_linear_gap,
 };
 use volas_numeric::state_words::decode_unsigned;
-use volas_numeric::wide::{Wide, WideExpansion, WideSum, try_wide_mean_in};
+use volas_numeric::wide::{FixedWide, Wide, WideExpansion, try_wide_mean_in};
 use volas_numeric::window::{
     PairStatistic, PeakWindow, SlidingBetaState, SlidingLinearState, SlidingPairState,
     SlidingShiftedSums, SlidingWideSums, SlidingWmaState, UnanchoredVariance,
     try_repair_wide_means,
 };
-use volas_numeric::{SpillAccount, SpillBudget, SpillExhausted};
+use volas_numeric::{SpillBudget, SpillExhausted};
 
-#[path = "support/spill_account.rs"]
-mod spill_account;
-use spill_account::allowance;
+mod support;
+use support::allowance;
 
 #[test]
 fn try_wide_mean_in_charges_ordered_mean_under_tight_budget() {
@@ -152,25 +151,27 @@ fn window_variance_single_window_respects_spill_budget() {
 fn wide_expansion_try_rounded_value_avoids_subnormal_double_rounding() {
     // (2 + 0.5 + 2^-126) * 2^-1074 is strictly above the midpoint 2.5 * 2^-1074,
     // so single rounding must yield 3 * 2^-1074 (not 2 * 2^-1074 from double rounding).
-    let mut above_even = WideSum::default();
-    above_even.try_add_bounded(Wide::new(1.0, -1073)).unwrap();
-    above_even.try_add_bounded(Wide::new(1.0, -1075)).unwrap();
-    above_even.try_add_bounded(Wide::new(1.0, -1200)).unwrap();
-    assert_eq!(above_even.try_rounded_value().unwrap().to_bits(), 3);
+    let above_even = FixedWide::<3>::from_terms([
+        Wide::new(1.0, -1073),
+        Wide::new(1.0, -1075),
+        Wide::new(1.0, -1200),
+    ]);
+    assert_eq!(above_even.as_expansion().try_rounded_value().unwrap().to_bits(), 3);
     assert_eq!(
-        above_even.try_rounded_value().unwrap().to_bits(),
+        above_even.as_expansion().try_rounded_value().unwrap().to_bits(),
         above_even.rounded_value().to_bits(),
     );
 
     // (3 + 0.5 - 2^-126) * 2^-1074 is strictly below 3.5 * 2^-1074, so it must
     // round down to 3 * 2^-1074 (not up to even 4 * 2^-1074).
-    let mut below_odd = WideSum::default();
-    below_odd.try_add_bounded(Wide::new(1.5, -1073)).unwrap();
-    below_odd.try_add_bounded(Wide::new(1.0, -1075)).unwrap();
-    below_odd.try_add_bounded(Wide::new(-1.0, -1200)).unwrap();
-    assert_eq!(below_odd.try_rounded_value().unwrap().to_bits(), 3);
+    let below_odd = FixedWide::<3>::from_terms([
+        Wide::new(1.5, -1073),
+        Wide::new(1.0, -1075),
+        Wide::new(-1.0, -1200),
+    ]);
+    assert_eq!(below_odd.as_expansion().try_rounded_value().unwrap().to_bits(), 3);
     assert_eq!(
-        below_odd.try_rounded_value().unwrap().to_bits(),
+        below_odd.as_expansion().try_rounded_value().unwrap().to_bits(),
         below_odd.rounded_value().to_bits(),
     );
 
@@ -472,7 +473,7 @@ fn paired_updates_refund_the_entire_failed_candidate() {
     for (x_spills_first, cap) in [
         (true, 0),
         (false, 0),
-        (true, WideExpansion::spill_bytes(WideSum::INLINE_WORDS + 1) as u128),
+        (true, WideExpansion::spill_bytes(WideExpansion::INLINE_WORDS + 1) as u128),
     ] {
         let (budget, account) = allowance(cap);
         let mut pairs = SlidingPairState::with_budget(&budget);
@@ -508,22 +509,22 @@ fn copied_quotient_expansions_share_storage_credit_and_refund_failed_copies() {
     for i in 0..18 {
         numerator.try_add_bounded(Wide::new(1.0, i * 60)).unwrap();
     }
-    let unit = WideSum::of(2.0);
+    let unit = FixedWide::<1>::of(2.0);
     let source = ledger.report().live_bytes;
     let term = QuotientSum::term_bytes();
-    let box_bytes = size_of::<(WideSum, WideSum)>();
+    let box_bytes = size_of::<(WideExpansion<'static>, WideExpansion<'static>)>();
     let copy_bytes = 18 * size_of::<Wide>();
     let extra = (term + box_bytes + copy_bytes) as u128;
     let mut quotient = QuotientSum::default();
 
     account.set_cap(source + extra - 1);
     assert_eq!(
-        quotient.try_add_weighted_expansion_ratio_in(&numerator, &unit, Wide::of(1.0), &ledger),
+        quotient.try_add_weighted_expansion_ratio_in(&numerator, unit.as_expansion(), Wide::of(1.0), &ledger),
         Err(SpillExhausted)
     );
     assert_eq!(ledger.report().live_bytes, source);
     account.set_cap(source + extra);
-    quotient.try_add_weighted_expansion_ratio_in(&numerator, &unit, Wide::of(1.0), &ledger).unwrap();
+    quotient.try_add_weighted_expansion_ratio_in(&numerator, unit.as_expansion(), Wide::of(1.0), &ledger).unwrap();
     assert_eq!(ledger.report().live_bytes, source + extra);
     drop(numerator);
     assert_eq!(ledger.report().live_bytes, extra);

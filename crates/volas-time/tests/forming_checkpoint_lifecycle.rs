@@ -1,3 +1,6 @@
+mod support;
+use support::{capped_budget, tracked_budget};
+
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{aggregate_period, AggSpec, CombineOp, FormingBar, FormingEdit, TimeError, TimeFrame};
 
@@ -13,12 +16,20 @@ fn restore_checks_grid_schema_period_and_complete_record() {
     let spec = AggSpec::new(CombineOp::Replace, [("label".into(), CombineOp::Keep)]);
     let source = text(&[1, 2], vec!["first".into(), "last".into()]);
     let display = aggregate_period(&source, &spec, interval, &Tz::Utc).unwrap();
-    let mut owner = MemoryBudget::host_default();
+    let mut owner = MemoryBudget::unbounded();
     let forming = FormingBar::from_bars(source, interval, spec, &mut owner).unwrap();
-    let mut budget = MemoryBudget::host_default();
-    let workspace = owner.workspace("period record");
-    let mut record = workspace.vec(0).unwrap();
-    forming.encode_state(&mut record, &workspace).unwrap();
+    let (handle, mut budget) = tracked_budget();
+    let record = {
+        let mut scope = owner.scope();
+        let record = {
+            let mut workspace = scope.sink("period record");
+            let mut record = workspace.vec(0).unwrap();
+            forming.encode_state(&mut record, &mut workspace).unwrap();
+            record
+        };
+        scope.commit();
+        record
+    };
 
     let off_grid = text(&[1], vec!["first".into()]);
     assert!(matches!(FormingBar::restore(&off_grid, record.as_slice(), &mut budget),
@@ -50,13 +61,13 @@ fn restore_checks_grid_schema_period_and_complete_record() {
     let mut trailing = record.as_slice().to_vec();
     trailing.push(0);
     assert!(FormingBar::restore(&display, &trailing, &mut budget).is_err());
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
 
     let restored = FormingBar::restore(&display, record.as_slice(), &mut budget).unwrap();
     assert_eq!(restored.spec().op_for("label"), CombineOp::Keep);
     assert!(restored.bars().unwrap().equals(forming.bars().unwrap()));
     drop(restored);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
 }
 
 #[test]
@@ -64,32 +75,38 @@ fn empty_seed_round_trip_keeps_raw_count_dtype_and_validates_overrides() {
     let raw = text(&[], Vec::new());
     let interval = TimeFrame::Sec1;
     let spec = AggSpec::new(CombineOp::Replace, [("label".into(), CombineOp::Count)]);
-    let mut source = MemoryBudget::host_default();
+    let mut source = MemoryBudget::unbounded();
     let holder = FormingBar::seeded(interval, spec, &raw, &mut source).unwrap();
     let mut display = raw.try_clone_in_budget(&mut source).unwrap();
     holder.type_empty_display(&mut display).unwrap();
-    let workspace = source.workspace("period record");
-    let mut record = workspace.vec(0).unwrap();
-    holder.encode_state(&mut record, &workspace).unwrap();
+    let record = {
+        let mut scope = source.scope();
+        let record = {
+            let mut workspace = scope.sink("period record");
+            let mut record = workspace.vec(0).unwrap();
+            holder.encode_state(&mut record, &mut workspace).unwrap();
+            record
+        };
+        scope.commit();
+        record
+    };
 
-    let mut serving = MemoryBudget::host_default();
+    let mut serving = MemoryBudget::unbounded();
     let mut holder = FormingBar::restore(&display, record.as_slice(), &mut serving).unwrap();
     let fine = text(&[1, 2], vec!["".into(), "data".into()]);
-    let mut scope = serving.scope();
     let next = holder.prepare(
         FormingEdit::Append { fine: &fine, tz: &Tz::Utc, index_name: None },
-        |_, _| Ok(()), &mut scope,
+        |_, _| Ok(()), &mut serving,
     ).unwrap();
     assert!(!next.replaces_last());
     assert_eq!(next.rows().unwrap().columns()[0].as_i64().unwrap(), [2]);
     next.land();
-    scope.commit();
     assert!(holder.bars().unwrap().equals(&fine));
 }
 
 #[test]
 fn text_periods_share_a_cap_and_retry_after_another_period_drops() {
-    let mut budget = MemoryBudget::with_cap(Some(768 * 1024));
+    let (handle, mut budget) = capped_budget(768 * 1024);
     let mut holders = Vec::new();
     for i in 0..16 {
         let result = FormingBar::from_bars(
@@ -104,19 +121,24 @@ fn text_periods_share_a_cap_and_retry_after_another_period_drops() {
     }
     assert!(holders.len() >= 2);
     let mut active = holders.pop().unwrap();
-    let held = budget.committed();
-    let filler = budget.workspace("held allocation").reserve(1, budget.remaining()).unwrap();
+    let held = handle.committed();
+    let remaining = handle.limit() - held;
+    let filler = {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("held allocation");
+        sink.reserve(1, remaining).unwrap()
+    };
     let correction = text(&[0], vec![String::new()]);
     assert!(matches!(active.fold_bar(&correction, 0, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
     assert_eq!(active.bars().unwrap().columns()[0].str_at(0).unwrap().len(), 12_000);
-    assert_eq!(budget.committed(), budget.limit());
+    assert_eq!(handle.committed(), handle.limit());
     drop(filler);
-    assert_eq!(budget.committed(), held);
+    assert_eq!(handle.committed(), held);
     drop(holders);
     let row = active.rollover(&text(&[1_000_000_000], vec![String::new()]), 0, &mut budget).unwrap();
     assert_eq!(row.columns()[0].str_at(0), Some(""));
     drop((row, active));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
 }
 
 #[test]
@@ -127,18 +149,26 @@ fn override_insertion_order_produces_one_canonical_record() {
         Some(Index::new(None, IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap()),
     ).unwrap();
     let entries = [("a".to_owned(), CombineOp::Keep), ("b".to_owned(), CombineOp::Sum)];
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let forward = FormingBar::from_bars(
         raw.try_clone().unwrap(), interval, AggSpec::new(CombineOp::Replace, entries.clone()), &mut budget,
     ).unwrap();
     let reverse = FormingBar::from_bars(
         raw.try_clone().unwrap(), interval, AggSpec::new(CombineOp::Replace, entries.into_iter().rev()), &mut budget,
     ).unwrap();
-    let workspace = budget.workspace("period record");
-    let mut left = workspace.vec(0).unwrap();
-    let mut right = workspace.vec(0).unwrap();
-    forward.encode_state(&mut left, &workspace).unwrap();
-    reverse.encode_state(&mut right, &workspace).unwrap();
+    let (left, right) = {
+        let mut scope = budget.scope();
+        let pair = {
+            let mut workspace = scope.sink("period record");
+            let mut left = workspace.vec(0).unwrap();
+            let mut right = workspace.vec(0).unwrap();
+            forward.encode_state(&mut left, &mut workspace).unwrap();
+            reverse.encode_state(&mut right, &mut workspace).unwrap();
+            (left, right)
+        };
+        scope.commit();
+        pair
+    };
     assert_eq!(left.as_slice(), right.as_slice());
     let display = aggregate_period(&raw, forward.spec(), interval, &Tz::Utc).unwrap();
     let restored = FormingBar::restore(&display, left.as_slice(), &mut budget).unwrap();

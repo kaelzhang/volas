@@ -89,9 +89,11 @@ type DlParts = PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sy
 impl DlExport<'_> {
     fn parts<T: Element + Clone + Send + Sync + 'static>(self, buffer: &Buffer<T>, code: u8, bits: u8) -> DlParts {
         if self.copy {
-            let ws = self.budget.workspace("DLPack copy cells");
-            let mut copy = ws.vec(buffer.len()).map_err(crate::errors::pyerr)?;
-            copy.try_extend_from_slice(buffer.as_slice(), &ws).map_err(crate::errors::pyerr)?;
+            let copy = crate::frame_budget::with_shared_sink(self.budget, "DLPack copy cells", |sink| {
+                let mut copy = sink.vec(buffer.len()).map_err(crate::errors::pyerr)?;
+                copy.try_extend_from_slice(buffer.as_slice(), sink).map_err(crate::errors::pyerr)?;
+                Ok(copy)
+            })?;
             let len = copy.len();
             let data = if copy.is_empty() { ptr::null_mut() } else { copy.as_slice().as_ptr() as *mut c_void };
             let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(copy);
@@ -118,7 +120,7 @@ pub(crate) fn column_to_dlpack<'py>(
     copy: Option<bool>,
     stream: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    column_to_dlpack_in(py, col, max_version, dl_device, copy, stream, &MemoryBudget::host_default())
+    column_to_dlpack_in(py, col, max_version, dl_device, copy, stream, &MemoryBudget::tracked())
 }
 
 pub(crate) fn column_to_dlpack_in<'py>(

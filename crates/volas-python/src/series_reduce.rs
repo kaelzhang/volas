@@ -21,7 +21,7 @@ impl PySeries {
     ) -> PyResult<Py<PyAny>> {
         let data = self.inner.data();
         let result = py.detach(|| {
-            data.reduce(operation, other, options, &mut MemoryBudget::host_default())
+            data.reduce(operation, other, options, &mut MemoryBudget::tracked())
         }).map_err(pyerr)?;
         scalar_to_numpy(py, result)
     }
@@ -29,7 +29,7 @@ impl PySeries {
     pub(crate) fn describe_with(&self, py: Python<'_>, options: ReductionOptions) -> PyResult<PySeries> {
         let col = self.inner.data();
         let data = py
-            .detach(|| col.describe(options, &mut MemoryBudget::host_default()))
+            .detach(|| col.describe(options, &mut MemoryBudget::tracked()))
             .map_err(pyerr)?;
         let labels: Vec<String> = volas_core::dataframe::reduce::DESCRIBE_LABELS
             .iter()
@@ -119,7 +119,7 @@ impl PySeries {
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let col = self.inner.data();
         let cell = py
-            .detach(|| col.reduce_extreme(false, options, &mut MemoryBudget::host_default()))
+            .detach(|| col.reduce_extreme(false, options, &mut MemoryBudget::tracked()))
             .map_err(pyerr)?;
         np_scalar_to_py(py, &cell, 0)
     }
@@ -142,7 +142,7 @@ impl PySeries {
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let col = self.inner.data();
         let cell = py
-            .detach(|| col.reduce_extreme(true, options, &mut MemoryBudget::host_default()))
+            .detach(|| col.reduce_extreme(true, options, &mut MemoryBudget::tracked()))
             .map_err(pyerr)?;
         np_scalar_to_py(py, &cell, 0)
     }

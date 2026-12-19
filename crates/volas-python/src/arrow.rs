@@ -14,7 +14,7 @@ use volas_arrow::{
     ArrowColumnImport, ArrowInput, BudgetImportOptions, ColumnSchema, FFI_ArrowArrayStream,
     FFI_ArrowSchema, ImportOptions,
 };
-use volas_core::{BudgetScope, Column, DType, MemoryBudget};
+use volas_core::{Column, DType, MemoryBudget};
 
 use crate::array_like::Materializes;
 use crate::errors::pyerr;
@@ -100,13 +100,16 @@ pub(crate) fn column_from_arrow_obj_in_budget(
     options: BudgetImportOptions,
     budget: &mut MemoryBudget,
 ) -> PyResult<Column> {
-    let mut scope = budget.scope();
-    let (import, empty) = column_import(obj, options, &scope)?;
+    let (import, empty) = column_import(obj, options, budget)?;
     let column = match empty {
         Some(dtype) => Column::na_of(dtype, 0),
-        None => obj.py().detach(|| import.finish(&mut scope)),
+        None => obj.py().detach(|| {
+            let mut scope = budget.scope();
+            let col = import.finish(&mut scope)?;
+            scope.commit();
+            Ok(col)
+        }),
     }.map_err(pyerr)?;
-    scope.commit();
     Ok(column)
 }
 
@@ -118,15 +121,21 @@ pub(crate) fn column_from_arrow_obj(
         let input = arrow_input(&method)?;
         return obj.py().detach(|| input.into_column(options)).map_err(pyerr);
     }
-    let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    let mut budget = match options.max_bytes {
+        Some(cap) => MemoryBudget::with_cap(cap),
+        None => MemoryBudget::tracked(),
+    };
     let data_options = BudgetImportOptions { copy: options.copy, nan_to_na: options.nan_to_na };
-    let mut scope = budget.scope();
-    let (import, empty) = column_import_with_cap(obj, data_options, &scope, true, true)?;
+    let (import, empty) = column_import_with_cap(obj, data_options, &budget, true, true)?;
     let column = match empty {
         Some(dtype) => Column::na_of(dtype, 0),
-        None => obj.py().detach(|| import.finish_standalone(&mut scope)),
+        None => obj.py().detach(|| {
+            let mut scope = budget.scope();
+            let col = import.finish_standalone(&mut scope)?;
+            scope.commit();
+            Ok(col)
+        }),
     }.map_err(pyerr)?;
-    scope.commit();
     Ok(column)
 }
 
@@ -142,9 +151,9 @@ pub(crate) fn chunked_array_module<'py>(
 /// Extract capsule pairs while their Python producers are live. Arrow owns the
 /// accumulated directory and its release callbacks.
 pub(crate) fn column_import(
-    obj: &Bound<'_, PyAny>, options: BudgetImportOptions, scope: &BudgetScope<'_>,
+    obj: &Bound<'_, PyAny>, options: BudgetImportOptions, budget: &MemoryBudget,
 ) -> PyResult<(ArrowColumnImport, Option<DType>)> {
-    column_import_with_cap(obj, options, scope, false, true)
+    column_import_with_cap(obj, options, budget, false, true)
 }
 
 /// Import a pandas `__arrow_array__()` result: either a C-Data array
@@ -399,7 +408,7 @@ mod tests {
         Python::attach(|py| {
             let inner =
                 volas_arrow::frame_to_c_stream_in_budget(
-                    &["x".into()], &[Column::i64(vec![10, 20])], 2, &mut MemoryBudget::host_default(),
+                    &["x".into()], &[Column::i64(vec![10, 20])], 2, &mut MemoryBudget::tracked(),
                 ).unwrap();
             let releases = Arc::new(AtomicUsize::new(0));
             let mut stream = FFI_ArrowArrayStream::empty();
@@ -426,7 +435,7 @@ mod tests {
             )
             .unwrap();
             let provider = module.getattr("OnceStream").unwrap().call1((cap,)).unwrap();
-            let frame = frame_from_arrow_obj_in(&provider, testing_import_options(), &mut MemoryBudget::host_default()).unwrap();
+            let frame = frame_from_arrow_obj_in(&provider, testing_import_options(), &mut MemoryBudget::tracked()).unwrap();
             assert_eq!(frame.names(), ["x"]);
             assert_eq!(frame.height(), 2);
             assert_eq!(frame.columns()[0].as_i64().unwrap(), &[10, 20]);
@@ -466,7 +475,7 @@ mod tests {
         crate::entry_budget::initialize();
         Python::attach(|py| {
             let cap =
-                frame_c_stream(py, &["a".into()], &[Column::i64(vec![4, 5])], 2, None, &mut MemoryBudget::host_default()).unwrap();
+                frame_c_stream(py, &["a".into()], &[Column::i64(vec![4, 5])], 2, None, &mut MemoryBudget::tracked()).unwrap();
             let module = PyModule::from_code(
                 py,
                 c_str!(
@@ -479,11 +488,11 @@ mod tests {
             )
             .unwrap();
             let shared = module.getattr("SharedStream").unwrap().call1((cap,)).unwrap();
-            let frame = frame_from_arrow_obj_in(&shared, testing_import_options(), &mut MemoryBudget::host_default()).unwrap();
+            let frame = frame_from_arrow_obj_in(&shared, testing_import_options(), &mut MemoryBudget::tracked()).unwrap();
             assert_eq!(frame.names(), ["a"]);
             assert_eq!(frame.height(), 2);
             assert_eq!(frame.columns()[0].as_i64().unwrap(), &[4, 5]);
-            let err = frame_from_arrow_obj_in(&shared, testing_import_options(), &mut MemoryBudget::host_default())
+            let err = frame_from_arrow_obj_in(&shared, testing_import_options(), &mut MemoryBudget::tracked())
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("already released"), "{err}");

@@ -19,13 +19,23 @@ fn chain_plan(node: &Ast) -> &ChainPlan {
     plan
 }
 
+fn join_segments_budget(segments: &[ColumnSegment<'_>], budget: &mut MemoryBudget) -> Result<Column> {
+    let mut scope = budget.scope();
+    let col = {
+        let mut sink = scope.sink("chain segment join");
+        volas_core::column::join::join_segments_in(segments, &mut sink)?
+    };
+    scope.commit();
+    Ok(col)
+}
+
 fn slice_tail(col: &Column, end_rel: usize, span: usize, budget: &mut MemoryBudget) -> Result<Column> {
     let keep = end_rel.min(span);
     let start = end_rel - keep;
     if start == 0 && end_rel == col.len() {
         return Ok(col.clone());
     }
-    Column::join_segments_in(&[ColumnSegment::Slice(col, start..end_rel)], budget)
+    join_segments_budget(&[ColumnSegment::Slice(col, start..end_rel)], budget)
 }
 
 /// Capture values, end state, and mark states for a chained directive over `rows`.
@@ -39,11 +49,14 @@ pub(super) fn capture_chain(
     budget: &mut MemoryBudget,
 ) -> ExecResult<(Column, ChainState, Vec<(usize, ChainState)>)> {
     let plan = chain_plan(node);
-    let mut scope = budget.scope();
-    let workspace = scope.workspace("chain capture");
 
     let mut slot_columns: Vec<Column> = Vec::with_capacity(plan.nodes.len());
-    let mut end_stages = workspace.vec(plan.nodes.len())?;
+    let mut end_stages = {
+        let mut scope = budget.scope();
+        let v = scope.sink("chain capture").vec(plan.nodes.len())?;
+        scope.commit();
+        v
+    };
     let mut mark_stages: Vec<(usize, volas_core::materialization::AdmittedVec<ChainStageState>)> =
         Vec::new();
 
@@ -66,7 +79,7 @@ pub(super) fn capture_chain(
             rel_start,
             rel_end,
             volas_core::SliceMode::ReadOnly,
-            &mut scope,
+            budget,
         )?;
         &stage_sliced
     };
@@ -83,9 +96,9 @@ pub(super) fn capture_chain(
             slot_columns
                 .iter()
                 .map(|c| {
-                    Column::join_segments_in(
+                    join_segments_budget(
                         &[ColumnSegment::Slice(c, slot_skip..slot_skip + stage_len)],
-                        &mut scope,
+                        budget,
                     )
                 })
                 .collect::<Result<_>>()?
@@ -101,7 +114,7 @@ pub(super) fn capture_chain(
             rows.clone(),
             marks,
             stage_initial.map(|s| &s.state),
-            &mut scope,
+            budget,
         )?
         .ok_or_else(|| VolasError::Value("chain stage lacks indicator codec".into()))?;
 
@@ -112,7 +125,7 @@ pub(super) fn capture_chain(
                 &super::bound(cmd),
                 &mut capture.end,
                 rows.end,
-                &mut scope,
+                budget,
             )?;
             for (mark_end, mark_state) in mark_vec.iter_mut() {
                 super::recurrence::retain_mavp_command(
@@ -120,7 +133,7 @@ pub(super) fn capture_chain(
                     &super::bound(cmd),
                     mark_state,
                     *mark_end,
-                    &mut scope,
+                    budget,
                 )?;
             }
         }
@@ -128,45 +141,56 @@ pub(super) fn capture_chain(
         let full_stage_col = match stage_initial {
             Some(prev) if prefix_len > 0 => {
                 let tail_start = prev.tail.len() - prefix_len;
-                Column::join_segments_in(
+                join_segments_budget(
                     &[
                         ColumnSegment::Slice(&prev.tail, tail_start..prev.tail.len()),
                         ColumnSegment::Slice(&capture.values, 0..capture.values.len()),
                     ],
-                    &mut scope,
+                    budget,
                 )?
             }
             _ => capture.values,
         };
 
-        let end_tail = slice_tail(&full_stage_col, full_stage_col.len(), plan.span, &mut scope)?;
-        end_stages.try_push(
-            ChainStageState {
-                state: capture.end,
-                tail: end_tail,
-            },
-            &workspace,
-        )?;
-
-        if stage_idx == 0 && !marks.is_empty() {
-            mark_stages.reserve(marks.len());
-            for &mark in marks {
-                mark_stages.push((mark, workspace.vec(plan.nodes.len())?));
+        let end_tail = slice_tail(&full_stage_col, full_stage_col.len(), plan.span, budget)?;
+        {
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("chain capture");
+                end_stages.try_push(
+                    ChainStageState {
+                        state: capture.end,
+                        tail: end_tail,
+                    },
+                    &mut sink,
+                )?;
+                if stage_idx == 0 && !marks.is_empty() {
+                    mark_stages.reserve(marks.len());
+                    for &mark in marks {
+                        mark_stages.push((mark, sink.vec(plan.nodes.len())?));
+                    }
+                }
             }
+            scope.commit();
         }
         for ((mark_end, mark_state), (expected_end, dest_stages)) in
             mark_vec.into_iter().zip(mark_stages.iter_mut())
         {
             debug_assert_eq!(mark_end, *expected_end);
             let rel_end = mark_end - slot_origin;
-            let tail = slice_tail(&full_stage_col, rel_end, plan.span, &mut scope)?;
-            dest_stages.try_push(
-                ChainStageState {
-                    state: mark_state,
-                    tail,
-                },
-                &workspace,
-            )?;
+            let tail = slice_tail(&full_stage_col, rel_end, plan.span, budget)?;
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("chain capture");
+                dest_stages.try_push(
+                    ChainStageState {
+                        state: mark_state,
+                        tail,
+                    },
+                    &mut sink,
+                )?;
+            }
+            scope.commit();
         }
 
         slot_columns.push(full_stage_col);
@@ -189,15 +213,15 @@ pub(super) fn capture_chain(
             rel_start,
             rel_end,
             volas_core::SliceMode::ReadOnly,
-            &mut scope,
+            budget,
         )?;
         let slot_offset = eval_start - slot_origin;
         let trimmed_slots: Vec<Column> = slot_columns
             .iter()
             .map(|c| {
-                Column::join_segments_in(
+                join_segments_budget(
                     &[ColumnSegment::Slice(c, slot_offset..slot_offset + eval_len)],
-                    &mut scope,
+                    budget,
                 )
             })
             .collect::<Result<_>>()?;
@@ -207,12 +231,12 @@ pub(super) fn capture_chain(
             .with_source(frame.source())
             .with_options(frame.options())
     };
-    let raw_values = crate::exec::evaluate_node(eval_frame, &plan.top, &mut scope)?;
+    let raw_values = crate::exec::evaluate_node(eval_frame, &plan.top, budget)?;
     let values = if eval_start == rows.start {
         raw_values
     } else {
         let skip = rows.start - eval_start;
-        crate::exec::slice_operand(&raw_values, skip, skip + rows.len(), &mut scope)?
+        crate::exec::slice_operand(&raw_values, skip, skip + rows.len(), budget)?
     };
     let end_state = ChainState {
         next_row: rows.end,
@@ -230,7 +254,6 @@ pub(super) fn capture_chain(
             )
         })
         .collect();
-    scope.commit();
     Ok((values, end_state, out_marks))
 }
 
@@ -247,10 +270,13 @@ pub(super) fn step_chain(
         return Ok(IndicatorStep::ReplayRequired);
     }
     let plan = chain_plan(node);
-    let mut scope = budget.scope();
-    let workspace = scope.workspace("chain step");
 
-    let mut next_stages = workspace.vec(plan.nodes.len())?;
+    let mut next_stages = {
+        let mut scope = budget.scope();
+        let v = scope.sink("chain step").vec(plan.nodes.len())?;
+        scope.commit();
+        v
+    };
     let mut slot_columns: Vec<Column> = Vec::with_capacity(plan.nodes.len());
 
     let rel_row = row
@@ -261,7 +287,15 @@ pub(super) fn step_chain(
             return Err(VolasError::Value("invalid chain stage".into()).into());
         };
         let prev = &state.stages.as_slice()[stage_idx];
-        let mut forked = prev.state.fork(&workspace)?;
+        let mut forked = {
+            let mut scope = budget.scope();
+            let f = {
+                let mut sink = scope.sink("chain step");
+                prev.state.fork(&mut sink)?
+            };
+            scope.commit();
+            f
+        };
         let stage_sliced;
         let aligned_slots;
         let (stage_data, stage_origin, slots_ref): (&volas_core::DataFrame, usize, &[Column]) =
@@ -276,7 +310,7 @@ pub(super) fn step_chain(
                         data_start,
                         data_end,
                         volas_core::SliceMode::ReadOnly,
-                        &mut scope,
+                        budget,
                     )?;
                     &stage_sliced
                 };
@@ -287,9 +321,9 @@ pub(super) fn step_chain(
                             Ok(col.clone())
                         } else {
                             let start = col.len() - common_len;
-                            Column::join_segments_in(
+                            join_segments_budget(
                                 &[ColumnSegment::Slice(col, start..col.len())],
-                                &mut scope,
+                                budget,
                             )
                         }
                     })
@@ -308,35 +342,42 @@ pub(super) fn step_chain(
             &super::bound(cmd),
             &mut forked,
             row,
-            &mut scope,
+            budget,
         )?
         .ok_or_else(|| VolasError::Value("chain stage lacks indicator codec".into()))?;
         let scalar = match step {
             IndicatorStep::Value(v) => v,
             IndicatorStep::ReplayRequired => return Ok(IndicatorStep::ReplayRequired),
         };
-        let one = super::scalar_to_unit_column(scalar, &mut scope)?;
+        let one = super::scalar_to_unit_column(scalar, budget)?;
         let joined = if prev.tail.is_empty() {
             one
         } else {
             let keep = prev.tail.len().min(plan.span.saturating_sub(1));
             let drop_prefix = prev.tail.len() - keep;
-            Column::join_segments_in(
+            join_segments_budget(
                 &[
                     ColumnSegment::Slice(&prev.tail, drop_prefix..prev.tail.len()),
                     ColumnSegment::Slice(&one, 0..1),
                 ],
-                &mut scope,
+                budget,
             )?
         };
         slot_columns.push(joined.clone());
-        next_stages.try_push(
-            ChainStageState {
-                state: forked,
-                tail: joined,
-            },
-            &workspace,
-        )?;
+        {
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("chain step");
+                next_stages.try_push(
+                    ChainStageState {
+                        state: forked,
+                        tail: joined,
+                    },
+                    &mut sink,
+                )?;
+            }
+            scope.commit();
+        }
     }
 
     // Evaluate `plan.top` over the trailing window ending at `row`.
@@ -358,40 +399,35 @@ pub(super) fn step_chain(
             win_start,
             rel_row + 1,
             volas_core::SliceMode::ReadOnly,
-            &mut scope,
+            budget,
         )?
     } else {
-        let mut total_bytes = 0u128;
-        for ccol in frame.data().columns() {
-            let bytes = crate::live::join_segments_exact_bytes(&[
-                ColumnSegment::Missing(data_pad),
-                ColumnSegment::Slice(ccol, win_start..rel_row + 1),
-            ])?;
-            total_bytes = total_bytes.saturating_add(bytes);
-        }
-        let batch_ws = scope.workspace("chain step frame bytes");
-        let mut batch = batch_ws.admit_batch(window_len, total_bytes)?;
-        let mut names = workspace.vec::<String>(frame.data().width())?;
-        let mut cols = workspace.vec::<Column>(frame.data().width())?;
-        for (cname, ccol) in frame.data().names().iter().zip(frame.data().columns()) {
-            let joined = crate::live::join_segments_batch(
-                &[
-                    ColumnSegment::Missing(data_pad),
-                    ColumnSegment::Slice(ccol, win_start..rel_row + 1),
-                ],
-                &mut batch,
-                &batch_ws,
-            )?;
-            names.try_push(cname.clone(), &workspace)?;
-            cols.try_push(joined, &workspace)?;
-        }
-        drop(batch);
         let idx = volas_core::Index::new_in_budget(
             None,
             volas_core::IndexKind::Range { start: 0, len: window_len },
-            &mut scope,
+            budget,
         )?;
-        volas_core::DataFrame::from_admitted_parts(names, cols, idx, &mut scope)?
+        let mut scope = budget.scope();
+        let (names, cols) = {
+            let mut sink = scope.sink("chain step frame bytes");
+            let mut names = sink.vec::<String>(frame.data().width())?;
+            let mut cols = sink.vec::<Column>(frame.data().width())?;
+            for (cname, ccol) in frame.data().names().iter().zip(frame.data().columns()) {
+                let joined = volas_core::column::join::join_segments_in(
+                    &[
+                        ColumnSegment::Missing(data_pad),
+                        ColumnSegment::Slice(ccol, win_start..rel_row + 1),
+                    ],
+                    &mut sink,
+                )?;
+                names.try_push(cname.clone(), &mut sink)?;
+                cols.try_push(joined, &mut sink)?;
+            }
+            (names, cols)
+        };
+        let df = volas_core::DataFrame::from_admitted_parts(names, cols, idx, &mut scope)?;
+        scope.commit();
+        df
     };
     let aligned_slots: Vec<Column> = slot_columns
         .iter()
@@ -403,18 +439,18 @@ pub(super) fn step_chain(
                 if start == 0 {
                     Ok(col.clone())
                 } else {
-                    Column::join_segments_in(
+                    join_segments_budget(
                         &[ColumnSegment::Slice(col, start..col.len())],
-                        &mut scope,
+                        budget,
                     )
                 }
             } else {
-                Column::join_segments_in(
+                join_segments_budget(
                     &[
                         ColumnSegment::Missing(pad),
                         ColumnSegment::Slice(col, start..col.len()),
                     ],
-                    &mut scope,
+                    budget,
                 )
             }
         })
@@ -423,14 +459,13 @@ pub(super) fn step_chain(
         .with_origin((row + 1).saturating_sub(window_len))
         .with_source(frame.source())
         .with_options(frame.options());
-    let top_col = crate::exec::evaluate_node(eval_frame, &plan.top, &mut scope)?;
+    let top_col = crate::exec::evaluate_node(eval_frame, &plan.top, budget)?;
     let result_scalar = top_col.numeric_scalar_at(top_col.len() - 1)?;
 
     *state = ChainState {
         next_row: row + 1,
         stages: next_stages,
     };
-    scope.commit();
     Ok(IndicatorStep::Value(result_scalar))
 }
 
@@ -446,7 +481,6 @@ pub(super) fn required_history_chain(
 ) -> ExecResult<Option<HistoryNeed>> {
     let plan = chain_plan(node);
     let mut earliest: Option<HistoryNeed> = None;
-    let mut scope = budget.scope();
     let mut slot_columns: Vec<Column> = Vec::with_capacity(plan.nodes.len());
     for (stage_idx, stage_node) in plan.nodes.iter().enumerate() {
         let Continuation::Own(cmd) = stage_node.continuation() else {
@@ -469,7 +503,7 @@ pub(super) fn required_history_chain(
             &super::bound(cmd),
             row,
             stage_state,
-            &mut scope,
+            budget,
         )? {
             earliest = Some(match earliest {
                 Some(prev) if prev.retain_from <= need.retain_from => prev,
@@ -477,10 +511,9 @@ pub(super) fn required_history_chain(
             });
         }
         if stage_idx + 1 < plan.nodes.len() {
-            let col = crate::exec::execute_frame_in(stage_frame, stage_node, &mut scope)?;
+            let col = crate::exec::execute_frame_in(stage_frame, stage_node, budget)?;
             slot_columns.push(col);
         }
     }
-    scope.commit();
     Ok(earliest)
 }

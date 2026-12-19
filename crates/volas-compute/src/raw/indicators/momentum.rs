@@ -150,7 +150,7 @@ pub fn imi_pass(
     close: &[f64],
     period: usize,
     origin: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     imi_pass_with(open, close, period, origin, false, workspace)
 }
@@ -162,7 +162,7 @@ pub fn imi_pass_with(
     period: usize,
     origin: usize,
     bounded: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if open.len() != close.len() {
         return Ok(Vec::new());
@@ -179,7 +179,7 @@ fn imi_slide<const BOUNDED: bool>(
     close: &[f64],
     period: usize,
     origin: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
     if period == 0 || period > n {
@@ -241,7 +241,7 @@ fn imi_nonfinite(
     close: &[f64],
     period: usize,
     origin: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
     let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
@@ -307,7 +307,7 @@ pub(crate) fn imi_step_at(
     get: impl Fn(usize) -> [f64; 2],
     state: &[f64],
     next: &mut [f64],
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let term = |j| {

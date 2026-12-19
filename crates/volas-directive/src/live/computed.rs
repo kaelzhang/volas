@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AdmittedWorkspace, BudgetScope};
+use volas_core::materialization::{AllocSink, BudgetScope};
 use volas_core::{Column, Result, VolasError};
 
 use crate::types::Ast;
@@ -149,7 +149,7 @@ impl ComputedMeta {
         }
     }
 
-    pub(super) fn fork_in(&self, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(super) fn fork_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
         Ok(Self {
             directive: Arc::clone(&self.directive),
             reach: self.reach,
@@ -165,7 +165,7 @@ impl ComputedMeta {
             since: self.since,
             checkpoint: self.checkpoint.clone(),
             pending: self.pending.clone(),
-            anchors: self.anchors.fork_in(workspace)?,
+            anchors: self.anchors.fork_in(sink)?,
             lost: self.lost.clone(),
             first_present: self.first_present,
         })

@@ -241,9 +241,17 @@ fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
                     let expected = |row: usize| !mixed || row % 11 != 5;
                     let validity = Validity::from_valid_iter(start + len + 1,
                         (0..start + len + 1).map(expected)).unwrap();
-                    let mut budget = MemoryBudget::host_default();
+                    let mut budget = MemoryBudget::tracked();
                     let mut scope = budget.scope();
-                    let sliced = validity.live_slice_in(start, start + len, spare, &mut scope).unwrap();
+                    let total = len + spare;
+                    let peak = if words_for(total) <= 1 {
+                        Bitmap::SHARED_BYTES as u128
+                    } else {
+                        crate::materialization::validity_bytes(total)
+                    };
+                    let mut sink = scope.pre_reserve("validity words", total, peak).unwrap();
+                    let sliced = validity.live_slice_in(start, start + len, spare, &mut sink).unwrap();
+                    drop(sink);
                     let cloned = sliced.clone();
                     scope.commit();
                     let mut nulls = 0;
@@ -262,7 +270,7 @@ fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
 }
 
 #[test]
-fn slice_in_batch_carves_exact_header_and_payload() {
+fn slice_in_carves_exact_header_and_payload() {
     use crate::materialization::validity_bytes;
     use crate::{MemoryBudget, VolasError};
 
@@ -281,44 +289,48 @@ fn slice_in_batch_carves_exact_header_and_payload() {
     )
     .unwrap();
 
-    // Dense and all-missing sub-ranges carve 0 bytes from the batch.
-    let zero_budget = MemoryBudget::with_cap(Some(0));
-    let mut zero_batch = zero_budget.workspace("validity").admit_batch(10, 0).unwrap();
-    let dense_slice = validity.slice_in_batch(0, 10, &mut zero_batch).unwrap();
-    assert!(!dense_slice.has_nulls());
-    let missing_slice = validity.slice_in_batch(10, 20, &mut zero_batch).unwrap();
-    assert_eq!(missing_slice.null_count(), 10);
-    assert_eq!(zero_batch.remaining(), 0);
+    // Dense and all-missing sub-ranges carve 0 bytes from the sink.
+    let mut zero_budget = MemoryBudget::with_cap(0);
+    {
+        let mut scope = zero_budget.scope();
+        let mut zero_sink = scope.pre_reserve("validity", 0, 0).unwrap();
+        let dense_slice = validity.slice_in(0, 10, &mut zero_sink).unwrap();
+        assert!(!dense_slice.has_nulls());
+        let missing_slice = validity.slice_in(10, 20, &mut zero_sink).unwrap();
+        assert_eq!(missing_slice.null_count(), 10);
+        assert_eq!(zero_sink.remaining_credit(), Some(0));
+        drop(zero_sink);
+        scope.commit();
+    }
 
     // Mixed slice of 70 rows requires exact `validity_bytes(70)`.
     let exact = validity_bytes(70);
-    let short_budget = MemoryBudget::with_cap(Some((exact - 1) as u64));
+    let mut short_budget = MemoryBudget::with_cap((exact - 1) as u64);
     {
-        let mut short_batch = short_budget
-            .workspace("validity")
-            .admit_batch(70, exact - 1)
-            .unwrap();
+        let mut scope = short_budget.scope();
+        let mut short_sink = scope.pre_reserve("validity", 70, exact - 1).unwrap();
         assert!(matches!(
-            validity.slice_in_batch(10, 80, &mut short_batch),
+            validity.slice_in(10, 80, &mut short_sink),
             Err(VolasError::Memory(_))
         ));
+        drop(short_sink);
     }
-    assert_eq!(short_budget.committed(), 0);
+    assert_eq!(short_budget.shared_handle().unwrap().committed(), 0);
 
-    let exact_budget = MemoryBudget::with_cap(Some(exact as u64));
+    let mut exact_budget = MemoryBudget::with_cap(exact as u64);
     let sliced = {
-        let mut batch = exact_budget
-            .workspace("validity")
-            .admit_batch(70, exact)
-            .unwrap();
-        let out = validity.slice_in_batch(10, 80, &mut batch).unwrap();
-        assert_eq!(batch.remaining(), 0);
+        let mut scope = exact_budget.scope();
+        let mut sink = scope.pre_reserve("validity", 70, exact).unwrap();
+        let out = validity.slice_in(10, 80, &mut sink).unwrap();
+        assert_eq!(sink.remaining_credit(), Some(0));
+        drop(sink);
+        scope.commit();
         out
     };
-    assert_eq!(exact_budget.committed(), exact);
+    assert_eq!(exact_budget.shared_handle().unwrap().committed(), exact);
     for i in 0..70 {
         assert_eq!(sliced.is_valid(i), validity.is_valid(10 + i));
     }
     drop(sliced);
-    assert_eq!(exact_budget.committed(), 0);
+    assert_eq!(exact_budget.shared_handle().unwrap().committed(), 0);
 }

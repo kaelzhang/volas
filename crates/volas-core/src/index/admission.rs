@@ -24,8 +24,8 @@ pub(super) struct ValidatedLabels {
 }
 
 impl ValidatedLabels {
-    pub(super) fn check_in_budget(kind: IndexKind, budget: &crate::MemoryBudget) -> Result<Self> {
-        let order = validate_labels(&kind, budget)?;
+    pub(super) fn check_in(kind: IndexKind, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+        let order = validate_labels(&kind, sink)?;
         Ok(Self { kind, order })
     }
 
@@ -95,10 +95,10 @@ impl ValidatedSlice<'_> {
         }
     }
 
-    pub(super) fn to_index_workspace(
+    pub(super) fn to_index_in(
         &self,
         name: Option<String>,
-        workspace: &crate::materialization::AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Index> {
         let kind = match &self.labels {
             Labels::Range { labels, positional: true, .. } => {
@@ -107,81 +107,39 @@ impl ValidatedSlice<'_> {
             }
             Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
             Labels::Int64(v) => {
-                let ws = workspace.with_role("integer index labels");
-                let mut out = ws.vec::<i64>(v.len())?;
-                out.try_extend_from_slice(v, &ws)?;
-                IndexKind::Int64(crate::Buffer::from_admitted(out, &ws)?)
+                let mut val_sink = sink.with_role("integer index labels");
+                let mut out = val_sink.vec::<i64>(v.len())?;
+                out.try_extend_from_slice(v, &mut val_sink)?;
+                let buf = val_sink.buffer(out)?;
+                drop(val_sink);
+                IndexKind::Int64(buf)
             }
             Labels::Datetime(v, tz) => {
-                let ws = workspace.with_role("datetime index labels");
-                let mut out = ws.vec::<i64>(v.len())?;
-                out.try_extend_from_slice(v, &ws)?;
-                IndexKind::Datetime(crate::Buffer::from_admitted(out, &ws)?, (*tz).clone())
+                let mut val_sink = sink.with_role("datetime index labels");
+                let mut out = val_sink.vec::<i64>(v.len())?;
+                out.try_extend_from_slice(v, &mut val_sink)?;
+                let buf = val_sink.buffer(out)?;
+                drop(val_sink);
+                IndexKind::Datetime(buf, (*tz).clone())
             }
             Labels::Str(v) => {
-                let off_ws = workspace.with_role("string index labels");
-                let data_ws = workspace.with_role("string index labels");
-                let count = v.len().checked_add(1)
-                    .ok_or_else(|| crate::materialization::capacity_overflow("string index labels"))?;
-                let mut offsets = off_ws.vec::<i64>(count)?;
-                offsets.try_push(0, &off_ws)?;
-                let mut data = data_ws.vec::<u8>(v.byte_len())?;
-                for cell in v.iter() {
-                    data.try_extend_from_slice(cell.as_bytes(), &data_ws)?;
-                    let offset = i64::try_from(data.len())
-                        .map_err(|_| crate::materialization::capacity_overflow("string index labels"))?;
-                    offsets.try_push(offset, &off_ws)?;
-                }
-                IndexKind::Str(StrBuffer::from_admitted_parts(offsets, data, workspace)?)
-            }
-        };
-        Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
-    }
-
-    pub(super) fn to_index_in_batch(
-        &self,
-        name: Option<String>,
-        batch: &mut crate::materialization::AdmittedBatch,
-    ) -> Result<Index> {
-        let kind = match &self.labels {
-            Labels::Range { labels, positional: true, .. } => {
-                let (start, _, len) = labels.parts();
-                IndexKind::Range { start, len }
-            }
-            Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
-            Labels::Int64(v) => {
-                let mut out = batch.take_vec::<i64>(v.len(), "integer index labels")?;
-                if !v.is_empty() {
-                    out.resize_within_capacity(v.len(), 0);
-                    out.as_mut_slice().copy_from_slice(v);
-                }
-                IndexKind::Int64(batch.take_buffer(out)?)
-            }
-            Labels::Datetime(v, tz) => {
-                let mut out = batch.take_vec::<i64>(v.len(), "datetime index labels")?;
-                if !v.is_empty() {
-                    out.resize_within_capacity(v.len(), 0);
-                    out.as_mut_slice().copy_from_slice(v);
-                }
-                IndexKind::Datetime(batch.take_buffer(out)?, (*tz).clone())
-            }
-            Labels::Str(v) => {
+                let mut str_sink = sink.with_role("string index labels");
                 let count = v
                     .len()
                     .checked_add(1)
                     .ok_or_else(|| crate::materialization::capacity_overflow("string index labels"))?;
-                let mut offsets = batch.take_vec::<i64>(count, "string index labels")?;
-                offsets.push_reserved(0);
-                let mut data = batch.take_vec::<u8>(v.byte_len(), "string index labels")?;
+                let mut offsets = str_sink.vec::<i64>(count)?;
+                offsets.try_push(0, &mut str_sink)?;
+                let mut data = str_sink.vec::<u8>(v.byte_len())?;
                 for cell in v.iter() {
-                    let prev = data.len();
-                    data.resize_within_capacity(prev + cell.len(), 0);
-                    data.as_mut_slice()[prev..].copy_from_slice(cell.as_bytes());
+                    data.try_extend_from_slice(cell.as_bytes(), &mut str_sink)?;
                     let offset = i64::try_from(data.len())
                         .map_err(|_| crate::materialization::capacity_overflow("string index labels"))?;
-                    offsets.push_reserved(offset);
+                    offsets.try_push(offset, &mut str_sink)?;
                 }
-                IndexKind::Str(StrBuffer::from_admitted_parts_in_batch(offsets, data, batch)?)
+                let buf = StrBuffer::from_admitted_parts_in(offsets, data, &mut str_sink)?;
+                drop(str_sink);
+                IndexKind::Str(buf)
             }
         };
         Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
@@ -205,53 +163,25 @@ impl Index {
         }
     }
 
-    pub(crate) fn try_slice_in_batch(
+    pub(crate) fn try_slice_in(
         &self,
         start: usize,
         end: usize,
-        batch: &mut crate::materialization::AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Index> {
-        self.validated_slice(start, end)
-            .to_index_in_batch(self.name.clone(), batch)
+        let mut slice_sink = sink.with_role(self.growth_role());
+        let res = self
+            .validated_slice(start, end)
+            .to_index_in(self.name.clone(), &mut slice_sink)
             .map_err(|error| {
                 index_reservation_error(
                     error,
                     end.min(self.len()).saturating_sub(start),
                     self.growth_role(),
                 )
-            })
-    }
-
-    pub(crate) fn slice_in_batch(
-        &self,
-        start: usize,
-        end: usize,
-        batch: &mut crate::materialization::AdmittedBatch,
-    ) -> Result<Index> {
-        self.try_slice_in_batch(start, end, batch)
-    }
-    pub(crate) fn try_slice_workspace(
-        &self,
-        start: usize,
-        end: usize,
-        workspace: &crate::materialization::AdmittedWorkspace,
-    ) -> Result<Index> {
-        let ws = workspace.with_role(self.growth_role());
-        self.validated_slice(start, end)
-            .to_index_workspace(self.name.clone(), &ws)
-            .map_err(|error| index_reservation_error(
-                error, end.min(self.len()).saturating_sub(start), self.growth_role(),
-            ))
-    }
-
-    pub(crate) fn try_slice_in(
-        &self,
-        start: usize,
-        end: usize,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Index> {
-        let workspace = scope.workspace(self.growth_role());
-        self.try_slice_workspace(start, end, &workspace)
+            });
+        drop(slice_sink);
+        res
     }
 
     /// Fallible `[start, end)` slice admitted against `budget`.
@@ -263,7 +193,9 @@ impl Index {
         budget: &mut crate::MemoryBudget,
     ) -> Result<Index> {
         let mut scope = budget.scope();
-        let index = self.try_slice_in(start, end, &mut scope)?;
+        let mut sink = scope.sink(self.growth_role());
+        let index = self.try_slice_in(start, end, &mut sink)?;
+        drop(sink);
         scope.commit();
         Ok(index)
     }
@@ -271,7 +203,7 @@ impl Index {
     /// Fallible `[start, end)` slice admitted against host physical memory.
     #[doc(hidden)]
     pub fn try_slice(&self, start: usize, end: usize) -> Result<Index> {
-        self.try_slice_in_budget(start, end, &mut crate::MemoryBudget::ephemeral_host())
+        self.try_slice_in_budget(start, end, &mut crate::MemoryBudget::unbounded())
     }
 
     pub(super) fn validated_slice(&self, start: usize, end: usize) -> ValidatedSlice<'_> {
@@ -304,7 +236,7 @@ impl Index {
     }
 
     /// Validate positions for [`Index::take`] without reading the index labels.
-    pub(crate) fn validate_take(&self, idx: &[usize], budget: &crate::MemoryBudget) -> Result<()> {
+    pub(crate) fn validate_take(&self, idx: &[usize], budget: &mut crate::MemoryBudget) -> Result<()> {
         crate::bounds::check_positions(idx.iter().copied(), self.len(), "index selection position")?;
         // Every index already owns unique labels (and strictly increasing ones for
         // Datetime), so duplicate or misordered positions are rejected on the integer
@@ -332,51 +264,47 @@ impl Index {
         Ok(())
     }
 
-    pub(crate) fn gather_funded(
-        &self, rows: impl ExactSizeIterator<Item = usize> + Clone, scope: &mut crate::BudgetScope<'_>,
+    pub(crate) fn gather_in(
+        &self,
+        rows: impl ExactSizeIterator<Item = usize> + Clone,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         fn integers(
-            rows: impl ExactSizeIterator<Item = usize>, value: impl Fn(usize) -> i64,
-            scope: &mut crate::BudgetScope<'_>,
+            rows: impl ExactSizeIterator<Item = usize>,
+            value: impl Fn(usize) -> i64,
+            sink: &mut AllocSink<'_, '_>,
         ) -> Result<crate::Buffer<i64>> {
-            let workspace = scope.workspace("selected index labels");
-            let mut labels = workspace.vec(rows.len())?;
+            let mut label_sink = sink.with_role("selected index labels");
+            let mut labels = label_sink.vec(rows.len())?;
             for row in rows {
-                labels.try_push(value(row), &workspace)?;
+                labels.try_push(value(row), &mut label_sink)?;
             }
-            crate::Buffer::from_admitted(labels, &workspace)
+            let buf = label_sink.buffer(labels)?;
+            drop(label_sink);
+            Ok(buf)
         }
         let kind = match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let range = self.range_labels().expect("range kind");
-                IndexKind::Int64(integers(rows, |row| range.at(row), scope)?)
+                IndexKind::Int64(integers(rows, |row| range.at(row), sink)?)
             }
-            IndexKind::Int64(labels) => IndexKind::Int64(integers(rows, |row| labels[row], scope)?),
+            IndexKind::Int64(labels) => IndexKind::Int64(integers(rows, |row| labels[row], sink)?),
             IndexKind::Datetime(labels, tz) => {
-                IndexKind::Datetime(integers(rows, |row| labels[row], scope)?, tz.clone())
+                IndexKind::Datetime(integers(rows, |row| labels[row], sink)?, tz.clone())
             }
             IndexKind::Str(labels) => {
                 let cells = rows.clone().map(|row| labels.get(row));
-                let bytes = cells.clone().try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                let bytes = cells
+                    .clone()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
                     .ok_or_else(|| crate::materialization::capacity_overflow("index label bytes"))?;
-                IndexKind::Str(StrBuffer::build_in_budget(rows.len(), bytes, cells.map(Ok), scope)?)
+                IndexKind::Str(StrBuffer::build_in(rows.len(), bytes, cells.map(Ok), sink)?)
             }
         };
-        Self::new_in_budget(self.name.clone(), kind, scope)
-    }
-
-    pub(crate) fn slice_funded(&self, start: usize, end: usize, scope: &mut crate::BudgetScope<'_>) -> Result<Self> {
-        if let Some(range) = self.range_labels() {
-            let labels = range.slice(start, end);
-            let (first, _, len) = labels.parts();
-            let kind = if matches!(self.kind, IndexKind::Range { .. }) {
-                IndexKind::Range { start: first, len }
-            } else {
-                IndexKind::IntRange(labels)
-            };
-            return Self::new_in_budget(self.name.clone(), kind, scope);
-        }
-        self.gather_funded(start..end, scope)
+        let labels = ValidatedLabels::check_in(kind, sink)?;
+        let index = Self::from_validated(self.name.clone(), labels);
+        index.admit_storage_in(sink.scope_mut())?;
+        Ok(index)
     }
 
     pub(super) fn take_validated(
@@ -386,13 +314,15 @@ impl Index {
     ) -> Result<Index> {
         self.validate_take(idx, budget)?;
         let mut scope = budget.scope();
-        let out = self.gather_funded(idx.iter().copied(), &mut scope)?;
+        let mut sink = scope.sink("selected index labels");
+        let out = self.gather_in(idx.iter().copied(), &mut sink)?;
+        drop(sink);
         scope.commit();
         Ok(out)
     }
 }
 
-fn has_duplicate_positions(idx: &[usize], domain: usize, budget: &crate::MemoryBudget) -> Result<bool> {
+fn has_duplicate_positions(idx: &[usize], domain: usize, budget: &mut crate::MemoryBudget) -> Result<bool> {
     if idx.len() <= 1 {
         return Ok(false);
     }
@@ -403,13 +333,18 @@ fn has_duplicate_positions(idx: &[usize], domain: usize, budget: &crate::MemoryB
         return Ok(false);
     }
     let role = "index selection positions";
-    let ws = budget.workspace(role);
-    let mut seen = ws.hash_set::<usize>(0)?;
+    let mut scope = budget.scope();
+    let mut sink = scope.sink(role);
+    let mut seen = sink.hash_set::<usize, crate::SeededHashBuilder>(0)?;
     for &i in idx {
-        if !seen.try_insert(i, &ws)? {
+        if !seen.try_insert(i, &mut sink)? {
+            drop(sink);
+            scope.commit();
             return Ok(true);
         }
     }
+    drop(sink);
+    scope.commit();
     Ok(false)
 }
 

@@ -1,8 +1,10 @@
 //! A known dense buffer exports in constant space, sharing its data.
+mod support;
 #[path = "support/allocation.rs"]
 mod allocation;
 #[path = "support/ffi_helpers.rs"]
 mod ffi_helpers;
+use support::tracked_budget;
 use volas_core::{Column, DType};
 
 #[test]
@@ -10,7 +12,7 @@ fn stream_export_shares_bitmap_capacity_for_aliased_columns() {
     use arrow_array::ffi_stream::ArrowArrayStreamReader;
     use arrow_array::cast::AsArray;
     use arrow_array::Array;
-    use volas_core::{MemoryBudget, Validity};
+    use volas_core::Validity;
 
     const ROWS: usize = 8192;
     let bools = || Column::bool_with(
@@ -18,15 +20,15 @@ fn stream_export_shares_bitmap_capacity_for_aliased_columns() {
     ).unwrap();
     let shared = bools();
     let names = ["first".into(), "second".into()];
-    let mut shared_budget = MemoryBudget::host_default();
-    let mut distinct_budget = MemoryBudget::host_default();
+    let (shared_handle, mut shared_budget) = tracked_budget();
+    let (distinct_handle, mut distinct_budget) = tracked_budget();
     let shared_stream = volas_arrow::frame_to_c_stream_in_budget(
         &names, &[shared.clone(), shared], ROWS, &mut shared_budget,
     ).unwrap();
     let distinct_stream = volas_arrow::frame_to_c_stream_in_budget(
         &names, &[bools(), bools()], ROWS, &mut distinct_budget,
     ).unwrap();
-    assert!(shared_budget.committed() < distinct_budget.committed());
+    assert!(shared_handle.committed() < distinct_handle.committed());
 
     for stream in [shared_stream, distinct_stream] {
         let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
@@ -37,14 +39,12 @@ fn stream_export_shares_bitmap_capacity_for_aliased_columns() {
             assert!(array.value(0) && array.is_null(2));
         }
     }
-    assert_eq!(shared_budget.committed(), 0);
-    assert_eq!(distinct_budget.committed(), 0);
+    assert_eq!(shared_handle.committed(), 0);
+    assert_eq!(distinct_handle.committed(), 0);
 }
 
 #[test]
 fn aliased_nullable_floats_share_the_export_mask_after_append() {
-    use volas_core::MemoryBudget;
-
     let values = || {
         let validity = volas_core::Validity::from_valid_iter(8192, (0..8192).map(|row| row != 2)).unwrap();
         let mut column = Column::f64_with(vec![1.0; 8192], validity).unwrap();
@@ -53,15 +53,15 @@ fn aliased_nullable_floats_share_the_export_mask_after_append() {
     };
     let first = values();
     let names = ["first".into(), "second".into()];
-    let mut shared_budget = MemoryBudget::host_default();
-    let mut distinct_budget = MemoryBudget::host_default();
+    let (shared_handle, mut shared_budget) = tracked_budget();
+    let (distinct_handle, mut distinct_budget) = tracked_budget();
     let shared = volas_arrow::frame_to_c_stream_in_budget(
         &names, &[first.clone(), first], 8193, &mut shared_budget,
     ).unwrap();
     let distinct = volas_arrow::frame_to_c_stream_in_budget(
         &names, &[values(), values()], 8193, &mut distinct_budget,
     ).unwrap();
-    assert!(shared_budget.committed() < distinct_budget.committed());
+    assert!(shared_handle.committed() < distinct_handle.committed());
     for stream in [shared, distinct] {
         let frame = unsafe { volas_arrow::import_frame_stream(stream, volas_arrow::ImportOptions::default()) }.unwrap();
         assert_eq!(frame.height(), 8193);
@@ -156,7 +156,7 @@ fn export_uses_validity_without_scanning_nan_facts() {
     let fill_missing = |source: &Column| {
         use volas_core::column::selection::{Keep, Replacement, Selection};
         Selection::new(source, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&fill))
-            .unwrap().execute(&mut volas_core::MemoryBudget::host_default()).unwrap()
+            .unwrap().execute(&mut volas_core::MemoryBudget::unbounded()).unwrap()
     };
     let filled = fill_missing(&c);
     assert_eq!(filled.as_f64().unwrap()[0].to_bits(), (-0f64).to_bits());
@@ -203,9 +203,8 @@ fn the_c_schema_is_read_from_the_dtype_alone() {
 fn c_stream_callbacks_reject_null_and_released_handles() {
     use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
     use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-    use volas_core::MemoryBudget;
 
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let names = ["x".to_string()];
     let columns = [Column::f64(vec![1.0, 2.0])];
     let mut stream = volas_arrow::frame_to_c_stream_in_budget(
@@ -232,11 +231,11 @@ fn c_stream_callbacks_reject_null_and_released_handles() {
 
         assert_eq!(get_schema(&mut stream, std::ptr::null_mut()), 22);
         assert_eq!(get_next(&mut stream, std::ptr::null_mut()), 22);
-        assert!(budget.committed() > 0);
+        assert!(handle.committed() > 0);
 
         release(&mut stream);
         assert!(stream.private_data.is_null());
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(handle.committed(), 0);
 
         // Releasing an already-released or zeroed stream must be a safe no-op.
         release(&mut stream);

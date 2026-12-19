@@ -417,7 +417,7 @@ pub(crate) fn try_recover_slide_sums<'a, const K: usize>(
 #[inline(never)]
 pub(crate) fn own_sums<const K: usize>(
     rows: std::ops::RangeInclusive<usize>,
-    term: impl Fn(usize) -> [f64; K],
+    mut term: impl FnMut(usize) -> [f64; K],
 ) -> [f64; K] {
     let mut own = [0.0; K];
     for j in rows {
@@ -500,11 +500,12 @@ mod tests {
 
     #[test]
     fn dense_wma_reads_every_row_and_recovers_when_a_nan_expires() {
-        let budget = volas_core::MemoryBudget::host_default();
-        let workspace = budget.workspace("weighted window");
-        let values = crate::raw::indicators::wma_pass(&[2.0, f64::NAN, 4.0, 7.0], 2, &workspace).unwrap();
-        assert!(values[..3].iter().all(|value| value.is_nan()));
-        assert_eq!(values[3].to_bits(), 6.0_f64.to_bits());
+        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("weighted window");
+        let values = crate::raw::indicators::wma_pass(&[2.0, f64::NAN, 4.0, 7.0], 2, &mut sink).unwrap();
+        assert!(values.as_slice()[..3].iter().all(|value| value.is_nan()));
+        assert_eq!(values.as_slice()[3].to_bits(), 6.0_f64.to_bits());
     }
 
     #[test]

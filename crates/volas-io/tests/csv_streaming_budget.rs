@@ -1,3 +1,5 @@
+mod support;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{self, Read};
@@ -5,6 +7,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use support::{assert_reclaimed, capped_budget, tracked_budget};
 use volas_core::materialization::vec_bytes;
 use volas_core::{datetime::EpochUnit, ColumnView, DType, DataFrame, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_io::{read_csv, read_csv_path_in, read_csv_reader_in, CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, ReadCsvOptions};
@@ -12,6 +15,7 @@ use volas_io::{read_csv, read_csv_path_in, read_csv_reader_in, CsvIndexOptions, 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     static REFUSE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static REFUSE_NEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 struct MeasureLive;
@@ -37,6 +41,12 @@ fn freed(size: usize) {
 
 unsafe impl GlobalAlloc for MeasureLive {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let refused_next = REFUSE_NEXT
+            .try_with(|flag| flag.replace(false))
+            .unwrap_or(false);
+        if refused_next {
+            return ptr::null_mut();
+        }
         let refused = REFUSE.try_with(|fault| {
             if fault.get() == Some((layout.size(), layout.align())) {
                 fault.set(None);
@@ -120,7 +130,7 @@ fn capped_reader_refuses_before_consuming_a_long_quoted_field() {
     input.extend_from_slice(b"\"\n");
     let delivered = Cell::new(0);
     let reader = Chunks { bytes: &input, chunk: 1024, delivered: &delivered };
-    let mut budget = MemoryBudget::with_cap(Some(64 * 1024));
+    let mut budget = MemoryBudget::with_cap(64 * 1024);
     let result = read_csv_reader_in(reader, &ReadCsvOptions::default(), plain_selection(), &mut budget);
     assert!(matches!(result, Err(volas_io::IoError::Core(VolasError::Memory(_)))));
     assert!((3..256 * 1024).contains(&delivered.get()), "delivered {} bytes", delivered.get());
@@ -135,7 +145,7 @@ enum Fixture {
 }
 
 fn csv_frame(input: &[u8], cap: u64) -> Result<DataFrame, volas_io::IoError> {
-    let mut budget = MemoryBudget::with_cap(Some(cap));
+    let mut budget = MemoryBudget::with_cap(cap);
     read_csv_reader_in(input, &ReadCsvOptions::default(), plain_selection(), &mut budget)
 }
 
@@ -161,8 +171,7 @@ fn csv_working_set_matches_the_measured_allocation_peak() {
             }
         }
         assert!(matches!(csv_frame(input.as_bytes(), upper - 1), Err(volas_io::IoError::Core(VolasError::Memory(_)))));
-        let mut budget = MemoryBudget::with_cap(Some(upper));
-        let _ = budget.workspace("warm").reserve(1, 0);
+        let mut budget = MemoryBudget::with_cap(upper);
         let (frame, measured) = measure(|| {
             read_csv_reader_in(
                 input.as_bytes(),
@@ -238,7 +247,7 @@ fn public_path_preserves_quoted_text_missingness_and_declared_utc_index() {
         dates: &dates,
         index: Some(CsvIndexOptions { selector: CsvIndexSelector::Name("when"), tz: Tz::Utc, parse: None }),
     };
-    let frame = read_csv_path_in(&path.0, &opts, selection(), &mut MemoryBudget::host_default()).unwrap();
+    let frame = read_csv_path_in(&path.0, &opts, selection(), &mut MemoryBudget::unbounded()).unwrap();
     assert_eq!(frame.names(), &["count", "msg", "blank"]);
     assert_eq!(frame.index().name(), Some("when"));
     let IndexKind::Datetime(ns, zone) = frame.index().kind() else { panic!("expected datetime index") };
@@ -255,7 +264,7 @@ fn public_path_preserves_quoted_text_missingness_and_declared_utc_index() {
 
     let delivered = Cell::new(0);
     let reader = Chunks { bytes: input.as_bytes(), chunk: 1, delivered: &delivered };
-    let streamed = read_csv_reader_in(reader, &opts, selection(), &mut MemoryBudget::host_default()).unwrap();
+    let streamed = read_csv_reader_in(reader, &opts, selection(), &mut MemoryBudget::unbounded()).unwrap();
     assert_eq!(delivered.get(), input.len());
     assert!(frame.equals(&streamed));
 }
@@ -287,7 +296,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
             dates: &[],
             index: Some(CsvIndexOptions { selector: CsvIndexSelector::Name("k"), tz: Tz::Naive, parse: None }),
         };
-        read_csv_reader_in(input.as_bytes(), &opts, selection, &mut MemoryBudget::with_cap(Some(cap)))
+        read_csv_reader_in(input.as_bytes(), &opts, selection, &mut MemoryBudget::with_cap(cap))
     };
     let make_input = |labels: &[i64]| {
         let mut input = String::from("k\n");
@@ -326,7 +335,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
         volas_core::Index::new_in_budget(
             None,
             IndexKind::Int64(unordered.clone().into()),
-            &mut MemoryBudget::with_cap(Some(CAP)),
+            &mut MemoryBudget::with_cap(CAP),
         ).unwrap()
     });
     let raw_labels = vec_bytes::<i64>(COUNT) as usize;
@@ -373,7 +382,7 @@ fn declared_epoch_columns_use_exact_core_unit_conversion() {
             read_csv_reader_in(
                 input.as_bytes(),
                 &ReadCsvOptions::default(),
-                CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::host_default(),
+                CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::unbounded(),
             )
         };
         let frame = read(&format!("t\n{exact}\nNA\n")).unwrap();
@@ -394,7 +403,7 @@ fn datetime_csv_preserves_fractional_precision_errors_at_range_edges() {
     for text in ["2262-04-11T23:47:16.8547758075Z", "1677-09-21T00:12:43.1452241925Z"] {
         let input = format!("t\n{text}\n");
         assert!(matches!(
-            read_csv_reader_in(input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::host_default()),
+            read_csv_reader_in(input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::unbounded()),
             Err(volas_io::IoError::Core(VolasError::PrecisionLoss(_)))
         ));
     }
@@ -413,7 +422,7 @@ fn csv_date_text_reports_subnanosecond_precision_before_range() {
             let input = format!("t\n{token}\n");
             read_csv_reader_in(
                 input.as_bytes(), &ReadCsvOptions::default(), CsvReadSelection { dates: &dates, index: None },
-                &mut MemoryBudget::host_default(),
+                &mut MemoryBudget::unbounded(),
             )
         };
         assert!(matches!(read(fractional), Err(volas_io::IoError::Core(VolasError::PrecisionLoss(_)))), "{fractional}");
@@ -431,7 +440,7 @@ fn csv_missing_marker_storage_overlaps_record_buffers() {
         ..Default::default()
     };
     let read = |options: &ReadCsvOptions, cap| {
-        read_csv_reader_in(&b"level\n7\n"[..], options, plain_selection(), &mut MemoryBudget::with_cap(Some(cap)))
+        read_csv_reader_in(&b"level\n7\n"[..], options, plain_selection(), &mut MemoryBudget::with_cap(cap))
     };
     let control = read(&ReadCsvOptions::default(), CAP).unwrap();
     assert_eq!(control.column("level").unwrap().as_i64().unwrap(), &[7]);
@@ -479,13 +488,13 @@ fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
         }
         assert!(matches!(write_csv_path(frame, &invalid, &opts), Err(volas_io::IoError::Io { .. })));
     }
-    let mut short = MemoryBudget::with_cap(Some(8191));
+    let (short_handle, mut short) = capped_budget(8191);
     assert!(matches!(write_csv_path_in(&empty, &invalid, &opts, &mut short), Err(volas_io::IoError::Core(VolasError::Memory(_)))));
-    assert_eq!(short.committed(), 0);
-    let mut exact = MemoryBudget::with_cap(Some(8192));
+    assert_eq!(short_handle.committed(), 0);
+    let (exact_handle, mut exact) = capped_budget(8192);
     write_csv_path_in(&empty, &absent, &opts, &mut exact).unwrap();
     assert_eq!(std::fs::read(&absent).unwrap(), b"\"\"\n");
-    assert_eq!(exact.committed(), 0);
+    assert_eq!(exact_handle.committed(), 0);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -504,13 +513,80 @@ fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
     // byte grows the output buffer from `expected.len() - 1` to `expected.len()`.
     let scratch = opts.scratch_bytes(&frame);
     let peak = scratch + (expected.len() - 1) as u128 + expected.len() as u128;
-    let mut short = MemoryBudget::with_cap(Some((peak - 1) as u64));
+    let (short_handle, mut short) = capped_budget((peak - 1) as u64);
     assert!(matches!(frame_to_csv_string(&frame, &opts, &mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.committed(), 0);
-    let mut exact = MemoryBudget::with_cap(Some(peak as u64));
+    assert_eq!(short_handle.committed(), 0);
+    let (exact_handle, mut exact) = capped_budget(peak as u64);
     let output = frame_to_csv_string(&frame, &opts, &mut exact).unwrap();
-    assert_eq!(output.as_bytes(), expected.as_bytes());
-    assert_eq!(exact.committed(), expected.len() as u128);
+    assert_eq!(output.as_str().as_bytes(), expected.as_bytes());
+    assert_eq!(exact_handle.committed(), expected.len() as u128);
+    drop(output);
+    assert_eq!(exact_handle.committed(), 0);
+}
+
+#[test]
+fn frame_to_csv_string_releases_budget_on_drop_and_float_try_format_handles_oom() {
+    use volas_core::Column;
+    use volas_io::{frame_to_csv_string, FloatFormat, WriteCsvOptions};
+
+    let frame = DataFrame::from_columns(
+        vec!["x".into()],
+        vec![Column::i64(vec![1_000_000_000; 16])],
+        16,
+    )
+    .unwrap();
+    let opts = WriteCsvOptions::default();
+    let probe = frame_to_csv_string(&frame, &opts, &mut MemoryBudget::unbounded()).unwrap();
+    let tight_cap = (opts.scratch_bytes(&frame) + probe.capacity() as u128 * 2 + 64) as u64;
+    let (handle, mut budget) = capped_budget(tight_cap);
+    for _ in 0..8 {
+        let output = frame_to_csv_string(&frame, &opts, &mut budget).unwrap();
+        assert_eq!(output.as_str(), probe.as_str());
+        assert_eq!(handle.committed(), output.capacity() as u128);
+        drop(output);
+        assert_eq!(handle.committed(), 0);
+    }
+
+    let fmt = FloatFormat::new(Some(6), 'f').unwrap();
+    assert_eq!(fmt.try_format(1.25).unwrap(), "1.250000");
+    REFUSE_NEXT.set(true);
+    let oom = fmt.try_format(1.25);
+    assert!(!REFUSE_NEXT.replace(false), "expected try_format allocation to reach the allocator");
+    assert!(matches!(oom, Err(VolasError::Memory(_))), "expected memory error on OOM, got {oom:?}");
+}
+
+#[test]
+fn write_csv_scratch_bytes_includes_datetime_index_strftime_tokens() {
+    use volas_core::{Column, Index};
+    use volas_io::{write_csv_in, WriteCsvOptions};
+
+    let index = Index::new(
+        None,
+        volas_core::IndexKind::Datetime(vec![1_700_000_000_000_000_000].into(), Tz::Utc),
+    )
+    .unwrap();
+    let frame = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![42])], Some(index)).unwrap();
+    let with_index = WriteCsvOptions { index: true, ..WriteCsvOptions::default() };
+    let without_index = WriteCsvOptions { index: false, ..WriteCsvOptions::default() };
+
+    let quoted = with_index.scratch_bytes(&frame);
+    assert!(
+        quoted > without_index.scratch_bytes(&frame),
+        "datetime index scratch_bytes ({quoted}) must include Strftime token storage above non-indexed ({})",
+        without_index.scratch_bytes(&frame),
+    );
+
+    let (handle, mut budget) = tracked_budget();
+    let mut out = Vec::new();
+    write_csv_in(&frame, &mut out, &with_index, &mut budget).unwrap();
+    assert_eq!(handle.report().peak_committed_bytes, quoted);
+    assert_reclaimed(&handle, quoted);
+
+    let (short_handle, mut short) = capped_budget((quoted - 1) as u64);
+    let mut refused = Vec::new();
+    let err = write_csv_in(&frame, &mut refused, &with_index, &mut short).unwrap_err();
+    assert!(matches!(err, volas_io::IoError::Core(VolasError::Memory(_))));
+    assert_eq!(short_handle.committed(), 0);
 }
 
 fn plain_selection() -> CsvReadSelection<'static> {

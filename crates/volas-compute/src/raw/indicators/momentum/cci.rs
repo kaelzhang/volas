@@ -1,7 +1,7 @@
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::Result;
 use volas_numeric::exact::{Center, Csum};
-use volas_numeric::wide::{Wide, WideExpansion, WideSum};
+use volas_numeric::wide::{FixedWide, Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 #[inline(always)]
@@ -15,7 +15,7 @@ pub fn cci_pass(
     low: &[f64],
     close: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> Result<Vec<f64>> {
     cci_pass_with(high, low, close, period, false, workspace)
 }
@@ -23,7 +23,7 @@ pub fn cci_pass(
 volas_numeric::fma_dispatch! {
 /// CCI batch pass. `bounded` requires all three inputs to be finite and within
 /// the input magnitude limit.
-pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
+pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool, workspace: &mut AllocSink<'_, '_>) -> Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let n = close.len();
     if period == 0 || period > n {
@@ -50,7 +50,7 @@ fn cci_slide(
     bars: [&[f64]; 3],
     tp: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> Result<Vec<f64>> {
     let n = tp.len();
     let mut sum = Csum::default();
@@ -86,15 +86,15 @@ fn cci_slide(
 volas_numeric::fma_dispatch! {
 #[cold]
 #[inline(never)]
-fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
+fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Vec<f64>> {
     let n = tp.len();
     let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
     let mut sum = Csum::default();
     let mut bad = 0usize;
-    let memory = |_| workspace.over_budget_for_spill("deviation recovery");
     let row = |j: usize| tp[j];
     let pf = period as f64;
     let spill = workspace.admit_wide_spill()?;
+    let memory = |_| workspace.over_budget_for_spill("deviation recovery");
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     for i in 0..n {
         let x = tp[i];
@@ -185,7 +185,7 @@ fn cci_value_with(
     period: usize,
     sum: &Csum,
     budget: &SpillBudget,
-    workspace: &AdmittedWorkspace,
+    workspace: &AllocSink<'_, '_>,
     scaled_center: impl FnOnce(i32) -> Result<Center>,
     exact: impl FnOnce() -> Result<f64>,
 ) -> Result<f64> {
@@ -223,7 +223,7 @@ fn cci_parts(
     center: Center,
     period: usize,
     budget: &SpillBudget,
-    workspace: &AdmittedWorkspace,
+    workspace: &AllocSink<'_, '_>,
 ) -> Result<Option<f64>> {
     let num = center
         .exact_deviation(prices.clone().next_back().unwrap())
@@ -252,11 +252,7 @@ fn typical_price_exact(prices: [f64; 3]) -> f64 {
     if prices.iter().any(|x| !x.is_finite()) {
         return (prices[0] + prices[1] + prices[2]) / 3.0;
     }
-    let mut sum = WideSum::default();
-    for x in prices {
-        sum.add(Wide::of(x));
-    }
-    sum.divided_by(Wide::of(3.0))
+    FixedWide::<3>::from_f64_terms(prices).divided_by(Wide::of(3.0))
 }
 
 /// Whether CCI's rounded numerator and summed deviation both clear the
@@ -283,7 +279,7 @@ pub(crate) fn cci_borrowed(
     period: usize,
     bar: impl Fn(usize) -> [f64; 3],
     budget: &SpillBudget,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &volas_core::materialization::AllocSink<'_, '_>,
 ) -> Result<f64> {
     let rows = 0..=period - 1;
     let tp = |i| typical_checked(bar(i));
@@ -309,7 +305,7 @@ pub(crate) fn cci_borrowed(
 fn cci_exact_window(
     [high, low, close]: [&[f64]; 3],
     rows: std::ops::RangeInclusive<usize>,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &volas_core::materialization::AllocSink<'_, '_>,
     budget: &SpillBudget,
 ) -> Result<f64> {
     cci_exact_window_with(|j| [high[j], low[j], close[j]], rows, workspace, budget)
@@ -318,7 +314,7 @@ fn cci_exact_window(
 fn cci_exact_window_with(
     bar: impl Fn(usize) -> [f64; 3],
     rows: std::ops::RangeInclusive<usize>,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &volas_core::materialization::AllocSink<'_, '_>,
     budget: &SpillBudget,
 ) -> Result<f64> {
     if rows

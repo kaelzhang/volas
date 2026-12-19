@@ -6,7 +6,7 @@ use optional_gather::gather_positions;
 #[path = "support/allocation.rs"]
 mod allocation;
 use volas_core::{
-    Column, CombineOp, MemoryBudget, ReductionOptions, RowGroups, StrBuffer, VolasError,
+    BudgetLedgerHandle, Column, CombineOp, ReductionOptions, RowGroups, StrBuffer, VolasError,
 };
 
 #[test]
@@ -24,10 +24,11 @@ fn gather_with_spare_uses_the_minimum_fixed_width_capacity() {
     let fold = groups
         .plan_fold(&column, CombineOp::Keep, ReductionOptions::default(), 1, 0)
         .unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     let result = fold.execute(&mut budget).unwrap();
     assert!(result.equals(&Column::i32(vec![-7])));
-    assert!(budget.committed() >= 16);
+    assert!(budget_h.committed() >= 16);
 }
 
 #[test]
@@ -46,11 +47,12 @@ fn forward_fill_keeps_an_unfilled_leading_string_mask() {
 #[test]
 fn forward_fill_of_a_dense_column_charges_no_output_storage() {
     let column = Column::i32(vec![12]);
-    let mut zero = MemoryBudget::with_cap(Some(0));
+    let zero_h = BudgetLedgerHandle::with_cap(0);
+    let mut zero = zero_h.open_budget();
     let budgeted = column
         .unary_in_budget(volas_core::UnaryOp::FillDir { forward: true }, &mut zero)
         .unwrap();
-    assert_eq!(zero.report().peak_committed_bytes, 0);
+    assert_eq!(zero_h.report().peak_committed_bytes, 0);
     assert_eq!(budgeted.storage_identity(), column.storage_identity());
     let (out, calls, bytes) = allocation::measure(|| column.fill_dir(true).unwrap());
     assert_eq!(out.storage_identity(), column.storage_identity());
@@ -85,10 +87,11 @@ fn a_string_gather_can_reserve_payload_spare_without_offset_spare() {
     let fold = groups
         .plan_fold(&source, CombineOp::Keep, ReductionOptions::default(), 0, 3)
         .unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     let out = fold.execute(&mut budget).unwrap();
     assert_eq!(out.str_at(0), Some("é"));
-    assert!(budget.committed() >= 21);
+    assert!(budget_h.committed() >= 21);
 }
 
 #[test]
@@ -106,14 +109,15 @@ fn same_dtype_casts_plan_zero_persistent_and_transient_storage() {
         Column::bool(vec![true]),
     ] {
         let dtype = col.dtype();
-        let mut budget = MemoryBudget::host_default();
+        let budget_h = BudgetLedgerHandle::tracked();
+        let mut budget = budget_h.open_budget();
         let mut scope = budget.scope();
         col.admit_storage_in(&mut scope).unwrap();
         scope.commit();
-        let before = budget.report().committed_bytes;
+        let before = budget_h.report().committed_bytes;
         let output = col.astype_in_budget(volas_core::CastTarget::DType(dtype), &mut budget).unwrap();
-        assert_eq!(budget.report().committed_bytes, before);
-        assert_eq!(budget.report().peak_committed_bytes, before);
+        assert_eq!(budget_h.report().committed_bytes, before);
+        assert_eq!(budget_h.report().peak_committed_bytes, before);
         assert_eq!(output.storage_identity(), col.storage_identity());
     }
 }
@@ -171,13 +175,14 @@ fn string_gather_returns_a_reservation_error_for_refused_payload() {
     let fold = groups
         .plan_fold(&column, CombineOp::Keep, ReductionOptions::default(), 0, 3)
         .unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     let (result, fired) = allocation::refuse_next_layout(5, 1, || fold.execute(&mut budget));
     assert!(fired);
     assert!(
         matches!(result, Err((0, VolasError::Memory(message))) if message.message == "cannot reserve 5 string bytes")
     );
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
     assert_eq!(column.str_at(0), Some("é"));
 }
 
@@ -202,11 +207,12 @@ fn string_reservation_reports_the_actual_offset_count() {
     let fold = groups
         .plan_fold(&column, CombineOp::Keep, ReductionOptions::default(), 0, 3)
         .unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     let (result, fired) = allocation::refuse_next_layout(16, align_of::<i64>(), || {
         fold.execute(&mut budget)
     });
     assert!(fired);
     assert!(matches!(result, Err((0, VolasError::Memory(message))) if message.message == "cannot reserve 2 string offsets"));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }

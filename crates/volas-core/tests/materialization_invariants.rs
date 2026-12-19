@@ -25,13 +25,15 @@ fn track(delta: isize, allocated: bool) {
 }
 
 fn refuse(size: usize) -> bool {
-    REFUSE_AT_LEAST.try_with(|min| {
-        if size < min.get() {
-            return false;
-        }
-        min.set(usize::MAX);
-        true
-    }).unwrap_or(false)
+    REFUSE_AT_LEAST
+        .try_with(|min| {
+            if size < min.get() {
+                return false;
+            }
+            min.set(usize::MAX);
+            true
+        })
+        .unwrap_or(false)
 }
 
 unsafe impl GlobalAlloc for TrackingAllocator {
@@ -92,72 +94,103 @@ fn refuse_large<T>(minimum: usize, work: impl FnOnce() -> T) -> (T, bool) {
 
 #[test]
 fn refused_growth_preserves_values_and_actual_peak_succeeds_after_scratch_drops() {
-    let mut budget = MemoryBudget::with_cap(Some(64));
-    let scope = budget.scope();
-    let workspace = scope.workspace("values");
-    let mut values = workspace.vec(2).unwrap();
-    values.try_extend_from_slice(&[17u64, 29], &workspace).unwrap();
-    let scratch = workspace.vec::<u8>(17).unwrap();
-    assert!(matches!(values.try_reserve_exact(2, &workspace), Err(VolasError::Memory(_))));
-    assert_eq!(values.as_slice(), [17, 29]);
-    assert_eq!(scope.committed(), 33);
-    drop(scratch);
+    let h = volas_core::BudgetLedgerHandle::with_cap(64);
+    let mut budget = h.open_budget();
+    let mut scope = budget.scope();
+    {
+        let mut sink = scope.sink("values");
+        let mut values = sink.vec(2).unwrap();
+        values
+            .try_extend_from_slice(&[17u64, 29], &mut sink)
+            .unwrap();
+        let scratch = sink.vec::<u8>(17).unwrap();
+        assert!(matches!(
+            values.try_reserve_exact(2, &mut sink),
+            Err(VolasError::Memory(_))
+        ));
+        assert_eq!(values.as_slice(), [17, 29]);
+        assert_eq!(h.committed(), 33);
+        drop(scratch);
 
-    values.try_reserve_exact(2, &workspace).unwrap();
-    assert_eq!(scope.committed(), 32);
-    assert_eq!(values.as_slice(), [17, 29]);
-    let (storage, owner) = values.into_parts();
-    assert_eq!(owner.bytes(), 32);
-    assert_eq!(scope.committed(), 32);
-    let ((), physical_release, _) = measure(|| drop(storage));
-    assert_eq!(physical_release, -32);
-    drop(owner);
-    assert_eq!(scope.committed(), 0);
+        values.try_reserve_exact(2, &mut sink).unwrap();
+        assert_eq!(h.committed(), 32);
+        assert_eq!(values.as_slice(), [17, 29]);
+        let (storage, owner) = values.into_parts();
+        assert_eq!(owner.bytes(), 32);
+        assert_eq!(h.committed(), 32);
+        let ((), physical_release, _) = measure(|| drop(storage));
+        assert_eq!(physical_release, -32);
+        drop(owner);
+        assert_eq!(h.committed(), 0);
+        drop(sink);
+    }
+    scope.commit();
 }
 
 #[test]
 fn funded_reservation_and_scope_settlement_do_not_allocate_on_the_hot_path() {
-    let mut budget = MemoryBudget::with_cap(Some(128));
-    let workspace = budget.scope().workspace("scratch");
-    drop(workspace.reserve(1, 128).unwrap());
+    let h = volas_core::BudgetLedgerHandle::with_cap(128);
+    let mut budget = h.open_budget();
+    {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("scratch");
+        drop(sink.reserve(1, 128).unwrap());
+        drop(sink);
+        scope.commit();
+    }
     let ((), delta, calls) = measure(|| {
-        let scope = budget.scope();
-        let scratch = workspace.reserve(1, 128).unwrap();
-        assert_eq!(scope.committed(), 128);
-        drop(scratch);
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("scratch");
+            let scratch = sink.reserve(1, 128).unwrap();
+            assert_eq!(h.committed(), 128);
+            drop(scratch);
+        }
         scope.commit();
     });
     assert_eq!((delta, calls), (0, 0));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(h.committed(), 0);
 }
 
 #[test]
 fn cold_and_promoted_state_charges_release_with_the_last_view() {
-    let budget = MemoryBudget::host_default();
-    let ws = budget.workspace("cold arc");
+    let h = volas_core::BudgetLedgerHandle::tracked();
+    let mut budget = h.open_budget();
     let expected = arc_bytes::<u64>();
-    let (cold, cold_bytes, calls) = measure(|| ws.arc(17u64).unwrap());
-    assert_eq!(calls, 1);
-    assert_eq!(cold_bytes as u128, expected);
-    assert_eq!(budget.committed(), expected);
-    let old_view = cold.clone();
-    let scratch = ws.vec::<u64>(3).unwrap();
-    assert_eq!(budget.committed(), expected + vec_bytes::<u64>(3));
-    drop(cold);
-    assert_eq!(*old_view, 17);
-    assert_eq!(budget.committed(), expected + vec_bytes::<u64>(3));
-    let ((), released, _) = measure(|| drop(old_view));
-    assert_eq!(released, -cold_bytes);
-    assert_eq!(budget.committed(), vec_bytes::<u64>(3));
-    drop(scratch);
-    assert_eq!(budget.committed(), 0);
+    {
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("cold arc");
+            let (cold, cold_bytes, calls) = measure(|| sink.arc(17u64).unwrap());
+            assert_eq!(calls, 1);
+            assert_eq!(cold_bytes as u128, expected);
+            assert_eq!(h.committed(), expected);
+            let old_view = cold.clone();
+            let scratch = sink.vec::<u64>(3).unwrap();
+            assert_eq!(h.committed(), expected + vec_bytes::<u64>(3));
+            drop(cold);
+            assert_eq!(*old_view, 17);
+            assert_eq!(h.committed(), expected + vec_bytes::<u64>(3));
+            let ((), released, _) = measure(|| drop(old_view));
+            assert_eq!(released, -cold_bytes);
+            assert_eq!(h.committed(), vec_bytes::<u64>(3));
+            drop(scratch);
+            assert_eq!(h.committed(), 0);
+        }
+        scope.commit();
+    }
 
-    let short = MemoryBudget::with_cap(Some(expected as u64 - 1));
-    assert!(matches!(
-        short.workspace("cold arc").arc(17u64),
-        Err(VolasError::Memory(_))
-    ));
-    assert_eq!(short.committed(), 0);
+    let short_h = volas_core::BudgetLedgerHandle::with_cap(expected as u64 - 1);
+    let mut short = short_h.open_budget();
+    {
+        let mut scope = short.scope();
+        {
+            let mut sink = scope.sink("cold arc");
+            assert!(matches!(sink.arc(17u64), Err(VolasError::Memory(_))));
+        }
+        scope.commit();
+    }
+    assert_eq!(short_h.committed(), 0);
 }
 
 #[test]
@@ -167,7 +200,7 @@ fn eager_capacity_has_no_64_budget_slab_cliff() {
     let mut budgets = Vec::with_capacity(80);
     let mut first_calls = None;
     for _ in 0..80 {
-        let (budget, _delta, calls) = measure(|| MemoryBudget::with_cap(Some(4096)));
+        let (budget, _delta, calls) = measure(|| MemoryBudget::with_cap(4096));
         assert!(calls >= 1);
         match first_calls {
             None => first_calls = Some(calls),
@@ -179,42 +212,58 @@ fn eager_capacity_has_no_64_budget_slab_cliff() {
         budgets.push(budget);
     }
     // Every budget's first AdmittedArc allocation does exactly 1 heap allocation.
-    for budget in &budgets {
-        let ws = budget.workspace("arc");
-        let (arc, delta, calls) = measure(|| ws.arc(7u64).unwrap());
-        assert_eq!(calls, 1);
-        assert_eq!(delta as u128, arc_bytes::<u64>());
-        drop(arc);
-        assert_eq!(budget.committed(), 0);
+    for budget in &mut budgets {
+        let handle = budget.shared_handle().unwrap();
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("arc");
+            let (arc, delta, calls) = measure(|| sink.arc(7u64).unwrap());
+            assert_eq!(calls, 1);
+            assert_eq!(delta as u128, arc_bytes::<u64>());
+            drop(arc);
+        }
+        scope.commit();
+        assert_eq!(handle.committed(), 0);
     }
 }
 
 #[test]
 fn releasing_a_shared_vector_refunds_its_spare_and_retains_values_on_unwrap() {
-    let budget = MemoryBudget::host_default();
-    let ws = budget.workspace("buffer values");
-    let mut values = ws.vec::<u64>(7).unwrap();
-    values.try_extend_from_slice(&[23u64, 29], &ws).unwrap();
+    let h = volas_core::BudgetLedgerHandle::tracked();
+    let mut budget = h.open_budget();
     let payload = vec_bytes::<u64>(7);
-    let (buf, header, _) = measure(|| Buffer::from_admitted(values, &ws).unwrap());
-    assert_eq!(budget.committed(), buffer_bytes::<u64>(7));
-    assert_eq!(header as u128, Buffer::<u64>::VEC_OWNER_BYTES as u128);
-    let view = buf.clone();
-    assert_eq!(view.as_slice(), [23, 29]);
-    drop(view);
-    let (unwrapped, released_header, _) = measure(|| buf.into_admitted_vec(&ws).unwrap());
-    assert_eq!(released_header, -header);
-    assert_eq!(unwrapped.as_slice(), [23, 29]);
-    assert_eq!(budget.committed(), payload);
-    let ((), released_payload, _) = measure(|| drop(unwrapped));
-    assert_eq!(released_payload, -(payload as isize));
-    assert_eq!(budget.committed(), 0);
+    {
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("buffer values");
+            let mut values = sink.vec::<u64>(7).unwrap();
+            values
+                .try_extend_from_slice(&[23u64, 29], &mut sink)
+                .unwrap();
+            let (buf, header, _) = measure(|| Buffer::from_admitted(values, &mut sink).unwrap());
+            assert_eq!(h.committed(), buffer_bytes::<u64>(7));
+            assert_eq!(header as u128, Buffer::<u64>::VEC_OWNER_BYTES as u128);
+            let view = buf.clone();
+            assert_eq!(view.as_slice(), [23, 29]);
+            drop(view);
+            let (unwrapped, released_header, _) =
+                measure(|| buf.into_admitted_vec(&mut sink).unwrap());
+            assert_eq!(released_header, -header);
+            assert_eq!(unwrapped.as_slice(), [23, 29]);
+            assert_eq!(h.committed(), payload);
+            let ((), released_payload, _) = measure(|| drop(unwrapped));
+            assert_eq!(released_payload, -(payload as isize));
+            assert_eq!(h.committed(), 0);
+        }
+        scope.commit();
+    }
 }
 
 #[test]
 fn nullable_columns_preserve_invalid_cells_through_slices_and_copy_on_write() {
     for (rows, missing) in [(0, 0), (64, 0), (64, 3), (65, 65), (128, 64), (256, 3)] {
-        let validity = Validity::from_valid_iter(rows, (0..rows).map(|row| row >= missing)).unwrap();
+        let validity =
+            Validity::from_valid_iter(rows, (0..rows).map(|row| row >= missing)).unwrap();
         let column = Column::f64_with(vec![7.0; rows], validity).unwrap();
         assert_eq!(column.null_count(), missing);
         assert_eq!(column.len(), rows);
@@ -224,13 +273,18 @@ fn nullable_columns_preserve_invalid_cells_through_slices_and_copy_on_write() {
     let mut column = Column::f64_with(vec![7.0; 130], validity).unwrap();
     let slice = column.slice(63, 67).unwrap();
     let snapshot = column.clone();
-    column.scatter(&[0, 129], &Column::f64(vec![9.0, f64::NAN])).unwrap();
+    column
+        .scatter(&[0, 129], &Column::f64(vec![9.0, f64::NAN]))
+        .unwrap();
     assert_eq!(slice.numeric_scalar_at(1).unwrap(), Scalar::NA(DType::F64));
     assert_eq!(slice.numeric_scalar_at(2).unwrap(), Scalar::F64(7.0));
     assert_eq!(column.numeric_scalar_at(0).unwrap(), Scalar::F64(9.0));
     assert!(column.is_valid(129));
     assert!(column.get_f64(129).is_nan());
-    assert_eq!(snapshot.numeric_scalar_at(0).unwrap(), Scalar::NA(DType::F64));
+    assert_eq!(
+        snapshot.numeric_scalar_at(0).unwrap(),
+        Scalar::NA(DType::F64)
+    );
     assert_eq!(snapshot.numeric_scalar_at(129).unwrap(), Scalar::F64(7.0));
     column.append(&Column::f64(vec![12.0])).unwrap();
     assert_eq!(column.numeric_scalar_at(130).unwrap(), Scalar::F64(12.0));
@@ -244,7 +298,12 @@ fn exact_column_sums_survive_output_refusal_and_retry() {
     for (mut values, expected) in [(separated, 2f64.powi(960)), (vec![huge; 2], f64::INFINITY)] {
         values.resize(8192, 0.0);
         let col = Column::f64(values.clone());
-        let sum = col.reduce(volas_core::Reduction::Sum, None, Default::default(), &mut MemoryBudget::host_default());
+        let sum = col.reduce(
+            volas_core::Reduction::Sum,
+            None,
+            Default::default(),
+            &mut MemoryBudget::unbounded(),
+        );
         assert_eq!(sum.unwrap(), Scalar::F64(expected));
         let (result, fired) = refuse_large(values.len() * size_of::<f64>(), || col.cumsum());
         assert!(fired);
@@ -271,26 +330,44 @@ fn string_gather_preserves_large_values_and_empty_strings() {
 fn a_text_cast_refuses_a_cap_below_its_formatted_payload_then_retries() {
     let original = Column::f64(vec![1e308; 1024]);
     let target = CastTarget::DType(DType::Utf8);
-    let mut short = MemoryBudget::with_cap(Some(64 * 1024));
+    let short_h = volas_core::BudgetLedgerHandle::with_cap(64 * 1024);
+    let mut short = short_h.open_budget();
     let (result, fired) = refuse_large(64 * 1024, || original.astype_in_budget(target, &mut short));
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert!(!fired);
-    assert_eq!(short.committed(), 0);
+    assert_eq!(short_h.committed(), 0);
     assert_eq!(original.as_f64().unwrap(), vec![1e308; 1024]);
-    let result = original.astype_in_budget(target, &mut MemoryBudget::host_default()).unwrap();
+    let result = original
+        .astype_in_budget(target, &mut MemoryBudget::unbounded())
+        .unwrap();
     let formatted = 1e308_f64.to_string();
     assert_eq!(result.str_at(0), Some(formatted.as_str()));
 
     let frame = DataFrame::new(
-        vec!["x".into(), "y".into()], vec![original.clone(), original], None,
-    ).unwrap();
-    let mut short = MemoryBudget::with_cap(Some(512 * 1024));
+        vec!["x".into(), "y".into()],
+        vec![original.clone(), original],
+        None,
+    )
+    .unwrap();
+    let short_h = volas_core::BudgetLedgerHandle::with_cap(512 * 1024);
+    let mut short = short_h.open_budget();
     let casts = [(0, target), (1, target)];
-    assert!(matches!(frame.cast_columns(&casts, &mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.committed(), 0);
-    assert!(frame.columns().iter().all(|column| column.dtype() == DType::F64));
-    let result = frame.cast_columns(&casts, &mut MemoryBudget::host_default()).unwrap();
-    assert!(result.columns().iter().all(|column| column.str_at(0) == Some(formatted.as_str())));
+    assert!(matches!(
+        frame.cast_columns(&casts, &mut short),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(short_h.committed(), 0);
+    assert!(frame
+        .columns()
+        .iter()
+        .all(|column| column.dtype() == DType::F64));
+    let result = frame
+        .cast_columns(&casts, &mut MemoryBudget::unbounded())
+        .unwrap();
+    assert!(result
+        .columns()
+        .iter()
+        .all(|column| column.str_at(0) == Some(formatted.as_str())));
 }
 
 #[test]
@@ -311,43 +388,68 @@ fn interpolation_recovery_refusal_preserves_na_and_valid_floats() {
     let column = Column::f64_with(
         vec![f64::MAX, 0.0, f64::from_bits(1)],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
-    ).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(32));
-    assert!(matches!(column.interpolate(&mut budget), Err(VolasError::Memory(_))));
-    assert_eq!(budget.committed(), 0);
+    )
+    .unwrap();
+    let budget_h = volas_core::BudgetLedgerHandle::with_cap(32);
+    let mut budget = budget_h.open_budget();
+    assert!(matches!(
+        column.interpolate(&mut budget),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(budget_h.committed(), 0);
     assert_eq!(column.numeric_scalar_at(1).unwrap(), Scalar::NA(DType::F64));
-    let out = column.interpolate(&mut MemoryBudget::host_default()).unwrap();
+    let out = column.interpolate(&mut MemoryBudget::unbounded()).unwrap();
     assert_eq!(out.get_f64(0).to_bits(), f64::MAX.to_bits());
     assert_eq!(out.get_f64(2).to_bits(), 1);
     assert!(out.is_valid(1));
     let frame = DataFrame::new(vec!["x".into()], vec![column], None).unwrap();
-    assert!(matches!(frame.interpolate_in_budget(&mut budget), Err(VolasError::Memory(_))));
-    assert_eq!(budget.committed(), 0);
-    assert_eq!(frame.columns()[0].numeric_scalar_at(1).unwrap(), Scalar::NA(DType::F64));
+    assert!(matches!(
+        frame.interpolate_in_budget(&mut budget),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(
+        frame.columns()[0].numeric_scalar_at(1).unwrap(),
+        Scalar::NA(DType::F64)
+    );
 }
 
 #[test]
 fn a_refused_frame_append_preserves_columns_labels_and_views() {
     for with_labels in [false, true] {
-        let index = |start: i64, len: usize| with_labels.then(|| {
-            Index::new(None, IndexKind::Int64((start..start + len as i64).collect::<Vec<_>>().into())).unwrap()
-        });
+        let index = |start: i64, len: usize| {
+            with_labels.then(|| {
+                Index::new(
+                    None,
+                    IndexKind::Int64((start..start + len as i64).collect::<Vec<_>>().into()),
+                )
+                .unwrap()
+            })
+        };
         let mut target = DataFrame::new(
             vec!["a".into(), "b".into()],
             vec![Column::f64(vec![1.0]), Column::f64(vec![2.0])],
             index(0, 1),
-        ).unwrap();
+        )
+        .unwrap();
         let incoming = DataFrame::new(
             vec!["a".into(), "b".into()],
             vec![Column::f64(vec![3.0; 8192]), Column::f64(vec![4.0; 8192])],
             index(1, 8192),
-        ).unwrap();
+        )
+        .unwrap();
         let view = target.clone();
-        let mut short = MemoryBudget::with_cap(Some(65_536));
-        assert!(matches!(target.append_in_window(&incoming, 0, 1, &mut short), Err(VolasError::Memory(_))));
-        assert_eq!(short.committed(), 0);
+        let short_h = volas_core::BudgetLedgerHandle::with_cap(65_536);
+        let mut short = short_h.open_budget();
+        assert!(matches!(
+            target.append_in_window(&incoming, 0, 1, &mut short),
+            Err(VolasError::Memory(_))
+        ));
+        assert_eq!(short_h.committed(), 0);
         assert!(target.equals(&view));
-        target.append_in_window(&incoming, 0, 1, &mut MemoryBudget::host_default()).unwrap();
+        target
+            .append_in_window(&incoming, 0, 1, &mut MemoryBudget::unbounded())
+            .unwrap();
         assert_eq!(target.height(), 8193);
         assert_eq!(target.column("a").unwrap().get_f64(8192), 3.0);
         assert_eq!(target.column("b").unwrap().get_f64(8192), 4.0);
@@ -363,22 +465,42 @@ fn a_refused_frame_append_preserves_columns_labels_and_views() {
 fn refused_and_abandoned_text_writes_preserve_the_frame_and_its_views() {
     let mut target = DataFrame::new(
         vec!["a".into(), "b".into()],
-        vec![Column::str(vec!["x".into()]), Column::str(vec!["y".into()])],
+        vec![
+            Column::str(vec!["x".into()]),
+            Column::str(vec!["y".into()]),
+        ],
         None,
-    ).unwrap();
+    )
+    .unwrap();
     let view = target.clone();
     let writes = [
-        CellWrite { col: 0, rows: vec![0], values: Column::str(vec!["a".repeat(65_536)]) },
-        CellWrite { col: 1, rows: vec![0], values: Column::str(vec!["b".repeat(65_536)]) },
+        CellWrite {
+            col: 0,
+            rows: vec![0],
+            values: Column::str(vec!["a".repeat(65_536)]),
+        },
+        CellWrite {
+            col: 1,
+            rows: vec![0],
+            values: Column::str(vec!["b".repeat(65_536)]),
+        },
     ];
-    let mut short = MemoryBudget::with_cap(Some(64));
-    assert!(matches!(target.stage_cell_writes(&writes, &mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.committed(), 0);
-    let mut budget = MemoryBudget::host_default();
+    let short_h = volas_core::BudgetLedgerHandle::with_cap(64);
+    let mut short = short_h.open_budget();
+    assert!(matches!(
+        target.stage_cell_writes(&writes, &mut short),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(short_h.committed(), 0);
+    let budget_h = volas_core::BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     drop(target.stage_cell_writes(&writes, &mut budget).unwrap());
     assert!(target.equals(&view));
-    assert_eq!(budget.committed(), 0);
-    target.stage_cell_writes(&writes, &mut budget).unwrap().land();
+    assert_eq!(budget_h.committed(), 0);
+    target
+        .stage_cell_writes(&writes, &mut budget)
+        .unwrap()
+        .land();
     assert_eq!(target.column("a").unwrap().str_at(0).unwrap().len(), 65_536);
     assert_eq!(target.column("b").unwrap().str_at(0).unwrap().len(), 65_536);
     assert_eq!(view.column("a").unwrap().str_at(0), Some("x"));
@@ -388,28 +510,73 @@ fn refused_and_abandoned_text_writes_preserve_the_frame_and_its_views() {
 #[test]
 fn progressive_hash_and_order_refusal_leave_inputs_available() {
     let col = Column::i32((0..2048).collect());
-    let mut tight = MemoryBudget::with_cap(Some(1024));
-    assert!(matches!(col.group_records_in_budget(&tight), Err(VolasError::Memory(_))));
-    assert!(matches!(col.argsort_in_budget(volas_core::SortOptions::default(), &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.committed(), 0);
-
-    let ample = MemoryBudget::with_cap(Some(4096));
-    let ample_ws = ample.workspace("labels");
-    let mut labels = ample_ws.hash_set::<i64>(3).unwrap();
-    for key in [10, 20, 30] {
-        labels.try_insert(key, &ample_ws).unwrap();
-    }
-    let tight = MemoryBudget::with_cap(Some(1));
-    let tight_ws = tight.workspace("labels");
+    let tight_h = volas_core::BudgetLedgerHandle::with_cap(1024);
+    let mut tight = tight_h.open_budget();
     assert!(matches!(
-        labels.try_insert(40, &tight_ws),
+        col.group_records_in_budget(&mut tight),
         Err(VolasError::Memory(_))
     ));
+    assert!(matches!(
+        col.argsort_in_budget(volas_core::SortOptions::default(), &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight_h.committed(), 0);
+
+    let mut ample = MemoryBudget::with_cap(4096);
+    let mut ample_scope = ample.scope();
+    let mut ample_sink = ample_scope.sink("labels");
+    let mut labels = ample_sink
+        .hash_set::<i64, volas_core::SeededHashBuilder>(3)
+        .unwrap();
+    for key in [10, 20, 30] {
+        labels.try_insert(key, &mut ample_sink).unwrap();
+    }
+    let mut tight = MemoryBudget::with_cap(1);
+    {
+        let mut tight_scope = tight.scope();
+        {
+            let mut tight_sink = tight_scope.sink("labels");
+            assert!(matches!(
+                labels.try_insert(40, &mut tight_sink),
+                Err(VolasError::Memory(_))
+            ));
+        }
+        tight_scope.commit();
+    }
     assert_eq!(labels.len(), 3);
     assert!([10, 20, 30].iter().all(|key| labels.contains(key)));
     assert!(!labels.contains(&40));
     for key in [40, 50, 60] {
-        labels.try_insert(key, &ample_ws).unwrap();
+        labels.try_insert(key, &mut ample_sink).unwrap();
     }
     assert_eq!(labels.len(), 6);
+    drop(ample_sink);
+    ample_scope.commit();
+}
+
+#[test]
+fn counting_allocator_single_backend_only() {
+    // Critical test (V-16): `test_support` and `tests/support/allocation.rs`
+    // instrument the single `System` global allocator backend with no
+    // `with_allocator` thread-local backend swap.
+    let src = include_str!("../src/materialization/test_support.rs");
+    let support_alloc = include_str!("support/allocation.rs");
+    for (name, body) in [
+        ("src/materialization/test_support.rs", src),
+        ("tests/support/allocation.rs", support_alloc),
+    ] {
+        assert!(
+            !body.contains("fn with_allocator"),
+            "{name} must not expose unsound with_allocator backend swapping"
+        );
+        assert!(
+            !body.contains("FIXTURE_ALLOCATOR"),
+            "{name} must delegate to the single System backend only"
+        );
+    }
+    assert!(src.contains("pub struct CountingAllocator;"));
+    assert!(src.contains("pub fn tracked_budget()"));
+    assert!(src.contains("pub fn capped_budget("));
+    assert!(src.contains("pub fn unbounded_budget()"));
+    assert!(src.contains("pub fn assert_reclaimed("));
 }

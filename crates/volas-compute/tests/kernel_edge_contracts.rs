@@ -14,7 +14,7 @@ fn historical_volatility_omit_consecutive_pos_inf_does_not_count_as_return() {
     };
     let kernel = IndicatorKernel::HistoricalVolatility { period: 2, annualization: 1.0 };
     let codec = IndicatorCodec::new(kernel.clone(), options).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     // Row 0 -> Row 1 is (+inf, +inf) whose log-return is inf - inf = NaN (gap under Omit).
     // Row 1 -> Row 2 is (+inf, 10.0) -> 1st participating return (-inf).
@@ -24,18 +24,19 @@ fn historical_volatility_omit_consecutive_pos_inf_does_not_count_as_return() {
 
     // Batch vs resumed must match bit-for-bit.
     let batch = codec.column(&[&close], volas_core::PhysicalRow(0), &mut budget).unwrap();
-    let workspace = budget.workspace("hv resume");
+    let mut scope = budget.scope();
+    let mut workspace = scope.sink("hv resume");
     let pass = codec.prepare_capture(volas_compute::CaptureRequest {
         input: volas_compute::IndicatorInput { columns: &[&close], origin: volas_core::PhysicalRow(0) },
         rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(3),
         marks: &[],
         initial: None,
-    }).unwrap().capture(&workspace).unwrap();
+    }).unwrap().capture(&mut workspace).unwrap();
     let mut words = vec![0.0; pass.end.word_len()];
     codec.write_words(&pass.end, &mut words).unwrap();
-    let mut state = codec.restore(&words, &workspace).unwrap();
+    let mut state = codec.restore(&words, &mut workspace).unwrap();
     for i in 3..5 {
-        let StepOutcome::Value(got) = codec.advance_row(&mut state, i, &[Some(close.get_f64(i))], codec.clock(), &workspace).unwrap() else {
+        let StepOutcome::Value(got) = codec.advance_row(&mut state, i, &[Some(close.get_f64(i))], codec.clock(), &mut workspace).unwrap() else {
             panic!("unexpected step outcome");
         };
         assert_eq!(batch.is_valid(i), got.is_some(), "validity mismatch at {i}");
@@ -43,6 +44,8 @@ fn historical_volatility_omit_consecutive_pos_inf_does_not_count_as_return() {
             assert_eq!(batch.get_f64(i).to_bits(), v.to_bits(), "bit mismatch at {i}");
         }
     }
+    drop(workspace);
+    scope.commit();
 }
 
 #[test]
@@ -56,7 +59,7 @@ fn diff_positions_clock_ignores_isolated_nan_like_change() {
         window_clock: Clock::Positions,
         ..IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let expected = change(&col, 2, options, &mut budget).unwrap();
     let got = kernels::diff(&col, options, &mut budget).unwrap();
     assert_eq!(got.len(), expected.len());
@@ -77,8 +80,9 @@ fn bollinger_resume_refuses_tight_recovery_budget() {
         line: volas_compute::metadata::BollLine::Upper,
     };
     let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
-    let ample = MemoryBudget::host_default();
-    let ws_ample = ample.workspace("boll ample");
+    let mut ample = MemoryBudget::unbounded();
+    let mut ample_scope = ample.scope();
+    let mut ws_ample = ample_scope.sink("boll ample");
 
     // Capture prefix 0..23, then advance row 23 under a tight workspace that fits live state
     // but cannot hold the WideSum recovery spill.
@@ -87,16 +91,20 @@ fn bollinger_resume_refuses_tight_recovery_budget() {
         rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(23),
         marks: &[],
         initial: None,
-    }).unwrap().capture(&ws_ample).unwrap();
+    }).unwrap().capture(&mut ws_ample).unwrap();
     let mut words = vec![0.0; pass.end.word_len()];
     codec.write_words(&pass.end, &mut words).unwrap();
-    let mut state = codec.restore(&words, &ws_ample).unwrap();
+    let mut state = codec.restore(&words, &mut ws_ample).unwrap();
+    drop(ws_ample);
+    ample_scope.commit();
     let live_bytes = codec.peak_state_bytes_for_prefix(24).unwrap();
     let cap = u64::try_from(live_bytes + 64).unwrap();
-    let tight_budget = MemoryBudget::with_cap(Some(cap));
-    let ws_tight = tight_budget.workspace("boll tight");
+    let mut tight_budget = MemoryBudget::with_cap(cap);
+    let mut tight_scope = tight_budget.scope();
+    let mut ws_tight = tight_scope.sink("boll tight");
 
-    let res = codec.advance_row(&mut state, 23, &[Some(vals[23])], codec.clock(), &ws_tight);
+    let res = codec.advance_row(&mut state, 23, &[Some(vals[23])], codec.clock(), &mut ws_tight);
+    drop(ws_tight);
     assert!(matches!(res, Err(volas_core::VolasError::Memory(_))), "expected Memory error, got {res:?}");
 }
 
@@ -111,26 +119,27 @@ fn linreg_resume_matches_batch_across_wide_promotion() {
             IndicatorKernel::LinearRegression { period: 4, line },
             IndicatorOptions::default(),
         ).unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let batch = codec.column(&[&col], volas_core::PhysicalRow(0), &mut budget).unwrap();
         if matches!(line, LinregLine::Slope) {
             assert!(batch.get_f64(4).is_finite(), "Slope row 4 must be finite (~7.5e306), got {}", batch.get_f64(4));
         }
 
-        let ws = budget.workspace("linreg resume");
+        let mut scope = budget.scope();
+        let mut ws = scope.sink("linreg resume");
 
         let pass = codec.prepare_capture(volas_compute::CaptureRequest {
             input: volas_compute::IndicatorInput { columns: &[&col], origin: volas_core::PhysicalRow(0) },
             rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(3),
             marks: &[],
             initial: None,
-        }).unwrap().capture(&ws).unwrap();
+        }).unwrap().capture(&mut ws).unwrap();
         let mut words = vec![0.0; pass.end.word_len()];
         codec.write_words(&pass.end, &mut words).unwrap();
-        let mut state = codec.restore(&words, &ws).unwrap();
+        let mut state = codec.restore(&words, &mut ws).unwrap();
         for (i, &val) in vals.iter().enumerate().skip(3) {
             let StepOutcome::Value(got) =
-                codec.advance_row(&mut state, i, &[Some(val)], codec.clock(), &ws).unwrap()
+                codec.advance_row(&mut state, i, &[Some(val)], codec.clock(), &mut ws).unwrap()
             else {
                 panic!("unexpected step outcome");
             };
@@ -139,12 +148,14 @@ fn linreg_resume_matches_batch_across_wide_promotion() {
                 assert_eq!(batch.get_f64(i).to_bits(), v.to_bits(), "line={line:?} row={i}: batch={} resume={}", batch.get_f64(i), v);
             }
         }
+        drop(ws);
+        scope.commit();
     }
 }
 
 #[test]
 fn swma_propagates_signed_infinities() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let col = Column::f64(vec![1.0, 2.0, 3.0, f64::INFINITY, f64::NEG_INFINITY]);
     let out = volas_compute::indicators::swma(&col, 0, IndicatorOptions::default(), &mut budget).unwrap();
     assert_eq!(out.get_f64(3), f64::INFINITY);
@@ -155,7 +166,7 @@ fn swma_propagates_signed_infinities() {
 fn sliding_reduction_mean_recovers_when_csum_sum_plus_comp_overflows() {
     use volas_core::ReductionOptions;
 
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let big = 2.0_f64.powi(969);
     let dense = Column::f64(vec![f64::MAX, big, big]);
     let with_na = Column::f64_with(
@@ -170,7 +181,7 @@ fn sliding_reduction_mean_recovers_when_csum_sum_plus_comp_overflows() {
 
 #[test]
 fn linearreg_period_one_is_rejected_even_with_infinities() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let col = Column::f64(vec![1.0, f64::INFINITY, f64::NEG_INFINITY, 2.0]);
     let opts = IndicatorOptions::default();
     assert!(matches!(
@@ -185,7 +196,7 @@ fn linearreg_period_one_is_rejected_even_with_infinities() {
 
 #[test]
 fn asi_propagates_infinite_open_without_poisoning_to_nan() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let open = Column::f64(vec![1.0, f64::INFINITY, 1.0]);
     let high = Column::f64(vec![2.0, 2.0, 2.0]);
     let low = Column::f64(vec![1.0, 1.0, 1.0]);
@@ -199,7 +210,7 @@ fn asi_propagates_infinite_open_without_poisoning_to_nan() {
 
 #[test]
 fn ttm_squeeze_momentum_refuses_period_one_before_reading_the_prices() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let high = Column::f64(vec![f64::INFINITY]);
     let low = Column::f64(vec![1.0]);
     let close = Column::f64(vec![1.0]);
@@ -209,7 +220,7 @@ fn ttm_squeeze_momentum_refuses_period_one_before_reading_the_prices() {
 
 #[test]
 fn gain_loss_period_one_recovers_after_nan_in_batch_and_resume() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let vals = vec![1.0, f64::NAN, 2.0, 3.0];
     let col = Column::f64(vals.clone());
     let opts = IndicatorOptions::default();
@@ -226,24 +237,27 @@ fn gain_loss_period_one_recovers_after_nan_in_batch_and_resume() {
         assert_eq!(batch.get_f64(3), 100.0, "{name} row 3 must recover after NaN at period 1");
 
         // Also test resume right after the NaN row (split at row 2).
-        let ws = budget.workspace("gl resume");
+        let mut scope = budget.scope();
+        let mut ws = scope.sink("gl resume");
         let pass = codec.prepare_capture(volas_compute::CaptureRequest {
             input: volas_compute::IndicatorInput { columns: &[&col], origin: volas_core::PhysicalRow(0) },
             rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(2),
             marks: &[],
             initial: None,
-        }).unwrap().capture(&ws).unwrap();
+        }).unwrap().capture(&mut ws).unwrap();
         let mut words = vec![0.0; pass.end.word_len()];
         codec.write_words(&pass.end, &mut words).unwrap();
-        let mut state = codec.restore(&words, &ws).unwrap();
+        let mut state = codec.restore(&words, &mut ws).unwrap();
         for (i, &val) in vals.iter().enumerate().skip(2) {
             let StepOutcome::Value(got) =
-                codec.advance_row(&mut state, i, &[Some(val)], codec.clock(), &ws).unwrap()
+                codec.advance_row(&mut state, i, &[Some(val)], codec.clock(), &mut ws).unwrap()
             else {
                 panic!("unexpected outcome");
             };
             assert_eq!(batch.get_f64(i).to_bits(), got.unwrap().to_bits(), "{name} resume mismatch at {i}");
         }
+        drop(ws);
+        scope.commit();
     }
 }
 
@@ -258,7 +272,7 @@ fn positional_support_validates_before_admission_and_reports_earliest_row() {
     let high = Column::f64_with(vec![0.0, 10.0, 12.0], Validity::from_valid_iter(3, [false, true, true]).unwrap()).unwrap();
     let low = Column::f64_with(vec![0.0, 8.0, 9.0], Validity::from_valid_iter(3, [false, true, true]).unwrap()).unwrap();
     let close = Column::f64(vec![f64::NAN, 9.0, 11.0]);
-    let mut zero_budget = MemoryBudget::with_cap(Some(0));
+    let mut zero_budget = MemoryBudget::with_cap(0);
     let err = volas_compute::indicators::brar_br(&high, &low, &close, 2, 0, opts, &mut zero_budget).unwrap_err();
     assert!(
         matches!(&err, volas_core::VolasError::Value(msg) if msg.contains("row 0")),
@@ -266,7 +280,7 @@ fn positional_support_validates_before_admission_and_reports_earliest_row() {
     );
 
     // 2. Earliest participating error row for coppock.
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let col = Column::f64(vec![f64::NAN, 1.0, 2.0, 3.0, 4.0, f64::NAN, 6.0]);
     let err2 = volas_compute::indicators::coppock(&col, 2, 5, 2, 0, opts, &mut budget).unwrap_err();
     assert!(
@@ -279,7 +293,7 @@ fn positional_support_validates_before_admission_and_reports_earliest_row() {
 fn ichimoku_and_mike_require_numeric_on_all_operand_columns() {
     use volas_compute::indicators::{IchimokuLine, MikeLine};
 
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let h = Column::f64(vec![10.0; 10]);
     let l = Column::f64(vec![8.0; 10]);
     let s = Column::str(vec!["x".to_string(); 10]);
@@ -302,7 +316,7 @@ fn sma_in_band_recovers_exact_sum_without_panicking() {
         })
         .collect();
     let col = Column::f64(vals);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let got = kernels::sma(&col, 20, 0, IndicatorOptions::default(), &mut budget).unwrap();
     assert_eq!(got.len(), col.len());
     assert!(got.is_valid(19) && got.get_f64(19).is_finite());
@@ -329,8 +343,7 @@ fn increase_batch_equals_resume_under_both_clocks() {
         Some(i64_base + 3),
         Some(i64_base + 4),
     ]);
-    let mut budget = MemoryBudget::host_default();
-    let workspace = budget.workspace("increase resume");
+    let mut budget = MemoryBudget::unbounded();
 
     for clock in [Clock::Observations, Clock::Positions] {
         for direction in [1, -1] {
@@ -350,13 +363,15 @@ fn increase_batch_equals_resume_under_both_clocks() {
                     let batch = volas_compute::indicators::increase(col, repeat, direction, options, &mut budget).unwrap();
                     let codec_col = codec.column(&[col], volas_core::PhysicalRow(0), &mut budget).unwrap();
                     assert!(batch.equals(&codec_col));
+                    let mut scope = budget.scope();
+                    let mut workspace = scope.sink("increase resume");
                     let marks = [volas_core::PhysicalRow(1), volas_core::PhysicalRow(col.len() / 2)];
                     let pass = codec.prepare_capture(volas_compute::CaptureRequest {
                         input: volas_compute::IndicatorInput { columns: &[col], origin: volas_core::PhysicalRow(0) },
                         rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(col.len()),
                         marks: &marks,
                         initial: None,
-                    }).unwrap().capture(&workspace).unwrap();
+                    }).unwrap().capture(&mut workspace).unwrap();
                     assert!(batch.equals(&pass.values), "capture_pass mismatch for {clock:?} dir={direction} repeat={repeat}");
                     for split in 1..col.len() {
                         let prefix = codec.prepare_capture(volas_compute::CaptureRequest {
@@ -364,17 +379,17 @@ fn increase_batch_equals_resume_under_both_clocks() {
                             rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(split),
                             marks: &[],
                             initial: None,
-                        }).unwrap().capture(&workspace).unwrap();
+                        }).unwrap().capture(&mut workspace).unwrap();
                         let mut words = vec![0.0; prefix.end.word_len()];
                         codec.write_words(&prefix.end, &mut words).unwrap();
-                        let mut state = codec.restore(&words, &workspace).unwrap();
+                        let mut state = codec.restore(&words, &mut workspace).unwrap();
                         for row in split..col.len() {
                             let volas_compute::IndicatorStep::Value(got) = codec
                                 .step(
                                     &mut state,
                                     volas_compute::IndicatorInput { columns: &[col], origin: volas_core::PhysicalRow(0) },
                                     volas_core::PhysicalRow(row),
-                                    &workspace,
+                                    &mut workspace,
                                 )
                                 .unwrap()
                             else {
@@ -392,6 +407,8 @@ fn increase_batch_equals_resume_under_both_clocks() {
                             }
                         }
                     }
+                    drop(workspace);
+                    scope.commit();
                 }
             }
         }
@@ -402,15 +419,16 @@ fn increase_batch_equals_resume_under_both_clocks() {
 fn scalar_resume_admits_every_integer_before_participation_or_publication() {
     use volas_core::{DType, Scalar, VolasError};
 
-    let budget = MemoryBudget::host_default();
-    let workspace = budget.workspace("scalar precision");
+    let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+    let mut scope = budget.scope();
+    let mut workspace = scope.sink("scalar precision");
     let bad_col = Column::i64(vec![(1_i64 << 53) + 1]);
     let exact_col = Column::i64(vec![1_i64 << 53]);
     let gap_col = Column::na_of(DType::F64, 1).unwrap();
     let is_precision_error = |error| matches!(error,
         VolasError::PrecisionLoss(message) if message.ends_with("at row 81"));
     let codec = IndicatorCodec::new(IndicatorKernel::MedianPrice, Default::default()).unwrap();
-    let mut state = codec.start(81, &workspace).unwrap();
+    let mut state = codec.start(81, &mut workspace).unwrap();
     let mut before = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut before).unwrap();
     let mut candidate = vec![-0.0; before.len()];
@@ -418,7 +436,7 @@ fn scalar_resume_admits_every_integer_before_participation_or_publication() {
         &mut state,
         volas_compute::IndicatorInput { columns: &[&bad_col, &gap_col], origin: volas_core::PhysicalRow(81) },
         volas_core::PhysicalRow(81),
-        &workspace,
+        &mut workspace,
     ).unwrap_err()));
     codec.write_words(&state, &mut candidate).unwrap();
     assert_eq!(candidate, before);
@@ -426,49 +444,51 @@ fn scalar_resume_admits_every_integer_before_participation_or_publication() {
         &mut state,
         volas_compute::IndicatorInput { columns: &[&exact_col, &gap_col], origin: volas_core::PhysicalRow(81) },
         volas_core::PhysicalRow(81),
-        &workspace,
+        &mut workspace,
     ).unwrap(), volas_compute::IndicatorStep::Value(Scalar::NA(DType::F64)));
 
     let codec = IndicatorCodec::new(IndicatorKernel::AccelerationBand { period: 2, upper: true }, Default::default()).unwrap();
-    let mut state = codec.start(79, &workspace).unwrap();
+    let mut state = codec.start(79, &mut workspace).unwrap();
     for row in 79..81 {
         codec.step(
             &mut state,
             volas_compute::IndicatorInput { columns: &[&exact_col, &exact_col], origin: volas_core::PhysicalRow(row) },
             volas_core::PhysicalRow(row),
-            &workspace,
+            &mut workspace,
         ).unwrap();
     }
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut words).unwrap();
-    let committed_before_refusal = budget.committed();
+    let committed_before_refusal = budget_h.committed();
     assert!(is_precision_error(codec.step(
         &mut state,
         volas_compute::IndicatorInput { columns: &[&gap_col, &bad_col], origin: volas_core::PhysicalRow(81) },
         volas_core::PhysicalRow(81),
-        &workspace,
+        &mut workspace,
     ).unwrap_err()));
-    assert_eq!(budget.committed(), committed_before_refusal);
+    assert_eq!(budget_h.committed(), committed_before_refusal);
     let mut unchanged = vec![0.0; words.len()];
     codec.write_words(&state, &mut unchanged).unwrap();
     assert!(unchanged.iter().zip(words).all(|(a, b)| a.to_bits() == b.to_bits()));
 
     let increase = IndicatorCodec::new(IndicatorKernel::Increase { repeat: 1, direction: 1 }, Default::default()).unwrap();
-    let mut live = increase.start(0, &workspace).unwrap();
+    let mut live = increase.start(0, &mut workspace).unwrap();
     increase.step(
         &mut live,
         volas_compute::IndicatorInput { columns: &[&exact_col], origin: volas_core::PhysicalRow(0) },
         volas_core::PhysicalRow(0),
-        &workspace,
+        &mut workspace,
     ).unwrap();
     assert_eq!(increase.step(
         &mut live,
         volas_compute::IndicatorInput { columns: &[&bad_col], origin: volas_core::PhysicalRow(1) },
         volas_core::PhysicalRow(1),
-        &workspace,
+        &mut workspace,
     ).unwrap(), volas_compute::IndicatorStep::Value(Scalar::Bool(true)));
     drop((state, live));
-    assert_eq!(budget.committed(), 0);
+    drop(workspace);
+    scope.commit();
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[test]
@@ -482,7 +502,7 @@ fn price_projections_validate_declared_inputs_even_when_the_formula_does_not_rea
     let bad = Column::i64(vec![4, 4, (1_i64 << 53) + 1, 4]);
     let nan = Column::f64(vec![f64::NAN; 4]);
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let refused = |result: volas_core::Result<Column>| {
         assert!(matches!(result, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 102")));
     };
@@ -518,7 +538,7 @@ fn positional_batch_adapters_scan_each_declared_integer_operand_once() {
     let close = Column::i64(vec![4, 5, 6, 7, 8]);
     let options = IndicatorOptions { window_clock: Clock::Positions, ..Default::default() };
     for adapter in 0..7 {
-        let mut budget = MemoryBudget::host_default();
+        let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
         let result = match adapter {
             0 => ind::brar_br(&high, &low, &close, 2, 100, options, &mut budget),
             1 => ind::chop(&high, &low, &close, 2, 100, options, &mut budget),
@@ -529,7 +549,7 @@ fn positional_batch_adapters_scan_each_declared_integer_operand_once() {
             _ => unreachable!(),
         };
         assert!(result.unwrap().is_valid(4), "adapter {adapter}");
-        assert_eq!(budget.report().committed_bytes, 0, "adapter {adapter}");
+        assert_eq!(budget_h.report().committed_bytes, 0, "adapter {adapter}");
     }
 }
 
@@ -538,11 +558,16 @@ fn finite_cumulative_money_flow_needs_no_spill_allowance() {
     use volas_compute::metadata::CumulativeVolume;
 
     let codec = IndicatorCodec::new(IndicatorKernel::CumulativeVolume(CumulativeVolume::Ad), Default::default()).unwrap();
-    let budget = MemoryBudget::with_cap(Some(0));
-    let workspace = budget.workspace("finite money flow");
-    let mut state = codec.start(0, &workspace).unwrap();
-    // The location inside [1, 4] is one third of the range above its midpoint.
-    let value = codec.advance_row(&mut state, 0, &[Some(4.0), Some(1.0), Some(3.0), Some(6.0)], codec.clock(), &workspace);
-    assert_eq!(value.unwrap(), StepOutcome::Value(Some(2.0)));
-    assert_eq!(budget.committed(), 0);
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget(0);
+    {
+        let mut scope = budget.scope();
+        let mut workspace = scope.sink("finite money flow");
+        let mut state = codec.start(0, &mut workspace).unwrap();
+        // The location inside [1, 4] is one third of the range above its midpoint.
+        let value = codec.advance_row(&mut state, 0, &[Some(4.0), Some(1.0), Some(3.0), Some(6.0)], codec.clock(), &mut workspace);
+        assert_eq!(value.unwrap(), StepOutcome::Value(Some(2.0)));
+        drop(workspace);
+        scope.commit();
+    }
+    assert_eq!(budget_h.committed(), 0);
 }

@@ -1,9 +1,10 @@
 //! The admitted entry points of the row-sized `Column` operations.
 
 use super::*;
-use super::ops::{arithmetic_dtype, ArithmeticMode, BitwisePair};
+use super::ops::{arithmetic_dtype, ArithmeticMode, BitwiseOperand, BitwisePair};
 use crate::materialization::{BudgetScope, MemoryBudget};
 use crate::ops::RankMethod;
+use crate::Reduction;
 
 /// The right operand of an element-wise binary operation.
 #[derive(Clone, Copy, Debug)]
@@ -52,19 +53,9 @@ impl Column {
     ) -> Result<Column> {
         let mut scope = budget.scope();
         let out = kernel(self, &mut scope)?;
-        if !scope.is_ephemeral() {
-            out.admit_new_storage_in(self, operand, &mut scope)?;
-        }
+        out.admit_new_storage_in(self, operand, &mut scope)?;
         scope.commit();
         Ok(out)
-    }
-
-    pub(super) fn admitted(
-        &self,
-        budget: &mut MemoryBudget,
-        kernel: impl FnOnce(&Column) -> Result<Column>,
-    ) -> Result<Column> {
-        self.admitted_beside(None, budget, |col, _| kernel(col))
     }
 
     fn admitted_in(
@@ -86,6 +77,204 @@ impl Column {
             ColumnValues::F64(v) if !self.validity.has_nulls() => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
             _ => self.to_f64_domain(op).map(std::borrow::Cow::Owned),
         }
+    }
+
+    /// Exact peak bytes that [`Self::unary_in`] will reserve from a caller's `AllocSink`.
+    #[doc(hidden)]
+    pub fn unary_peak_bytes(&self, op: UnaryOp) -> Result<u128> {
+        use crate::materialization::{buffer_bytes, validity_bytes, vec_bytes};
+        let len = self.len();
+        match op {
+            UnaryOp::Abs => match &self.data {
+                ColumnValues::Bool(_) => Ok(0),
+                ColumnValues::I64(_) => Ok(buffer_bytes::<i64>(len)),
+                ColumnValues::I32(_) => Ok(buffer_bytes::<i32>(len)),
+                ColumnValues::F64(_) => Ok(buffer_bytes::<f64>(len)),
+                ColumnValues::F32(_) => Ok(buffer_bytes::<f32>(len)),
+                _ => Err(VolasError::DType(format!(
+                    "a numeric operation is not supported on a {} column",
+                    self.dtype()
+                ))),
+            },
+            UnaryOp::Neg => match &self.data {
+                ColumnValues::F64(_) => Ok(buffer_bytes::<f64>(len)),
+                ColumnValues::F32(_) => Ok(buffer_bytes::<f32>(len)),
+                ColumnValues::I64(_) => Ok(buffer_bytes::<i64>(len)),
+                ColumnValues::I32(_) => Ok(buffer_bytes::<i32>(len)),
+                _ => Err(VolasError::DType(format!(
+                    "cannot negate a {} column",
+                    self.dtype()
+                ))),
+            },
+            UnaryOp::Not => {
+                let operand = self.checked_bitwise_operand()?;
+                Ok(match operand {
+                    BitwiseOperand::Bool(_) => buffer_bytes::<bool>(len),
+                    BitwiseOperand::I32(_) => buffer_bytes::<i32>(len),
+                    BitwiseOperand::I64(_) => buffer_bytes::<i64>(len),
+                })
+            }
+            UnaryOp::Round { .. } => match &self.data {
+                ColumnValues::F64(_) => Ok(buffer_bytes::<f64>(len)),
+                ColumnValues::F32(_) => Ok(buffer_bytes::<f32>(len)),
+                ColumnValues::I64(_) => Ok(buffer_bytes::<i64>(len)),
+                ColumnValues::I32(_) => Ok(buffer_bytes::<i32>(len)),
+                ColumnValues::Bool(_) => Ok(0),
+                _ => Err(VolasError::DType(format!(
+                    "cannot round a {} column",
+                    self.dtype()
+                ))),
+            },
+            UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin => {
+                let reduction = match op {
+                    UnaryOp::CumSum => Reduction::Sum,
+                    UnaryOp::CumProd => Reduction::Prod,
+                    UnaryOp::CumMin => Reduction::Min,
+                    UnaryOp::CumMax => Reduction::Max,
+                    _ => unreachable!(),
+                };
+                self.cumulatively_reduce_peak_bytes(reduction, Default::default())
+            }
+            UnaryOp::Clip { lower, upper } => {
+                let dtype = self.dtype();
+                let lower_clean = lower.filter(|b| !b.is_nan());
+                let upper_clean = upper.filter(|b| !b.is_nan());
+                let output = ClipBound::output_dtype(dtype, lower_clean, upper_clean).ok_or_else(|| {
+                    VolasError::DType(format!("cannot clip a {dtype} column"))
+                })?;
+                ClipBound::validate_interval(lower, upper)?;
+                Ok(match output {
+                    DType::Bool => buffer_bytes::<bool>(len),
+                    DType::I64 => buffer_bytes::<i64>(len),
+                    DType::I32 => buffer_bytes::<i32>(len),
+                    DType::F32 => buffer_bytes::<f32>(len),
+                    _ => buffer_bytes::<f64>(len),
+                })
+            }
+            UnaryOp::Diff { n } => {
+                self.require_numeric()?;
+                let has_missing = if len == 0 {
+                    false
+                } else if !self.has_missing() {
+                    n != 0
+                } else {
+                    true
+                };
+                let val_bytes = if has_missing { validity_bytes(len) } else { 0 };
+                Ok(match &self.data {
+                    ColumnValues::Bool(_) => buffer_bytes::<bool>(len).saturating_add(val_bytes),
+                    ColumnValues::F64(_) => buffer_bytes::<f64>(len).saturating_add(val_bytes),
+                    ColumnValues::F32(_) => buffer_bytes::<f32>(len).saturating_add(val_bytes),
+                    _ => {
+                        let buf = match self.dtype() {
+                            DType::I32 => buffer_bytes::<i32>(len),
+                            _ => buffer_bytes::<i64>(len),
+                        };
+                        let shifted_val = if has_missing { validity_bytes(len) } else { 0 };
+                        let diffed_val = if self.has_missing() { validity_bytes(len) } else { 0 };
+                        buf.saturating_mul(2)
+                            .saturating_add(shifted_val)
+                            .saturating_add(diffed_val)
+                    }
+                })
+            }
+            UnaryOp::Shift { n } => {
+                let (has_missing, data_len) = self.shift_layout(n)?;
+                Ok(self.shift_peak_bytes_for(has_missing, data_len))
+            }
+            UnaryOp::FillDir { forward } => {
+                if !self.has_missing() {
+                    return Ok(0);
+                }
+                let (has_missing, data_len) = self.fill_dir_layout(forward)?;
+                Ok(self.fill_dir_peak_bytes_for(has_missing, data_len))
+            }
+            UnaryOp::Rank { .. } => Ok(vec_bytes::<usize>(len).saturating_add(buffer_bytes::<f64>(len))),
+            UnaryOp::NaMask { .. } => Ok(buffer_bytes::<bool>(len)),
+        }
+    }
+
+    /// Apply the self-contained operation `op`, carving allocations directly from `sink`.
+    #[doc(hidden)]
+    pub fn unary_in(&self, op: UnaryOp, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+        match op {
+            UnaryOp::Abs => self.abs_kernel_in(sink),
+            UnaryOp::Neg => self.neg_kernel_in(sink),
+            UnaryOp::Not => {
+                let operand = self.checked_bitwise_operand()?;
+                Self::not_kernel_in(operand, sink)
+            }
+            UnaryOp::Round { decimals } => self.round_kernel_in(decimals, sink),
+            UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin => {
+                self.cumulative_unary_in(op, sink)
+            }
+            UnaryOp::Clip { lower, upper } => self.clip_kernel_in(lower, upper, sink),
+            UnaryOp::Diff { n } => self.diff_kernel_in(n, sink),
+            UnaryOp::Shift { n } => self.shift_kernel_sink(n, sink),
+            UnaryOp::FillDir { forward } => self.fill_dir_kernel_in(forward, sink),
+            UnaryOp::Rank { method, ascending, pct } => {
+                self.rank_kernel_in(method, ascending, pct, sink)
+            }
+            UnaryOp::NaMask { present } => {
+                let values = stats::collect_rows(
+                    (0..self.len()).map(|i| self.is_valid_in_bounds(i) == present),
+                    sink,
+                )?;
+                Ok(Column {
+                    data: ColumnValues::Bool(sink.buffer(values)?),
+                    validity: Validity::dense(),
+                })
+            }
+        }
+    }
+
+    /// Shift values by `periods` rows, carving allocations directly from `sink`.
+    #[doc(hidden)]
+    pub fn shift_in(&self, periods: i64, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+        let n = isize::try_from(periods).unwrap_or(if periods > 0 { isize::MAX } else { isize::MIN });
+        self.shift_kernel_sink(n, sink)
+    }
+
+    /// Discrete difference `x[i] - x[i - periods]`, carving allocations directly from `sink`.
+    #[doc(hidden)]
+    pub fn diff_in(&self, periods: i64, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+        let n = isize::try_from(periods).unwrap_or(if periods > 0 { isize::MAX } else { isize::MIN });
+        self.diff_kernel_in(n, sink)
+    }
+
+    /// Replace rows where `mask` is truthy with `NA`, carving allocations directly from `sink`.
+    #[doc(hidden)]
+    pub fn mask_na_in(&self, mask: &Column, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+        super::selection::Selection::new(
+            self,
+            super::selection::Keep::Condition {
+                values: mask,
+                keep_on_true: false,
+            },
+            super::selection::Replacement::Missing,
+        )?
+        .execute_in(sink)
+    }
+
+    /// Clamp values to `[lower, upper]`, carving allocations directly from `sink`.
+    #[doc(hidden)]
+    pub fn clip_in(
+        &self,
+        lower: Option<Scalar>,
+        upper: Option<Scalar>,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Column> {
+        let to_bound = |s: Scalar| -> Option<ClipBound> {
+            match s {
+                Scalar::NA(_) => None,
+                Scalar::F64(x) => Some(ClipBound::Float(x)),
+                Scalar::F32(x) => Some(ClipBound::Float(f64::from(x))),
+                Scalar::I64(x) => Some(ClipBound::Integer(x)),
+                Scalar::I32(x) => Some(ClipBound::Integer(i64::from(x))),
+                Scalar::Bool(b) => Some(ClipBound::Integer(i64::from(b))),
+            }
+        };
+        self.clip_kernel_in(lower.and_then(to_bound), upper.and_then(to_bound), sink)
     }
 
     /// Apply the self-contained operation `op` under `budget`.
@@ -120,17 +309,18 @@ impl Column {
                 self.admitted_in(budget, |col, scope| col.rank_kernel(method, ascending, pct, scope))
             }
             UnaryOp::NaMask { present } => self.admitted_in(budget, |col, scope| {
-                let ws = scope.workspace("column values");
-                let mut batch = ws.admit_batch(
+                let mut sink = scope.pre_reserve(
+                    "column values",
                     col.len(),
                     crate::materialization::buffer_bytes::<bool>(col.len()),
                 )?;
-                let values = stats::collect_rows_in_batch(
+                let values = stats::collect_rows(
                     (0..col.len()).map(|i| col.is_valid_in_bounds(i) == present),
-                    &mut batch,
+                    &mut sink,
                 )?;
+                let buf = sink.buffer(values)?;
                 Ok(Column {
-                    data: ColumnValues::Bool(batch.take_buffer(values)?),
+                    data: ColumnValues::Bool(buf),
                     validity: Validity::dense(),
                 })
             }),
@@ -140,7 +330,7 @@ impl Column {
     /// [`unary_in_budget`](Self::unary_in_budget) against the host's physical memory.
     #[doc(hidden)]
     pub fn unary(&self, op: UnaryOp) -> Result<Column> {
-        self.unary_in_budget(op, &mut MemoryBudget::ephemeral_host())
+        self.unary_in_budget(op, &mut MemoryBudget::unbounded())
     }
 
     /// Element-wise arithmetic with `rhs` under `budget`.
@@ -200,14 +390,14 @@ impl Column {
     /// lengths are a [`VolasError::Shape`] error. Admitted against the host.
     #[doc(hidden)]
     pub fn binary<'a>(&self, rhs: impl Into<Operand<'a>>, op: BinOp) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::Bin(op), &mut MemoryBudget::ephemeral_host())
+        self.arith_in_budget(rhs.into(), ArithOp::Bin(op), &mut MemoryBudget::unbounded())
     }
 
     /// True division `self / rhs` (pandas `/`): always float. `bool / bool` is
     /// an error, matching pandas (division is not defined on bool).
     #[doc(hidden)]
     pub fn div<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::Div, &mut MemoryBudget::ephemeral_host())
+        self.arith_in_budget(rhs.into(), ArithOp::Div, &mut MemoryBudget::unbounded())
     }
 
     /// Floor division `self // rhs` (pandas `//`), dtype-preserving like pandas:
@@ -218,13 +408,13 @@ impl Column {
     /// true division.
     #[doc(hidden)]
     pub fn floordiv<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::FloorDiv, &mut MemoryBudget::ephemeral_host())
+        self.arith_in_budget(rhs.into(), ArithOp::FloorDiv, &mut MemoryBudget::unbounded())
     }
 
     /// Compare matching cells in their exact value domains. NA yields Boolean NA.
     #[doc(hidden)]
     pub fn compare<'a>(&self, rhs: impl Into<Operand<'a>>, op: CmpOp) -> Result<Column> {
-        self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::ephemeral_host())
+        self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::unbounded())
     }
 
     /// Bitwise `&` / `|` / `^`. Integer pairs propagate missing values and
@@ -235,7 +425,7 @@ impl Column {
     /// Unequal lengths raise [`VolasError::Shape`].
     #[doc(hidden)]
     pub fn logical<'a>(&self, rhs: impl Into<Operand<'a>>, op: BoolOp) -> Result<Column> {
-        self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::ephemeral_host())
+        self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::unbounded())
     }
 
     /// Bitwise complement (`~`), preserving boolean or integer dtype and validity.

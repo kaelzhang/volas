@@ -36,7 +36,7 @@ fn cumulate_admits_materializing_and_non_materializing_outputs() {
     let df_over = shared_str_dt_frame(ts.clone(), cell_len, over_cols, true);
     let spec = AggSpec::new(CombineOp::Replace, [("txt_0".to_string(), CombineOp::Keep)]);
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
-    assert!(matches!(cum.append(&df_over, &mut MemoryBudget::host_default()), Err(TimeError::Core(VolasError::Memory(_)))));
+    assert!(matches!(cum.append(&df_over, &mut MemoryBudget::unbounded()), Err(TimeError::Core(VolasError::Memory(_)))));
 
     // Fixed-width cumulation with oversized shared f64 columns refuses before allocating.
     let f_rows = 200_000;
@@ -77,7 +77,7 @@ fn single_period_aggregate_and_period_aggregate_admit_total_bytes() {
     // 1x (~0.65x RAM) fits alone, current + checkpoint (>1.30x RAM) exceeds physical memory.
     let half_cols = ((host_memory() as f64 * 0.65) as usize) / cell_len;
     let two_rows = shared_str_dt_frame(vec![0, 500_000_000], cell_len, half_cols, false);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     assert!(matches!(FormingBar::from_bars(two_rows, TimeFrame::Sec1, spec, &mut budget), Err(TimeError::Core(VolasError::Memory(_)))));
 }
 
@@ -97,7 +97,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
         vec![Column::str(vec!["r".repeat(cell_len)]); over_cols],
         Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
     ).unwrap();
-    assert!(matches!(cum_resend.append(&resend, &mut MemoryBudget::host_default()), Err(TimeError::Core(VolasError::Memory(_)))));
+    assert!(matches!(cum_resend.append(&resend, &mut MemoryBudget::unbounded()), Err(TimeError::Core(VolasError::Memory(_)))));
 
     // Cumulator::append_one rollover slices bar 0 across all columns before opening the next period.
     let mut cum = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(CombineOp::Replace, [])).unwrap();
@@ -105,7 +105,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
     let next_col = Column::str(vec!["n".repeat(cell_len)]);
     let next_idx = Index::new(None, IndexKind::Datetime(vec![SEC].into(), Tz::Utc)).unwrap();
     let next = DataFrame::new(names, vec![next_col; over_cols], Some(next_idx)).unwrap();
-    assert!(matches!(cum.append(&next, &mut MemoryBudget::host_default()), Err(TimeError::Core(VolasError::Memory(_)))));
+    assert!(matches!(cum.append(&next, &mut MemoryBudget::unbounded()), Err(TimeError::Core(VolasError::Memory(_)))));
 
     // Rollover where slice(0, 1) (~0.60x RAM) fits alone, but slice + PeriodAggregate::from_bar (~1.20x RAM) exceeds RAM.
     let half_cols = ((host_memory() as f64 * 0.60) as usize) / cell_len;
@@ -121,7 +121,7 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
         vec![Column::str(vec!["n".repeat(cell_len)]); half_cols],
         Some(Index::new(None, IndexKind::Datetime(vec![SEC].into(), Tz::Utc)).unwrap()),
     ).unwrap();
-    assert!(matches!(cum_half.append(&next_half, &mut MemoryBudget::host_default()), Err(TimeError::Core(VolasError::Memory(_)))));
+    assert!(matches!(cum_half.append(&next_half, &mut MemoryBudget::unbounded()), Err(TimeError::Core(VolasError::Memory(_)))));
 }
 
 #[test]

@@ -1,3 +1,6 @@
+mod support;
+use support::tracked_budget;
+
 use volas_core::{
     Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError,
 };
@@ -23,24 +26,24 @@ fn fold_bar_overflow_preserves_state_and_budget() {
     let bad = utc_bar(60, vec!["volume"], vec![Column::i64(vec![1])]);
     let good = utc_bar(60, vec!["volume"], vec![Column::i64(vec![0])]);
 
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let mut fb = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &seed, &mut budget).unwrap();
-    let before = budget.committed();
+    let before = handle.committed();
     let err = fb.fold_bar(&bad, 0, &mut budget).unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Overflow(_))), "expected overflow, got {err:?}");
-    assert_eq!(budget.committed(), before);
+    assert_eq!(handle.committed(), before);
     fb.fold_bar(&good, 0, &mut budget).unwrap();
 
-    let mut clean_budget = MemoryBudget::host_default();
+    let (clean_handle, mut clean_budget) = tracked_budget();
     let mut clean = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &seed, &mut clean_budget).unwrap();
     clean.fold_bar(&good, 0, &mut clean_budget).unwrap();
-    assert_eq!(budget.committed(), clean_budget.committed());
+    assert_eq!(handle.committed(), clean_handle.committed());
 }
 
 #[test]
 fn unseeded_forming_bar_does_not_panic_on_empty_seed_paths() {
     let empty = empty_utc_frame(vec!["close"], vec![Column::f64(vec![])]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let seed = utc_bar(0, vec!["close"], vec![Column::f64(vec![1.0])]);
     let mut fb = FormingBar::from_bars(seed, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
     fb.follow(None, None, None, &mut budget).unwrap();
@@ -59,7 +62,7 @@ fn follow_rejects_non_i64_count_display_dtype() {
     let spec = AggSpec::new(CombineOp::Count, []);
     let bar1 = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let bar2 = utc_bar(60, vec!["c"], vec![Column::i64(vec![20])]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     // 2-bar open period: changing count display column to F64 must fail with DType.
     let mut fb2 = FormingBar::seeded(TimeFrame::Min5, spec.clone(), &bar1, &mut budget).unwrap();
@@ -91,17 +94,15 @@ fn empty_fold_keeps_the_target_and_empty_resampling_uses_display_dtype() {
     let spec = AggSpec::new(CombineOp::Count, []);
     let seed = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let empty = empty_utc_frame(vec!["c"], vec![Column::f32(vec![])]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut fb = FormingBar::seeded(TimeFrame::Min5, spec, &seed, &mut budget).unwrap();
     let empty_fine = empty_utc_frame(vec!["c"], vec![Column::i64(vec![])]);
-    let mut scope = budget.scope();
     let next = fb.prepare(
         volas_time::FormingEdit::Append { fine: &empty_fine, tz: &Tz::Utc, index_name: Some("grid") },
-        |_, _| Ok(()), &mut scope,
+        |_, _| Ok(()), &mut budget,
     ).unwrap();
     assert!(next.rows().is_none());
     next.land();
-    scope.commit();
     let empty = DataFrame::new(
         empty.names().to_vec(),
         empty.columns().to_vec(),

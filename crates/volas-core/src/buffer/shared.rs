@@ -108,6 +108,11 @@ pub(super) struct SharedAllocation<T: Copy>(Option<AdmittedArc<Allocation<T>>>);
 impl<T: Element> Buffer<T> {
     /// Exact byte cost of the shared owner control block wrapping a `Buffer<T>`'s vector.
     pub const VEC_OWNER_BYTES: usize = SharedAllocation::<T>::VEC_OWNER_BYTES;
+
+    /// Exact byte cost of the foreign owner control block wrapping a borrowed `Buffer<T>`.
+    #[doc(hidden)]
+    pub const FOREIGN_OWNER_BYTES: usize =
+        AdmittedArc::<super::ForeignAllocation>::allocation_bytes() as usize;
 }
 
 impl<T: Copy> SharedAllocation<T> {

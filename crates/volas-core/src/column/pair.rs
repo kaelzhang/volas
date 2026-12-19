@@ -2,8 +2,8 @@
 //! column with a one-row cell on either side that every row reads in place.
 
 use super::*;
-use super::ops::{float_floordiv, float_floordiv_slice_in_batch, mapped_orders_in_batch, with_float_binop};
-use crate::materialization::{AdmittedBatch, AdmittedVec, BudgetScope};
+use super::ops::{float_floordiv, float_floordiv_slice_in, mapped_orders_in, with_float_binop};
+use crate::materialization::{AdmittedVec, AllocSink, BudgetScope};
 
 enum SliceOrAdmitted<'a, T> {
     Borrowed(&'a [T]),
@@ -11,10 +11,11 @@ enum SliceOrAdmitted<'a, T> {
 }
 
 impl<T> SliceOrAdmitted<'_, T> {
-    fn reclaim(self, batch: &mut AdmittedBatch) {
+    fn reclaim(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         if let Self::Owned(vec) = self {
-            batch.reclaim_scratch(vec);
+            sink.reclaim_scratch(vec)?;
         }
+        Ok(())
     }
 }
 
@@ -80,59 +81,59 @@ impl<'a> Pair<'a> {
 
     /// A homogeneous float result: the row-paired slice kernel, or `f` against
     /// the cell for every row of the column.
-    fn floats_in_batch<T: Copy, U: Default>(
+    fn floats_in<T: Copy, U: Default>(
         &self,
         a: &[T],
         b: &[T],
         valid: &Validity,
-        paired: impl FnOnce(&[T], &[T], &mut AdmittedBatch) -> Result<AdmittedVec<U>>,
+        paired: impl FnOnce(&[T], &[T], &mut AllocSink<'_, '_>) -> Result<AdmittedVec<U>>,
         f: impl Fn(T, T) -> U,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<AdmittedVec<U>> {
         if valid.has_nulls() {
             return with_rows!(self, |li, ri| {
-                stats::collect_rows_in_batch(
+                stats::collect_rows(
                     (0..self.rows).map(|i| {
                         if valid.is_valid_in_bounds(i) { f(a[li(i)], b[ri(i)]) } else { U::default() }
                     }),
-                    batch,
+                    sink,
                 )
             });
         }
         match self.cell {
-            None => paired(a, b, batch),
-            Some(CellSide::Right) => map_rows_in_batch(a, |x| f(x, b[0]), batch),
-            Some(CellSide::Left) => map_rows_in_batch(b, |y| f(a[0], y), batch),
+            None => paired(a, b, sink),
+            Some(CellSide::Right) => map_rows_in(a, |x| f(x, b[0]), sink),
+            Some(CellSide::Left) => map_rows_in(b, |y| f(a[0], y), sink),
         }
     }
 
     /// IEEE `+ - *`, with the operator chosen once outside the row loop.
-    fn float_binary_in_batch<T>(
+    fn float_binary_in<T>(
         &self,
         a: &[T],
         b: &[T],
         op: BinOp,
         valid: &Validity,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<AdmittedVec<T>>
     where
         T: Copy + Default + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
     {
-        with_float_binop!(op, apply => self.paired_values_in_batch(a, b, valid, apply, batch))
+        with_float_binop!(op, apply => self.paired_values_in(a, b, valid, apply, sink))
     }
 
-    fn paired_values_in_batch<T: Copy, U: Default>(
+    fn paired_values_in<T: Copy, U: Default>(
         &self,
         a: &[T],
         b: &[T],
         valid: &Validity,
         f: impl Fn(T, T) -> U,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<AdmittedVec<U>> {
-        self.floats_in_batch(a, b, valid, |a, b, batch| float_output_in_batch(a, b, &f, batch), &f, batch)
+        self.floats_in(a, b, valid, |a, b, sink| float_output_in(a, b, &f, sink), &f, sink)
     }
 
-    pub(super) fn nulls_in_batch(&self, batch: &mut AdmittedBatch) -> Result<Validity> {
+    pub(super) fn nulls_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Validity> {
         let (column, cell) = match self.cell {
             None => {
                 let a = self.left.validity();
@@ -143,9 +144,10 @@ impl<'a> Pair<'a> {
                 if !b.has_nulls() {
                     return Ok(a.clone());
                 }
-                return Validity::from_packed_flags_in_batch(
+                return Validity::from_flags_in(
                     (0..self.rows).map(|i| a.is_valid_in_bounds(i) && b.is_valid_in_bounds(i)),
-                    batch,
+                    false,
+                    sink,
                 );
             }
             Some(CellSide::Left) => (self.right, self.left),
@@ -159,16 +161,16 @@ impl<'a> Pair<'a> {
     }
 
     /// Checked integer arithmetic over the present row pairs.
-    fn checked_in_batch<T: Numeric>(
+    fn checked_in<T: Numeric>(
         &self,
         a: &[T],
         b: &[T],
         op: BinOp,
         valid: &Validity,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<AdmittedVec<T>> {
         with_rows!(self, |li, ri| {
-            binary_kernel_in_batch(self.rows, |i| (a[li(i)], b[ri(i)]), op, valid, batch)
+            binary_kernel_in(self.rows, |i| (a[li(i)], b[ri(i)]), op, valid, sink)
         })
     }
 
@@ -207,72 +209,74 @@ impl<'a> Pair<'a> {
             _ => 0,
         };
         let peak = val_bytes.saturating_add(conv_bytes.saturating_add(out_vec).max(out_buf));
-        let mut batch = scope.workspace("column values").admit_batch(self.rows, peak)?;
-        self.arithmetic_in_batch(op, dtype, &mut batch)
+        let mut sink = scope.pre_reserve("column values", self.rows, peak)?;
+        let col = self.arithmetic_in(op, dtype, &mut sink)?;
+        drop(sink);
+        Ok(col)
     }
 
-    pub(super) fn arithmetic_in_batch(
+    pub(super) fn arithmetic_in(
         &self,
         op: ArithOp,
         dtype: DType,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
         let (l, r) = (self.left, self.right);
-        let valid = self.nulls_in_batch(batch)?;
+        let valid = self.nulls_in(sink)?;
         match (op, dtype, &l.data, &r.data) {
             (ArithOp::Bin(op), DType::Bool, ColumnValues::Bool(a), ColumnValues::Bool(b)) => {
                 let values = match op {
-                    BinOp::Add => self.paired_values_in_batch(a, b, &valid, |x, y| x || y, batch)?,
-                    BinOp::Mul => self.paired_values_in_batch(a, b, &valid, |x, y| x && y, batch)?,
+                    BinOp::Add => self.paired_values_in(a, b, &valid, |x, y| x || y, sink)?,
+                    BinOp::Mul => self.paired_values_in(a, b, &valid, |x, y| x && y, sink)?,
                     BinOp::Sub => unreachable!("Boolean subtraction is rejected before arithmetic"),
                 };
-                Ok(Column { data: ColumnValues::Bool(batch.take_buffer(values)?), validity: valid })
+                Ok(Column { data: ColumnValues::Bool(sink.buffer(values)?), validity: valid })
             }
             (ArithOp::Bin(op), DType::I64, _, _) => {
-                let left = l.i64_values_in_batch(batch)?;
-                let right = r.i64_values_in_batch(batch)?;
-                let out = self.checked_in_batch(&left, &right, op, &valid, batch)?;
-                left.reclaim(batch);
-                right.reclaim(batch);
-                Ok(Column { data: ColumnValues::I64(batch.take_buffer(out)?), validity: valid })
+                let left = l.i64_values_in(sink)?;
+                let right = r.i64_values_in(sink)?;
+                let out = self.checked_in(&left, &right, op, &valid, sink)?;
+                left.reclaim(sink)?;
+                right.reclaim(sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(out)?), validity: valid })
             }
             (ArithOp::Bin(op), DType::I32, _, _) => {
-                let left = l.i32_values_in_batch(batch)?;
-                let right = r.i32_values_in_batch(batch)?;
-                let out = self.checked_in_batch(&left, &right, op, &valid, batch)?;
-                left.reclaim(batch);
-                right.reclaim(batch);
-                Ok(Column { data: ColumnValues::I32(batch.take_buffer(out)?), validity: valid })
+                let left = l.i32_values_in(sink)?;
+                let right = r.i32_values_in(sink)?;
+                let out = self.checked_in(&left, &right, op, &valid, sink)?;
+                left.reclaim(sink)?;
+                right.reclaim(sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(out)?), validity: valid })
             }
-            (ArithOp::FloorDiv, DType::I64 | DType::I32, _, _) => self.integer_floordiv_in_batch(dtype, valid, batch),
+            (ArithOp::FloorDiv, DType::I64 | DType::I32, _, _) => self.integer_floordiv_in(dtype, valid, sink),
             (ArithOp::Bin(op), DType::F32, ColumnValues::F32(a), ColumnValues::F32(b)) => {
-                let values = self.float_binary_in_batch(a, b, op, &valid, batch)?;
-                Column::from_f32_buffer(batch.take_buffer(values)?, valid)
+                let values = self.float_binary_in(a, b, op, &valid, sink)?;
+                Column::from_f32_buffer(sink.buffer(values)?, valid)
             }
             (ArithOp::Div, DType::F64, ColumnValues::F32(a), ColumnValues::F32(b)) => {
-                let values = self.paired_values_in_batch(a, b, &valid, |x, y| f64::from(x) / f64::from(y), batch)?;
-                Column::from_f64_buffer(batch.take_buffer(values)?, valid)
+                let values = self.paired_values_in(a, b, &valid, |x, y| f64::from(x) / f64::from(y), sink)?;
+                Column::from_f64_buffer(sink.buffer(values)?, valid)
             }
             (_, DType::F64, _, _) => {
-                let (left, right) = self.float64_operands_in_batch(op, &valid, batch)?;
+                let (left, right) = self.float64_operands_in(op, &valid, sink)?;
                 let values = match op {
-                    ArithOp::Bin(op) => self.float_binary_in_batch(&left, &right, op, &valid, batch)?,
-                    ArithOp::Div => self.paired_values_in_batch(&left, &right, &valid, std::ops::Div::div, batch)?,
-                    ArithOp::FloorDiv => self.floats_in_batch(&left, &right, &valid, float_floordiv_slice_in_batch, float_floordiv, batch)?,
+                    ArithOp::Bin(op) => self.float_binary_in(&left, &right, op, &valid, sink)?,
+                    ArithOp::Div => self.paired_values_in(&left, &right, &valid, std::ops::Div::div, sink)?,
+                    ArithOp::FloorDiv => self.floats_in(&left, &right, &valid, float_floordiv_slice_in, float_floordiv, sink)?,
                 };
-                left.reclaim(batch);
-                right.reclaim(batch);
-                Column::from_f64_buffer(batch.take_buffer(values)?, valid)
+                left.reclaim(sink)?;
+                right.reclaim(sink)?;
+                Column::from_f64_buffer(sink.buffer(values)?, valid)
             }
             _ => unreachable!("arithmetic output dtype was validated"),
         }
     }
 
-    fn float64_operands_in_batch(
+    fn float64_operands_in(
         &self,
         op: ArithOp,
         valid: &Validity,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Float64Operands<'a>> {
         let name = op.float_domain_name();
         let mut values = |column: &'a Column, side| -> Result<SliceOrAdmitted<'a, f64>> {
@@ -300,9 +304,9 @@ impl<'a> Pair<'a> {
                     return Err(outside_f64_domain(value, name));
                 }
             }
-            Ok(SliceOrAdmitted::Owned(stats::collect_rows_in_batch(
+            Ok(SliceOrAdmitted::Owned(stats::collect_rows(
                 (0..rows).map(|i| if present(i) { column.get_f64(i) } else { 0.0 }),
-                batch,
+                sink,
             )?))
         };
         Ok((values(self.left, CellSide::Left)?, values(self.right, CellSide::Right)?))
@@ -327,14 +331,14 @@ impl<'a> Pair<'a> {
         }
     }
 
-    fn integer_floordiv_in_batch(
+    fn integer_floordiv_in(
         &self,
         dtype: DType,
         valid: Validity,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
         let n = self.rows;
-        let (a, b) = (self.left.i64_values_in_batch(batch)?, self.right.i64_values_in_batch(batch)?);
+        let (a, b) = (self.left.i64_values_in(sink)?, self.right.i64_values_in(sink)?);
         let fail = || overflow(dtype, "`//`");
         let masked = valid.has_nulls();
         with_rows!(self, |li, ri| {
@@ -346,19 +350,19 @@ impl<'a> Pair<'a> {
                 }
             };
             if dtype == DType::I32 {
-                let values = stats::try_collect_in_batch(
+                let values = stats::try_collect(
                     n,
                     (0..n).map(|i| i32::try_from(quotient(i)?).map_err(|_| fail())),
-                    batch,
+                    sink,
                 )?;
-                a.reclaim(batch);
-                b.reclaim(batch);
-                Ok(Column { data: ColumnValues::I32(batch.take_buffer(values)?), validity: valid })
+                a.reclaim(sink)?;
+                b.reclaim(sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(values)?), validity: valid })
             } else {
-                let values = stats::try_collect_in_batch(n, (0..n).map(quotient), batch)?;
-                a.reclaim(batch);
-                b.reclaim(batch);
-                Ok(Column { data: ColumnValues::I64(batch.take_buffer(values)?), validity: valid })
+                let values = stats::try_collect(n, (0..n).map(quotient), sink)?;
+                a.reclaim(sink)?;
+                b.reclaim(sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(values)?), validity: valid })
             }
         })
     }
@@ -369,10 +373,10 @@ impl<'a> Pair<'a> {
 
     /// The exact order of every row pair, mapped to its final representation
     /// (see [`Column::order_rows`]).
-    pub(super) fn map_order_rows_in_batch<T>(
+    pub(super) fn map_order_rows_in<T>(
         &self,
         map: impl Fn(Option<Ordering>) -> T,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<AdmittedVec<T>> {
         if self.cell.is_none() {
             self.left.require_same_len(self.right)?;
@@ -381,38 +385,38 @@ impl<'a> Pair<'a> {
         let (xv, yv) = (&a.validity, &b.validity);
         let numeric_like = |c: &Column| c.dtype().is_numeric() || matches!(c.data, ColumnValues::Bool(_));
         with_rows!(self, |li, ri| match (&a.data, &b.data) {
-            (ColumnValues::F64(x), ColumnValues::F64(y)) => mapped_orders_in_batch(n, &map, |i| {
+            (ColumnValues::F64(x), ColumnValues::F64(y)) => mapped_orders_in(n, &map, |i| {
                 (xv.is_valid_in_bounds(li(i)) && yv.is_valid_in_bounds(ri(i))).then(|| x[li(i)].partial_cmp(&y[ri(i)])).flatten()
-            }, batch),
-            (ColumnValues::F32(x), ColumnValues::F32(y)) => mapped_orders_in_batch(n, &map, |i| {
+            }, sink),
+            (ColumnValues::F32(x), ColumnValues::F32(y)) => mapped_orders_in(n, &map, |i| {
                 (xv.is_valid_in_bounds(li(i)) && yv.is_valid_in_bounds(ri(i))).then(|| x[li(i)].partial_cmp(&y[ri(i)])).flatten()
-            }, batch),
-            (ColumnValues::Str(x), ColumnValues::Str(y)) => mapped_orders_in_batch(n, &map, |i| {
+            }, sink),
+            (ColumnValues::Str(x), ColumnValues::Str(y)) => mapped_orders_in(n, &map, |i| {
                 let (p, q) = (li(i), ri(i));
                 // SAFETY: `p` / `q` are rows of their columns: `i < n` and the
                 // operands were checked to pair `n` rows (or to be one cell).
                 (xv.is_valid(p) && yv.is_valid(q)).then(|| unsafe { x.get_unchecked(p).cmp(y.get_unchecked(q)) })
-            }, batch),
-            (ColumnValues::Datetime(x), ColumnValues::Datetime(y)) => mapped_orders_in_batch(n, &map, |i| {
+            }, sink),
+            (ColumnValues::Datetime(x), ColumnValues::Datetime(y)) => mapped_orders_in(n, &map, |i| {
                 let (p, q) = (li(i), ri(i));
                 (xv.is_valid_in_bounds(p) && yv.is_valid_in_bounds(q)).then(|| x[p].cmp(&y[q]))
-            }, batch),
-            (ColumnValues::Bool(x), ColumnValues::Bool(y)) => mapped_orders_in_batch(n, &map, |i| {
+            }, sink),
+            (ColumnValues::Bool(x), ColumnValues::Bool(y)) => mapped_orders_in(n, &map, |i| {
                 (xv.is_valid(li(i)) && yv.is_valid(ri(i))).then(|| x[li(i)].cmp(&y[ri(i)]))
-            }, batch),
+            }, sink),
             _ if numeric_like(a) && numeric_like(b) => match (a.dtype().is_float(), b.dtype().is_float()) {
-                (true, true) => mapped_orders_in_batch(n, &map, |i| a.valid_float_at(li(i)).zip(b.valid_float_at(ri(i))).and_then(|(x, y)| x.partial_cmp(&y)), batch),
-                (false, false) => mapped_orders_in_batch(n, &map, |i| {
+                (true, true) => mapped_orders_in(n, &map, |i| a.valid_float_at(li(i)).zip(b.valid_float_at(ri(i))).and_then(|(x, y)| x.partial_cmp(&y)), sink),
+                (false, false) => mapped_orders_in(n, &map, |i| {
                     (a.is_valid(li(i)) && b.is_valid(ri(i))).then(|| a.get_i64(li(i)).cmp(&b.get_i64(ri(i))))
-                }, batch),
-                (false, true) => mapped_orders_in_batch(n, &map, |i| {
+                }, sink),
+                (false, true) => mapped_orders_in(n, &map, |i| {
                     (a.is_valid(li(i)) && b.is_valid(ri(i))).then(|| cmp_i64_f64(a.get_i64(li(i)), b.get_f64(ri(i)))).flatten()
-                }, batch),
-                (true, false) => mapped_orders_in_batch(n, &map, |i| {
+                }, sink),
+                (true, false) => mapped_orders_in(n, &map, |i| {
                     (a.is_valid(li(i)) && b.is_valid(ri(i)))
                         .then(|| cmp_i64_f64(b.get_i64(ri(i)), a.get_f64(li(i))).map(Ordering::reverse))
                         .flatten()
-                }, batch),
+                }, sink),
             },
             _ => {
                 check_comparable_dtypes(a.dtype(), b.dtype())?;
@@ -442,59 +446,59 @@ pub fn check_comparable_dtypes(left: DType, right: DType) -> Result<()> {
 impl Column {
     /// The values as `i64` for an integer operation: an `I64` column is read in
     /// place; a narrower integer or bool column is widened into one admitted buffer.
-    fn i64_values_in_batch(&self, batch: &mut AdmittedBatch) -> Result<SliceOrAdmitted<'_, i64>> {
+    fn i64_values_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<SliceOrAdmitted<'_, i64>> {
         Ok(match &self.data {
             ColumnValues::I64(v) => SliceOrAdmitted::Borrowed(v.as_slice()),
-            ColumnValues::I32(v) => SliceOrAdmitted::Owned(map_rows_in_batch(v, i64::from, batch)?),
-            ColumnValues::Bool(v) => SliceOrAdmitted::Owned(map_rows_in_batch(v, i64::from, batch)?),
+            ColumnValues::I32(v) => SliceOrAdmitted::Owned(map_rows_in(v, i64::from, sink)?),
+            ColumnValues::Bool(v) => SliceOrAdmitted::Owned(map_rows_in(v, i64::from, sink)?),
             _ => unreachable!("integer arithmetic operands are I64, I32, or Bool"),
         })
     }
 
     /// The values as `i32` (an `I32` column in place, a bool column as 0 / 1).
-    fn i32_values_in_batch(&self, batch: &mut AdmittedBatch) -> Result<SliceOrAdmitted<'_, i32>> {
+    fn i32_values_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<SliceOrAdmitted<'_, i32>> {
         Ok(match &self.data {
             ColumnValues::I32(v) => SliceOrAdmitted::Borrowed(v.as_slice()),
-            ColumnValues::Bool(v) => SliceOrAdmitted::Owned(map_rows_in_batch(v, i32::from, batch)?),
+            ColumnValues::Bool(v) => SliceOrAdmitted::Owned(map_rows_in(v, i32::from, sink)?),
             _ => unreachable!("i32 arithmetic operands are I32 or Bool"),
         })
     }
 }
 
-/// `f` of every row into an exactly sized buffer carved from `batch`.
-fn map_rows_in_batch<T: Copy, U>(
+/// `f` of every row into an exactly sized buffer carved from `sink`.
+fn map_rows_in<T: Copy, U>(
     values: &[T],
     f: impl Fn(T) -> U,
-    batch: &mut AdmittedBatch,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<U>> {
-    let mut out = batch.take_vec::<U>(values.len(), "column values")?;
+    let mut out = sink.vec::<U>(values.len())?;
     for &x in values {
         out.push_reserved(f(x));
     }
     Ok(out)
 }
 
-/// Apply a typed operation to paired dense values carved from `batch`.
-pub(super) fn float_output_in_batch<T: Copy, U>(
+/// Apply a typed operation to paired dense values carved from `sink`.
+pub(super) fn float_output_in<T: Copy, U>(
     a: &[T],
     b: &[T],
     f: impl Fn(T, T) -> U,
-    batch: &mut AdmittedBatch,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<U>> {
-    let mut out = batch.take_vec::<U>(a.len(), "column values")?;
+    let mut out = sink.vec::<U>(a.len())?;
     for (&x, &y) in a.iter().zip(b) {
         out.push_reserved(f(x, y));
     }
     Ok(out)
 }
 
-/// Checked element-wise `Add` / `Sub` / `Mul` carved from `batch`.
-fn binary_kernel_in_batch<T: Numeric>(
+/// Checked element-wise `Add` / `Sub` / `Mul` carved from `sink`.
+fn binary_kernel_in<T: Numeric>(
     n: usize,
     pair_at: impl Fn(usize) -> (T, T),
     op: BinOp,
     valid: &Validity,
-    batch: &mut AdmittedBatch,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
     type Op<T> = fn(T, T) -> Option<T>;
     let (f, name): (Op<T>, &str) = match op {
@@ -503,7 +507,7 @@ fn binary_kernel_in_batch<T: Numeric>(
         BinOp::Mul => (T::checked_mul, "`*`"),
     };
     let dense = !valid.has_nulls();
-    stats::try_collect_in_batch(
+    stats::try_collect(
         n,
         (0..n).map(|i| {
             if dense || valid.is_valid_in_bounds(i) {
@@ -513,7 +517,7 @@ fn binary_kernel_in_batch<T: Numeric>(
                 Ok(T::ZERO)
             }
         }),
-        batch,
+        sink,
     )
 }
 

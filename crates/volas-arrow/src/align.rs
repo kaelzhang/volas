@@ -91,19 +91,22 @@ fn role(dtype: &DataType) -> &'static str {
 /// stay where they lie (its views name them by position, not by the array's window).
 /// Nothing reads the result until the caller has validated it in full.
 pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result<ArrayData> {
-    let child_ws = scope.workspace("Arrow alignment children");
-    let mut children = child_ws.vec(data.child_data().len())?;
+    let mut children = scope
+        .sink("Arrow alignment children")
+        .vec(data.child_data().len())?;
     for child in data.child_data() {
-        children.try_push(realigned(child, scope)?, &child_ws)?;
+        let aligned = realigned(child, scope)?;
+        children.try_push(aligned, &mut scope.sink("Arrow alignment children"))?;
     }
     let (children, _children_owner) = children.into_parts();
     let specs = layout(data.data_type()).buffers;
     let mut builder = data.clone().into_builder().child_data(children);
     if data.buffers().iter().zip(&specs).any(|(buffer, spec)| !borrowable(buffer, spec)) {
-        let buf_ws = scope.workspace("Arrow alignment buffers");
-        let mut buffers = buf_ws.vec(data.buffers().len())?;
+        let mut buffers = scope
+            .sink("Arrow alignment buffers")
+            .vec(data.buffers().len())?;
         for (i, buffer) in data.buffers().iter().enumerate() {
-            buffers.try_push(match specs.get(i) {
+            let next = match specs.get(i) {
                 // a string view's data buffers, or a string's values: named by content
                 None | Some(BufferSpec::VariableWidth) => buffer.clone(),
                 Some(spec @ &BufferSpec::FixedWidth { byte_width, alignment }) => {
@@ -120,7 +123,8 @@ pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result
                         data.data_type()
                     )))
                 }
-            }, &buf_ws)?;
+            };
+            buffers.try_push(next, &mut scope.sink("Arrow alignment buffers"))?;
         }
         let (buffers, _buffers_owner) = buffers.into_parts();
         builder = builder.offset(0).buffers(buffers);
@@ -150,13 +154,17 @@ fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scope: &mut BudgetSco
         )));
     }
     let words = bytes.len() / WORD;
-    let workspace = scope.workspace("Arrow aligned values");
+    let mut sink = scope.sink("Arrow aligned values");
     let header_bytes = size_of::<AlignedValues>() as u128 + 2 * size_of::<usize>() as u128;
-    let header = workspace.reserve(1, header_bytes)?.into_owner(header_bytes)?;
-    let mut aligned = workspace.vec::<i128>(words)?;
+    let header = sink.reserve(1, header_bytes)?.into_owner(header_bytes)?;
+    let mut aligned = sink.vec::<i128>(words)?;
     for word in bytes.chunks_exact(WORD) {
-        aligned.try_push(i128::from_ne_bytes(word.try_into().expect("a 16-byte word")), &workspace)?;
+        aligned.try_push(
+            i128::from_ne_bytes(word.try_into().expect("a 16-byte word")),
+            &mut sink,
+        )?;
     }
+    drop(sink);
     let (words, owner) = aligned.into_parts();
     let pointer = NonNull::new(words.as_ptr() as *mut u8).unwrap_or(NonNull::dangling());
     // SAFETY: the typed vector covers the aligned bytes and lives in Arrow's owner.

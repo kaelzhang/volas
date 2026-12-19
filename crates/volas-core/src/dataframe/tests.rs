@@ -52,11 +52,11 @@ fn select_shares_index() {
 #[test]
 fn slice_and_take() {
     let df = sample();
-    let s = df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut crate::MemoryBudget::host_default()).unwrap();
+    let s = df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(s.height(), 2);
     assert_eq!(s.column("a").unwrap().as_f64().unwrap(), &[2.0, 3.0]);
 
-    let f = df.take_in_budget(&[0, 2], &mut crate::MemoryBudget::host_default()).unwrap();
+    let f = df.take_in_budget(&[0, 2], &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(f.height(), 2);
     assert_eq!(f.column("b").unwrap().as_i64().unwrap(), &[10, 30]);
 }
@@ -91,7 +91,7 @@ fn set_index_moves_column_out() {
         None,
     )
     .unwrap();
-    let indexed = df.set_index_in_budget("t", &mut crate::MemoryBudget::host_default()).unwrap();
+    let indexed = df.set_index_in_budget("t", &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(indexed.names(), &["v".to_string()]);
     assert_eq!(indexed.index().name(), Some("t"));
     assert_eq!(
@@ -101,8 +101,8 @@ fn set_index_moves_column_out() {
             .with_name(Some("t".into()))
     );
     assert!(indexed.column("t").is_err());
-    assert!(df.set_index_in_budget("v", &mut crate::MemoryBudget::host_default()).is_err());
-    assert!(df.set_index_in_budget("missing", &mut crate::MemoryBudget::host_default()).is_err());
+    assert!(df.set_index_in_budget("v", &mut crate::MemoryBudget::tracked()).is_err());
+    assert!(df.set_index_in_budget("missing", &mut crate::MemoryBudget::tracked()).is_err());
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn tz_convert_keeps_instant_localize_shifts() {
         _ => panic!("datetime"), // LCOV_EXCL_LINE
     }
 
-    let mut budget = crate::MemoryBudget::host_default();
+    let mut budget = crate::MemoryBudget::tracked();
     assert!(df
         .tz_localize(Some(Tz::parse("America/New_York").unwrap()), &mut budget)
         .is_err());
@@ -299,7 +299,7 @@ fn tz_ops_require_datetime_index() {
     use crate::tz::Tz;
     let df = sample();
     assert!(df.tz_convert(Tz::Utc).is_err());
-    assert!(df.tz_localize(Some(Tz::Utc), &mut crate::MemoryBudget::host_default()).is_err());
+    assert!(df.tz_localize(Some(Tz::Utc), &mut crate::MemoryBudget::tracked()).is_err());
 }
 
 #[test]
@@ -354,7 +354,7 @@ fn tz_localize_rejects_nonexistent_wall_time() {
     )
     .unwrap();
     assert!(df
-        .tz_localize(Some(Tz::parse("America/New_York").unwrap()), &mut crate::MemoryBudget::host_default())
+        .tz_localize(Some(Tz::parse("America/New_York").unwrap()), &mut crate::MemoryBudget::tracked())
         .is_err());
 }
 
@@ -375,7 +375,7 @@ fn tz_localize_keeps_subseconds_and_nat() {
     )
     .unwrap();
     let sh = df
-        .tz_localize(Some(Tz::parse("+08:00").unwrap()), &mut crate::MemoryBudget::host_default())
+        .tz_localize(Some(Tz::parse("+08:00").unwrap()), &mut crate::MemoryBudget::tracked())
         .unwrap();
     assert!(Index::new(
         None,
@@ -405,7 +405,7 @@ fn adding_to_a_zero_column_projection_preserves_the_shared_datetime_index() {
     )
     .unwrap();
     let shared = source.index().clone();
-    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::host_default()).unwrap();
+    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!((projected.width(), projected.height()), (0, 2));
     projected
         .set_column("replacement", Column::i64(vec![3, 4]))
@@ -433,7 +433,7 @@ fn a_column_less_frame_with_rows_keeps_them_against_a_column_of_another_length()
         Some(index),
     )
     .unwrap();
-    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::host_default()).unwrap();
+    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::tracked()).unwrap();
     let refused = projected
         .set_column("short", Column::i64(vec![99]))
         .unwrap_err();

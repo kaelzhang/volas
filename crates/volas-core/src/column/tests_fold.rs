@@ -9,7 +9,7 @@ fn fold_cells(dtype: DType, op: CombineOp, cells: &[(&Column, usize)]) -> Result
     if !op.supports(dtype) {
         return Err(op.unsupported(dtype));
     }
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let mut fold = ColumnFold::<String>::new(dtype, op, ReductionOptions::default(), &mut budget)?;
     for &(src, row) in cells {
         let slice = src.slice(row, row + 1)?;
@@ -20,7 +20,7 @@ fn fold_cells(dtype: DType, op: CombineOp, cells: &[(&Column, usize)]) -> Result
         };
         fold.push(converted.fold_value_at(0), &mut budget, |s, _| Ok(s.to_string()))?;
     }
-    let out = fold.finish_in_budget(&budget)?;
+    let out = fold.finish_in_budget(&mut budget)?;
     let mut col = Column::na_of(dtype, 1)?;
     col.write_fold_value(0, out.as_fold_value())?;
     Ok(col)
@@ -142,7 +142,7 @@ fn an_int_fold_reads_presence_never_the_placeholder() {
         let expected = match op { Max => 7, Min => -5, Sum => 2, _ => unreachable!() };
         assert_eq!(c, Column::i64(vec![expected]), "{op:?}");
         let base32 = Column::i32(vec![-5]);
-        let na32 = na(0).convert_lossless(DType::I32, &mut MemoryBudget::host_default()).unwrap();
+        let na32 = na(0).convert_lossless(DType::I32, &mut MemoryBudget::tracked()).unwrap();
         let c = fold_cells(DType::I32, op, &[(&base32, 0), (&na32, 0)]).unwrap();
         assert_eq!(c, Column::i32(vec![-5]), "{op:?}");
     }
@@ -340,7 +340,7 @@ fn unchanged_missing_float_folds_keep_shared_buffers_and_facts() {
     for op in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum] {
         for col in [Column::f64(vec![1., 2., 3., f64::NAN]), Column::f32(vec![1., 2., 3., f32::NAN])] {
             let input = Column::i64(vec![4])
-                .convert_lossless(col.dtype(), &mut MemoryBudget::host_default())
+                .convert_lossless(col.dtype(), &mut MemoryBudget::tracked())
                 .unwrap();
             assert!(col.has_nan());
             assert!(col.has_nonfinite());

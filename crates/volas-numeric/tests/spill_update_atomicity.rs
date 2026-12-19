@@ -2,7 +2,7 @@
 
 use volas_numeric::moments::Dispersion;
 use volas_numeric::quotient::{Quotient, QuotientSum};
-use volas_numeric::wide::{Wide, WideExpansion, WideSum};
+use volas_numeric::wide::{FixedWide, Wide, WideExpansion};
 use volas_numeric::window::{SlidingBetaState, SlidingPowerState, SlidingQuotientSum};
 use volas_numeric::{SpillAccount, SpillBudget, SpillExhausted};
 
@@ -86,10 +86,10 @@ fn quotient_sliders_keep_debits_between_calls_and_refund_only_their_own_rows() {
         assert_eq!(allowance.report().live_bytes, resident);
 
         account.set_cap(1 << 20);
-        assert_eq!(first.try_divided_by_in(WideSum::of(1.0)), Ok(Some(100.0 / 3.0)));
+        assert_eq!(first.try_divided_by_in(FixedWide::<1>::of(1.0).as_expansion()), Ok(Some(100.0 / 3.0)));
         first.try_step_in(16, quotient).unwrap();
-        assert_eq!(first.try_divided_by_in(WideSum::of(1.0)), Ok(Some(36.0)));
-        assert_eq!(second.try_divided_by_in(WideSum::of(1.0)), Ok(Some(100.0 / 3.0)));
+        assert_eq!(first.try_divided_by_in(FixedWide::<1>::of(1.0).as_expansion()), Ok(Some(36.0)));
+        assert_eq!(second.try_divided_by_in(FixedWide::<1>::of(1.0).as_expansion()), Ok(Some(100.0 / 3.0)));
         assert_eq!(allowance.report().live_bytes, first.resident_bytes() + second.resident_bytes());
     }
     assert_eq!(allowance.report().live_bytes, first.resident_bytes());

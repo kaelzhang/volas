@@ -6,10 +6,9 @@ use arrow_array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow_buffer::i256;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, TimeUnit};
-use volas_core::materialization::{capacity_overflow, AdmittedVec, AdmittedWorkspace};
+use volas_core::materialization::{capacity_overflow, AdmittedVec, AllocSink};
 use volas_core::{
-    datetime, AdmittedValidityBuilder, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer,
-    Validity, VolasError,
+    datetime, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer, Validity, VolasError,
 };
 use volas_numeric::decimal;
 
@@ -403,24 +402,17 @@ impl Owned {
         data_bytes.saturating_add(mask_bytes)
     }
 
-    pub(crate) fn allocate<'a>(
-        self,
-        workspace: &'a AdmittedWorkspace,
-    ) -> Result<Writer<'a>> {
+    pub(crate) fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Writer> {
         let rows = self.rows;
-        let total_bytes = self.storage_bytes();
-        if total_bytes > 0 {
-            drop(workspace.reserve(rows, total_bytes)?);
-        }
         macro_rules! values {
             () => {
-                workspace.vec(rows)?
+                sink.vec(rows)?
             };
         }
         let values = match self.source {
             Source::Value(source) => match source {
                 CellSource::Null => {
-                    let out = workspace
+                    let out = sink
                         .vec(rows)
                         .map_err(|error| null_allocation_error(rows, error))?;
                     Values::Null(out)
@@ -439,15 +431,27 @@ impl Owned {
                 let offsets_len = rows
                     .checked_add(1)
                     .ok_or_else(|| capacity_overflow("string offsets"))?;
-                let offset_ws = workspace.with_role("string offsets");
-                let mut offsets = offset_ws.vec::<i64>(offsets_len)?;
-                offsets.try_push(0, &offset_ws)?;
-                let data = workspace.with_role("string bytes").vec::<u8>(bytes)?;
+                let mut offset_sink = sink.with_role("string offsets");
+                let mut offsets = offset_sink.vec::<i64>(offsets_len)?;
+                offsets.try_push(0, &mut offset_sink)?;
+                drop(offset_sink);
+                let data = sink.with_role("string bytes").vec::<u8>(bytes)?;
                 Values::Text { offsets, data, layout }
             }
         };
         let validity = if self.mask {
-            Some(AdmittedValidityBuilder::new(rows, workspace)?)
+            let word_count = rows.div_ceil(64);
+            let mut val_sink = sink.with_role("validity words");
+            let mut words = val_sink.vec::<u64>(word_count)?;
+            for _ in 0..word_count {
+                words.try_push(0, &mut val_sink)?;
+            }
+            drop(val_sink);
+            Some(ValidityWords {
+                words,
+                len: rows,
+                written: 0,
+            })
         } else {
             None
         };
@@ -507,20 +511,26 @@ enum Values {
     },
 }
 
-pub(crate) struct Writer<'a> {
+struct ValidityWords {
+    words: AdmittedVec<u64>,
+    len: usize,
+    written: usize,
+}
+
+pub(crate) struct Writer {
     values: Values,
-    validity: Option<AdmittedValidityBuilder<'a>>,
+    validity: Option<ValidityWords>,
     mode: FloatNaNMode,
 }
 
-impl Writer<'_> {
-    pub(crate) fn copy(&mut self, src: &ArrayRef, workspace: &AdmittedWorkspace) -> Result<()> {
+impl Writer {
+    pub(crate) fn copy(&mut self, src: &ArrayRef, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         macro_rules! native {
             ($out:ident, $ty:ty, $n:literal, $decode:expr, $zero:expr) => {{
                 if src.null_count() == 0 && !matches!(src.data_type(), DataType::Dictionary(..)) {
-                    $out.try_extend_from_slice(src.as_primitive::<$ty>().values(), workspace)?;
+                    $out.try_extend_from_slice(src.as_primitive::<$ty>().values(), sink)?;
                 } else {
-                    copy_present($out, src, $zero, workspace, |leaf| leaf.primitive::<$ty, $n>($decode))?;
+                    copy_present($out, src, $zero, sink, |leaf| leaf.primitive::<$ty, $n>($decode))?;
                 }
             }};
         }
@@ -531,50 +541,62 @@ impl Writer<'_> {
                 native!(out, Int64Type, 8, i64::from_ne_bytes, 0)
             }
             Values::I32(out) => native!(out, Int32Type, 4, i32::from_ne_bytes, 0),
-            Values::I64(out, width) => copy_present(out, src, 0, workspace, |leaf| width.read(leaf))?,
-            Values::Bool(out) => copy_present(out, src, false, workspace, |leaf| leaf.boolean())?,
-            Values::Instant(out, unit) => copy_present(out, src, 0, workspace, |leaf| unit.read(leaf))?,
+            Values::I64(out, width) => copy_present(out, src, 0, sink, |leaf| width.read(leaf))?,
+            Values::Bool(out) => copy_present(out, src, false, sink, |leaf| leaf.boolean())?,
+            Values::Instant(out, unit) => copy_present(out, src, 0, sink, |leaf| unit.read(leaf))?,
             Values::Decimal128(out, scale) => {
-                copy_present(out, src, 0.0, workspace, |leaf| decimal128(leaf, *scale))?
+                copy_present(out, src, 0.0, sink, |leaf| decimal128(leaf, *scale))?
             }
             Values::Decimal256(out, scale) => {
-                copy_present(out, src, 0.0, workspace, |leaf| decimal256(leaf, *scale))?
+                copy_present(out, src, 0.0, sink, |leaf| decimal256(leaf, *scale))?
             }
             Values::Null(out) => {
                 for _ in 0..src.len() {
-                    out.try_push(0.0, workspace)?;
+                    out.try_push(0.0, sink)?;
                 }
             }
             Values::Text { offsets, data, layout: TextSource::Utf8 } => {
-                strings::<i32>(offsets, data, src, workspace)?
+                strings::<i32>(offsets, data, src, sink)?
             }
             Values::Text { offsets, data, layout: TextSource::LargeUtf8 } => {
-                strings::<i64>(offsets, data, src, workspace)?
+                strings::<i64>(offsets, data, src, sink)?
             }
             Values::Text { offsets, data, layout: TextSource::View } => {
-                let offset_ws = workspace.with_role("string offsets");
-                let data_ws = workspace.with_role("string bytes");
                 for i in 0..src.len() {
                     let text = match cell(src, i).filter(|(a, i)| a.is_valid(*i)) {
                         Some((a, i)) => a.as_string_view().value(i),
                         None => "",
                     };
-                    data.try_extend_from_slice(text.as_bytes(), &data_ws)?;
+                    data.try_extend_from_slice(
+                        text.as_bytes(),
+                        &mut sink.with_role("string bytes"),
+                    )?;
                     let offset = i64::try_from(data.len())
                         .map_err(|_| capacity_overflow("string offsets"))?;
-                    offsets.try_push(offset, &offset_ws)?;
+                    offsets.try_push(offset, &mut sink.with_role("string offsets"))?;
                 }
             }
         }
         if let Some(validity) = &mut self.validity {
-            validity.extend((0..src.len()).map(|i| present(src, i, self.mode)))?;
+            let slice = validity.words.as_mut_slice();
+            for i in 0..src.len() {
+                if present(src, i, self.mode) {
+                    let pos = validity.written + i;
+                    slice[pos / 64] |= 1u64 << (pos % 64);
+                }
+            }
+            validity.written += src.len();
         }
         Ok(())
     }
 
-    pub(crate) fn finish(self, workspace: &AdmittedWorkspace) -> volas_core::Result<Column> {
+    pub(crate) fn finish(self, sink: &mut AllocSink<'_, '_>) -> volas_core::Result<Column> {
         let validity = match self.validity {
-            Some(builder) => builder.finish()?,
+            Some(validity) => Validity::from_admitted_words(
+                validity.words,
+                validity.len,
+                &mut sink.with_role("validity words"),
+            )?,
             None => Validity::dense(),
         };
         // Values and validity always advance by the same number of rows, from one plan.
@@ -583,26 +605,26 @@ impl Writer<'_> {
             | Values::Null(out)
             | Values::Decimal128(out, _)
             | Values::Decimal256(out, _) => {
-                Column::from_f64_buffer(Buffer::from_admitted(out, workspace)?, validity)
+                Column::from_f64_buffer(Buffer::from_admitted(out, sink)?, validity)
             }
             Values::F32(out) => {
-                Column::from_f32_buffer(Buffer::from_admitted(out, workspace)?, validity)
+                Column::from_f32_buffer(Buffer::from_admitted(out, sink)?, validity)
             }
             Values::Instant(out, _) => {
-                Column::from_datetime_buffer(Buffer::from_admitted(out, workspace)?, validity)
+                Column::from_datetime_buffer(Buffer::from_admitted(out, sink)?, validity)
             }
             Values::I64(out, _) => {
-                Column::from_i64_buffer(Buffer::from_admitted(out, workspace)?, validity)
+                Column::from_i64_buffer(Buffer::from_admitted(out, sink)?, validity)
             }
             Values::I32(out) => {
-                Column::from_i32_buffer(Buffer::from_admitted(out, workspace)?, validity)
+                Column::from_i32_buffer(Buffer::from_admitted(out, sink)?, validity)
             }
             Values::Bool(out) => {
-                Column::from_bool_buffer(Buffer::from_admitted(out, workspace)?, validity)
+                Column::from_bool_buffer(Buffer::from_admitted(out, sink)?, validity)
             }
             Values::Text { offsets, data, .. } => {
-                let offsets = Buffer::from_admitted(offsets, workspace)?;
-                let data = Buffer::from_admitted(data, workspace)?;
+                let offsets = Buffer::from_admitted(offsets, &mut sink.with_role("string offsets"))?;
+                let data = Buffer::from_admitted(data, &mut sink.with_role("string bytes"))?;
                 let str_buf = StrBuffer::try_from_buffers(offsets, data, &validity)?;
                 Column::from_str_buffer(str_buf, validity)
             }
@@ -614,7 +636,7 @@ fn copy_present<T: Copy>(
     out: &mut AdmittedVec<T>,
     src: &ArrayRef,
     missing: T,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
     mut read: impl FnMut(Leaf<'_>) -> Result<T>,
 ) -> Result<()> {
     for i in 0..src.len() {
@@ -622,7 +644,7 @@ fn copy_present<T: Copy>(
             Some((a, i)) => read(Leaf::Validated(a, i))?,
             None => missing,
         };
-        out.try_push(value, workspace)?;
+        out.try_push(value, sink)?;
     }
     Ok(())
 }
@@ -649,7 +671,7 @@ fn strings<O: OffsetSizeTrait>(
     offsets: &mut AdmittedVec<i64>,
     data: &mut AdmittedVec<u8>,
     src: &ArrayRef,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     let value = |s, i| -> Result<&str> {
         let Some((a, i)) = cell(s, i) else {
@@ -665,14 +687,12 @@ fn strings<O: OffsetSizeTrait>(
             VolasError::Value(format!("invalid string buffer: invalid UTF-8: {e}"))
         })
     };
-    let offset_ws = workspace.with_role("string offsets");
-    let data_ws = workspace.with_role("string bytes");
     for i in 0..src.len() {
         let text = value(src, i)?;
-        data.try_extend_from_slice(text.as_bytes(), &data_ws)?;
+        data.try_extend_from_slice(text.as_bytes(), &mut sink.with_role("string bytes"))?;
         let offset = i64::try_from(data.len())
             .map_err(|_| capacity_overflow("string offsets"))?;
-        offsets.try_push(offset, &offset_ws)?;
+        offsets.try_push(offset, &mut sink.with_role("string offsets"))?;
     }
     Ok(())
 }

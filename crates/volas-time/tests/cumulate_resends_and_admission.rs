@@ -1,5 +1,8 @@
 //! Resend (last-wins) and admission (NaT, disorder, malformed schema) tests for Cumulator.
 
+mod support;
+use support::capped_budget;
+
 use volas_core::{datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, Result, Tz, VolasError};
 use volas_time::{AggSpec, Cumulator, TimeFrame};
 
@@ -57,7 +60,7 @@ fn dedup_keeps_last_same_timestamp() {
         &[99.0, 13.0],
         &[7.0, 100.0],
     );
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut cum = Cumulator::from_frame(&first, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
     cum.append(&follow, &mut budget).unwrap();
     let out = cum.into_frame(&mut budget).unwrap();
@@ -72,7 +75,7 @@ fn dedup_keeps_last_same_timestamp() {
 fn raw_resends_are_last_wins_before_frame_construction() {
     let first = volume_frame(vec![0], vec![100]).unwrap();
     let next = volume_frame(vec![0, 60_000_000_000], vec![7, 2]).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut cum = Cumulator::from_frame(&first, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
     cum.append(&next, &mut budget).unwrap();
     assert_eq!(
@@ -117,7 +120,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
     );
 
     // Out-of-order append through Cumulator is also rejected as non-monotonic / out-of-order.
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut cum = Cumulator::from_frame(
         &volume_frame(vec![2], vec![1]).unwrap(),
         TimeFrame::Min5,
@@ -171,15 +174,19 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
 
 #[test]
 fn refusal_during_resend_preserves_the_published_frame_and_allows_retry() {
-    let mut budget = MemoryBudget::with_cap(Some(64 * 1024));
+    let (handle, mut budget) = capped_budget(64 * 1024);
     let seed = volume_frame(vec![0, 1], vec![10, 20]).unwrap();
     let mut cum = Cumulator::from_frame_in_budget(&seed, TimeFrame::Sec1, AggSpec::ohlcv(), &mut budget).unwrap();
     let prior = cum.frame(&mut budget).unwrap();
-    let remaining = budget.remaining();
-    let pressure = budget.workspace("held snapshot capacity").reserve(1, remaining).unwrap();
+    let remaining = handle.limit() - handle.committed();
+    let pressure = {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("held snapshot capacity");
+        sink.reserve(1, remaining).unwrap()
+    };
     let resend = volume_frame(vec![1, 2], vec![30, 40]).unwrap();
     assert!(matches!(cum.append(&resend, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
-    assert_eq!(budget.committed(), budget.limit());
+    assert_eq!(handle.committed(), handle.limit());
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().columns()[0].as_i64().unwrap(), [10, 20]);
     drop(pressure);
     cum.append(&resend, &mut budget).unwrap();

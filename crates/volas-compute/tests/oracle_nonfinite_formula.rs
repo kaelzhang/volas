@@ -6,10 +6,6 @@ use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, MemoryBudget, Reduction};
 
-fn workspace(bytes: u64) -> volas_core::materialization::AdmittedWorkspace {
-    MemoryBudget::with_cap(Some(bytes)).workspace("nonfinite oracle workspace")
-}
-
 fn assert_row_eq(name: &str, mode: &str, row: usize, got: Option<f64>, want: Option<f64>) {
     match (got, want) {
         (None, None) => {}
@@ -28,33 +24,37 @@ fn check_oracle(name: &str, kernel: K, inputs: &[Vec<f64>], expected: &[Option<f
     let refs: Vec<&Column> = cols.iter().collect();
     let opt = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, opt).unwrap();
-    let ws = workspace(8 << 20);
+    let mut budget = MemoryBudget::with_cap(8 << 20);
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("nonfinite oracle workspace");
     let n = expected.len();
     let pass = codec.prepare_capture(volas_compute::CaptureRequest {
         input: volas_compute::IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
         rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
         marks: &[],
         initial: None,
-    }).unwrap().capture(&ws).unwrap();
+    }).unwrap().capture(&mut sink).unwrap();
     for (row, &want) in expected.iter().enumerate() {
         let got = pass.values.is_valid(row).then(|| pass.values.get_f64(row));
         assert_row_eq(name, "batch", row, got, want);
     }
     for split in [0, 1, n / 2, n - 1] {
-        let before = codec.capture(&refs, 0, 0..split, &ws).unwrap();
+        let before = codec.capture(&refs, 0, 0..split, &mut sink).unwrap();
         let mut words = vec![0.0; before.word_len()];
         codec.write_words(&before, &mut words).unwrap();
-        let mut state = codec.restore(&words, &ws).unwrap();
+        let mut state = codec.restore(&words, &mut sink).unwrap();
         for (row, &want) in expected.iter().enumerate().skip(split) {
             let row_in: Vec<Option<f64>> = inputs.iter().map(|v| Some(v[row])).collect();
             let StepOutcome::Value(got) =
-                codec.advance_row(&mut state, row, &row_in, Clock::Observations, &ws).unwrap()
+                codec.advance_row(&mut state, row, &row_in, Clock::Observations, &mut sink).unwrap()
             else {
                 panic!("{name} unexpected resume outcome at split={split}, row={row}");
             };
             assert_row_eq(name, &format!("resume@{split}"), row, got, want);
         }
     }
+    drop(sink);
+    scope.commit();
 }
 
 fn sma_oracle(x: &[f64], p: usize) -> Vec<Option<f64>> {
@@ -319,7 +319,7 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
             }
 
             // Direct SWMA check
-            let mut budget = MemoryBudget::with_cap(Some(16 << 20));
+            let mut budget = MemoryBudget::with_cap(16 << 20);
             let sw = volas_compute::indicators::swma(&Column::f64(c.clone()), 0, IndicatorOptions::default(), &mut budget).unwrap();
             for (row, &want) in swma_oracle(&c).iter().enumerate() {
                 assert_row_eq(&format!("swma@pos={pos},val={special}"), "batch", row, sw.is_valid(row).then(|| sw.get_f64(row)), want);
@@ -328,7 +328,9 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
     }
 
     // Hilbert TrendLine & TrendMode must never emit finite values after ±inf / NaN poisons state
-    let ws = workspace(8 << 20);
+    let mut hilbert_budget = MemoryBudget::with_cap(8 << 20);
+    let mut hilbert_scope = hilbert_budget.scope();
+    let mut sink = hilbert_scope.sink("nonfinite oracle workspace");
     let opt = IndicatorOptions::default();
     let sine: Vec<f64> = (0..100).map(|i| 100.0 + (i as f64 * 0.2).sin() * 5.0).collect();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -347,7 +349,7 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
                     rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(data.len()),
                     marks: &[],
                     initial: None,
-                }).unwrap().capture(&ws).unwrap();
+                }).unwrap().capture(&mut sink).unwrap();
                 let lookback = if matches!(line, HilbertLine::DcPeriod) { 32 } else { 63 };
                 for row in pos.max(lookback)..data.len() {
                     assert!(
@@ -358,12 +360,12 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
                 }
                 // Verify resume across the poison bar produces identical NaN tail
                 let split = pos.min(data.len() - 1);
-                let before = codec.capture(&[&col], 0, 0..split, &ws).unwrap();
+                let before = codec.capture(&[&col], 0, 0..split, &mut sink).unwrap();
                 let mut words = vec![0.0; before.word_len()];
                 codec.write_words(&before, &mut words).unwrap();
-                let mut state = codec.restore(&words, &ws).unwrap();
+                let mut state = codec.restore(&words, &mut sink).unwrap();
                 for (row, &val) in data.iter().enumerate().skip(split) {
-                    let StepOutcome::Value(got) = codec.advance_row(&mut state, row, &[Some(val)], Clock::Observations, &ws).unwrap()
+                    let StepOutcome::Value(got) = codec.advance_row(&mut state, row, &[Some(val)], Clock::Observations, &mut sink).unwrap()
                     else { panic!("{name} unexpected resume outcome"); };
                     if row >= pos.max(lookback) {
                         assert!(got.is_some_and(f64::is_nan), "{name} resume@{split} pos={pos} bad={bad} row={row}: got {got:?}");
@@ -372,6 +374,8 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
             }
         }
     }
+    drop(sink);
+    hilbert_scope.commit();
 
     // Window-sum-ratio and additional kernel families with independent IEEE ±inf / NaN oracles
     let wsr_o = vec![10.0, 12.0, 11.0, 14.0, 13.0, 15.0, 14.0, 16.0, 15.0, 17.0];
@@ -863,7 +867,7 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
 
         // 8 & 9. Vortex(3) (+VI and -VI) and CHOP(3) via batch indicator entries
         {
-            let mut budget = MemoryBudget::host_default();
+            let mut budget = MemoryBudget::unbounded();
             let ch = Column::f64(h_bad.clone());
             let cl = Column::f64(wsr_l.clone());
             let cc = Column::f64(wsr_c.clone());

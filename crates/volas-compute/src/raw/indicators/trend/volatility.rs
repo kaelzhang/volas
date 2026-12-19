@@ -7,9 +7,9 @@ use volas_numeric::scale::{Magnitude, ScalePower, ScaledState, lower, raise, wid
 use volas_numeric::wide::Wide;
 
 /// Fallible workspace-admitted version of [`tr_with`].
-pub(crate) fn tr_with_workspace(
+pub(crate) fn tr_in(
     high: &[f64], low: &[f64], close: &[f64], complete: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace, _live: u128,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     missing::map_terms_in(
@@ -368,10 +368,7 @@ pub(crate) fn tr_endpoints(reads @ [h, l, prev]: [f64; 3]) -> [f64; 2] {
         Some(std::cmp::Ordering::Greater) => from_high,
         Some(std::cmp::Ordering::Less) => from_low,
         _ => {
-            let mut difference = volas_numeric::wide::WideSum::default();
-            for price in [a, -b, -c, d] {
-                difference.try_add(Wide::of(price)).expect("four prices fit inline");
-            }
+            let difference = volas_numeric::wide::FixedWide::<4>::from_f64_terms([a, -b, -c, d]);
             if difference.cmp_zero().is_lt() { from_low } else { from_high }
         }
     }

@@ -1,6 +1,6 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
 use crate::raw::kernels;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_numeric::algebra::{midpoint_diff_for_ratio, midpoint_diff_wide};
 use volas_numeric::wide::Wide;
 
@@ -10,7 +10,7 @@ pub fn emv_pass(
     low: &[f64],
     volume: &[f64],
     n: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     emv_pass_with(high, low, volume, n, None, workspace)
 }
@@ -23,7 +23,7 @@ pub fn emv_pass_with(
     volume: &[f64],
     n: usize,
     _fact: Option<volas_core::missing::InputFact>,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, volume]) {
         return Ok(Vec::new());
@@ -38,12 +38,13 @@ pub fn emv_pass_with(
     drop((terms, _terms_owner));
     if !finite && n != 0 {
         let spill = workspace.admit_wide_spill()?;
+        let workspace_cell = std::cell::RefCell::new(workspace);
         let err = std::cell::RefCell::new(None);
         volas_numeric::algebra::settle(&mut out, n - 1, |row| {
             if err.borrow().is_some() {
                 return f64::NAN;
             }
-            match emv_window_wide(high, low, volume, row, n, &spill, workspace) {
+            match emv_window_wide(high, low, volume, row, n, &spill, &mut workspace_cell.borrow_mut()) {
                 Ok(value) => value,
                 Err(e) => {
                     *err.borrow_mut() = Some(e);
@@ -146,7 +147,7 @@ fn emv_window_wide(
     row: usize,
     n: usize,
     spill: &volas_numeric::SpillBudget,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<f64> {
     emv_window_wide_at(
         |i| [high[i], low[i], high[i - 1], low[i - 1], volume[i]],
@@ -162,10 +163,10 @@ fn emv_window_wide_at(
     row: usize,
     n: usize,
     spill: &volas_numeric::SpillBudget,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
-    use volas_numeric::wide::WideSum;
+    use volas_numeric::wide::FixedWide;
     let memory = |_| workspace.over_budget_for_spill("emv quotient recovery");
     let mut sum = QuotientSum::default();
     for i in row + 1 - n..=row {
@@ -195,11 +196,10 @@ fn emv_window_wide_at(
                 let ieee = (distance / (Wide::of(vol) / Wide::of(VOLUME_SCALE) / range)).value();
                 sum.try_add_wide_in(Wide::of(ieee), spill).map_err(memory)?;
             } else {
-                let mut num = WideSum::default();
-                num.add_float_product(distance, range);
+                let num = FixedWide::<2>::from_products([(distance, range)]);
                 sum.try_add_weighted_expansion_ratio_in(
-                    &num,
-                    &WideSum::of(vol),
+                    num.as_expansion(),
+                    FixedWide::<1>::of(vol).as_expansion(),
                     Wide::of(VOLUME_SCALE),
                     spill,
                 )
@@ -245,7 +245,7 @@ pub(crate) fn emv_step_at(
     bar: impl Fn(usize) -> [f64; 5],
     state: &[f64],
     next: &mut [f64],
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let spill = workspace.admit_wide_spill()?;

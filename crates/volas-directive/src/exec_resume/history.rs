@@ -200,33 +200,8 @@ pub(crate) fn checkpoint_raw(
         if dormant_mavp && truncated {
             return Err(dormant_mavp_err());
         }
-        let scope = budget.scope();
-        let workspace = scope.workspace("raw checkpoint bytes");
-        let mut total_bytes = 0u128;
-        for (name, col) in names.iter().zip(cols.iter()) {
-            let prior_col = prior_raw.and_then(|cp| {
-                cp.raw.iter().find(|(n, _)| n == name).map(|(_, c)| c)
-            });
-            let mut segments: Vec<ColumnSegment<'_>> = Vec::with_capacity(picked.len() + 1);
-            if need_prior > 0 {
-                if let Some(pcol) = prior_col {
-                    let take = need_prior.min(pcol.len());
-                    if take > 0 {
-                        segments.push(ColumnSegment::Slice(pcol, pcol.len() - take..pcol.len()));
-                    }
-                }
-            }
-            for &r in &picked {
-                segments.push(ColumnSegment::Slice(col, r..r + 1));
-            }
-            let bytes = if segments.is_empty() {
-                crate::live::join_segments_exact_bytes(&[ColumnSegment::Slice(col, 0..0)])?
-            } else {
-                crate::live::join_segments_exact_bytes(&segments)?
-            };
-            total_bytes = total_bytes.saturating_add(bytes);
-        }
-        let mut batch = workspace.admit_batch(keep, total_bytes)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("raw checkpoint bytes");
         for (name, col) in names.into_iter().zip(cols) {
             let prior_col = prior_raw.and_then(|cp| {
                 cp.raw.iter().find(|(n, _)| n == &name).map(|(_, c)| c)
@@ -244,17 +219,16 @@ pub(crate) fn checkpoint_raw(
                 segments.push(ColumnSegment::Slice(col, r..r + 1));
             }
             let slice = if segments.is_empty() {
-                crate::live::join_segments_batch(
+                volas_core::column::join::join_segments_in(
                     &[ColumnSegment::Slice(col, 0..0)],
-                    &mut batch,
-                    &workspace,
+                    &mut sink,
                 )?
             } else {
-                crate::live::join_segments_batch(&segments, &mut batch, &workspace)?
+                volas_core::column::join::join_segments_in(&segments, &mut sink)?
             };
             raw.push((name, slice));
         }
-        drop(batch);
+        drop(sink);
         let binding = source_binding(frame, node, since, since..end, phase)?;
         let checkpoint = Checkpoint::with_raw(binding, raw)?;
         scope.commit();
@@ -269,23 +243,16 @@ pub(crate) fn checkpoint_raw(
             let Some(pcp) = prior_raw else {
                 return Ok(None);
             };
-            let scope = budget.scope();
-            let workspace = scope.workspace("raw checkpoint bytes");
-            let mut total_bytes = 0u128;
-            for (name, col) in names.iter().zip(cols.iter()) {
+            for (name, _col) in names.iter().zip(cols.iter()) {
                 let Some(pcol) = pcp.raw.iter().find(|(n, _)| n == name).map(|(_, c)| c) else {
                     return Ok(None);
                 };
                 if pcol.len() < need_prior {
                     return Ok(None);
                 }
-                let bytes = crate::live::join_segments_exact_bytes(&[
-                    ColumnSegment::Slice(pcol, pcol.len() - need_prior..pcol.len()),
-                    ColumnSegment::Slice(col, 0..rel_end),
-                ])?;
-                total_bytes = total_bytes.saturating_add(bytes);
             }
-            let mut batch = workspace.admit_batch(keep, total_bytes)?;
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("raw checkpoint bytes");
             for (name, col) in names.into_iter().zip(cols) {
                 let pcol = pcp
                     .raw
@@ -293,43 +260,32 @@ pub(crate) fn checkpoint_raw(
                     .find(|(n, _)| n == &name)
                     .map(|(_, c)| c)
                     .expect("validated prior column");
-                let slice = crate::live::join_segments_batch(
+                let slice = volas_core::column::join::join_segments_in(
                     &[
                         ColumnSegment::Slice(pcol, pcol.len() - need_prior..pcol.len()),
                         ColumnSegment::Slice(col, 0..rel_end),
                     ],
-                    &mut batch,
-                    &workspace,
+                    &mut sink,
                 )?;
                 raw.push((name, slice));
             }
-            drop(batch);
+            drop(sink);
             let binding = source_binding(frame, node, since, since..end, phase)?;
             let checkpoint = Checkpoint::with_raw(binding, raw)?;
             scope.commit();
             return Ok(Some(checkpoint));
         }
         let phys_start = start - frame.origin();
-        let scope = budget.scope();
-        let workspace = scope.workspace("raw checkpoint bytes");
-        let mut total_bytes = 0u128;
-        for col in &cols {
-            let bytes = crate::live::join_segments_exact_bytes(&[ColumnSegment::Slice(
-                col,
-                phys_start..rel_end,
-            )])?;
-            total_bytes = total_bytes.saturating_add(bytes);
-        }
-        let mut batch = workspace.admit_batch(keep, total_bytes)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("raw checkpoint bytes");
         for (name, col) in names.into_iter().zip(cols) {
-            let slice = crate::live::join_segments_batch(
+            let slice = volas_core::column::join::join_segments_in(
                 &[ColumnSegment::Slice(col, phys_start..rel_end)],
-                &mut batch,
-                &workspace,
+                &mut sink,
             )?;
             raw.push((name, slice));
         }
-        drop(batch);
+        drop(sink);
         let binding = source_binding(frame, node, since, start..end, phase)?;
         let checkpoint = Checkpoint::with_raw(binding, raw)?;
         scope.commit();

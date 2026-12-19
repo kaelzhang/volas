@@ -21,11 +21,12 @@ fn stochrsi_state_storage_is_bounded_by_its_rows() {
 
 #[test]
 fn an_unmet_recursive_average_does_not_publish_a_period_sized_state() {
-    use crate::raw::codec_test_support::workspace;
-    let ws = workspace();
+    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("indicator codec test");
     for matype in [1, 3, 4, 6, 8] {
         let stage = MaStage::new(PERIOD, matype).unwrap();
-        let values = stage.pass(&CLOSE, &ws).unwrap().unwrap();
+        let values = stage.pass(&CLOSE, &mut ws).unwrap().unwrap();
         assert_eq!(values.len(), CLOSE.len());
         assert!(values.iter().all(|x| x.is_nan()));
     }

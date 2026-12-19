@@ -134,15 +134,14 @@ fn restoring_a_window_spends_the_request_workspace() {
     let period = 36;
     let rows = prices.len();
     let result_bytes = rows as u128 * size_of::<f64>() as u128;
-    let expected = indicators::sum(&prices, period, 0, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
+    let expected = indicators::sum(&prices, period, 0, IndicatorOptions::default(), &mut MemoryBudget::unbounded()).unwrap();
     let attempt = |cap| -> volas_core::Result<(Column, u128)> {
-        let mut budget = MemoryBudget::with_cap(Some(cap));
-        let _ = budget.workspace("warm");
+        let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
         let (values, measured) = measure(|| {
             indicators::sum(&prices, period, 0, IndicatorOptions::default(), &mut budget)
         });
         if values.is_err() {
-            assert_eq!(budget.committed(), 0);
+            assert_eq!(budget_h.committed(), 0);
         }
         assert!(measured <= u128::from(cap) + 640, "live allocations {measured} exceeded {cap} + 640");
         values.map(|values| (values, measured))
@@ -202,11 +201,10 @@ fn small_window_plans_track_live_storage() {
                 for (extreme, (source, other)) in [(false, &ordinary_pair), (true, &extreme_pair)] {
                     let right = matches!(metric, WindowMetric::Cov(_)).then_some(other);
                     let run = |cap| {
-                        let mut budget = MemoryBudget::with_cap(Some(cap));
-                        let _ = budget.workspace("warm");
+                        let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
                         let (output, peak) = measure(|| request.run(source, right, &mut budget));
                         if output.is_err() {
-                            assert_eq!(budget.committed(), 0);
+                            assert_eq!(budget_h.committed(), 0);
                         }
                         (output, peak)
                     };
@@ -255,7 +253,7 @@ fn trima_near_zero_projects_within_the_fused_workset() {
     let data = Column::f64(raw);
     let plan_bytes = (data.len() + period / 2 + 1) as u128 * size_of::<f64>() as u128;
     let bitmap_bytes = data.len().div_ceil(64) as u128 * size_of::<u64>() as u128;
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (values, peak) = measure(|| {
         indicators::trima(&data, period, 0, IndicatorOptions::default(), &mut budget).unwrap()
     });
@@ -273,7 +271,7 @@ fn ichimoku_senkou_a_releases_extrema_before_shifting() {
     let n = 4096;
     let high = Column::f64((0..n).map(|i| 105.0 + (i % 17) as f64).collect());
     let low = Column::f64((0..n).map(|i| 95.0 - (i % 13) as f64).collect());
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (values, peak) = measure(|| {
         indicators::ichimoku(
             &high, &low, &high, 9, 26, 52, IchimokuLine::SenkouA, 0, IndicatorOptions::default(), &mut budget,

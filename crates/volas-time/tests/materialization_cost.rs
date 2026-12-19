@@ -47,7 +47,7 @@ fn incremental_snapshot_keeps_its_original_allocation_budget() {
     let fine = DataFrame::new(names.clone(), names.iter().map(|_| Column::f64(vec![1.; n])).collect(),
         Some(Index::new(None, volas_core::IndexKind::Datetime((0..n).map(|i| i as i64 * 60_000_000_000).collect(), Tz::Utc)).unwrap())).unwrap();
     let (out, calls, bytes) = measure(|| {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
         cum.append(&fine, &mut budget).unwrap();
         cum.frame(&mut budget).unwrap()

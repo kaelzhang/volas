@@ -6,7 +6,7 @@ use std::ops::Range;
 use volas_compute::metadata::{SmoothingCodec, VolatilityCodec};
 use volas_compute::resume::{
     CaptureRequest, HistoryNeed, IndicatorCapture, IndicatorCodec, IndicatorInput, IndicatorKernel,
-    IndicatorState, IndicatorStep,
+    IndicatorState, IndicatorStep, KernelSpec, KERNEL_SPECS,
 };
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, MemoryBudget, PhysicalRow, Reduction, Result, VolasError};
@@ -22,12 +22,23 @@ pub(crate) fn sum_kernel(period: usize) -> IndicatorKernel {
     }
 }
 
+/// Look up a canonical Compute kernel specification by command name.
+pub(crate) fn kernel_spec(name: &str) -> Option<&'static KernelSpec> {
+    KERNEL_SPECS.iter().find(|spec| spec.name == name)
+}
+
 /// Map a bound directive command to its Compute `IndicatorKernel`.
 pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKernel>> {
     use volas_compute::metadata::{
         oscillator_order, BollLine, CumulativeVolume, DirectionalLine, FiniteComposition,
         GainLossCodec, HilbertLine, KdjLine, LinregLine, MaKind, MaStage, Momentum, RecursivePpo,
     };
+
+    if cmd.sub.is_none() && cmd.args.is_empty() {
+        if let Some(spec) = kernel_spec(cmd.name) {
+            return Ok(Some(spec.id.clone()));
+        }
+    }
 
     let p = |slot| arg_usize(cmd.args, slot);
     let times = |slot| arg_f64(cmd.args, slot);
@@ -90,7 +101,6 @@ pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKe
                 histogram: sub == Some("histogram"),
             }
         }
-        ("tr", _) => IndicatorKernel::TrueRange,
         ("kdj", sub) => {
             let (line, period_d, init) = match sub {
                 Some("k") => (KdjLine::K, 1, times(2)),
@@ -417,7 +427,6 @@ impl<'a> TypedInputs<'a> {
         cmd: &super::BoundCommand<'_>,
         budget: &mut MemoryBudget,
     ) -> ExecResult<Self> {
-        let mut resolve_scope = budget.scope();
         let names = cmd.spec.series;
         let distinct_scalars = (0..names.len())
             .filter(|&slot| {
@@ -439,9 +448,10 @@ impl<'a> TypedInputs<'a> {
             let working = (distinct_scalars as u128)
                 .saturating_mul(buffer_bytes::<f64>(ops.len()))
                 .saturating_add(out_bytes);
-            let workspace = resolve_scope.workspace("literal values");
-            let batch = workspace.admit_batch(ops.len(), working)?;
-            drop(batch);
+            if working > 0 {
+                let mut scope = budget.scope();
+                let _sink = scope.pre_reserve("literal values", ops.len(), working)?;
+            }
         }
         let mut columns: [Option<(Cow<'_, Column>, usize)>; crate::operands::SLOTS] =
             std::array::from_fn(|_| None);
@@ -450,7 +460,7 @@ impl<'a> TypedInputs<'a> {
                 columns[slot] = columns[prior].clone();
                 continue;
             }
-            let (input, offset) = ops.input(slot, name, &mut resolve_scope)?;
+            let (input, offset) = ops.input(slot, name, budget)?;
             columns[slot] = Some((input, offset));
         }
         let mut inputs = Self {
@@ -463,12 +473,11 @@ impl<'a> TypedInputs<'a> {
                 if *offset == 0 && end == column.len() {
                     continue;
                 }
-                let slice = crate::exec::slice_operand(column, *offset, end, &mut resolve_scope)?;
+                let slice = crate::exec::slice_operand(column, *offset, end, budget)?;
                 *column = Cow::Owned(slice);
                 *offset = 0;
             }
         }
-        resolve_scope.commit();
         Ok(inputs)
     }
 
@@ -523,19 +532,21 @@ pub(crate) fn typed_values(
             budget,
         )?));
     }
-    let scope = budget.scope();
-    let workspace = scope.workspace("indicator column");
-    let capture = codec
-        .prepare_capture(CaptureRequest {
-            input: IndicatorInput {
-                columns: &cols[..inputs.len()],
-                origin: PhysicalRow(origin),
-            },
-            rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
-            marks: &[],
-            initial: None,
-        })?
-        .capture(&workspace)?;
+    let mut scope = budget.scope();
+    let capture = {
+        let mut sink = scope.sink("indicator column");
+        codec
+            .prepare_capture(CaptureRequest {
+                input: IndicatorInput {
+                    columns: &cols[..inputs.len()],
+                    origin: PhysicalRow(origin),
+                },
+                rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
+                marks: &[],
+                initial: None,
+            })?
+            .capture(&mut sink)?
+    };
     scope.commit();
     Ok(Some(capture.values))
 }
@@ -555,24 +566,27 @@ pub(crate) fn capture_command(
     let inputs = TypedInputs::resolve(ops, cmd, budget)?;
     let (origin, _) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
-    let scope = budget.scope();
-    let workspace = scope.workspace("indicator capture");
-    let mut phys_marks = workspace.vec::<PhysicalRow>(marks.len())?;
-    for &m in marks {
-        phys_marks.try_push(PhysicalRow(m), &workspace)?;
-    }
-    let capture = codec
-        .prepare_capture(CaptureRequest {
-            input: IndicatorInput {
-                columns: &cols[..inputs.len()],
-                origin: PhysicalRow(origin),
-            },
-            rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
-            marks: phys_marks.as_slice(),
-            initial,
-        })?
-        .capture(&workspace)?;
-    drop(phys_marks);
+    let mut scope = budget.scope();
+    let capture = {
+        let mut sink = scope.sink("indicator capture");
+        let mut phys_marks = sink.vec::<PhysicalRow>(marks.len())?;
+        for &m in marks {
+            phys_marks.try_push(PhysicalRow(m), &mut sink)?;
+        }
+        let capture = codec
+            .prepare_capture(CaptureRequest {
+                input: IndicatorInput {
+                    columns: &cols[..inputs.len()],
+                    origin: PhysicalRow(origin),
+                },
+                rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
+                marks: phys_marks.as_slice(),
+                initial,
+            })?
+            .capture(&mut sink)?;
+        drop(phys_marks);
+        capture
+    };
     scope.commit();
     Ok(Some(capture))
 }
@@ -591,17 +605,19 @@ pub(crate) fn step_command(
     let inputs = TypedInputs::resolve(ops, cmd, budget)?;
     let (origin, _) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
-    let scope = budget.scope();
-    let workspace = scope.workspace("indicator step");
-    let step = codec.step(
-        state,
-        IndicatorInput {
-            columns: &cols[..inputs.len()],
-            origin: PhysicalRow(origin),
-        },
-        PhysicalRow(row),
-        &workspace,
-    )?;
+    let mut scope = budget.scope();
+    let step = {
+        let mut sink = scope.sink("indicator step");
+        codec.step(
+            state,
+            IndicatorInput {
+                columns: &cols[..inputs.len()],
+                origin: PhysicalRow(origin),
+            },
+            PhysicalRow(row),
+            &mut sink,
+        )?
+    };
     scope.commit();
     Ok(Some(step))
 }
@@ -650,9 +666,11 @@ pub(crate) fn retain_mavp_command(
     let cols = inputs.columns();
     let clamped = keep_from.clamp(origin, end);
     let source = volas_compute::resume::MavpSource::new(cols[0], cols[1], origin..end, clamped)?;
-    let scope = budget.scope();
-    let workspace = scope.workspace("MAVP prefix retention");
-    codec.retain_mavp_prefix(state, &source, &workspace)?;
+    let mut scope = budget.scope();
+    {
+        let mut sink = scope.sink("MAVP prefix retention");
+        codec.retain_mavp_prefix(state, &source, &mut sink)?;
+    }
     scope.commit();
     Ok(())
 }
@@ -669,11 +687,10 @@ pub(crate) fn decode_state_command(
     let Some((codec, _)) = typed_codec(cmd, options)? else {
         return Err(VolasError::Value("directive has no indicator codec".into()));
     };
-    let mut scope = budget.scope();
     let state = if cmd.name == "mavp" {
         if let Some(frame) = frame {
             let ops = Operands::new(frame, cmd.series);
-            let inputs = TypedInputs::resolve(&ops, cmd, &mut scope).map_err(|err| match err {
+            let inputs = TypedInputs::resolve(&ops, cmd, budget).map_err(|err| match err {
                 ServiceError::Core(core) => core,
                 other => VolasError::Value(other.to_string()),
             })?;
@@ -681,16 +698,51 @@ pub(crate) fn decode_state_command(
             let cols = inputs.columns();
             let source =
                 volas_compute::resume::MavpSource::new(cols[0], cols[1], origin..range.end, origin)?;
-            let ws = scope.workspace("decoded carried state");
-            codec.decode_state_with_mavp_source(payload, Some(&source), &ws)?
+            let mut scope = budget.scope();
+            let state = {
+                let mut sink = scope.sink("decoded carried state");
+                codec.decode_state_with_mavp_source(payload, Some(&source), &mut sink)?
+            };
+            scope.commit();
+            state
         } else {
-            let ws = scope.workspace("decoded carried state");
-            codec.decode_state_with_mavp_source(payload, None, &ws)?
+            let mut scope = budget.scope();
+            let state = {
+                let mut sink = scope.sink("decoded carried state");
+                codec.decode_state_with_mavp_source(payload, None, &mut sink)?
+            };
+            scope.commit();
+            state
         }
     } else {
-        let ws = scope.workspace("decoded carried state");
-        codec.decode_state_with_mavp_source(payload, None, &ws)?
+        let mut scope = budget.scope();
+        let state = {
+            let mut sink = scope.sink("decoded carried state");
+            codec.decode_state_with_mavp_source(payload, None, &mut sink)?
+        };
+        scope.commit();
+        state
     };
-    scope.commit();
     Ok((codec, state))
+}
+
+#[cfg(test)]
+mod kernel_spec_tests {
+    use super::*;
+
+    #[test]
+    fn kernel_specs_arity_matches_directive_specs() {
+        assert!(!KERNEL_SPECS.is_empty());
+        for spec in KERNEL_SPECS {
+            let cmd_spec = crate::spec::command_spec(spec.name, None).unwrap_or_else(|| {
+                panic!("KERNEL_SPECS entry {:?} has no directive command_spec", spec.name)
+            });
+            assert_eq!(
+                spec.arity,
+                cmd_spec.series.len(),
+                "KERNEL_SPECS arity mismatch for {}",
+                spec.name
+            );
+        }
+    }
 }

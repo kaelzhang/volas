@@ -26,7 +26,7 @@ fn bind(frame: &LiveFrame, text: &str) -> volas_directive::types::Ast {
 
 #[test]
 fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let n = 60;
     let opt_col = |vals: &[Option<f64>]| -> Column {
         let data: Vec<f64> = vals.iter().map(|v| v.unwrap_or(0.0)).collect();
@@ -246,10 +246,10 @@ fn increase_follows_window_basis_rows_vs_observations() {
         (rows, [None, None, None, None, None]),
     ] {
         let mut live = LiveFrame::new(data.slice_data(0, 3).unwrap()).unwrap();
-        live.install_computed("increase:2", bind(&live, "increase:2"), options, &mut MemoryBudget::host_default()).unwrap();
+        live.install_computed("increase:2", bind(&live, "increase:2"), options, &mut MemoryBudget::unbounded()).unwrap();
         for row in 3..data.height() {
-            live.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            live.refresh_cached(None, &mut MemoryBudget::host_default()).unwrap();
+            live.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut volas_core::MemoryBudget::unbounded()).unwrap();
+            live.refresh_cached(None, &mut MemoryBudget::unbounded()).unwrap();
         }
         assert_eq!(bools(live.frame().column("increase:2").unwrap()), expected, "{options:?}");
     }

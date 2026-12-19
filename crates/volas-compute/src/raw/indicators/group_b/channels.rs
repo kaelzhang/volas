@@ -15,9 +15,9 @@ pub enum MikeLine {
 }
 
 /// Fallible workspace-admitted version of [`mike_with`].
-pub(crate) fn mike_with_workspace(
+pub(crate) fn mike_in(
     high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let start = n.saturating_sub(1).min(high.len());
@@ -43,7 +43,7 @@ pub(crate) fn mike_with_workspace(
 fn mike_level(
     [high, low, close]: [&[f64]; 3], start: usize, complete: bool,
     extremes: impl Fn(usize) -> [f64; 2], weights: [f64; 5], line: MikeLine,
-    workspace: &volas_core::materialization::AdmittedWorkspace, _live: u128,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = high.len();
     let (mut out, _out_owner) = workspace.vec(n)?.into_parts();
@@ -61,7 +61,7 @@ fn mike_level(
                 MikeLine::StrongR | MikeLine::StrongS => unreachable!(),
             };
         }
-        super::super::trend::finite_linear::project_with(values.into_iter().zip(weights), 3.0, complete)
+        super::super::trend::finite_linear::project_with(values, weights, 3.0, complete)
     }));
     Ok(out)
 }
@@ -70,7 +70,7 @@ fn mike_level(
 /// ordinary loop vectorizable and fit the operands only for non-finite outputs.
 fn mike_strong(
     first: &[f64], second: &[f64], period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace, _live: u128,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = first.len();
     let start = period.saturating_sub(1).min(n);
@@ -128,7 +128,7 @@ pub enum IchimokuLine {
 /// bars back, returned causally so it never depends on a future bar). Source: StockCharts /
 /// Fidelity — Ichimoku Cloud.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ichimoku_with_workspace(
+pub(crate) fn ichimoku_in(
     high: &[f64],
     low: &[f64],
     close: &[f64],
@@ -137,10 +137,10 @@ pub(crate) fn ichimoku_with_workspace(
     senkou_b: usize,
     line: IchimokuLine,
     complete: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
-    let midpoint = |period| -> volas_core::Result<Vec<f64>> {
+    let mut midpoint = |period| -> volas_core::Result<Vec<f64>> {
         let (mut out, ll) = kernels::rolling_max_min_in(high, low, period, workspace, 0)?;
         for (h, l) in out.iter_mut().zip(ll) {
             *h = volas_numeric::algebra::midpoint(*h, l);
@@ -191,9 +191,5 @@ fn mean_of_four_extrema([a, b, c, d]: [f64; 4]) -> f64 {
 #[cold]
 #[inline(never)]
 fn exact_mean_of_four(a: f64, b: f64, c: f64, d: f64) -> f64 {
-    let mut sum = volas_numeric::wide::WideSum::default();
-    for value in [a, b, c, d] {
-        sum.add(Wide::of(value));
-    }
-    sum.divided_by_wide(Wide::of(4.0))
+    volas_numeric::wide::FixedWide::<4>::from_f64_terms([a, b, c, d]).divided_by_wide(Wide::of(4.0))
 }

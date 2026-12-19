@@ -3,7 +3,7 @@
 use super::resume;
 use crate::guard::Slide;
 use crate::raw::kernels::SMA_STATE;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_numeric::algebra::{ratio_needs_recovery, WEIGHTED_FLOOR};
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideExpansion};
@@ -16,7 +16,7 @@ pub fn relative_vigor_pass(
     low: &[f64],
     close: &[f64],
     n: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_pass_with(open, high, low, close, n, false, workspace)
 }
@@ -30,7 +30,7 @@ pub fn relative_vigor_pass_with(
     close: &[f64],
     n: usize,
     bounded: bool,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_batch(
         [open, high, low, close],
@@ -47,7 +47,7 @@ pub fn relative_vigor_batch(
     n: usize,
     band: Option<bool>,
     signal: bool,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&prices) {
         return Ok(Vec::new());
@@ -87,7 +87,7 @@ pub(super) fn rvi_ratio(
     prices: [&[f64]; 4],
     n: usize,
     row: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
     _live: u128,
 ) -> volas_core::Result<f64> {
     if n == 0 || row < n.saturating_add(2) {
@@ -150,7 +150,7 @@ pub(super) fn rvi_signal_wide(
     prices: [&[f64]; 4],
     n: usize,
     row: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
     _live: u128,
 ) -> volas_core::Result<f64> {
     if rows.iter().all(|v| v.is_finite()) {
@@ -167,7 +167,7 @@ fn rvi_signal_wide_with(
     row: usize,
     bar: impl Fn(usize) -> [f64; 4],
     spill: &SpillBudget,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<f64> {
     if rows.iter().all(|v| v.is_finite()) {
         return Ok(resume::swma4_wide(rows));
@@ -196,7 +196,7 @@ pub(crate) fn rvi_borrowed(
     signal: bool,
     bar: impl Fn(usize) -> [f64; 4],
     budget: &SpillBudget,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<f64> {
     use volas_numeric::exact::Csum;
 
@@ -243,7 +243,7 @@ pub fn relative_vigor_signal_pass(
     low: &[f64],
     close: &[f64],
     n: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_signal_pass_with(open, high, low, close, n, false, workspace)
 }
@@ -257,7 +257,7 @@ pub fn relative_vigor_signal_pass_with(
     close: &[f64],
     n: usize,
     bounded: bool,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_batch(
         [open, high, low, close],

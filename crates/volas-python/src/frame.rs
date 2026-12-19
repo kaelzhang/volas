@@ -20,7 +20,7 @@ use crate::convert::borrowed;
 use crate::errors::{pyerr, service_pyerr};
 use crate::frame_index::Labels;
 use crate::series_support::{
-    needs_replacement, require_aligned, select_output_bytes, select_with_budget, FillScalar,
+    needs_replacement, require_aligned, select_in_sink, select_output_bytes, FillScalar,
 };
 
 // --- DataFrame state -------------------------------------------------------
@@ -29,6 +29,16 @@ use crate::series_support::{
 /// names and index, its row 0 at position 0.
 pub(crate) fn cells(df: &DataFrame, cols: Vec<Column>) -> PyResult<PyDataFrame> {
     let inner = df.derive_new_series_columns(cols).map_err(pyerr)?;
+    PyDataFrame::plain(inner)
+}
+
+/// The new series of admitted `cols` of `df`, keeping the column-vector owner live through
+/// publication via [`DataFrame::same_schema_admitted`].
+pub(crate) fn cells_admitted(
+    df: &DataFrame,
+    cols: volas_core::AdmittedVec<Column>,
+) -> PyResult<PyDataFrame> {
+    let inner = df.same_schema_admitted(cols, df.index().clone()).map_err(pyerr)?;
     PyDataFrame::plain(inner)
 }
 
@@ -283,7 +293,7 @@ impl PyDataFrame {
     pub(crate) fn compare(&self, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PyDataFrame> {
         // Compare the logical M views (zero-cost borrow when unbounded) so the
         // result and the operand both span only the visible window.
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let df = &self.data_view(&mut budget)?;
         if let Some(o) = borrowed::<PyDataFrame>(other)? {
             let odf = &o.data_view(&mut budget)?;
@@ -297,6 +307,7 @@ impl PyDataFrame {
                 df,
                 "compared frame bytes",
                 &mut budget,
+                |_, c| volas_core::materialization::buffer_bytes::<bool>(c.len()),
                 |pos, a, _| a.compare(&odf.columns()[pos], op).map_err(pyerr),
             )
         } else {
@@ -307,6 +318,7 @@ impl PyDataFrame {
                 df,
                 "compared frame bytes",
                 &mut budget,
+                |_, c| volas_core::materialization::buffer_bytes::<bool>(c.len()),
                 |_, c, _| scalar.compare_column(c, op),
             )
         }
@@ -326,13 +338,15 @@ impl PyDataFrame {
     /// bool / str holes carry directionally too (like the Series version), not
     /// only float NaN. Backs `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let df = &self.data_view(&mut budget)?;
-        crate::frame_transform::apply_column_op(
+        let op = volas_core::UnaryOp::FillDir { forward };
+        crate::frame_transform::try_apply_column_op(
             df,
             "filled frame bytes",
             &mut budget,
-            |_, c, _| c.fill_dir(forward).map_err(pyerr),
+            |_, c| c.unary_peak_bytes(op).map_err(pyerr),
+            |_, c, sink| c.unary_in(op, sink).map_err(pyerr),
         )
     }
 
@@ -348,7 +362,7 @@ impl PyDataFrame {
         // Operate on the logical M view (zero-cost borrow when unbounded) so a
         // windowed frame's `cond` is matched against — and the result built from —
         // the visible rows, never the hidden margin.
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let base = &self.data_view(&mut budget)?;
         let cond_df = &cond.data_view(&mut budget)?;
         if cond_df.width() != base.width() || cond_df.height() != base.height() {
@@ -378,16 +392,24 @@ impl PyDataFrame {
             let replacement = fill.as_ref().filter(|_| needs_replacement(condition, is_where));
             (col, keep, replacement)
         });
-        let mut total_bytes = 0u128;
+        let mut total_bytes = volas_core::materialization::vec_bytes::<Column>(base.width());
         for (col, keep, fill) in selections() {
             total_bytes = total_bytes.saturating_add(select_output_bytes(col, keep, fill)?);
         }
-        let _guard = budget.workspace("masked frame bytes").reserve(base.height(), total_bytes).map_err(pyerr)?;
-        drop(_guard);
-        let cols = selections().map(|(col, keep, fill)| {
-            select_with_budget(col, keep, fill, &mut budget)
-        }).collect::<PyResult<Vec<_>>>()?;
-        cells(base, cols)
+        let mut scope = budget.scope();
+        let cols = {
+            let mut sink = scope
+                .pre_reserve("masked frame bytes", base.height(), total_bytes)
+                .map_err(pyerr)?;
+            let mut cols = sink.vec::<Column>(base.width()).map_err(pyerr)?;
+            for (col, keep, fill) in selections() {
+                let selected = select_in_sink(col, keep, fill, &mut sink)?;
+                cols.try_push(selected, &mut sink).map_err(pyerr)?;
+            }
+            cols
+        };
+        scope.commit();
+        cells_admitted(base, cols)
     }
 
     /// THE cell write path — every positional, label and mask write (`iloc` / `loc` /
@@ -405,9 +427,12 @@ impl PyDataFrame {
     ) -> PyResult<()> {
         self.require_fresh()?;
         let role = "Python cell writes";
-        let _directory = budget.workspace(role)
-            .reserve(writes.len(), writes.len() as u128 * size_of::<volas_core::CellWrite>() as u128)
-            .map_err(pyerr)?;
+        let _directory = crate::frame_budget::reserve_in_budget(
+            budget,
+            writes.len(),
+            writes.len() as u128 * size_of::<volas_core::CellWrite>() as u128,
+            role,
+        )?;
         let mut typed = Vec::new();
         crate::errors::reserve_exact_vec(&mut typed, writes.len(), role)?;
         typed.extend(writes.into_iter().map(|(col, rows, values)| volas_core::CellWrite { col, rows, values }));
@@ -435,15 +460,21 @@ impl PyDataFrame {
             )));
         }
         let count = mask.iter().filter(|&&m| m).count();
-        let mut scope = budget.scope();
-        let ws = scope.workspace("mask row positions");
-        let mut rows = ws.vec(count).map_err(pyerr)?;
-        for (i, &m) in mask.iter().enumerate() {
-            if m {
-                rows.try_push(i, &ws).map_err(pyerr)?;
+        let rows = {
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("mask row positions");
+            let mut rows = sink.vec(count).map_err(pyerr)?;
+            for (i, &m) in mask.iter().enumerate() {
+                if m {
+                    rows.try_push(i, &mut sink).map_err(pyerr)?;
+                }
             }
-        }
-        self.assign_columns(crate::frame_index::AssignmentColumns::All, rows, value, &mut scope)
+            drop(sink);
+            scope.commit();
+            rows
+        };
+        self.assign_columns(crate::frame_index::AssignmentColumns::All, rows, value, budget)?;
+        Ok(())
     }
 
     /// `df[bool_frame] = v`: per-cell assignment where the mask is True, keeping
@@ -453,9 +484,8 @@ impl PyDataFrame {
     /// with the rows by the one alignment rule.
     pub(crate) fn assign_cell_mask(&mut self, cond: &PyDataFrame, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let len = self.inner.visible_view().height();
-        let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let cview = cond.data_view(&mut scope)?;
+        let mut budget = MemoryBudget::tracked();
+        let cview = cond.data_view(&mut budget)?;
         let frame = self.inner.frame();
         if cview.width() != frame.width() || cview.height() != len {
             return Err(crate::errors::val_err(
@@ -476,10 +506,7 @@ impl PyDataFrame {
             }
             cview.select(frame.names()).map_err(pyerr)?
         };
-        {
-            let mut check_budget = scope.scope();
-            self.meta().labels().index_in(&mut check_budget)?.require_aligned(cond_df.index()).map_err(pyerr)?;
-        }
+        self.meta().labels().index_in(&mut budget)?.require_aligned(cond_df.index()).map_err(pyerr)?;
         if let Some(cc) = cond_df.columns().iter().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {
             return Err(pyerr(volas_core::VolasError::DType(format!(
                 "df[mask] = v: `mask` must be a boolean frame, got a {} column",
@@ -504,7 +531,12 @@ impl PyDataFrame {
         }
         let pos_bytes = total_true.saturating_mul(std::mem::size_of::<usize>() as u128);
         let frame = self.inner.frame();
-        scope.charge_persistent(frame.width(), pos_bytes, "cell-write positions").map_err(pyerr)?;
+        let _pos_guard = crate::frame_budget::reserve_in_budget(
+            &mut budget,
+            frame.width(),
+            pos_bytes,
+            "cell-write positions",
+        )?;
         let mut scalar_cache = crate::frame_index::CachedScalar::new();
         let mut writes = Vec::new();
         for (j, (col, cond_col)) in frame.columns().iter().zip(cond_df.columns()).enumerate() {
@@ -516,23 +548,24 @@ impl PyDataFrame {
                 let mut rows = Vec::new();
                 crate::errors::reserve_exact_vec(&mut rows, col_true, "cell-write positions")?;
                 rows.extend(vals.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)));
-                writes.push((j, rows, scalar_cache.get(value, col.dtype(), &mut scope)?));
+                writes.push((j, rows, scalar_cache.get(value, col.dtype(), &mut budget)?));
             }
         }
-        self.write_cells(writes, &mut scope)
+        self.write_cells(writes, &mut budget)
     }
     /// Per-cell missing mask -> a bool frame; backs `isna` (want_na=true) /
     /// `notna`. Reads the column validity (every dtype), so an int/bool/str NA
     /// and a datetime NaT are detected, not just a float NaN.
     pub(crate) fn mask_na(&self, want_na: bool) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let df = &self.data_view(&mut budget)?;
         crate::frame_transform::apply_column_op(
             df,
             "missing-mask frame bytes",
             &mut budget,
-            |_, c, budget| {
-                c.unary_in_budget(volas_core::UnaryOp::NaMask { present: !want_na }, budget)
+            |_, c| volas_core::materialization::buffer_bytes::<bool>(c.len()),
+            |_, c, sink| {
+                c.unary_in(volas_core::UnaryOp::NaMask { present: !want_na }, sink)
                     .map_err(pyerr)
             },
         )
@@ -641,110 +674,4 @@ impl PyDataFrame {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn visible_slice_refusal_preserves_data_capacity_and_budget() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let frame = DataFrame::new(
-                vec!["close".into()],
-                vec![Column::f64((0..8000).map(|i| i as f64).collect())],
-                None,
-            ).unwrap();
-            let options = volas_directive::live::BoundedOptions::new(
-                4079,
-                volas_directive::live::BoundedLookback::Count(3921),
-                volas_compute::IndicatorOptions::default(),
-            ).unwrap();
-            let live = LiveFrame::new(frame).unwrap()
-                .into_bounded(options, None, &mut MemoryBudget::host_default()).unwrap();
-            let frame = PyDataFrame::from_live(live);
-            let mut budget = MemoryBudget::host_default();
-            let original = frame.inner.frame();
-            let identity = original.columns()[0].storage_identity();
-            let retained = original.columns().iter().map(Column::allocated_bytes).sum::<u128>()
-                + original.index().allocated_bytes();
-            let (result, fired) = crate::entry_budget::refuse_next_layout(
-                32_632, std::mem::align_of::<f64>(), || frame.data_view(&mut budget),
-            );
-            assert!(fired);
-            assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            assert_eq!(budget.committed(), 0);
-            assert_eq!(frame.revision(), 0);
-            assert_eq!(
-                original.columns().iter().map(Column::allocated_bytes).sum::<u128>()
-                    + original.index().allocated_bytes(),
-                retained
-            );
-            assert_eq!(original.columns()[0].storage_identity(), identity);
-            let visible = frame.data_view(&mut budget).unwrap();
-            assert_eq!(visible.columns()[0].as_f64().unwrap()[0], 3921.0);
-            let descriptor = size_of::<Column>() as u128;
-            assert!(budget.committed() >= 32_632 + descriptor);
-            drop(visible);
-            drop(frame);
-            assert_eq!(budget.committed(), 0);
-        });
-    }
-
-    use pyo3::exceptions::PyMemoryError;
-
-    #[test]
-    fn assign_cell_mask_returns_memory_error_when_allocator_refuses() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let n = 1003usize;
-            let mut df = PyDataFrame::plain(
-                DataFrame::new(vec!["a".into()], vec![Column::i64(vec![0; n])], None).unwrap(),
-            )
-            .unwrap();
-            let cond = PyDataFrame::plain(
-                DataFrame::new(vec!["a".into()], vec![Column::bool(vec![true; n])], None).unwrap(),
-            )
-            .unwrap();
-            let val = 7i64.into_pyobject(py).unwrap().into_any();
-
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                n * std::mem::size_of::<usize>(),
-                std::mem::align_of::<usize>(),
-                || df.assign_cell_mask(&cond, &val),
-            );
-            assert!(fired, "expected assign_cell_mask positions allocation to hit refusal");
-            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
-        });
-    }
-
-    #[test]
-    fn assign_row_mask_single_column_avoids_redundant_positions_clone() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let n = 4096usize;
-            let mut df_base = PyDataFrame::plain(
-                DataFrame::new(vec!["a".into()], vec![Column::i64(vec![0; n])], None).unwrap(),
-            )
-            .unwrap();
-            let base_rows: Vec<usize> = (0..n).collect();
-            let (_, _, write_bytes) = crate::entry_budget::measure(|| {
-                df_base.write_cells(vec![(0, base_rows, Column::i64(vec![5]))], &mut MemoryBudget::host_default()).unwrap();
-            });
-
-            let mut df = PyDataFrame::plain(
-                DataFrame::new(vec!["a".into()], vec![Column::i64(vec![0; n])], None).unwrap(),
-            )
-            .unwrap();
-            let mask = vec![true; n];
-            let val = 5i64.into_pyobject(py).unwrap().into_any();
-            let (res, _, mask_bytes) = crate::entry_budget::measure(|| df.assign_row_mask(&mask, &val, &mut MemoryBudget::host_default()));
-            res.unwrap();
-            // Only the single positions vector (n * usize) should be added over write_cells;
-            // no second redundant clone of positions.
-            let extra = mask_bytes.saturating_sub(write_bytes);
-            assert!(
-                extra < 2 * n * std::mem::size_of::<usize>(),
-                "assign_row_mask allocated redundant copy: mask_bytes={mask_bytes}, write_bytes={write_bytes}, extra={extra}"
-            );
-        });
-    }
-}
+mod tests;

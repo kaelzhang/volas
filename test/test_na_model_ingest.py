@@ -180,9 +180,11 @@ def test_arrow_float_borrow_and_repack_use_independent_validity(width):
     copied = volas.Series.from_arrow(dense, copy=True).to_arrow()
     assert copied.buffers()[1].address != dense.buffers()[1].address
 
-    with pytest.raises(ValueError, match="max_bytes=7"):
-        volas.Series.from_arrow(dense, nan_to_na=True, max_bytes=7)
-    remasked = volas.Series.from_arrow(dense, nan_to_na=True, max_bytes=8)
+    # Materialized validity for 2 rows: 1 u64 word (8 B) + Validity::OWNER_BYTES (296 B) = 304 B.
+    validity_cost = 304
+    with pytest.raises(ValueError, match=f"max_bytes={validity_cost - 1}"):
+        volas.Series.from_arrow(dense, nan_to_na=True, max_bytes=validity_cost - 1)
+    remasked = volas.Series.from_arrow(dense, nan_to_na=True, max_bytes=validity_cost)
     assert_states(remasked, [False, True], [False, False])
     assert remasked.to_arrow().buffers()[1].address == dense.buffers()[1].address
 

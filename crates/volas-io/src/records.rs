@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::io::{self, Read};
 use std::path::Path;
 
-use volas_core::materialization::{AdmittedString, AdmittedVec, AdmittedWorkspace};
+use volas_core::materialization::{AdmittedHashMap, AdmittedString, AdmittedVec, AllocSink};
 use volas_core::{Result, VolasError};
 
 use crate::error::IoError;
@@ -17,7 +17,6 @@ pub(super) struct Records<'a, R> {
     reader: R,
     path: Option<&'a Path>,
     delimiter: u8,
-    workspace: AdmittedWorkspace,
     input: AdmittedVec<u8>,
     start: usize,
     end: usize,
@@ -36,19 +35,18 @@ impl<'a, R: Read> Records<'a, R> {
         reader: R,
         path: Option<&'a Path>,
         delimiter: u8,
-        workspace: AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> std::result::Result<Self, IoError> {
-        let mut input = workspace.vec(CHUNK)?;
+        let mut input = sink.vec(CHUNK)?;
         for _ in 0..CHUNK {
-            input.try_push(0, &workspace)?;
+            input.try_push(0, sink)?;
         }
-        let output = workspace.vec(128)?;
-        let ends = workspace.vec(16)?;
+        let output = sink.vec(128)?;
+        let ends = sink.vec(16)?;
         let mut records = Self {
             reader,
             path,
             delimiter,
-            workspace,
             input,
             start: 0,
             end: 0,
@@ -114,6 +112,7 @@ impl<'a, R: Read> Records<'a, R> {
     pub(super) fn next(
         &mut self,
         context: &'static str,
+        sink: &mut AllocSink<'_, '_>,
     ) -> std::result::Result<Option<Record<'_>>, IoError> {
         use FieldState::{AfterQuote, Quoted, Start, Unquoted};
 
@@ -147,7 +146,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.output,
                         &mut self.output_len,
                         value,
-                        &self.workspace,
+                        sink,
                         "CSV record bytes",
                     )?;
                 }
@@ -156,7 +155,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.output,
                         &mut self.output_len,
                         b'"',
-                        &self.workspace,
+                        sink,
                         "CSV record bytes",
                     )?;
                     state = Quoted;
@@ -166,7 +165,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.ends,
                         &mut self.fields,
                         self.output_len,
-                        &self.workspace,
+                        sink,
                         "CSV field ends",
                     )?;
                     break;
@@ -176,7 +175,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.ends,
                         &mut self.fields,
                         self.output_len,
-                        &self.workspace,
+                        sink,
                         "CSV field ends",
                     )?;
                     state = Start;
@@ -192,7 +191,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.output,
                         &mut self.output_len,
                         value,
-                        &self.workspace,
+                        sink,
                         "CSV record bytes",
                     )?;
                     state = Unquoted;
@@ -228,13 +227,13 @@ fn write_token<T>(
     values: &mut AdmittedVec<T>,
     used: &mut usize,
     value: T,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
     role: &'static str,
 ) -> Result<()> {
     if let Some(slot) = values.as_mut_slice().get_mut(*used) {
         *slot = value;
     } else {
-        values.try_push(value, &workspace.with_role(role))?;
+        values.try_push(value, &mut sink.with_role(role))?;
     }
     *used += 1;
     Ok(())
@@ -287,7 +286,11 @@ fn digits(n: usize) -> usize {
     n.checked_ilog10().map_or(1, |n| n as usize + 1)
 }
 
-fn push_usize(out: &mut AdmittedString, mut n: usize, ws: &AdmittedWorkspace) -> Result<()> {
+fn push_usize(
+    out: &mut AdmittedString,
+    mut n: usize,
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<()> {
     let mut buf = [0u8; 20];
     let mut pos = buf.len();
     loop {
@@ -299,81 +302,84 @@ fn push_usize(out: &mut AdmittedString, mut n: usize, ws: &AdmittedWorkspace) ->
         }
     }
     let text = std::str::from_utf8(&buf[pos..]).expect("ASCII digits");
-    out.try_push_str(text, ws)
+    out.try_push_str(text, sink)
 }
 
 pub(super) fn copy_string(
     value: &str,
-    ws: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
     role: &'static str,
 ) -> Result<AdmittedString> {
-    let text_ws = ws.with_role(role);
-    let mut out = text_ws.string(value.len())?;
-    out.try_push_str(value, &text_ws)?;
+    let mut text_sink = sink.with_role(role);
+    let mut out = text_sink.string(value.len())?;
+    out.try_push_str(value, &mut text_sink)?;
     Ok(out)
 }
 
 pub(super) fn positional_names(
     count: usize,
-    ws: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<AdmittedString>> {
-    let names_ws = ws.with_role("CSV header names");
-    let text_ws = ws.with_role("CSV header text");
-    let mut names = names_ws.vec(count)?;
+    let mut names = sink.with_role("CSV header names").vec(count)?;
     for i in 0..count {
-        let mut name = text_ws.string(digits(i))?;
-        push_usize(&mut name, i, &text_ws)?;
-        names.try_push(name, &names_ws)?;
+        let mut text_sink = sink.with_role("CSV header text");
+        let mut name = text_sink.string(digits(i))?;
+        push_usize(&mut name, i, &mut text_sink)?;
+        drop(text_sink);
+        names.try_push(name, &mut sink.with_role("CSV header names"))?;
     }
     Ok(names)
+}
+
+fn deduplicate_header(
+    name: &str,
+    suffixes: &AdmittedHashMap<&str, Cell<usize>>,
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<Option<AdmittedString>> {
+    let Some(next) = suffixes.get(name) else {
+        return Ok(None);
+    };
+    let mut suffix = next.get();
+    if suffix == 0 {
+        next.set(1);
+        return Ok(None);
+    }
+    let mut text_sink = sink.with_role("CSV header text");
+    loop {
+        let mut candidate = text_sink.string(name.len() + 1 + digits(suffix))?;
+        candidate.try_push_str(name, &mut text_sink)?;
+        candidate.try_push('.', &mut text_sink)?;
+        push_usize(&mut candidate, suffix, &mut text_sink)?;
+        suffix += 1;
+        if suffixes.get(candidate.as_str()).is_none() {
+            next.set(suffix);
+            return Ok(Some(candidate));
+        }
+    }
 }
 
 /// Disambiguate repeats while leaving each explicit first occurrence in place.
 pub(super) fn column_names(
     record: &Record<'_>,
-    ws: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<(AdmittedVec<AdmittedString>, AdmittedVec<bool>)> {
     let count = record.len();
-    let names_ws = ws.with_role("CSV header names");
-    let blanks_ws = ws.with_role("CSV blank headers");
-    let lookup_ws = ws.with_role("CSV header lookup");
-    let text_ws = ws.with_role("CSV header text");
-    let mut names = names_ws.vec(count)?;
-    let mut blanks = blanks_ws.vec(count)?;
-    let mut suffixes = lookup_ws.hash_map::<&str, Cell<usize>>(count)?;
+    let mut names = sink.with_role("CSV header names").vec(count)?;
+    let mut blanks = sink.with_role("CSV blank headers").vec(count)?;
+    let mut suffixes: AdmittedHashMap<&str, Cell<usize>> =
+        sink.with_role("CSV header lookup").hash_map(count)?;
     for name in record.iter().filter(|name| !name.is_empty()) {
         if suffixes.get(name).is_none() {
-            suffixes.try_insert(name, Cell::new(0), &lookup_ws)?;
+            suffixes.try_insert(name, Cell::new(0), &mut sink.with_role("CSV header lookup"))?;
         }
     }
-    let duplicate = |name: &str| -> Result<Option<AdmittedString>> {
-        let Some(next) = suffixes.get(name) else {
-            return Ok(None);
-        };
-        let mut suffix = next.get();
-        if suffix == 0 {
-            next.set(1);
-            return Ok(None);
-        }
-        loop {
-            let mut candidate = text_ws.string(name.len() + 1 + digits(suffix))?;
-            candidate.try_push_str(name, &text_ws)?;
-            candidate.try_push('.', &text_ws)?;
-            push_usize(&mut candidate, suffix, &text_ws)?;
-            suffix += 1;
-            if suffixes.get(candidate.as_str()).is_none() {
-                next.set(suffix);
-                return Ok(Some(candidate));
-            }
-        }
-    };
     for name in record.iter() {
-        blanks.try_push(name.is_empty(), &blanks_ws)?;
-        let resolved = match duplicate(name)? {
+        blanks.try_push(name.is_empty(), &mut sink.with_role("CSV blank headers"))?;
+        let resolved = match deduplicate_header(name, &suffixes, sink)? {
             Some(deduped) => deduped,
-            None => copy_string(name, ws, "CSV header text")?,
+            None => copy_string(name, sink, "CSV header text")?,
         };
-        names.try_push(resolved, &names_ws)?;
+        names.try_push(resolved, &mut sink.with_role("CSV header names"))?;
     }
     // Assign placeholders only after explicit names, so "Unnamed: N" in the
     // source keeps its spelling and the placeholder takes a free suffix.
@@ -383,10 +389,14 @@ pub(super) fn column_names(
         .enumerate()
         .filter(|(_, name)| name.is_empty())
     {
-        let mut placeholder = text_ws.string("Unnamed: ".len() + digits(i))?;
-        placeholder.try_push_str("Unnamed: ", &text_ws)?;
-        push_usize(&mut placeholder, i, &text_ws)?;
-        *name = match duplicate(placeholder.as_str())? {
+        let placeholder = {
+            let mut text_sink = sink.with_role("CSV header text");
+            let mut s = text_sink.string("Unnamed: ".len() + digits(i))?;
+            s.try_push_str("Unnamed: ", &mut text_sink)?;
+            push_usize(&mut s, i, &mut text_sink)?;
+            s
+        };
+        *name = match deduplicate_header(placeholder.as_str(), &suffixes, sink)? {
             Some(deduped) => deduped,
             None => placeholder,
         };

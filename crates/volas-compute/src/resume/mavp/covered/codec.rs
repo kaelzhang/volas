@@ -3,7 +3,7 @@
 use crate::resume::retention::MavpHistory as History;
 use super::{read_header, Covered, MavpSource};
 use crate::resume::{
-    invalid_state, AdmittedWorkspace, Body, IndicatorCodec, IndicatorCursor, IndicatorState,
+    invalid_state, AllocSink, Body, IndicatorCodec, IndicatorCursor, IndicatorState,
     Result, StageSpecs, Words,
 };
 
@@ -63,7 +63,7 @@ impl IndicatorCodec {
 
     /// Restore covered activity and verify its visible participation against the raw operands.
     pub fn restore_mavp(
-        &self, words: &[f64], source: &MavpSource, workspace: &AdmittedWorkspace,
+        &self, words: &[f64], source: &MavpSource, workspace: &mut AllocSink<'_, '_>,
     ) -> Result<IndicatorState> {
         let at = |i| words[i];
         let reader = Words { at: &at, start: 0, len: words.len() };
@@ -77,7 +77,7 @@ impl IndicatorCodec {
         &self,
         state: &mut IndicatorState,
         source: &MavpSource,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<f64>> {
         self.require_state(state)?;
         let specs = self.mavp_specs()?;
@@ -101,7 +101,7 @@ impl IndicatorCodec {
         &self,
         state: &mut IndicatorState,
         source: &MavpSource,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
         self.require_state(state)?;
         let specs = self.mavp_specs()?;

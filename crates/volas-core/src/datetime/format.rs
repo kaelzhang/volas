@@ -6,7 +6,7 @@ use super::{Civil, NAT};
 use crate::{
     coords::InstantNs,
     error::{Result, VolasError},
-    materialization::{AdmittedString, AdmittedVec, AdmittedWorkspace},
+    materialization::{AdmittedString, AdmittedVec, AllocSink, MemoryBudget},
     tz::Tz,
 };
 
@@ -51,19 +51,19 @@ pub(super) enum Token<'a> {
     Field(Spec),
 }
 
-pub(super) fn tokens_in_workspace<'a>(
+pub(super) fn tokens_in<'a>(
     fmt: &'a str,
-    ws: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<Option<AdmittedVec<Token<'a>>>> {
     let mut count = 0;
     if tokenize(fmt, &mut |_| count += 1).is_none() {
         return Ok(None);
     }
-    let mut tokens = ws.vec::<Token<'a>>(count)?;
+    let mut tokens = sink.vec::<Token<'a>>(count)?;
     let mut alloc_err = None;
     tokenize(fmt, &mut |token| {
         if alloc_err.is_none() {
-            if let Err(err) = tokens.try_push(token, ws) {
+            if let Err(err) = tokens.try_push(token, sink) {
                 alloc_err = Some(err);
             }
         }
@@ -295,18 +295,31 @@ pub struct Strftime<'a> {
 }
 
 impl<'a> Strftime<'a> {
-    /// Parse and validate `fmt` at construction time. Invalid format strings
-    /// immediately return `Err(VolasError::Value(..))` even if only `NAT` is formatted later.
-    pub fn new_in_budget(fmt: &'a str, ws: &AdmittedWorkspace) -> Result<Self> {
-        let token_ws = ws.with_role("strftime format tokens");
-        let Some(tokens) = tokens_in_workspace(fmt, &token_ws)? else {
+    /// Parse and validate `fmt` at construction time, funding tokens from `sink`.
+    /// Invalid format strings immediately return `Err(VolasError::Value(..))` even
+    /// if only `NAT` is formatted later.
+    pub fn new_in(fmt: &'a str, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+        let mut token_sink = sink.with_role("strftime format tokens");
+        let Some(tokens) = tokens_in(fmt, &mut token_sink)? else {
+            drop(token_sink);
             return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
         };
+        drop(token_sink);
         let width = OutputWidth::from_tokens(tokens.as_slice());
         if width.has_alternate {
             return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
         }
         Ok(Self { fmt, tokens, width })
+    }
+
+    /// Parse and validate `fmt` at construction time against `budget`.
+    pub fn new_in_budget(fmt: &'a str, budget: &mut MemoryBudget) -> Result<Self> {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("strftime format tokens");
+        let out = Self::new_in(fmt, &mut sink)?;
+        drop(sink);
+        scope.commit();
+        Ok(out)
     }
 
     /// Whether every non-NaT instant in any valid zone produces the same byte length.
@@ -356,37 +369,42 @@ impl<'a> Strftime<'a> {
 
     /// Format one value with the shared compiled vocabulary.
     pub fn format(&self, ns: i64, tz: &Tz) -> Result<String> {
-        let budget = crate::MemoryBudget::ephemeral_host();
-        let ws = budget.workspace("strftime bytes");
-        self.format_in_workspace(ns, tz, &ws)
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("strftime bytes");
+        let out = self.format_in(ns, tz, &mut sink)?;
+        drop(sink);
+        scope.commit();
+        Ok(out)
     }
 
-    pub(super) fn format_in_workspace(&self, ns: i64, tz: &Tz, ws: &AdmittedWorkspace) -> Result<String> {
-        let mut out = ws.string(0)?;
-        self.format_into(InstantNs(ns), tz, &mut out, ws)?;
+    pub(super) fn format_in(&self, ns: i64, tz: &Tz, sink: &mut AllocSink<'_, '_>) -> Result<String> {
+        let mut out = sink.string(0)?;
+        self.format_into(InstantNs(ns), tz, &mut out, sink)?;
         Ok(out.into_parts().0)
     }
 
     /// Format one value into an admitted scratch string (cleared first), reserving its
-    /// exact byte length against `ws`.
+    /// exact byte length against `sink`.
     pub fn format_into(
         &self,
         ns: InstantNs,
         tz: &Tz,
         out: &mut AdmittedString,
-        ws: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
         out.clear();
         let exact = self.output_bytes(ns.0, tz)?;
         let need = usize::try_from(exact)
             .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
-        let str_ws = ws.with_role("strftime bytes");
-        out.try_reserve_exact(need, &str_ws)?;
-        let mut writer = AdmittedWriter { out, ws: &str_ws, err: None };
+        let mut str_sink = sink.with_role("strftime bytes");
+        out.try_reserve_exact(need, &mut str_sink)?;
+        let mut writer = AdmittedWriter { out, sink: &mut str_sink, err: None };
         self.write_prepared_to(ns.0, tz, &mut writer);
         if let Some(err) = writer.err {
             return Err(err);
         }
+        drop(str_sink);
         debug_assert_eq!(out.len() as u128, exact);
         Ok(())
     }
@@ -462,18 +480,18 @@ impl<'a> Strftime<'a> {
     }
 }
 
-struct AdmittedWriter<'a> {
+struct AdmittedWriter<'a, 's, 'b> {
     out: &'a mut AdmittedString,
-    ws: &'a AdmittedWorkspace,
+    sink: &'a mut AllocSink<'s, 'b>,
     err: Option<VolasError>,
 }
 
-impl Write for AdmittedWriter<'_> {
+impl Write for AdmittedWriter<'_, '_, '_> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         if self.err.is_some() {
             return Err(std::fmt::Error);
         }
-        if let Err(err) = self.out.try_push_str(s, self.ws) {
+        if let Err(err) = self.out.try_push_str(s, self.sink) {
             self.err = Some(err);
             return Err(std::fmt::Error);
         }

@@ -2,7 +2,8 @@
 
 use crate::buffer::Buffer;
 use crate::error::{Result, VolasError};
-use crate::materialization::AdmittedArc;
+use crate::materialization::{AdmittedArc, AdmittedVec, AllocSink};
+use crate::MemoryBudget;
 
 use super::{present_bits, words_for, Bitmap, MissingPrefix, Validity, ValidityStorage};
 
@@ -14,21 +15,52 @@ impl MissingPrefix {
 }
 
 impl Validity {
-    /// Build a packed validity bitmap from `flags` carved out of `batch`
+    pub(crate) fn from_record_flags(flags: &[u8], scope: &mut crate::BudgetScope<'_>) -> Result<Self> {
+        let mut sink = scope.sink("validity words");
+        let out = Self::from_flags_in(flags.iter().map(|&flag| flag != 0), false, &mut sink)?;
+        drop(sink);
+        Ok(out)
+    }
+
+    pub(crate) fn from_flags_in(
+        flags: impl ExactSizeIterator<Item = bool> + Clone,
+        prepared: bool,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Self> {
+        let len = flags.len();
+        let nulls = flags.clone().filter(|valid| !valid).count();
+        if !prepared {
+            if nulls == 0 {
+                return Ok(Self::dense());
+            }
+            if nulls == len {
+                return Ok(Self::missing_prefix(len, nulls));
+            }
+        }
+        let bitmap = Bitmap::build_funded_arc(flags, nulls, words_for(len), prepared, sink)?;
+        Ok(Self(ValidityStorage::Packed(bitmap)))
+    }
+
+    /// Build a packed validity bitmap from `flags` funded from `sink`
     /// (returns `Dense` when all flags are true, otherwise always `Packed`).
-    pub(crate) fn from_packed_flags_in_batch(
+    pub(crate) fn from_packed_flags_in(
         mut flags: impl ExactSizeIterator<Item = bool>,
-        batch: &mut crate::materialization::AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         let len = flags.len();
         if len == 0 {
             return Ok(Self::dense());
         }
         let nwords = words_for(len);
-        let mut words = batch.take_vec::<u64>(nwords, "validity words")?;
+        let mut words_sink = sink.with_role("validity words");
+        let mut words = words_sink.vec::<u64>(nwords)?;
         let mut present = 0usize;
         for _ in 0..nwords {
-            let word = flags.by_ref().take(64).enumerate().fold(0u64, |w, (b, v)| w | (u64::from(v) << b));
+            let word = flags
+                .by_ref()
+                .take(64)
+                .enumerate()
+                .fold(0u64, |w, (b, v)| w | (u64::from(v) << b));
             present += word.count_ones() as usize;
             words.push_reserved(word);
         }
@@ -36,20 +68,25 @@ impl Validity {
         if nulls == 0 {
             return Ok(Self::dense());
         }
-        let full = batch.take_buffer(words)?;
-        let bitmap = batch.take_arc(
-            Bitmap { full, last: 0, len, nulls, fact_version: std::sync::OnceLock::new(), prepared: false, keep_capacity: false },
-            "validity owner",
-        )?;
+        let full = words_sink.buffer(words)?;
+        let bitmap = words_sink.with_role("validity owner").arc(Bitmap {
+            full,
+            last: 0,
+            len,
+            nulls,
+            fact_version: std::sync::OnceLock::new(),
+            prepared: false,
+            keep_capacity: false,
+        })?;
         Ok(Self(ValidityStorage::Packed(bitmap)))
     }
 
     /// Publish a newly allocated validity word vector as a funded `Validity`,
-    /// reserving the bitmap header from `workspace` via `into_owner`.
+    /// funding the bitmap header from `sink`.
     pub fn from_admitted_words(
-        mut words: crate::materialization::AdmittedVec<u64>,
+        mut words: AdmittedVec<u64>,
         len: usize,
-        workspace: &crate::materialization::AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         let expected = words_for(len);
         if words.len() != expected {
@@ -70,36 +107,11 @@ impl Validity {
         if nulls == len {
             return Ok(Self::missing_prefix(len, nulls));
         }
-        let full = Buffer::from_admitted(words, workspace)?;
-        let bitmap = Bitmap::into_admitted_arc(full, 0, len, nulls, false, false, workspace)?;
+        let full = sink.buffer(words)?;
+        let bitmap = Bitmap::into_admitted_arc(full, 0, len, nulls, false, false, sink)?;
         Ok(Self(ValidityStorage::Packed(bitmap)))
     }
 
-    pub(crate) fn from_flags_workspace(
-        flags: impl ExactSizeIterator<Item = bool> + Clone,
-        workspace: &crate::materialization::AdmittedWorkspace,
-    ) -> Result<Self> {
-        Self::from_flags_workspace_with(flags, false, workspace)
-    }
-
-    pub(crate) fn from_flags_workspace_with(
-        flags: impl ExactSizeIterator<Item = bool> + Clone,
-        prepared: bool,
-        workspace: &crate::materialization::AdmittedWorkspace,
-    ) -> Result<Self> {
-        let len = flags.len();
-        let nulls = flags.clone().filter(|valid| !valid).count();
-        if !prepared {
-            if nulls == 0 {
-                return Ok(Self::dense());
-            }
-            if nulls == len {
-                return Ok(Self::missing_prefix(len, nulls));
-            }
-        }
-        let bitmap = Bitmap::build_funded_arc(flags, nulls, words_for(len), prepared, workspace)?;
-        Ok(Self(ValidityStorage::Packed(bitmap)))
-    }
     /// Encode missing cells in an owned export buffer, preserving all valid values.
     ///
     /// Panics if a nullable mask and the output have different lengths.
@@ -115,7 +127,9 @@ impl Validity {
                 assert_eq!(values.len(), bitmap.len());
                 let mut remaining = bitmap.null_count();
                 for (word, chunk) in values.chunks_mut(64).enumerate() {
-                    if remaining == 0 { break; }
+                    if remaining == 0 {
+                        break;
+                    }
                     let mut missing = !bitmap.word(word) & (u64::MAX >> (64 - chunk.len()));
                     if missing == u64::MAX {
                         chunk.fill(fill);
@@ -155,7 +169,10 @@ impl Validity {
         self.take_indices(idx.iter().copied())
     }
 
-    pub(crate) fn take_indices(&self, rows: impl ExactSizeIterator<Item = usize>) -> Result<Validity> {
+    pub(crate) fn take_indices(
+        &self,
+        rows: impl ExactSizeIterator<Item = usize>,
+    ) -> Result<Validity> {
         match self.bitmap() {
             None => Ok(Validity::dense()),
             Some(bm) => Validity::from_valid_iter(rows.len(), rows.map(|i| bm.get(i))),
@@ -165,49 +182,44 @@ impl Validity {
     pub(crate) fn take_indices_in(
         &self,
         rows: impl ExactSizeIterator<Item = usize> + Clone,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Validity> {
         match self.bitmap() {
             None => Ok(Validity::dense()),
-            Some(bm) => Validity::from_flags_in(rows.map(|i| bm.get(i)), false, scope),
+            Some(bm) => Validity::from_flags_in(rows.map(|i| bm.get(i)), false, sink),
         }
     }
 
     /// Present-flags over `[start, end)` (slicing). Dense stays dense.
     #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> Result<Validity> {
+        self.slice_in_budget(start, end, &mut MemoryBudget::unbounded())
+    }
+
+    /// Present-flags over `[start, end)` funded on `budget`.
+    #[doc(hidden)]
+    pub fn slice_in_budget(
+        &self,
+        start: usize,
+        end: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<Validity> {
         let len = self.covered_len().unwrap_or(usize::MAX);
-        let count = crate::bounds::check_range(start, end, len, "validity slice")?;
-        if let ValidityStorage::Prefix(prefix) = self.0 {
-            return Ok(prefix.slice(start, end));
-        }
-        match self.bitmap() {
-            None => Ok(Validity::dense()),
-            Some(bm) => Validity::from_valid_iter(count, (start..end).map(|i| bm.get(i))),
-        }
+        let _ = crate::bounds::check_range(start, end, len, "validity slice")?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("validity words");
+        let out = self.slice_in(start, end, &mut sink)?;
+        drop(sink);
+        scope.commit();
+        Ok(out)
     }
 
     pub(crate) fn slice_in(
         &self,
         start: usize,
         end: usize,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Validity> {
-        if let ValidityStorage::Prefix(prefix) = self.0 {
-            return Ok(prefix.slice(start, end));
-        }
-        match self.bitmap() {
-            None => Ok(Validity::dense()),
-            Some(bm) => Validity::from_flags_in((start..end).map(|i| bm.get(i)), false, scope),
-        }
-    }
-
-    pub(crate) fn slice_in_batch(
-        &self,
-        start: usize,
-        end: usize,
-        batch: &mut crate::materialization::AdmittedBatch,
-    ) -> Result<Self> {
         if let ValidityStorage::Prefix(prefix) = self.0 {
             return Ok(prefix.slice(start, end));
         }
@@ -225,42 +237,22 @@ impl Validity {
         if nulls == len {
             return Ok(Self::missing_prefix(len, nulls));
         }
-        Self::from_packed_flags_in_batch((start..end).map(|i| bm.get(i)), batch)
+        Self::from_packed_flags_in((start..end).map(|i| bm.get(i)), sink)
     }
 
-    #[cfg(test)]
     pub(crate) fn live_slice_in(
         &self,
         start: usize,
         end: usize,
         spare: usize,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Self> {
-        let len = end - start;
-        let total = len
-            .checked_add(spare)
-            .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
-        let peak = if words_for(total) <= 1 {
-            Bitmap::SHARED_BYTES as u128
-        } else {
-            crate::materialization::validity_bytes(total)
-        };
-        let mut batch = scope.workspace("validity words").admit_batch(total, peak)?;
-        self.live_slice_in_batch(start, end, spare, &mut batch)
-    }
-
-    pub(crate) fn live_slice_in_batch(
-        &self,
-        start: usize,
-        end: usize,
-        spare: usize,
-        batch: &mut crate::materialization::AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         let len = end - start;
         let total = len
             .checked_add(spare)
             .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         let full_capacity = words_for(total).saturating_sub(1);
+        let mut words_sink = sink.with_role("validity words");
         let (full, last, nulls) = if full_capacity == 0 {
             let last = match self.bitmap() {
                 None => u64::MAX.checked_shr((64 - len) as u32).unwrap_or(0),
@@ -270,7 +262,7 @@ impl Validity {
             };
             (Buffer::empty(), last, len - last.count_ones() as usize)
         } else {
-            let mut words = batch.take_vec::<u64>(full_capacity + 1, "validity words")?;
+            let mut words = words_sink.vec::<u64>(full_capacity + 1)?;
             let word_count = words_for(len);
             let mut nulls = 0usize;
             if let Some(bm) = self.bitmap() {
@@ -290,25 +282,28 @@ impl Validity {
             } else {
                 for w in 0..word_count {
                     let remaining = len - w * 64;
-                    let word = if remaining >= 64 { u64::MAX } else { (1u64 << remaining) - 1 };
+                    let word = if remaining >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << remaining) - 1
+                    };
                     words.push_reserved(word);
                 }
             }
-            (batch.take_buffer(words)?, 0, nulls)
+            (words_sink.buffer(words)?, 0, nulls)
         };
-        let mut bitmap = batch.take_arc(
-            Bitmap {
-                full,
-                last,
-                len,
-                nulls,
-                fact_version: std::sync::OnceLock::new(),
-                prepared: false,
-                keep_capacity: true,
-            },
-            "validity owner",
-        )?;
-        AdmittedArc::get_mut(&mut bitmap).expect("new bitmap").split_tail();
+        let mut bitmap = words_sink.with_role("validity owner").arc(Bitmap {
+            full,
+            last,
+            len,
+            nulls,
+            fact_version: std::sync::OnceLock::new(),
+            prepared: false,
+            keep_capacity: true,
+        })?;
+        AdmittedArc::get_mut(&mut bitmap)
+            .expect("new bitmap")
+            .split_tail();
         Ok(Self(ValidityStorage::Packed(bitmap)))
     }
 }
@@ -324,13 +319,19 @@ impl BitmapView<'_> {
     }
 
     /// Whether the mask covers no cells.
-    pub fn is_empty(self) -> bool { self.len() == 0 }
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
 
     /// Whether the specified cell is present. Panics outside the mask's extent.
-    pub fn get(self, i: usize) -> bool { self.0.is_valid(i) }
+    pub fn get(self, i: usize) -> bool {
+        self.0.is_valid(i)
+    }
 
     /// Number of missing cells covered by the mask.
-    pub fn null_count(self) -> usize { self.0.null_count() }
+    pub fn null_count(self) -> usize {
+        self.0.null_count()
+    }
 }
 
 impl Bitmap {
@@ -348,7 +349,11 @@ impl Bitmap {
     /// last word — one compare and select on the per-cell read.
     #[inline]
     pub(super) fn word(&self, w: usize) -> u64 {
-        debug_assert!(w <= self.full.len(), "validity word {w} is out of bounds for a mask of {} bits", self.len);
+        debug_assert!(
+            w <= self.full.len(),
+            "validity word {w} is out of bounds for a mask of {} bits",
+            self.len
+        );
         self.full.get(w).copied().unwrap_or(self.last)
     }
 
@@ -358,7 +363,11 @@ impl Bitmap {
     ///
     /// Panics if `i >= self.len()`.
     pub fn get(&self, i: usize) -> bool {
-        assert!(i < self.len, "validity index {i} out of bounds for length {}", self.len);
+        assert!(
+            i < self.len,
+            "validity index {i} out of bounds for length {}",
+            self.len
+        );
         self.get_in_bounds(i)
     }
 

@@ -92,10 +92,10 @@ fn wide_words_and_decode_unsigned_reject_non_canonical_and_malformed_inputs() {
 #[test]
 fn quotient_sum_counts_spilled_wide_sum_bytes_in_budget() {
     use volas_numeric::quotient::QuotientSum;
-    use volas_numeric::wide::{Wide, WideExpansion, WideSum};
+    use volas_numeric::wide::{Wide, WideExpansion};
     use volas_numeric::SpillBudget;
 
-    // Build two WideSums with >16 non-overlapping binades so both spill to heap.
+    // Build two WideExpansions with >16 non-overlapping binades so both spill to heap.
     let source = SpillBudget::new(1 << 20);
     let mut num = WideExpansion::with_budget(&source);
     let mut den = WideExpansion::with_budget(&source);
@@ -104,9 +104,9 @@ fn quotient_sum_counts_spilled_wide_sum_bytes_in_budget() {
         num.try_add(Wide::new(1.0 + (k as f64) * 1e-6, exp)).unwrap();
         den.try_add(Wide::new(1.5 + (k as f64) * 1e-6, exp)).unwrap();
     }
-    // Budget large enough for 1 Vec<ExactTerm> slot + Box<(WideSum, WideSum)> shell,
+    // Budget large enough for 1 Vec<ExactTerm> slot + Box<(WideExpansion, WideExpansion)> shell,
     // but too small to also hold the spilled Partials buffers of num and den.
-    let shell_only = (std::mem::size_of::<(WideSum, WideSum)>() + 256) as u128;
+    let shell_only = (std::mem::size_of::<(WideExpansion<'static>, WideExpansion<'static>)>() + 256) as u128;
     let budget = SpillBudget::new(shell_only);
     let mut q = QuotientSum::default();
     assert!(
@@ -170,7 +170,7 @@ fn compare_sum3_orders_signed_infinities() {
 fn exact_total_and_wide_sum_round_subnormals_once() {
     let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
     use volas_numeric::exact::ExactExpansion;
-    use volas_numeric::wide::{Wide, WideSum};
+    use volas_numeric::wide::{FixedWide, Wide};
 
     let mut e = ExactExpansion::with_budget(&exact_budget);
     e.try_add_product(2.0_f64.powi(-538), 2.0_f64.powi(-537)).unwrap(); // 2^-1075
@@ -178,16 +178,15 @@ fn exact_total_and_wide_sum_round_subnormals_once() {
     assert_eq!(e.try_total().unwrap().to_bits(), 1, "2^-1075 + 2^-1130 rounds up to 2^-1074");
     assert_eq!(e.try_total().unwrap().to_bits(), e.try_divided_by(Wide::of(1.0)).unwrap().to_bits());
 
-    let mut w = WideSum::default();
-    w.try_add(Wide::new(1.0, -1075)).unwrap();
-    w.try_add(Wide::new(1.0, -1130)).unwrap();
-    assert_eq!(w.try_rounded_value().unwrap().to_bits(), 1);
+    let w = FixedWide::<2>::from_terms([Wide::new(1.0, -1075), Wide::new(1.0, -1130)]);
+    assert_eq!(w.rounded_value().to_bits(), 1);
 
     // k = 1 boundary: 2^-1022 - 2^-1075 - 2^-1130 < midpoint -> largest subnormal.
-    let mut w2 = WideSum::default();
-    w2.try_add(Wide::new(1.0 - 2.0_f64.powi(-53), -1022)).unwrap();
-    w2.try_add(Wide::new(-1.0, -1130)).unwrap();
-    assert_eq!(w2.try_rounded_value().unwrap().to_bits(), 0x000f_ffff_ffff_ffff);
+    let w2 = FixedWide::<2>::from_terms([
+        Wide::new(1.0 - 2.0_f64.powi(-53), -1022),
+        Wide::new(-1.0, -1130),
+    ]);
+    assert_eq!(w2.rounded_value().to_bits(), 0x000f_ffff_ffff_ffff);
 }
 
 #[test]
@@ -269,7 +268,7 @@ fn quotient_sum_checks_budget_before_cloning_expansion_ratio() {
 fn exact_and_wide_subnormal_and_max_boundary_vectors() {
     let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
     use volas_numeric::exact::{Csum, ExactExpansion};
-    use volas_numeric::wide::{Wide, WideSum};
+    use volas_numeric::wide::{FixedWide, Wide};
 
     // Boundary vectors verified against exact rationals (Python fractions):
     // 1. Subnormal tie-breaking across k = 1, 2, 52, 53 for both signs.
@@ -288,13 +287,11 @@ fn exact_and_wide_subnormal_and_max_boundary_vectors() {
         (1.0 + 2.0_f64.powi(-51), -1024, 1.0, -1130, (2.0_f64.powi(-1024) + 2.0_f64.powi(-1074)).to_bits()),
     ];
     for &(a_sig, a_exp, b_sig, b_exp, expected_bits) in cases {
-        let mut w = WideSum::default();
-        w.try_add(Wide::new(a_sig, a_exp)).unwrap();
-        w.try_add(Wide::new(b_sig, b_exp)).unwrap();
-        assert_eq!(w.try_rounded_value().unwrap().to_bits(), expected_bits);
+        let w = FixedWide::<2>::from_terms([Wide::new(a_sig, a_exp), Wide::new(b_sig, b_exp)]);
+        assert_eq!(w.rounded_value().to_bits(), expected_bits);
         assert_eq!(
-            w.try_rounded_value().unwrap().to_bits(),
-            w.try_divided_by_wide(Wide::of(1.0)).unwrap().to_bits()
+            w.rounded_value().to_bits(),
+            w.divided_by_wide(Wide::of(1.0)).to_bits()
         );
     }
 

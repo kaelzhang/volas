@@ -18,7 +18,7 @@ use volas_core::datetime::{
 use volas_core::numeric::f16_bits_to_f64;
 use volas_core::{
     explicit_infinity,
-    reduce_bool_scalars, reduce_scalars, BoolReduction, CastTarget, CellWrite,
+    reduce_bool_scalars, reduce_scalars, BoolReduction, BudgetLedgerHandle, CastTarget, CellWrite,
     CmpOp, Column, CombineOp, DType, DataFrame, DuplicateKeep, Index, IndexKind,
     MemoryBudget, PeriodGranularity, Reduction, ReductionOptions, Replacement,
     RowGroups, Scalar, Series, Tz,
@@ -39,10 +39,13 @@ fn sample_column(dtype: DType) -> Column {
 
 #[test]
 fn over_budget_for_spill_reports_real_budget_cap() {
-    let budget = MemoryBudget::with_cap(Some(1024));
-    let ws = budget.workspace("spill test");
+    let mut budget = MemoryBudget::with_cap(1024);
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("spill test");
     let _held = ws.reserve(1, 800).unwrap();
     let err = ws.over_budget_for_spill("rolling spill");
+    drop(_held);
+    drop(ws);
     assert!(
         matches!(err, VolasError::Memory(ref msg) if msg.message.contains("1024 bytes") && msg.message.contains("rolling spill")),
         "expected real budget cap 1024 in message, got {err:?}"
@@ -57,7 +60,8 @@ fn column_reduce_var_and_corr_spill_errors_report_real_budget_cap() {
     let left = Column::f64(vec![1e308, 1e308, -1e308, -1e308]);
     let right = Column::f64(vec![1e308, -1e308, 1e308, -1e308]);
 
-    let mut var_budget = MemoryBudget::with_cap(Some(64));
+    let var_h = BudgetLedgerHandle::with_cap(64);
+    let mut var_budget = var_h.open_budget();
     let var_err = left
         .reduce(Reduction::Var { ddof: 0 }, None, ReductionOptions::default(), &mut var_budget)
         .unwrap_err();
@@ -69,9 +73,10 @@ fn column_reduce_var_and_corr_spill_errors_report_real_budget_cap() {
         ),
         "expected real budget cap 64 in Var spill error, got {var_err:?}"
     );
-    assert_eq!(var_budget.committed(), 0);
+    assert_eq!(var_h.committed(), 0);
 
-    let mut corr_budget = MemoryBudget::with_cap(Some(64));
+    let corr_h = BudgetLedgerHandle::with_cap(64);
+    let mut corr_budget = corr_h.open_budget();
     let corr_err = left
         .reduce(Reduction::Corr, Some(&right), ReductionOptions::default(), &mut corr_budget)
         .unwrap_err();
@@ -83,7 +88,7 @@ fn column_reduce_var_and_corr_spill_errors_report_real_budget_cap() {
         ),
         "expected real budget cap 64 in Corr spill error, got {corr_err:?}"
     );
-    assert_eq!(corr_budget.committed(), 0);
+    assert_eq!(corr_h.committed(), 0);
 }
 
 #[test]
@@ -120,7 +125,7 @@ fn row_groups_distinguishes_empty_group_from_out_of_bounds_index() {
 
 #[test]
 fn write_domain_matrix_agrees_across_all_owners_and_entries() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let cond = Column::bool(vec![false]);
     let keep = Keep::Condition { values: &cond, keep_on_true: true };
 
@@ -176,7 +181,7 @@ fn write_domain_matrix_agrees_across_all_owners_and_entries() {
 
 #[test]
 fn column_isin_many_rejects_incomparable_dtypes_like_comparison() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for left_dt in DType::ALL {
         let left = sample_column(left_dt);
         for right_dt in DType::ALL {
@@ -245,7 +250,7 @@ fn selection_bool_column_rejects_aligned_numeric_replacement() {
     }
 
     // Matching Bool replacement still succeeds.
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let replacement = Column::bool(vec![false, true, false]);
     let out = Selection::new(&source, keep, Replacement::Aligned(&replacement))
         .unwrap()
@@ -321,7 +326,7 @@ fn bounds_and_oob_return_index_error() {
     // scatter / take / reduce_selection / dataframe OOB return VolasError::Index.
     let mut mut_col = col.clone();
     assert!(matches!(mut_col.scatter(&[2], &Column::i64(vec![9])), Err(VolasError::Index(_))));
-    assert!(matches!(mut_col.write_rows(3, &Column::i64(vec![9]), &volas_core::MemoryBudget::host_default()), Err(VolasError::Index(_))));
+    assert!(matches!(mut_col.write_rows(3, &Column::i64(vec![9]), &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Index(_))));
     assert!(matches!(idx.take(&[2]), Err(VolasError::Index(_))));
     assert!(matches!(
         col.reduce_selection(CombineOp::Sum, &[2], ReductionOptions::default()),
@@ -330,10 +335,10 @@ fn bounds_and_oob_return_index_error() {
 
     let mut df = DataFrame::new(vec!["x".into()], vec![col.clone()], None).unwrap();
     assert!(matches!(df.replace_column_at(1, col.clone()), Err(VolasError::Index(_))));
-    assert!(matches!(df.write_column_rows(1, 0, &col, &volas_core::MemoryBudget::host_default()), Err(VolasError::Index(_))));
+    assert!(matches!(df.write_column_rows(1, 0, &col, &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Index(_))));
     let source = df.clone();
     assert!(matches!(append_replacement(&mut df, &source, 5), Err(VolasError::Index(_))));
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     assert!(matches!(
         df.stage_cell_writes(
             &[CellWrite { col: 1, rows: vec![0], values: Column::i64(vec![1]) }],
@@ -353,12 +358,13 @@ fn bounds_and_oob_return_index_error() {
 #[test]
 fn describe_and_reduce_columns_honor_tight_budget() {
     let col = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
-    let mut tight = MemoryBudget::with_cap(Some(1));
+    let tight_h = BudgetLedgerHandle::with_cap(1);
+    let mut tight = tight_h.open_budget();
     assert!(matches!(
         col.describe(ReductionOptions::default(), &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
     let df = DataFrame::new(
         vec!["a".into(), "b".into()],
@@ -366,34 +372,37 @@ fn describe_and_reduce_columns_honor_tight_budget() {
         None,
     )
     .unwrap();
-    let mut tight = MemoryBudget::with_cap(Some(1));
+    let tight_h = BudgetLedgerHandle::with_cap(1);
+    let mut tight = tight_h.open_budget();
     assert!(matches!(
         df.reduce_columns(Reduction::Sum, ReductionOptions::default(), &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
-    let mut tight = MemoryBudget::with_cap(Some(1));
+    let tight_h = BudgetLedgerHandle::with_cap(1);
+    let mut tight = tight_h.open_budget();
     assert!(matches!(
         df.reduce_bool_columns(BoolReduction::Any, true, &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 
     // cast_columns honors caller budget.
-    let mut tight = MemoryBudget::with_cap(Some(1));
+    let tight_h = BudgetLedgerHandle::with_cap(1);
+    let mut tight = tight_h.open_budget();
     assert!(matches!(
         df.cast_columns(&[(0, CastTarget::DType(DType::I64))], &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_h.committed(), 0);
 }
 
 #[test]
 fn reduce_scalars_i64_f64_na_early_exit_and_rescale_exact_overflow() {
     let inexact_i64 = (1_i64 << 53) + 1;
     let opts = ReductionOptions { skipna: false, ..ReductionOptions::default() };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let values = [Scalar::I64(inexact_i64), Scalar::F64(1.0), Scalar::NA(DType::F64)];
     assert!(matches!(
         reduce_scalars(&values, Reduction::Sum, opts, &mut budget),
@@ -433,8 +442,8 @@ fn column_fold_heap_bytes_matches_global_alloc_measurement() {
         (DType::Utf8, CombineOp::Keep),
         (DType::F64, CombineOp::Count),
     ] {
-        let mut budget = MemoryBudget::host_default();
-        let _ = budget.workspace("warm");
+        let budget_h = BudgetLedgerHandle::tracked();
+        let mut budget = budget_h.open_budget();
         let (fold, _calls, allocated_bytes) = allocation::measure(|| {
             ColumnFold::<()>::new(dtype, op, ReductionOptions::default(), &mut budget)
         });
@@ -447,7 +456,7 @@ fn column_fold_heap_bytes_matches_global_alloc_measurement() {
         );
         assert_eq!(
             reported,
-            budget.committed(),
+            budget_h.committed(),
             "heap_bytes disagrees with budget.committed() for ({dtype}, {op:?})"
         );
     }
@@ -539,7 +548,7 @@ fn reduction_any_and_all_follow_kleene_three_valued_logic() {
 #[test]
 fn validate_quantile_checks_unit_interval() {
     let input = Column::f64(vec![1.0, 2.0]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for q in [0.0, 0.5, 1.0, -0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let result = input.reduce(
             Reduction::Quantile { q, interpolation: volas_core::QuantileMethod::Linear },
@@ -573,7 +582,7 @@ fn scalar_truth_matches_pandas_truthiness() {
 
 #[test]
 fn column_value_counts_mode_and_isin() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let col = Column::i64_with(
         vec![2, 1, 2, 0, 1, 3],
         Validity::from_valid_iter(6, [true, true, true, false, true, true]).unwrap(),
@@ -604,7 +613,7 @@ fn column_value_counts_mode_and_isin() {
 
 #[test]
 fn dataframe_row_duplicated_honors_keep_and_subset() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let df = DataFrame::new(
         vec!["a".into(), "b".into()],
         vec![
@@ -647,7 +656,7 @@ fn f16_bits_to_f64_decodes_specials_subnormals_and_normals() {
 
 #[test]
 fn series_tz_localize_and_tz_convert() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let ns = volas_core::datetime::parse_ns("2021-01-01 12:00:00").unwrap();
     let naive_idx = SharedIndex::try_new(
         Index::new(None, IndexKind::Datetime(vec![ns].into(), Tz::Naive)).unwrap(),
@@ -695,11 +704,10 @@ fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
         ] {
             assert_eq!(location.cmp_target(op), TextInstantCmp::Const(expected));
         }
-        let budget = volas_core::MemoryBudget::host_default();
-        let ws = budget.workspace("strptime");
-        let formatted = volas_core::datetime::Strptime::new_in_budget("%Y-%m-%d %H:%M:%S%.f", &ws).unwrap();
+        let mut budget = volas_core::MemoryBudget::unbounded();
+        let formatted = volas_core::datetime::Strptime::new_in_budget("%Y-%m-%d %H:%M:%S%.f", &mut budget).unwrap();
         assert!(matches!(parse_ns(text), Err(VolasError::PrecisionLoss(_))));
-        assert!(matches!(formatted.parse_in_budget(text, &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget), Err(VolasError::PrecisionLoss(_))));
+        assert!(matches!(formatted.parse_in_budget(text, &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut budget), Err(VolasError::PrecisionLoss(_))));
     }
     let source = Column::str(cases.iter().map(|(text, ..)| (*text).into()).collect());
     for format in [None, Some("%Y-%m-%d %H:%M:%S%.f")] {
@@ -737,9 +745,8 @@ fn mapping_error_detail_preserves_structured_payloads() {
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
-    let budget = volas_core::MemoryBudget::host_default();
-    let ws = budget.workspace("strptime");
-    Ok(volas_core::datetime::Strptime::new_in_budget(format, &ws)?
-        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &budget)?
+    let mut budget = volas_core::MemoryBudget::unbounded();
+    Ok(volas_core::datetime::Strptime::new_in_budget(format, &mut budget)?
+        .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut budget)?
         .expect("strict explicit parse yields an instant"))
 }

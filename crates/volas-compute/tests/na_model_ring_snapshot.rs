@@ -19,10 +19,11 @@ fn position_clock_capture_and_step_preserve_na_nan_and_negative_zero() {
         Validity::from_valid_iter(6, [true, false, true, true, true, true]).unwrap(),
     )
     .unwrap();
-    let budget = MemoryBudget::host_default();
-    let ws = budget.workspace("position clock snapshot");
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("position clock snapshot");
 
-    let full = codec.column(&[&prices6], volas_core::PhysicalRow(0), &mut MemoryBudget::host_default()).unwrap();
+    let full = codec.column(&[&prices6], volas_core::PhysicalRow(0), &mut MemoryBudget::unbounded()).unwrap();
     let prefix = codec
         .prepare_capture(CaptureRequest {
             input: IndicatorInput { columns: &[&prices6], origin: volas_core::PhysicalRow(0) },
@@ -31,16 +32,16 @@ fn position_clock_capture_and_step_preserve_na_nan_and_negative_zero() {
             initial: None,
         })
         .unwrap()
-        .capture(&ws)
+        .capture(&mut ws)
         .unwrap();
 
     let mut encoded = ws.vec(0).unwrap();
-    codec.encode_state(&prefix.end, &mut encoded, &ws).unwrap();
-    let mut state = codec.decode_state(encoded.as_slice(), &ws).unwrap();
+    codec.encode_state(&prefix.end, &mut encoded, &mut ws).unwrap();
+    let mut state = codec.decode_state(encoded.as_slice(), &mut ws).unwrap();
 
     for row in 4..6 {
         let step = codec
-            .step(&mut state, IndicatorInput { columns: &[&prices6], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &ws)
+            .step(&mut state, IndicatorInput { columns: &[&prices6], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &mut ws)
             .unwrap();
         let expected = if full.is_valid(row) {
             Scalar::F64(full.get_f64(row))
@@ -55,13 +56,16 @@ fn position_clock_capture_and_step_preserve_na_nan_and_negative_zero() {
             (other, _) => panic!("unexpected step at row {row}: {other:?}"),
         }
     }
+    drop(ws);
+    scope.commit();
 }
 
 #[test]
 fn acceleration_bands_and_sma_keep_compact_state_for_large_periods_on_short_prefixes() {
     let period = 2_000_000_001;
-    let budget = MemoryBudget::with_cap(Some(1 << 20));
-    let ws = budget.workspace("large period short prefix");
+    let mut budget = MemoryBudget::with_cap(1 << 20);
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("large period short prefix");
     let high = Column::f64((0..13).map(|i| 20.0 + i as f64).collect());
     let low = Column::f64((0..13).map(|i| 18.0 + i as f64).collect());
     for (kernel, inputs) in [
@@ -78,18 +82,20 @@ fn acceleration_bands_and_sma_keep_compact_state_for_large_periods_on_short_pref
                 initial: None,
             })
             .unwrap()
-            .capture(&ws)
+            .capture(&mut ws)
             .unwrap();
         assert_eq!(cap.values.null_count(), 10);
         assert_eq!(cap.marks.len(), 1);
         let mut bytes = ws.vec(0).unwrap();
-        codec.encode_state(&cap.end, &mut bytes, &ws).unwrap();
-        let mut state = codec.decode_state(bytes.as_slice(), &ws).unwrap();
+        codec.encode_state(&cap.end, &mut bytes, &mut ws).unwrap();
+        let mut state = codec.decode_state(bytes.as_slice(), &mut ws).unwrap();
         for row in 10..13 {
             let step = codec
-                .step(&mut state, IndicatorInput { columns: &inputs, origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &ws)
+                .step(&mut state, IndicatorInput { columns: &inputs, origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &mut ws)
                 .unwrap();
             assert_eq!(step, IndicatorStep::Value(Scalar::NA(DType::F64)));
         }
     }
+    drop(ws);
+    scope.commit();
 }

@@ -86,12 +86,11 @@ impl MaStage {
     /// Evaluate the batch kernel admitted under `workspace`.
     pub(crate) fn pass(
         &self,
-        data: &[f64],
-        workspace: &volas_core::materialization::AdmittedWorkspace,
+        data: &[f64], workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     ) -> volas_core::Result<Option<Vec<f64>>> {
         Ok(Some(match self.kind {
             MaKind::Finite(FiniteKind::Sma) => kernels::sma_pass(data, self.period, workspace)?,
-            MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, workspace)?,
+            MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, workspace)?.as_slice().to_vec(),
             MaKind::Finite(FiniteKind::Trima) => {
                 super::trima_pass(data, self.period, workspace)?
             }
@@ -542,8 +541,7 @@ impl RecursiveKind {
     fn pass(
         self,
         data: &[f64],
-        p: usize,
-        workspace: &volas_core::materialization::AdmittedWorkspace,
+        p: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     ) -> volas_core::Result<Vec<f64>> {
         use snapshots::NaNRows;
         let rows = NaNRows::try_of(data, workspace)?;
@@ -591,8 +589,10 @@ mod nonfinite_tests {
         use volas_core::{Column, MemoryBudget};
         use crate::IndicatorOptions;
 
-        let mut budget = MemoryBudget::host_default();
-        let workspace = budget.workspace("EMA continuation test");
+        let mut budget = MemoryBudget::unbounded();
+        let mut ws_budget = MemoryBudget::unbounded();
+        let mut ws_scope = ws_budget.scope();
+        let mut workspace = ws_scope.sink("EMA continuation test");
         let options = IndicatorOptions::default();
         let kernels = [IndicatorKernel::MovingAverage(MaStage::new(3, 1).unwrap()),
             IndicatorKernel::Smoothing(SmoothingCodec::ema(3))];
@@ -605,13 +605,13 @@ mod nonfinite_tests {
                     let input = Column::f64(prices.clone());
                     let cols = [&input];
                     let column = codec.column(&cols, volas_core::PhysicalRow(0), &mut budget).unwrap();
-                    let mut state = codec.capture(&cols, 0, 0..0, &workspace).unwrap();
+                    let mut state = codec.capture(&cols, 0, 0..0, &mut workspace).unwrap();
                     for row in 0..prices.len() {
                         let step = codec.step(
                             &mut state,
                             crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(0) },
                             volas_core::PhysicalRow(row),
-                            &workspace,
+                            &mut workspace,
                         ).unwrap();
                         let step_val = match step {
                             crate::IndicatorStep::Value(volas_core::Scalar::F64(v)) => Some(v),
@@ -642,10 +642,11 @@ mod leading_missing_tests {
 
     #[test]
     fn a_leading_missing_prefix_is_skipped_by_every_path_of_every_type() {
-        use crate::raw::codec_test_support::workspace;
         use crate::raw::indicators::test_support::{col, obs_options, values};
         use crate::{IndicatorCodec, IndicatorKernel};
-        let ws = workspace();
+        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_scope = _ws_budget.scope();
+        let mut ws = _ws_scope.sink("indicator codec test");
         let rest: Vec<f64> = (0..80).map(|i| 50.0 + 7.0 * (i as f64 * 0.61).sin() + (i % 5) as f64).collect();
         for matype in 0..9 {
             for period in [2, 3, 6] {
@@ -655,8 +656,8 @@ mod leading_missing_tests {
                     let mut data = vec![f64::NAN; prefix];
                     data.extend_from_slice(&rest);
                     let dc = col(&data);
-                    let plain = stage.pass(&data, &ws).unwrap().unwrap();
-                    let mut budget = volas_core::MemoryBudget::host_default();
+                    let plain = stage.pass(&data, &mut ws).unwrap().unwrap();
+                    let mut budget = volas_core::MemoryBudget::unbounded();
                     let captured = values(codec.column(&[&dc], volas_core::PhysicalRow(0), &mut budget).unwrap());
                     let mut state = stage.initial(data.len(), 0).unwrap();
                     let mut next = state.clone();

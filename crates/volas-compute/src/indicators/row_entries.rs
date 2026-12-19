@@ -56,9 +56,9 @@ pub(crate) fn lagged<const N: usize>(
         }
     };
     if lag == 1 {
-        return admit(budget, |workspace| {
+        return admit(budget, |sink| {
             let mut previous: Option<(usize, KernelRow)> = None;
-            output(workspace, len, (0..len).map(|row| {
+            output(sink, len, (0..len).map(|row| {
                 let current_class = classify(row);
                 if current_blocks_gap && current_class == KernelRow::Gap { return None; }
                 let (prior, prior_class) = if options.window_clock == Clock::Positions {
@@ -71,11 +71,11 @@ pub(crate) fn lagged<const N: usize>(
             }))
         });
     }
-    admit(budget, |workspace| {
-        let rows = ObservationPlan::classify(0..len, workspace, classify)?;
+    admit(budget, |sink| {
+        let rows = ObservationPlan::classify(0..len, sink, classify)?;
         let mut observed = 0usize;
         let observations = rows.observations();
-        output(workspace, len, (0..len).map(|row| {
+        output(sink, len, (0..len).map(|row| {
             let current_class = rows.row(row);
             if current_blocks_gap && current_class == KernelRow::Gap { return None; }
             let prior = if options.window_clock == Clock::Positions {
@@ -193,9 +193,9 @@ pub fn ichimoku(
                 _ => senkou_b,
             };
             let lookback = warmup(period).saturating_add(kijun);
-            batch::evaluate_with_support([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], workspace| {
+            batch::evaluate_with_support([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], sink| {
                 // These two lines do not use the close.
-                raw::ichimoku_with_workspace(high, low, high, tenkan, kijun, senkou_b, line, false, &workspace)
+                raw::ichimoku_in(high, low, high, tenkan, kijun, senkou_b, line, false, sink)
             })
         }
     }
@@ -209,7 +209,7 @@ pub fn pivot(
 ) -> Result<Column> {
     let lookback = left.saturating_add(right);
     let len = source.len();
-    run(&[source], origin, KernelClock::Window { span: lookback.saturating_add(1) }, options, budget, |rows, workspace, _| {
+    run(&[source], origin, KernelClock::Window { span: lookback.saturating_add(1) }, options, budget, |rows, sink| {
         let observations = rows.observations();
         let position = |row| match &observations {
             ObservationRows::Dense(positions) => positions.start + row,
@@ -217,7 +217,7 @@ pub fn pivot(
         };
         let positions = options.window_clock == Clock::Positions;
         let mut observed = 0usize;
-        output(workspace, len, (0..len).map(|absolute| {
+        output(sink, len, (0..len).map(|absolute| {
             if rows.row(absolute) == KernelRow::Gap {
                 return None;
             }
@@ -305,10 +305,12 @@ pub fn repeat(
     validate_period(period)?;
     data.require_numeric()?;
     let rows = data.len();
-    let scope = budget.scope();
-    let workspace = scope.workspace("repeat output");
-    let mut values = workspace.vec(rows)?;
-    let mut validity = volas_core::AdmittedValidityBuilder::new(rows, &workspace)?;
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("repeat output");
+    let mut values = sink.vec(rows)?;
+    let mut saw_valid = false;
+    let mut prefix_missing = 0usize;
+    let mut words: Option<volas_core::materialization::AdmittedVec<u64>> = None;
 
     let (mut observed, mut last_false, mut last_unknown) = (0usize, None, None);
     for row in 0..rows {
@@ -319,11 +321,37 @@ pub fn repeat(
             period,
             data.truth_at(row),
         );
-        values.try_push(out.unwrap_or(false), &workspace)?;
-        validity.push(out.is_some())?;
+        let valid = out.is_some();
+        values.try_push(out.unwrap_or(false), &mut sink)?;
+        if let Some(bits) = &mut words {
+            if valid {
+                bits.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
+            }
+        } else if valid {
+            saw_valid = true;
+        } else if !saw_valid {
+            prefix_missing += 1;
+        } else {
+            let word_count = rows.div_ceil(64);
+            let mut bits = sink.with_role("validity words").vec::<u64>(word_count)?;
+            for _ in 0..word_count {
+                bits.try_push(0u64, &mut sink.with_role("validity words"))?;
+            }
+            for prev in prefix_missing..row {
+                bits.as_mut_slice()[prev / 64] |= 1u64 << (prev % 64);
+            }
+            words = Some(bits);
+        }
     }
-    let validity = validity.finish()?;
-    let result = crate::buf::bool_column_from_admitted(values, validity, &workspace)?;
+    let validity = if let Some(bits) = words {
+        volas_core::Validity::from_admitted_words(bits, rows, &mut sink)?
+    } else if prefix_missing == 0 {
+        volas_core::Validity::dense()
+    } else {
+        volas_core::Validity::missing_prefix(rows, prefix_missing)
+    };
+    let result = crate::buf::bool_column_from_admitted(values, validity, &mut sink)?;
+    drop(sink);
     scope.commit();
     Ok(result)
 }
@@ -334,7 +362,7 @@ mod tests {
 
     #[test]
     fn increase_raise_keeps_exact_i64_and_reports_origin() {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let raise_obs = IndicatorOptions {
             nan_policy: NanPolicy::Raise,
             window_clock: Clock::Observations,

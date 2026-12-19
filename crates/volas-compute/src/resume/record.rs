@@ -1,7 +1,7 @@
 //! Bound indicator state records. The layout is interpreted by the bound kernel.
 
 use volas_core::Result;
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
+use volas_core::materialization::{AdmittedVec, AllocSink};
 
 use super::{BINDING, IndicatorCodec, IndicatorState, Words, capacity_error, invalid_state};
 
@@ -11,7 +11,7 @@ const RECORD_HEADER: usize = MAGIC.len() + (1 + BINDING) * WORD_BYTES;
 
 impl IndicatorCodec {
     pub fn encode_state(
-        &self, state: &IndicatorState, out: &mut AdmittedVec<u8>, workspace: &AdmittedWorkspace,
+        &self, state: &IndicatorState, out: &mut AdmittedVec<u8>, workspace: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
         self.require_state(state)?;
         let words = state.record_words(workspace)?;
@@ -30,7 +30,7 @@ impl IndicatorCodec {
     }
 
     pub fn decode_state(
-        &self, bytes: &[u8], workspace: &AdmittedWorkspace,
+        &self, bytes: &[u8], workspace: &mut AllocSink<'_, '_>,
     ) -> Result<IndicatorState> {
         self.decode_state_with_mavp_source(bytes, None, workspace)
     }
@@ -39,7 +39,7 @@ impl IndicatorCodec {
         &self,
         bytes: &[u8],
         source: Option<&super::MavpSource>,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<IndicatorState> {
         let (header, payload) = bytes.split_at_checked(RECORD_HEADER).ok_or_else(invalid_state)?;
         if &header[..MAGIC.len()] != MAGIC {
@@ -73,7 +73,7 @@ impl IndicatorState {
         self.cursor.next_row
     }
 
-    pub fn fork(&self, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub fn fork(&self, workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
         let codec = IndicatorCodec {
             kernel: self.kernel.clone(),
             options: self.options,
@@ -106,13 +106,14 @@ impl IndicatorState {
         codec.restore(words.as_slice(), workspace)
     }
 
-    fn record_words(&self, workspace: &AdmittedWorkspace) -> Result<AdmittedVec<f64>> {
-        let workspace = workspace.with_role("indicator record scratch");
+    fn record_words(&self, workspace: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<f64>> {
+        let mut workspace = workspace.with_role("indicator record scratch");
         let width = self.word_len();
         let mut words = workspace.vec(width)?;
         for _ in 0..width {
-            words.try_push(0.0, &workspace)?;
+            words.try_push(0.0, &mut workspace)?;
         }
+        drop(workspace);
         self.write(words.as_mut_slice());
         Ok(words)
     }

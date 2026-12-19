@@ -91,8 +91,7 @@ impl FormingBar {
         match self.raw_bars_or_seed() {
             None if fine.height() == 0 => self.spec.check(fine)?,
             Some(schema_src) if fine.height() == 0 => {
-                let mut scope = budget.scope();
-                schema_src.plan_append_in_window(fine, 0, 0, &mut scope)?;
+                schema_src.plan_append_in_window(fine, 0, 0, budget)?;
             }
             _ => {}
         }
@@ -110,11 +109,10 @@ impl FormingBar {
         match self.raw_bars_or_seed() {
             None => self.spec.check(bar),
             Some(schema_src) => {
-                let mut scope = budget.scope();
                 if bar.height() == 0 {
-                    schema_src.plan_append_in_window(bar, 0, 0, &mut scope)?;
+                    schema_src.plan_append_in_window(bar, 0, 0, budget)?;
                 } else {
-                    schema_src.admit_data_rows_in_budget(bar, &mut scope)?;
+                    schema_src.admit_data_rows_in_budget(bar, budget)?;
                 }
                 Ok(())
             }

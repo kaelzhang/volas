@@ -25,6 +25,7 @@ pub(super) enum InPlaceOutcome {
 pub(super) struct FrameTransaction<'a> {
     target: &'a mut LiveFrame,
     candidate: LiveFrame,
+    staged_leases: volas_core::ServingLeases,
     changed: bool,
 }
 
@@ -33,13 +34,16 @@ impl<'a> FrameTransaction<'a> {
         target: &'a mut LiveFrame,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let mut scope = budget.scope();
-        target.admit_storage_in(&mut scope)?;
-        let candidate = target.clone_for_transaction(&mut scope)?;
-        scope.commit();
+        let staged_leases = {
+            let mut scope = budget.scope();
+            target.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
+        let candidate = target.clone_for_transaction(budget)?;
         Ok(Self {
             target,
             candidate,
+            staged_leases,
             changed: false,
         })
     }
@@ -72,6 +76,7 @@ impl<'a> FrameTransaction<'a> {
         if self.candidate.forming.is_none() {
             self.candidate.forming = self.target.forming.take();
         }
+        self.candidate.serving_leases = self.staged_leases;
         *self.target = self.candidate;
         RefreshOutcome {
             changed: self.changed,
@@ -102,7 +107,6 @@ impl LiveFrame {
             || meta.valid_rows == 0
             || meta.lost.is_some()
             || self.lead.is_some()
-            || budget.remaining() < 65_536
         {
             return Ok(InPlaceOutcome::FallbackToTransaction);
         }
@@ -128,13 +132,18 @@ impl LiveFrame {
             let Ok(cp) = super::Checkpoint::with_state(cb, std::sync::Arc::clone(ep)) else {
                 return Ok(InPlaceOutcome::FallbackToTransaction);
             };
-            let ws = budget.workspace("step anchor");
-            let Ok(mut staged) = meta.anchors.fork_in(&ws) else {
-                return Ok(InPlaceOutcome::FallbackToTransaction);
+            let mut anchor_scope = budget.scope();
+            let staged = {
+                let mut sink = anchor_scope.sink("step anchor");
+                let Ok(mut staged) = meta.anchors.fork_in(&mut sink) else {
+                    return Ok(InPlaceOutcome::FallbackToTransaction);
+                };
+                if staged.merge_in(vec![cp], &mut sink).is_err() {
+                    return Ok(InPlaceOutcome::FallbackToTransaction);
+                }
+                staged
             };
-            if staged.merge_in(vec![cp], &ws).is_err() {
-                return Ok(InPlaceOutcome::FallbackToTransaction);
-            }
+            anchor_scope.commit();
             Some(staged)
         } else {
             None
@@ -181,11 +190,16 @@ impl LiveFrame {
             match reused {
                 Some(arc) => arc,
                 None => {
-                    let ws = budget.workspace("step state fork");
-                    let ep_ref = self.computed.get(name).expect("checked").state.as_ref().expect("checked");
-                    let Ok(forked) = ep_ref.fork(&ws) else {
-                        return Ok(InPlaceOutcome::FallbackToTransaction);
+                    let mut fork_scope = budget.scope();
+                    let forked = {
+                        let mut sink = fork_scope.sink("step state fork");
+                        let ep_ref = self.computed.get(name).expect("checked").state.as_ref().expect("checked");
+                        let Ok(forked) = ep_ref.fork(&mut sink) else {
+                            return Ok(InPlaceOutcome::FallbackToTransaction);
+                        };
+                        forked
                     };
+                    fork_scope.commit();
                     std::sync::Arc::new(forked)
                 }
             }
@@ -215,8 +229,7 @@ impl LiveFrame {
         let last_phys = PhysicalRow(height - 1);
         let written = self
             .frame
-            .column_mut(pos)
-            .is_some_and(|col| col.try_set_scalar_in_place(last_phys.as_usize(), scalar));
+            .try_set_scalar_in_place(pos, last_phys.as_usize(), scalar);
         if !written {
             let meta_mut = self.computed.get_mut(name).expect("checked");
             if meta_mut.spare_state.is_none() {
@@ -272,16 +285,14 @@ impl LiveFrame {
             return Ok(RefreshOutcome { changed: false });
         }
 
-        let mut scope = budget.scope();
-        let mut tx = FrameTransaction::begin(self, &mut scope)?;
+        let mut tx = FrameTransaction::begin(self, budget)?;
         for name in &stale {
-            let change = tx.candidate().prepare_refresh_in(name, &mut scope)?;
+            let change = tx.candidate().prepare_refresh(name, budget)?;
             if let Some(change) = change {
-                tx.stage_cache(name, change, &mut scope)?;
+                tx.stage_cache(name, change, budget)?;
             }
         }
         let outcome = tx.publish();
-        scope.commit();
         Ok(outcome)
     }
 }

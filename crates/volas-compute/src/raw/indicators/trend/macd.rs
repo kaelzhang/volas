@@ -24,7 +24,7 @@ fn macd_line_in(
     close: &[f64],
     fast: usize,
     slow: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     // TA-Lib MACD line = fast EMA - slow EMA (SMA-seeded EMAs). Best practice: the
     // line is emitted from its natural start (the slow EMA's first valid row), not
@@ -38,7 +38,7 @@ pub(crate) fn macd_pass(
     close: &[f64],
     fast: usize,
     slow: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let (fast, slow) = oscillator_periods(fast, slow);
     macd_line_in(close, fast, slow, workspace)
@@ -49,7 +49,7 @@ pub(crate) fn macd_signal_pass(
     fast: usize,
     slow: usize,
     signal: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let (fast, slow) = oscillator_periods(fast, slow);
     let mut line = macd_line_in(close, fast, slow, workspace)?;
@@ -66,7 +66,7 @@ pub(crate) fn macd_histogram_pass(
     fast: usize,
     slow: usize,
     signal: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let (fast, slow) = oscillator_periods(fast, slow);
     let mut line = macd_line_in(close, fast, slow, workspace)?;
@@ -163,7 +163,7 @@ fn macd_signal_scaled(
     slow: usize,
     signal: usize,
     histogram: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<()> {
     if signal == 0 {
         out.fill(f64::NAN);

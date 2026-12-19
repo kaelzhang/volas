@@ -4,8 +4,8 @@ mod allocation;
 
 
 use volas_core::{
-    BoolOp, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget, Operand, Series, StrBuffer, Tz, UnaryOp,
-    Validity, VolasError,
+    BoolOp, BudgetLedgerHandle, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget,
+    Operand, Series, StrBuffer, Tz, UnaryOp, Validity, VolasError,
 };
 
 const ROWS: usize = 4096;
@@ -45,7 +45,8 @@ fn bitwise_routes() {
     let cases = DType::ALL.map(|dtype| (dtype, operands(dtype)));
     let untyped_missing = Column::na_of(DType::F64, 1).unwrap();
     for (lhs_dtype, (lhs, _)) in &cases {
-        let mut short = MemoryBudget::with_cap(Some(0));
+        let short_h = BudgetLedgerHandle::with_cap(0);
+        let mut short = short_h.open_budget();
         match lhs_dtype {
             Bool => assert_cells(&lhs.not().unwrap(), Bool, [Some(0), None, Some(1)]),
             I32 | I64 => assert_cells(&lhs.not().unwrap(), *lhs_dtype, [Some(!5), None, Some(!5)]),
@@ -53,7 +54,7 @@ fn bitwise_routes() {
                 let (result, _, bytes) = allocation::measure(|| lhs.unary_in_budget(UnaryOp::Not, &mut short));
                 assert!(matches!(result, Err(VolasError::DType(ref text)) if text == "bitwise operands require boolean or integer dtype"), "{result:?}");
                 assert!(bytes < ROWS, "a rejected dtype reserved {bytes} bytes");
-                assert_eq!(short.committed(), 0);
+                assert_eq!(short_h.committed(), 0);
             }
         }
         if matches!(lhs_dtype, Bool | I32 | I64) {
@@ -78,7 +79,7 @@ fn bitwise_routes() {
                         };
                         assert!(matches!(result, Err(VolasError::DType(ref text)) if text.starts_with(error)), "{pair:?}: {result:?}");
                         assert!(bytes < ROWS, "{pair:?}: refused after allocating {bytes} bytes");
-                        assert_eq!(short.committed(), 0);
+                        assert_eq!(short_h.committed(), 0);
                     }
                 }
             }
@@ -122,8 +123,8 @@ fn selection_routes() {
         let series = Series::new(Some("values".into()), data.clone(), index.clone()).unwrap();
         let expected = [index.label_at(0), index.label_at(2)];
         let taken = index.take(&[0, 2]).unwrap();
-        let frame_taken = frame.take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let series_taken = series.drop_missing(&mut MemoryBudget::host_default()).unwrap();
+        let frame_taken = frame.take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::unbounded()).unwrap();
+        let series_taken = series.drop_missing(&mut MemoryBudget::unbounded()).unwrap();
         for out in [&taken, frame_taken.index().as_ref(), series_taken.index().as_ref()] {
             assert_eq!(out.name(), index.name());
             assert_eq!(out.len(), expected.len());
@@ -135,7 +136,7 @@ fn selection_routes() {
         assert_eq!(frame_taken.columns()[0].as_i64().unwrap(), &[11, 37]);
         assert_eq!(series_taken.data().as_i64().unwrap(), &[11, 37]);
         assert!(matches!(index.take(&[1, 1]), Err(VolasError::Value(message)) if message.contains("duplicate labels")));
-        assert!(matches!(frame.take_in_budget(&[3], &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Index(message)) if message.contains("out of bounds")));
+        assert!(matches!(frame.take_in_budget(&[3], &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Index(message)) if message.contains("out of bounds")));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
             assert!(matches!(index.take(&[2, 0]), Err(VolasError::Value(message)) if message.contains("strictly increasing")));
         } else {

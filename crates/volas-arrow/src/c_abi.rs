@@ -12,7 +12,7 @@ use arrow_array::{make_array, ArrayRef, OffsetSizeTrait};
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, Field, Fields};
-use volas_core::materialization::BudgetScope;
+use volas_core::materialization::{AllocSink, BudgetScope};
 use volas_core::{Column, Result, VolasError};
 
 use crate::align::{self, present, View};
@@ -797,22 +797,13 @@ fn string_views_valid(data: &ArrayData) -> Result<()> {
     Ok(())
 }
 
-/// Byte estimate for the owned `Fields` built from a stream's `FFI_ArrowSchema`.
-pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> u128 {
+/// Shared byte formula for owned Arrow `Fields` storage.
+fn schema_storage_bytes(width: usize, names: u128, type_bytes: u128) -> u128 {
     use volas_core::materialization::vec_bytes;
 
-    let width = schema.children().count();
     if width == 0 {
         return 0;
     }
-    let names = schema
-        .children()
-        .map(|child| vec_bytes::<u8>(child.name().map_or(0, str::len)))
-        .fold(0u128, u128::saturating_add);
-    let type_bytes = schema
-        .children()
-        .map(schema_type_storage)
-        .fold(0u128, u128::saturating_add);
     let arc_header = vec_bytes::<usize>(2);
     arc_header
         .saturating_add(vec_bytes::<Field>(width))
@@ -822,54 +813,102 @@ pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> u128 {
         .saturating_add(type_bytes)
 }
 
-fn schema_type_storage(schema: &FFI_ArrowSchema) -> u128 {
+fn timezone_storage_bytes(zone: &str) -> u128 {
     use volas_core::materialization::vec_bytes;
 
+    if zone.is_empty() {
+        0
+    } else {
+        vec_bytes::<u8>(zone.len())
+            .saturating_add(vec_bytes::<usize>(3))
+            .saturating_sub(1)
+    }
+}
+
+fn dictionary_storage_bytes(child_bytes: u128) -> u128 {
+    use volas_core::materialization::vec_bytes;
+
+    vec_bytes::<DataType>(2).saturating_add(child_bytes)
+}
+
+/// Byte estimate for the owned `Fields` built from a stream's `FFI_ArrowSchema`.
+pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> u128 {
+    use volas_core::materialization::vec_bytes;
+
+    let width = schema.children().count();
+    let names = schema
+        .children()
+        .map(|child| vec_bytes::<u8>(child.name().map_or(0, str::len)))
+        .fold(0u128, u128::saturating_add);
+    let type_bytes = schema
+        .children()
+        .map(schema_type_storage)
+        .fold(0u128, u128::saturating_add);
+    schema_storage_bytes(width, names, type_bytes)
+}
+
+/// Byte estimate for the owned `Fields` of a materialized `arrow_schema::Schema`.
+pub(crate) fn arrow_schema_storage(schema: &arrow_schema::Schema) -> u128 {
+    use volas_core::materialization::vec_bytes;
+
+    let width = schema.fields().len();
+    let names = schema
+        .fields()
+        .iter()
+        .map(|field| vec_bytes::<u8>(field.name().len()))
+        .fold(0u128, u128::saturating_add);
+    let type_bytes = schema
+        .fields()
+        .iter()
+        .map(|field| arrow_type_storage(field.data_type()))
+        .fold(0u128, u128::saturating_add);
+    schema_storage_bytes(width, names, type_bytes)
+}
+
+fn schema_type_storage(schema: &FFI_ArrowSchema) -> u128 {
     let zone = schema
         .format()
         .strip_prefix("ts")
         .and_then(|format| format.split_once(':'))
-        .map_or(0u128, |(_, zone)| {
-            if zone.is_empty() {
-                0
-            } else {
-                vec_bytes::<u8>(zone.len())
-                    .saturating_add(vec_bytes::<usize>(3))
-                    .saturating_sub(1)
-            }
-        });
-    let dictionary = schema.dictionary().map_or(0u128, |child| {
-        vec_bytes::<DataType>(2).saturating_add(schema_type_storage(child))
-    });
+        .map_or(0u128, |(_, zone)| timezone_storage_bytes(zone));
+    let dictionary = schema
+        .dictionary()
+        .map_or(0u128, |child| dictionary_storage_bytes(schema_type_storage(child)));
     zone.saturating_add(dictionary)
 }
 
-/// Build a stream schema's `Fields` after `stream_schema_storage` admission.
-pub(crate) fn stream_fields(schema: &FFI_ArrowSchema) -> Result<Fields> {
-    use volas_core::materialization::vec_bytes;
+fn arrow_type_storage(dtype: &DataType) -> u128 {
+    match dtype {
+        DataType::Timestamp(_, Some(zone)) => timezone_storage_bytes(zone),
+        DataType::Dictionary(_, value) => dictionary_storage_bytes(arrow_type_storage(value)),
+        _ => 0,
+    }
+}
 
+/// Build a stream schema's `Fields` funded from the caller's `sink`.
+///
+/// The caller must hold a reservation for [`stream_schema_storage`] on the same
+/// sink/scope across this call so the constructed `Field` names, `DataType`s,
+/// and `Fields` `Arc` remain funded without a drop-before-publish gap.
+pub(crate) fn stream_fields_in(
+    schema: &FFI_ArrowSchema,
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<Fields> {
     let count = schema.children().count();
     if count == 0 {
         return Ok(Fields::empty());
     }
-    let name_bytes = schema
-        .children()
-        .map(|child| vec_bytes::<u8>(child.name().map_or(0, str::len)))
-        .fold(0u128, u128::saturating_add);
-    let peak = vec_bytes::<arrow_schema::FieldRef>(count).saturating_add(name_bytes);
-    let host = volas_core::MemoryBudget::host_default();
-    let ws = host.workspace("Arrow schema fields");
-    let mut batch = ws.admit_batch(count, peak)?;
-    let mut fields = batch.take_vec::<arrow_schema::FieldRef>(count, "Arrow schema fields")?;
+    let mut fields = sink
+        .with_role("Arrow schema fields")
+        .vec::<arrow_schema::FieldRef>(count)?;
     for child in schema.children() {
         let raw_name = child.name().unwrap_or("");
-        let mut name_buf = batch.take_vec::<u8>(raw_name.len(), "Arrow schema name bytes")?;
-        name_buf.try_extend_from_slice(raw_name.as_bytes(), &ws)?;
-        let (bytes, _owner) = name_buf.into_parts();
-        let name = String::from_utf8(bytes).expect("copied from &str");
         let dtype = DataType::try_from(child).map_err(arrow_error)?;
-        fields.try_push(std::sync::Arc::new(Field::new(name, dtype, child.nullable())), &ws)?;
+        fields.try_push(
+            std::sync::Arc::new(Field::new(raw_name, dtype, child.nullable())),
+            &mut sink.with_role("Arrow schema fields"),
+        )?;
     }
-    let (fields, _owner) = fields.into_parts();
+    let (fields, _scratch_owner) = fields.into_parts();
     Ok(fields.into())
 }

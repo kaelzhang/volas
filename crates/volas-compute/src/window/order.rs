@@ -5,21 +5,20 @@
 
 use super::{abs_dev, win_start};
 use volas_core::Result;
-use volas_core::materialization::{AdmittedWorkspace, AllocationOwner};
+use volas_core::materialization::{AdmittedVec, AllocSink};
 use volas_numeric::exact::{Csum, RecoveryBox};
 use crate::missing::is_nan;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 pub(super) struct Order<'a> {
-    values: Vec<f64>,
-    counts: Vec<usize>,
-    modes: Vec<usize>,
-    sums: Vec<Total<'a>>,
+    values: Option<AdmittedVec<f64>>,
+    values_len: usize,
+    counts: Option<AdmittedVec<usize>>,
+    modes: Option<AdmittedVec<usize>>,
+    sums: Option<AdmittedVec<Total<'a>>>,
     leaves: usize,
     budget: &'a SpillBudget,
-    // Drop backing Vecs above before refunding their AllocationOwners.
-    _owners: [Option<AllocationOwner>; 4],
 }
 
 /// Two words hold the usual totals. The full expansion is needed only for
@@ -98,127 +97,205 @@ fn order_present(mode: OrderMode, value: f64) -> bool {
 impl<'a> Order<'a> {
     fn empty(budget: &'a SpillBudget) -> Self {
         Self {
-            values: Vec::new(), leaves: 0, counts: Vec::new(),
-            modes: Vec::new(), sums: Vec::new(), budget,
-            _owners: [None, None, None, None],
+            values: None,
+            values_len: 0,
+            counts: None,
+            modes: None,
+            sums: None,
+            leaves: 0,
+            budget,
         }
     }
 
+    fn values_slice(&self) -> &[f64] {
+        self.values.as_ref().map_or(&[], |v| &v.as_slice()[..self.values_len])
+    }
+
+    fn counts_slice(&self) -> &[usize] {
+        self.counts.as_ref().map_or(&[], AdmittedVec::as_slice)
+    }
+
+    fn counts_mut(&mut self) -> &mut [usize] {
+        self.counts.as_mut().map_or(&mut [], AdmittedVec::as_mut_slice)
+    }
+
+    fn modes_slice(&self) -> &[usize] {
+        self.modes.as_ref().map_or(&[], AdmittedVec::as_slice)
+    }
+
+    fn modes_mut(&mut self) -> &mut [usize] {
+        self.modes.as_mut().map_or(&mut [], AdmittedVec::as_mut_slice)
+    }
+
+    fn sums_slice(&self) -> &[Total<'a>] {
+        self.sums.as_ref().map_or(&[], AdmittedVec::as_slice)
+    }
+
+    fn sums_mut(&mut self) -> &mut [Total<'a>] {
+        self.sums.as_mut().map_or(&mut [], AdmittedVec::as_mut_slice)
+    }
+
     fn load(&mut self, mode: OrderMode, data: &[f64]) {
-        self.values.clear();
-        self.values.extend(data.iter().copied().filter(|&x| order_present(mode, x))
-            .map(|x| if mode == OrderMode::Mode { x + 0.0 } else { x }));
-        self.values.sort_unstable_by(|a, b| a.total_cmp(b));
-        self.values.dedup_by(|a, b| a.to_bits() == b.to_bits());
-        self.leaves = self.values.len().next_power_of_two();
+        let values = self.values.as_mut().expect("order values storage").as_mut_slice();
+        let mut len = 0usize;
+        for &x in data {
+            if order_present(mode, x) {
+                values[len] = if mode == OrderMode::Mode { x + 0.0 } else { x };
+                len += 1;
+            }
+        }
+        let present = &mut values[..len];
+        present.sort_unstable_by(|a, b| a.total_cmp(b));
+        let mut unique = 0usize;
+        for i in 0..len {
+            if unique == 0 || present[i].to_bits() != present[unique - 1].to_bits() {
+                present[unique] = present[i];
+                unique += 1;
+            }
+        }
+        self.values_len = unique;
+        self.leaves = unique.next_power_of_two();
         let size = 2 * self.leaves;
-        self.counts.clear();
-        self.counts.resize(size, 0);
+        self.counts_mut()[..size].fill(0);
         if mode == OrderMode::Mode {
-            self.modes.clear();
-            self.modes.resize(size, 0);
+            self.modes_mut()[..size].fill(0);
         }
         if mode == OrderMode::Dev {
-            self.sums.clear();
-            self.sums.resize_with(size, Total::default);
+            for slot in &mut self.sums_mut()[..size] {
+                *slot = Total::default();
+            }
         }
     }
 
     pub(super) fn admitted(
-        rows: usize, window: usize, mode: bool, workspace: &AdmittedWorkspace, budget: &'a SpillBudget,
+        rows: usize, window: usize, mode: bool, sink: &mut AllocSink<'_, '_>, budget: &'a SpillBudget,
     ) -> Result<Self> {
         let (coordinates, nodes) = scratch_sizes(rows, window);
         let coordinates = usize::try_from(coordinates)
             .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
         let nodes = usize::try_from(nodes)
             .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
-        let (values, values_owner) = workspace.vec(coordinates)?.into_parts();
-        let (counts, counts_owner) = workspace.vec(nodes)?.into_parts();
-        let (modes, modes_owner) = if mode {
-            let (m, o) = workspace.vec(nodes)?.into_parts();
-            (m, Some(o))
+        let mut values = sink.vec(coordinates)?;
+        for _ in 0..coordinates {
+            values.try_push(0.0, sink)?;
+        }
+        let mut counts = sink.vec(nodes)?;
+        for _ in 0..nodes {
+            counts.try_push(0, sink)?;
+        }
+        let modes = if mode {
+            let mut m = sink.vec(nodes)?;
+            for _ in 0..nodes {
+                m.try_push(0, sink)?;
+            }
+            Some(m)
         } else {
-            (Vec::new(), None)
+            None
         };
         Ok(Self {
-            values,
-            counts,
+            values: Some(values),
+            counts: Some(counts),
             modes,
-            _owners: [Some(values_owner), Some(counts_owner), modes_owner, None],
             ..Self::empty(budget)
         })
+    }
+
+    pub(super) fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        if let Some(values) = self.values {
+            sink.reclaim_scratch(values)?;
+        }
+        if let Some(counts) = self.counts {
+            sink.reclaim_scratch(counts)?;
+        }
+        if let Some(modes) = self.modes {
+            sink.reclaim_scratch(modes)?;
+        }
+        if let Some(sums) = self.sums {
+            sink.reclaim_scratch(sums)?;
+        }
+        Ok(())
     }
 
     #[inline(always)]
     fn update(&mut self, mode: OrderMode, x: f64, enter: bool) -> std::result::Result<(), SpillExhausted> {
         let key = if mode == OrderMode::Mode { x + 0.0 } else { x };
         let i = self
-            .values
+            .values_slice()
             .binary_search_by(|probe| probe.total_cmp(&key))
             .expect("only present input rows update the multiset");
         let mut node = self.leaves + i;
-        let count = &mut self.counts[node];
-        if enter {
-            *count += 1;
-        } else {
-            *count -= 1;
-        }
+        let updated_count = {
+            let count = &mut self.counts_mut()[node];
+            if enter {
+                *count += 1;
+            } else {
+                *count -= 1;
+            }
+            *count
+        };
         if mode == OrderMode::Mode {
-            self.modes[node] = node;
+            self.modes_mut()[node] = node;
         }
         if mode == OrderMode::Dev {
-            self.sums[node] = Total::repeated(x, *count, self.budget)?;
+            let budget = self.budget;
+            self.sums_mut()[node] = Total::repeated(x, updated_count, budget)?;
         }
         while node > 1 {
             node /= 2;
             let left = 2 * node;
             let right = left + 1;
-            self.counts[node] = self.counts[left] + self.counts[right];
+            let counts = self.counts_mut();
+            counts[node] = counts[left] + counts[right];
             if mode == OrderMode::Mode {
-                let a = self.modes[left];
-                let b = self.modes[right];
-                self.modes[node] = if self.counts[a] >= self.counts[b] {
+                let a = self.modes_slice()[left];
+                let b = self.modes_slice()[right];
+                let winner = if self.counts_slice()[a] >= self.counts_slice()[b] {
                     a
                 } else {
                     b
                 };
+                self.modes_mut()[node] = winner;
             }
             if mode == OrderMode::Dev {
-                self.sums[node] = Total::join(&self.sums[left], &self.sums[right], self.budget)?;
+                let budget = self.budget;
+                let joined = Total::join(&self.sums_slice()[left], &self.sums_slice()[right], budget)?;
+                self.sums_mut()[node] = joined;
             }
         }
         Ok(())
     }
 
     pub(super) fn len(&self) -> usize {
-        self.counts[1]
+        self.counts_slice()[1]
     }
 
     pub(super) fn mode(&self) -> f64 {
-        self.values[self.modes[1] - self.leaves]
+        self.values_slice()[self.modes_slice()[1] - self.leaves]
     }
 
     pub(super) fn select(&self, mut index: usize) -> f64 {
+        let counts = self.counts_slice();
         let mut node = 1;
         while node < self.leaves {
             node *= 2;
-            let left = self.counts[node];
+            let left = counts[node];
             if index >= left {
                 index -= left;
                 node += 1;
             }
         }
-        self.values[node - self.leaves]
+        self.values_slice()[node - self.leaves]
     }
 
     pub(super) fn median(&self) -> f64 {
+        let counts = self.counts_slice();
         let n = self.len() - 1;
         let mut lower = n / 2;
         let gap = n % 2;
         let mut node = 1;
         while node < self.leaves {
             node *= 2;
-            let left = self.counts[node];
+            let left = counts[node];
             if lower >= left {
                 lower -= left;
                 node += 1;
@@ -227,19 +304,21 @@ impl<'a> Order<'a> {
             }
         }
         // Odd windows and even windows with equal middle values reach one leaf.
-        self.values[node - self.leaves]
+        self.values_slice()[node - self.leaves]
     }
 
     /// Once adjacent ranks split, take the last occupied leaf on the left and
     /// the first occupied leaf on the right.
     #[inline(never)]
     fn midpoint_between(&self, left: usize) -> f64 {
+        let counts = self.counts_slice();
+        let values = self.values_slice();
         let (mut lo, mut hi) = (left, left + 1);
         while lo < self.leaves {
-            lo = 2 * lo + usize::from(self.counts[2 * lo + 1] != 0);
-            hi = 2 * hi + usize::from(self.counts[2 * hi] == 0);
+            lo = 2 * lo + usize::from(counts[2 * lo + 1] != 0);
+            hi = 2 * hi + usize::from(counts[2 * hi] == 0);
         }
-        volas_numeric::algebra::midpoint(self.values[lo - self.leaves], self.values[hi - self.leaves])
+        volas_numeric::algebra::midpoint(values[lo - self.leaves], values[hi - self.leaves])
     }
 
     /// Prefix count and, when requested, sum over the values satisfying a
@@ -247,7 +326,8 @@ impl<'a> Order<'a> {
     fn prefix<E>(
         &self, include: impl Fn(f64) -> bool, mut visit: impl FnMut(usize) -> std::result::Result<(), E>,
     ) -> std::result::Result<usize, E> {
-        let end = self.values.partition_point(|&x| include(x));
+        let counts = self.counts_slice();
+        let end = self.values_slice().partition_point(|&x| include(x));
         if end == self.leaves {
             visit(1)?;
             return Ok(self.len());
@@ -256,7 +336,7 @@ impl<'a> Order<'a> {
         let mut n = 0;
         while node > 1 {
             if node % 2 == 1 {
-                n += self.counts[node - 1];
+                n += counts[node - 1];
                 visit(node - 1)?;
             }
             node /= 2;
@@ -273,13 +353,14 @@ impl<'a> Order<'a> {
 
     fn dev(&self) -> std::result::Result<f64, SpillExhausted> {
         let n = self.len();
+        let sums = self.sums_slice();
         let mut total = WideExpansion::with_budget(self.budget);
-        self.sums[1].add_to(&mut total, 1.0)?;
+        sums[1].add_to(&mut total, 1.0)?;
         let floor = total.try_mean_floor(n)?;
         let mut prefix = WideExpansion::with_budget(self.budget);
         let below = self.prefix(
             |x| x <= floor,
-            |node| self.sums[node].add_to(&mut prefix, 1.0),
+            |node| sums[node].add_to(&mut prefix, 1.0),
         )?;
         total.try_mean_abs_deviation(n, &prefix, below)
     }
@@ -320,31 +401,36 @@ pub(super) fn dev_structural_bytes(rows: usize, window: usize) -> u128 {
 }
 
 pub(super) struct DevStorage<'a> {
-    present: Vec<f64>,
-    _present_owner: AllocationOwner,
+    present: AdmittedVec<f64>,
     order: Order<'a>,
 }
 
 impl<'a> DevStorage<'a> {
     pub(super) fn admitted(
-        rows: usize, window: usize, workspace: &AdmittedWorkspace, budget: &'a SpillBudget,
+        rows: usize, window: usize, sink: &mut AllocSink<'_, '_>, budget: &'a SpillBudget,
     ) -> Result<Self> {
         let capacity = dev_present_capacity(rows, window);
-        let (present, _present_owner) = workspace.vec(capacity)?.into_parts();
-        if rows.min(window) <= super::moments::DIRECT_ROWS {
-            return Ok(Self { present, _present_owner, order: Order::empty(budget) });
+        let mut present = sink.vec(capacity)?;
+        for _ in 0..capacity {
+            present.try_push(0.0, sink)?;
         }
-        let mut order = Order::admitted(rows, window, false, workspace, budget)?;
+        if rows.min(window) <= super::moments::DIRECT_ROWS {
+            return Ok(Self { present, order: Order::empty(budget) });
+        }
+        let mut order = Order::admitted(rows, window, false, sink, budget)?;
         let (_, nodes) = scratch_sizes(rows, window);
         let nodes = usize::try_from(nodes)
             .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
-        let (sums, sums_owner) = workspace.vec(nodes)?.into_parts();
-        order.sums = sums;
-        order._owners[3] = Some(sums_owner);
-        Ok(Self { present, _present_owner, order })
+        let mut sums = sink.vec(nodes)?;
+        for _ in 0..nodes {
+            sums.try_push(Total::default(), sink)?;
+        }
+        order.sums = Some(sums);
+        Ok(Self { present, order })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 pub(super) fn slide_into(
     mode: OrderMode,
@@ -353,11 +439,13 @@ pub(super) fn slide_into(
     minimum: usize,
     read: impl FnMut(&Order<'_>, usize) -> f64,
     out: &mut [f64],
-    order: Order<'_>,
-) {
+    mut order: Order<'_>,
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<()> {
     let mut read = read;
-    try_slide_into(mode, data, window, minimum, |order, i| Ok(read(order, i)), out, order)
-        .expect("ordinary order storage can grow")
+    try_slide_into(mode, data, window, minimum, |order, i| Ok(read(order, i)), out, &mut order)
+        .expect("ordinary order storage can grow");
+    order.reclaim_in(sink)
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
@@ -368,7 +456,7 @@ fn try_slide_into(
     minimum: usize,
     mut read: impl FnMut(&Order<'_>, usize) -> std::result::Result<f64, SpillExhausted>,
     out: &mut [f64],
-    mut order: Order<'_>,
+    order: &mut Order<'_>,
 ) -> std::result::Result<(), SpillExhausted> {
     let minimum = minimum.max(1);
     // Reuse the coordinate and tree buffers across blocks, including overlap.
@@ -392,7 +480,7 @@ fn try_slide_into(
             out[i] = if order.len() < minimum {
                 f64::NAN
             } else {
-                read(&order, i)?
+                read(order, i)?
             };
         }
     }
@@ -406,25 +494,33 @@ pub(super) fn dev_into(
     minimum: usize,
     out: &mut [f64],
     storage: DevStorage<'_>,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
-    let DevStorage { mut present, _present_owner, order } = storage;
+    let DevStorage { mut present, mut order } = storage;
     let budget = order.budget;
     let mut direct_at = |i| -> std::result::Result<f64, SpillExhausted> {
         let rows = &data[win_start(i, window)..=i];
-        present.clear();
-        present.extend(rows.iter().copied().filter(|&x| !is_nan(x)));
-        if present.len() < minimum.max(1) || present.iter().any(|x| x.is_infinite()) {
+        let buf = present.as_mut_slice();
+        let mut len = 0usize;
+        for &x in rows {
+            if !is_nan(x) {
+                buf[len] = x;
+                len += 1;
+            }
+        }
+        let active = &buf[..len];
+        if active.len() < minimum.max(1) || active.iter().any(|x| x.is_infinite()) {
             return Ok(f64::NAN);
         }
-        abs_dev(&present, budget)
+        abs_dev(active, budget)
     };
     if window.min(data.len()) <= super::moments::DIRECT_ROWS {
         for (i, slot) in out.iter_mut().take(data.len()).enumerate() {
             *slot = direct_at(i)
-                .map_err(|_| workspace.over_budget_for_spill("window expansion scratch"))?;
+                .map_err(|_| sink.over_budget_for_spill("window expansion scratch"))?;
         }
-        return Ok(());
+        sink.reclaim_scratch(present)?;
+        return order.reclaim_in(sink);
     }
     try_slide_into(OrderMode::Dev, data, window, minimum, |order, i| {
         if i - win_start(i, window) < super::moments::DIRECT_ROWS {
@@ -432,7 +528,9 @@ pub(super) fn dev_into(
         } else {
             order.dev()
         }
-    }, out, order)
-    .map_err(|_| workspace.over_budget_for_spill("window expansion scratch"))
+    }, out, &mut order)
+    .map_err(|_| sink.over_budget_for_spill("window expansion scratch"))?;
+    sink.reclaim_scratch(present)?;
+    order.reclaim_in(sink)
 }
 }

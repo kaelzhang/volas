@@ -421,7 +421,7 @@ impl Window {
         words: Words<'_>,
         cursor: IndicatorCursor,
         clock: super::Clock,
-        workspace: &super::AdmittedWorkspace,
+        workspace: &mut super::AllocSink<'_, '_>,
     ) -> super::Result<Self> {
         if !spec.inspect(words, cursor, composition, clock) {
             return Err(super::invalid_state());

@@ -34,10 +34,11 @@ fn ohlcv(n: usize) -> (Column, Column, Column, Column, Column) {
 fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Column], split: usize) {
     let options = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, options).expect("valid codec");
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let full = codec.column(inputs, volas_core::PhysicalRow(0), &mut budget).expect("full batch");
 
-    let workspace = budget.workspace("resume workspace");
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("resume workspace");
 
     let head_cols: Vec<Column> = inputs
         .iter()
@@ -45,14 +46,16 @@ fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Co
         .collect();
     let head_refs: Vec<&Column> = head_cols.iter().collect();
     let captured = codec
-        .capture(&head_refs, 0, 0..split, &workspace)
+        .capture(&head_refs, 0, 0..split, &mut sink)
         .expect("capture head");
     let mut after = vec![0.0; captured.word_len()];
     codec.write_words(&captured, &mut after).expect("write words");
 
+    let mut chk = sink.with_role("indicator checkpoint");
     let mut state = codec
-        .restore(&after, &budget.workspace("indicator checkpoint"))
+        .restore(&after, &mut chk)
         .expect("decode captured state");
+    drop(chk);
 
     for row in split..inputs[0].len() {
         let row_vals: Vec<Option<f64>> = inputs
@@ -60,7 +63,7 @@ fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Co
             .map(|col| col.is_valid(row).then(|| col.get_f64(row)))
             .collect();
         let outcome = codec
-            .advance_row(&mut state, row, &row_vals, Clock::Observations, &workspace)
+            .advance_row(&mut state, row, &row_vals, Clock::Observations, &mut sink)
             .expect("advance row");
         let StepOutcome::Value(got) = outcome else {
             panic!("{name}: unexpected rescale decline at row {row}");
@@ -77,6 +80,8 @@ fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Co
             (g, w) => panic!("{name} validity mismatch at row {row}: got {g:?} vs want {w:?}"),
         }
     }
+    drop(sink);
+    scope.commit();
 }
 
 #[test]
@@ -214,10 +219,11 @@ fn wide_bars() -> Bars {
 fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], origin: usize) {
     let options = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, options).expect(name);
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let full = codec.column(inputs, volas_core::PhysicalRow(origin), &mut budget).expect(name);
 
-    let ws = budget.workspace("window resume");
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("window resume");
 
     for split in [1usize, 15, 48, inputs[0].len() - 1] {
         let head_cols: Vec<Column> = inputs
@@ -226,11 +232,13 @@ fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], o
             .collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
         let captured = codec
-            .capture(&head_refs, origin, 0..split, &ws)
+            .capture(&head_refs, origin, 0..split, &mut sink)
             .expect(name);
         let mut words = vec![0.0; captured.word_len()];
         codec.write_words(&captured, &mut words).expect(name);
-        let mut state = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
+        let mut chk = sink.with_role("indicator checkpoint");
+        let mut state = codec.restore(&words, &mut chk).expect(name);
+        drop(chk);
 
         for row in split..inputs[0].len() {
             let row_vals: Vec<Option<f64>> = inputs
@@ -243,7 +251,7 @@ fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], o
                     origin + row,
                     &row_vals,
                     Clock::Observations,
-                    &ws,
+                    &mut sink,
                 )
                 .expect(name)
             else {
@@ -264,6 +272,8 @@ fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], o
             }
         }
     }
+    drop(sink);
+    scope.commit();
 }
 
 #[test]
@@ -504,8 +514,7 @@ fn a_malformed_state_or_argument_declines() {
     use volas_core::Reduction;
 
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::with_cap(None);
-    let ws = budget.workspace("malformed");
+    let mut budget = MemoryBudget::tracked();
 
     // Zero periods and invalid parameters decline at codec construction.
     assert!(IndicatorCodec::new(
@@ -574,51 +583,59 @@ fn a_malformed_state_or_argument_declines() {
     // Wrong-length state or candidate declines cleanly without mutating candidate.
     let short = [0.0; 1];
     let mut big = [42.0; 64];
-    for (name, kernel, vals) in [
-        (
-            "ultosc",
-            IndicatorKernel::UltimateOscillator {
-                periods: [4, 7, 11],
-            },
-            vec![Some(10.0), Some(8.0), Some(9.0)],
-        ),
-        (
-            "imi",
-            IndicatorKernel::IntradayMomentum { period: 9 },
-            vec![Some(9.0), Some(10.0)],
-        ),
-        (
-            "linreg",
-            IndicatorKernel::LinearRegression {
-                period: 9,
-                line: LinregLine::Slope,
-            },
-            vec![Some(10.0)],
-        ),
-        (
-            "cog",
-            IndicatorKernel::CenterOfGravity { period: 5 },
-            vec![Some(10.0)],
-        ),
-        (
-            "ema_missing",
-            IndicatorKernel::Smoothing(SmoothingCodec::ema(3)),
-            vec![None],
-        ),
-    ] {
-        let codec = IndicatorCodec::new(kernel, options).expect(name);
-        assert!(
-            codec.restore(&short, &budget.workspace("indicator checkpoint")).is_err(),
-            "{name}: short decode"
-        );
-        let mut state_err = codec.restore(&short, &ws).and_then(|mut s| {
-            let out = codec.advance_row(&mut s, 5, &vals, Clock::Observations, &ws)?;
-            codec.write_words(&s, &mut big[..1])?;
-            Ok(out)
-        });
-        assert!(state_err.is_err(), "{name}: short advance_words");
-        let _ = &mut state_err;
-        assert_eq!(big[0], 42.0, "{name}: candidate untouched");
+    {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("malformed");
+        for (name, kernel, vals) in [
+            (
+                "ultosc",
+                IndicatorKernel::UltimateOscillator {
+                    periods: [4, 7, 11],
+                },
+                vec![Some(10.0), Some(8.0), Some(9.0)],
+            ),
+            (
+                "imi",
+                IndicatorKernel::IntradayMomentum { period: 9 },
+                vec![Some(9.0), Some(10.0)],
+            ),
+            (
+                "linreg",
+                IndicatorKernel::LinearRegression {
+                    period: 9,
+                    line: LinregLine::Slope,
+                },
+                vec![Some(10.0)],
+            ),
+            (
+                "cog",
+                IndicatorKernel::CenterOfGravity { period: 5 },
+                vec![Some(10.0)],
+            ),
+            (
+                "ema_missing",
+                IndicatorKernel::Smoothing(SmoothingCodec::ema(3)),
+                vec![None],
+            ),
+        ] {
+            let codec = IndicatorCodec::new(kernel, options).expect(name);
+            let mut chk = sink.with_role("indicator checkpoint");
+            assert!(
+                codec.restore(&short, &mut chk).is_err(),
+                "{name}: short decode"
+            );
+            drop(chk);
+            let mut state_err = codec.restore(&short, &mut sink).and_then(|mut s| {
+                let out = codec.advance_row(&mut s, 5, &vals, Clock::Observations, &mut sink)?;
+                codec.write_words(&s, &mut big[..1])?;
+                Ok(out)
+            });
+            assert!(state_err.is_err(), "{name}: short advance_words");
+            let _ = &mut state_err;
+            assert_eq!(big[0], 42.0, "{name}: candidate untouched");
+        }
+        drop(sink);
+        scope.commit();
     }
 
     // HMA(1) preserves identity bits including -0.0 and +inf.
@@ -631,9 +648,11 @@ fn a_malformed_state_or_argument_declines() {
     let full = hma1.column(&[&identity], volas_core::PhysicalRow(0), &mut budget).expect("hma1 col");
     assert_eq!(full.get_f64(0).to_bits(), (-0.0_f64).to_bits());
     assert_eq!(full.get_f64(1), f64::INFINITY);
-    let mut state = hma1.start(0, &ws).expect("hma1 start");
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("malformed");
+    let mut state = hma1.start(0, &mut sink).expect("hma1 start");
     let StepOutcome::Value(Some(v0)) = hma1
-        .advance_row(&mut state, 0, &[Some(-0.0)], Clock::Observations, &ws)
+        .advance_row(&mut state, 0, &[Some(-0.0)], Clock::Observations, &mut sink)
         .unwrap()
     else {
         panic!("hma1 row 0");
@@ -645,7 +664,7 @@ fn a_malformed_state_or_argument_declines() {
             1,
             &[Some(f64::INFINITY)],
             Clock::Observations,
-            &ws,
+            &mut sink,
         )
         .unwrap()
     else {
@@ -664,15 +683,19 @@ fn a_malformed_state_or_argument_declines() {
         options,
     )
     .unwrap();
-    let cap = sd.capture(&[&flat_head], 0, 0..7, &ws).unwrap();
+    let cap = sd.capture(&[&flat_head], 0, 0..7, &mut sink).unwrap();
     let mut words = vec![0.0; cap.word_len()];
     sd.write_words(&cap, &mut words).unwrap();
-    let mut sd_state = sd.restore(&words, &budget.workspace("indicator checkpoint")).unwrap();
+    let mut chk = sink.with_role("indicator checkpoint");
+    let mut sd_state = sd.restore(&words, &mut chk).unwrap();
+    drop(chk);
     assert_eq!(
-        sd.advance_row(&mut sd_state, 7, &[Some(5.0)], Clock::Observations, &ws)
+        sd.advance_row(&mut sd_state, 7, &[Some(5.0)], Clock::Observations, &mut sink)
             .unwrap(),
         StepOutcome::Value(Some(0.0)),
     );
+    drop(sink);
+    scope.commit();
 }
 
 #[test]
@@ -682,8 +705,9 @@ fn a_state_reading_rows_before_the_frame_declines() {
     let b = bars(false);
     let head = b.close.slice(0, 40).unwrap();
     let options = IndicatorOptions::default();
-    let budget = MemoryBudget::with_cap(None);
-    let ws = budget.workspace("before frame");
+    let mut budget = MemoryBudget::tracked();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("before frame");
 
     for (name, kernel) in [
         (
@@ -700,11 +724,13 @@ fn a_state_reading_rows_before_the_frame_declines() {
         ("cog", IndicatorKernel::CenterOfGravity { period: 5 }),
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let cap = codec.capture(&[&head], 0, 0..40, &ws).expect(name);
+        let cap = codec.capture(&[&head], 0, 0..40, &mut sink).expect(name);
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
         // Stepping at row 40 succeeds; stepping at an earlier row (before the carried cursor) declines.
-        let mut state_ok = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
+        let mut chk_ok = sink.with_role("indicator checkpoint");
+        let mut state_ok = codec.restore(&words, &mut chk_ok).expect(name);
+        drop(chk_ok);
         assert!(
             codec
                 .advance_row(
@@ -712,12 +738,14 @@ fn a_state_reading_rows_before_the_frame_declines() {
                     40,
                     &[Some(b.close.get_f64(40))],
                     Clock::Observations,
-                    &ws
+                    &mut sink
                 )
                 .is_ok(),
             "{name}: valid step at row 40"
         );
-        let mut state_bad = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
+        let mut chk_bad = sink.with_role("indicator checkpoint");
+        let mut state_bad = codec.restore(&words, &mut chk_bad).expect(name);
+        drop(chk_bad);
         assert!(
             codec
                 .advance_row(
@@ -725,12 +753,14 @@ fn a_state_reading_rows_before_the_frame_declines() {
                     4,
                     &[Some(b.close.get_f64(4))],
                     Clock::Observations,
-                    &ws
+                    &mut sink
                 )
                 .is_err(),
             "{name}: row before carried frame must decline"
         );
     }
+    drop(sink);
+    scope.commit();
 }
 
 #[test]
@@ -738,8 +768,7 @@ fn an_extreme_before_the_frame_is_rebuilt() {
     let data = Column::f64(vec![0.0, 0.0, 100.0, 1.0, 2.0, 0.0, 5.0]);
     let low = Column::f64(vec![100.0, 100.0, 0.0, 3.0, 2.0, 4.0, 1.0]);
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::with_cap(None);
-    let ws = budget.workspace("extreme rebuild");
+    let mut budget = MemoryBudget::tracked();
 
     for (name, col, maximum) in [("maxindex", &data, true), ("minindex", &low, false)] {
         let codec = IndicatorCodec::new(
@@ -749,10 +778,14 @@ fn an_extreme_before_the_frame_is_rebuilt() {
         .unwrap();
         let full = codec.column(&[col], volas_core::PhysicalRow(0), &mut budget).unwrap();
         let head = col.slice(0, 5).unwrap();
-        let cap = codec.capture(&[&head], 0, 0..5, &ws).unwrap();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("extreme rebuild");
+        let cap = codec.capture(&[&head], 0, 0..5, &mut sink).unwrap();
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).unwrap();
-        let mut state = codec.restore(&words, &budget.workspace("indicator checkpoint")).unwrap();
+        let mut chk = sink.with_role("indicator checkpoint");
+        let mut state = codec.restore(&words, &mut chk).unwrap();
+        drop(chk);
         for row in 5..col.len() {
             let StepOutcome::Value(Some(got)) = codec
                 .advance_row(
@@ -760,7 +793,7 @@ fn an_extreme_before_the_frame_is_rebuilt() {
                     row,
                     &[Some(col.get_f64(row))],
                     Clock::Observations,
-                    &ws,
+                    &mut sink,
                 )
                 .unwrap()
             else {
@@ -772,6 +805,8 @@ fn an_extreme_before_the_frame_is_rebuilt() {
                 "{name} row {row}"
             );
         }
+        drop(sink);
+        scope.commit();
     }
 }
 
@@ -781,8 +816,9 @@ fn stage_selector_boundary_preserves_identity_values_and_state() {
 
     let data = [3.0, 1.5, -0.0, f64::NAN, f64::INFINITY, 4.25];
     let options = IndicatorOptions::default();
-    let budget = MemoryBudget::with_cap(None);
-    let ws = budget.workspace("stage selector");
+    let mut budget = MemoryBudget::tracked();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("stage selector");
 
     let sma = IndicatorCodec::new(
         IndicatorKernel::MovingAverage(MaStage::new(1, 0).unwrap()),
@@ -793,18 +829,18 @@ fn stage_selector_boundary_preserves_identity_values_and_state() {
     for selector in 0..=9 {
         let stage = MaStage::new(1, selector).unwrap();
         let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options).unwrap();
-        let mut state = codec.start(0, &ws).unwrap();
-        let mut reference = sma.start(0, &ws).unwrap();
+        let mut state = codec.start(0, &mut sink).unwrap();
+        let mut reference = sma.start(0, &mut sink).unwrap();
         for (row, &val) in data.iter().enumerate() {
             let input = (!val.is_nan()).then_some(val);
             let StepOutcome::Value(got) = codec
-                .advance_row(&mut state, row, &[input], Clock::Observations, &ws)
+                .advance_row(&mut state, row, &[input], Clock::Observations, &mut sink)
                 .unwrap()
             else {
                 panic!("selector {selector} row {row}");
             };
             let StepOutcome::Value(expected) = sma
-                .advance_row(&mut reference, row, &[input], Clock::Observations, &ws)
+                .advance_row(&mut reference, row, &[input], Clock::Observations, &mut sink)
                 .unwrap()
             else {
                 panic!("sma row {row}");
@@ -825,6 +861,8 @@ fn stage_selector_boundary_preserves_identity_values_and_state() {
             );
         }
     }
+    drop(sink);
+    scope.commit();
     assert!(MaStage::new(2, 9).is_none());
     assert!(MaStage::new(5, usize::MAX).is_none());
 }

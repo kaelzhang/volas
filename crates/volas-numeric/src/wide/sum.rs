@@ -1,7 +1,7 @@
-//! Compression and bounded-word reads for sliding [`WideSum`] expansions.
+//! Compression and bounded-word reads for sliding [`WideExpansion`] expansions.
 
 use super::{
-    Wide, WideExpansion, WideSum, divide_partials, expansion_power, grow_product, grow_wide, grow_wide_prefix,
+    Wide, WideExpansion, divide_partials, expansion_power, grow_product, grow_wide, grow_wide_prefix,
     normalized_wide_words, product_words, try_normalized_wide_words,
 };
 use crate::ieee::{shift_wide_exp, two_sum};
@@ -42,30 +42,6 @@ pub(crate) fn compact_mean<const TERMS: usize>(terms: &[Wide], count: usize) -> 
     if past_midpoint { Wide::new(next, power) } else { estimate }
 }
 
-
-impl WideSum {
-    #[inline]
-    pub fn add_bounded(&mut self, value: Wide) {
-        ordinary(self.try_add_bounded(value))
-    }
-
-    pub fn rounded_wide(&self) -> Wide {
-        ordinary(self.try_rounded_wide())
-    }
-
-    pub fn rounded_value(&self) -> f64 {
-        self.csum_words().0
-    }
-
-    pub fn csum_words(&self) -> (f64, f64, bool) {
-        ordinary(self.try_csum_words())
-    }
-
-    #[cold]
-    pub fn divided_by_wide(&self, divisor: Wide) -> f64 {
-        ordinary(self.try_divided_by_wide(divisor))
-    }
-}
 
 impl WideExpansion<'_> {
     /// Compress overlapping words into strictly increasing, non-overlapping
@@ -121,7 +97,11 @@ impl WideExpansion<'_> {
     }
 
     pub fn try_add_signed_sum(&mut self, other: &WideExpansion<'_>, sign: f64) -> Result<(), SpillExhausted> {
-        for &word in &*other.0 {
+        self.try_add_signed_words(&other.0, sign)
+    }
+
+    pub fn try_add_signed_words(&mut self, words: &[Wide], sign: f64) -> Result<(), SpillExhausted> {
+        for &word in words {
             grow_wide(&mut self.0, Wide::new(word.significand * sign, word.power))?;
         }
         self.maybe_compress();

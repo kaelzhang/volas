@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::ieee::{BAND_LIMIT, binade, shift, two_sum};
 use crate::scale::widened;
-use crate::wide::{Wide, WideSum};
+use crate::wide::{FixedWide, Wide};
 
 const INFINITE: u64 = f64::INFINITY.to_bits();
 
@@ -31,11 +31,8 @@ pub fn doubled_minus_midpoint_with<const BOUNDED: bool>(value: f64, a: f64, b: f
 #[cold]
 #[inline(never)]
 fn doubled_minus_midpoint_wide(value: f64, a: f64, b: f64) -> f64 {
-    let mut sum = WideSum::default();
-    sum.add(Wide::new(value, 1));
-    sum.add(Wide::of(-a));
-    sum.add(Wide::of(-b));
-    sum.divided_by(Wide::of(1.0))
+    FixedWide::<3>::from_terms([Wide::new(value, 1), Wide::of(-a), Wide::of(-b)])
+        .divided_by(Wide::of(1.0))
 }
 
 /// A midpoint difference and whether its scalar rounding preserves the usable
@@ -91,17 +88,12 @@ fn midpoint_diff_parts<const WITHIN_BAND: bool>(
     )
 }
 
-/// Exact `(high + low - prior_high - prior_low) / 2` as an unrounded `WideSum`
+/// Exact `(high + low - prior_high - prior_low) / 2` as an unrounded `FixedWide<8>`
 /// for finite operands.
 #[cold]
 #[inline(never)]
-pub fn midpoint_diff_wide(high: f64, low: f64, prior_high: f64, prior_low: f64) -> WideSum {
-    let mut sum = WideSum::default();
-    sum.add_f64(high);
-    sum.add_f64(low);
-    sum.add_f64(-prior_high);
-    sum.add_f64(-prior_low);
-    sum.scaled(0.5)
+pub fn midpoint_diff_wide(high: f64, low: f64, prior_high: f64, prior_low: f64) -> FixedWide<8> {
+    FixedWide::<4>::from_f64_terms([high, low, -prior_high, -prior_low]).scaled::<8>(0.5)
 }
 
 #[cold]
@@ -181,13 +173,9 @@ pub fn compare_sum3(cur: [f64; 3], prev: [f64; 3]) -> Option<Ordering> {
         let pv = ps.unwrap_or(0.0);
         return cv.partial_cmp(&pv);
     }
-    let mut sum = WideSum::default();
-    for x in cur {
-        sum.add(Wide::of(x));
-    }
-    for x in prev {
-        sum.add(Wide::of(-x));
-    }
+    let sum = FixedWide::<6>::from_f64_terms([
+        cur[0], cur[1], cur[2], -prev[0], -prev[1], -prev[2],
+    ]);
     Some(sum.cmp_zero())
 }
 
@@ -325,8 +313,10 @@ fn ratio_product_wide(a: f64, b: f64, c: f64, ieee: f64) -> f64 {
     if c == 0.0 {
         return if a.is_sign_negative() ^ b.is_sign_negative() { -c } else { c };
     }
-    let mut numerator = WideSum::default();
-    numerator.add_float_product(Wide::of(a), Wide::of(if b.is_sign_negative() { -c } else { c }));
+    let numerator = FixedWide::<2>::from_products([(
+        Wide::of(a),
+        Wide::of(if b.is_sign_negative() { -c } else { c }),
+    )]);
     numerator.divided_by(Wide::of(b.abs()))
 }
 

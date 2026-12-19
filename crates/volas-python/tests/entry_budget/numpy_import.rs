@@ -113,9 +113,10 @@ fn numpy_column_import_holds_only_the_planned_output() {
         let expected = scope.get_item("expected").unwrap().unwrap();
         let mut failures = Vec::new();
         for (dtype, layout, array) in cases(&scope) {
-            let plan = Inspected::inspect(&array, None, &volas_core::MemoryBudget::host_default()).unwrap().budget().peak;
-            let validity = if dtype.contains('M') { (ROWS.div_ceil(64) * 8) as u128 } else { 0 };
-            assert_eq!(plan, ROWS as u128 * 8 + validity, "{dtype} {layout}: one native output and its priced validity");
+            let plan = Inspected::inspect(&array, None, &volas_core::MemoryBudget::unbounded()).unwrap().budget().peak;
+            let values_bytes = volas_core::materialization::buffer_bytes::<i64>(ROWS);
+            let validity = if dtype.contains('M') { volas_core::materialization::validity_bytes(ROWS) } else { 0 };
+            assert_eq!(plan, values_bytes + validity, "{dtype} {layout}: one native output and its priced validity");
             let (column, _, bytes) = allocation::measure(|| crate::coerce::pyany_to_column(&array, None));
             let column = column.unwrap();
             let raw = expected.call1((&array,)).unwrap();

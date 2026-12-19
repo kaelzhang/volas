@@ -53,45 +53,45 @@ impl DataFrame {
             .saturating_add(self.index.slice_batch_bytes(start, end))
             .saturating_add(crate::index::SharedIndex::BYTES)
             .saturating_add(self.index.name_capacity());
-        let mut batch = scope.workspace("frame slice bytes").admit_batch(kept, slice_bytes)?;
-        let mut columns = batch.take_vec::<Column>(self.width(), "frame slice columns")?;
-        if let Some(total) = slab_total {
-            let mut values = batch.take_vec::<f64>(total, "float slab values")?;
-            for column in &self.columns {
-                let slice = &column.as_f64().expect("checked floats")[start..end];
-                let prev = values.len();
-                values.resize_within_capacity(prev + slice.len(), 0.0);
-                values.as_mut_slice()[prev..].copy_from_slice(slice);
+        let (columns, index) = {
+            let mut sink = scope.pre_reserve("frame slice bytes", end - start, slice_bytes)?;
+            let mut columns = sink.vec::<Column>(self.width())?;
+            if let Some(total) = slab_total {
+                let mut values = sink.vec::<f64>(total)?;
+                for column in &self.columns {
+                    let slice = &column.as_f64().expect("checked floats")[start..end];
+                    let prev = values.len();
+                    values.resize_within_capacity(prev + slice.len(), 0.0);
+                    values.as_mut_slice()[prev..].copy_from_slice(slice);
+                }
+                let view = crate::Buffer::admitted_slab_in(values, &mut sink)?;
+                for (i, column) in self.columns.iter().enumerate() {
+                    let buffer = view(
+                        i * kept..(i + 1) * kept,
+                        column.known_has_nan() == Some(false),
+                        column.known_input_fact(),
+                    )
+                    .expect("complete slab range");
+                    columns.push_reserved(Column::from_f64_buffer(buffer, crate::Validity::dense())?);
+                }
+            } else {
+                for column in &self.columns {
+                    let selected = column.gather_with_spare_in(
+                        start..end,
+                        spare,
+                        0,
+                        &mut sink,
+                    )?;
+                    columns.push_reserved(selected);
+                }
             }
-            let view = crate::Buffer::admitted_slab_in_batch(values, &mut batch)?;
-            for (i, column) in self.columns.iter().enumerate() {
-                let buffer = view(
-                    i * kept..(i + 1) * kept,
-                    column.known_has_nan() == Some(false),
-                    column.known_input_fact(),
-                )
-                .expect("complete slab range");
-                columns.push_reserved(Column::from_f64_buffer(buffer, crate::Validity::dense())?);
-            }
-        } else {
-            for column in &self.columns {
-                let selected = column.gather_with_spare_in_batch(
-                    start..end,
-                    spare,
-                    "frame slice bytes",
-                    &mut batch,
-                )?;
-                columns.push_reserved(selected);
-            }
-        }
-        let index = self.index.slice_in_batch(start, end, &mut batch)?;
-        let index = crate::index::SharedIndex::try_new_in_batch(index, &mut batch)?;
-        drop(batch);
-        let (columns, owner) = columns.into_parts();
-        let mut frame = self.same_schema(columns, index)?;
-        frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
+            let index = self.index.try_slice_in(start, end, &mut sink)?;
+            let index = crate::index::SharedIndex::try_new_in(index, &mut sink)?;
+            (columns, index)
+        };
+        let mut frame = self.same_schema_admitted(columns, index)?;
         frame.admit_storage_in(&mut scope)?;
-        scope.commit();
+        frame.serving_leases = scope.commit_leased();
         #[cfg(debug_assertions)]
         frame.debug_check();
         Ok(frame)
@@ -116,7 +116,7 @@ impl DataFrame {
         reserve_live_bitmap: impl Fn(usize) -> bool,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<(crate::Index, CompactReplacements)> {
-        let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
+        let _kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
         let mut replacement_count = 0usize;
         let mut preflight_bytes = self.index.slice_batch_bytes(start, end);
         for (pos, column) in self.columns.iter().enumerate() {
@@ -135,16 +135,16 @@ impl DataFrame {
             preflight_bytes = preflight_bytes
                 .saturating_add(crate::materialization::vec_bytes::<(usize, Column)>(replacement_count));
         }
-        let mut batch = scope.workspace("compact slice").admit_batch(kept, preflight_bytes)?;
-        let index = self.index.try_slice_in_batch(start, end, &mut batch)?;
-        let mut replacements = CompactReplacements::with_capacity_in_batch(replacement_count, &mut batch)?;
+        let mut sink = scope.pre_reserve("compact slice", end - start, preflight_bytes)?;
+        let index = self.index.try_slice_in(start, end, &mut sink)?;
+        let mut replacements = CompactReplacements::with_capacity_in(replacement_count, &mut sink)?;
         for (pos, column) in self.columns.iter().enumerate() {
             let replacement = if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
                 None
             } else if reserve_live_bitmap(pos) {
-                Some(column.slice_live_float_in_batch(start, end, spare, &mut batch)?)
+                Some(column.slice_live_float_in(start, end, spare, &mut sink)?)
             } else {
-                Some(column.slice_with_spare_in_batch(start, end, spare, &mut batch)?)
+                Some(column.slice_with_spare_in(start, end, spare, &mut sink)?)
             };
             if let Some(replacement) = replacement {
                 replacements.push_reserved(pos, replacement);
@@ -153,25 +153,69 @@ impl DataFrame {
         Ok((index, replacements))
     }
 
-    /// Prepare a fresh index holder only when an observer shares the current one.
+    /// Atomically compact this frame to rows `[start, end)` with the validated
+    /// replacement `index`, funding any non-reusable columns and index wrapper
+    /// on `budget`. Preserves `col.len() == self.height` and `index.len() == self.height`.
     #[doc(hidden)]
-    pub fn prepare_compact_index(&self, index: crate::Index) -> Result<CompactIndex> {
-        if self.index.is_exclusive() {
-            Ok(CompactIndex::InPlace(index))
-        } else {
-            crate::index::SharedIndex::try_new(index).map(CompactIndex::Shared)
-        }
-    }
-
-    /// Commit prepared tail compaction without allocating.
-    #[doc(hidden)]
-    pub fn commit_compact_tail(
+    pub fn compact_tail_in_budget(
         &mut self,
         start: usize,
         end: usize,
-        index: CompactIndex,
-        replacements: CompactReplacements,
-    ) {
+        index: crate::Index,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
+        index.validate()?;
+        if index.len() != kept {
+            return Err(crate::VolasError::Shape(format!(
+                "index length {} != compacted height {kept}",
+                index.len()
+            )));
+        }
+        let mut scope = budget.scope();
+        let mut replacement_count = 0usize;
+        let mut preflight_bytes = if self.index.is_exclusive() {
+            0u128
+        } else {
+            crate::index::SharedIndex::BYTES.saturating_add(index.name_capacity())
+        };
+        for column in &self.columns {
+            if column.can_compact_in_place(start, end, 0) {
+                continue;
+            }
+            replacement_count += 1;
+            preflight_bytes = preflight_bytes
+                .saturating_add(column.slice_with_spare_batch_bytes(start, end, 0)?);
+        }
+        if replacement_count > 4 {
+            preflight_bytes = preflight_bytes.saturating_add(
+                crate::materialization::vec_bytes::<(usize, Column)>(replacement_count),
+            );
+        }
+        let (replacements, shared_index) = {
+            let mut sink = scope.pre_reserve("compact slice", kept, preflight_bytes)?;
+            let mut replacements =
+                CompactReplacements::with_capacity_in(replacement_count, &mut sink)?;
+            for (pos, column) in self.columns.iter().enumerate() {
+                if !column.can_compact_in_place(start, end, 0) {
+                    let replacement = column.slice_with_spare_in(start, end, 0, &mut sink)?;
+                    replacements.push_reserved(pos, replacement);
+                }
+            }
+            let shared_index = if self.index.is_exclusive() {
+                None
+            } else {
+                Some(crate::index::SharedIndex::try_new_in(index.clone(), &mut sink)?)
+            };
+            (replacements, shared_index)
+        };
+        if let Some(shared) = shared_index {
+            shared.admit_storage_in(&mut scope)?;
+            self.index = shared;
+        } else {
+            index.admit_storage_in(&mut scope)?;
+            *self.index.get_mut().expect("exclusive index") = index;
+        }
         let mut next_replacement = replacements.into_iter().peekable();
         for (pos, column) in self.columns.iter_mut().enumerate() {
             if let Some((_, replacement)) = next_replacement.next_if(|&(idx, _)| idx == pos) {
@@ -180,25 +224,16 @@ impl DataFrame {
                 column.compact_in_place(start, end);
             }
         }
-        match index {
-            CompactIndex::InPlace(index) => *self.index.get_mut().expect("prepared exclusive index") = index,
-            CompactIndex::Shared(index) => self.index = index,
-        }
-        self.height = end - start;
+        self.height = kept;
+        scope.commit();
         #[cfg(debug_assertions)]
         self.debug_check();
+        Ok(())
     }
 }
 
-/// A prepared index for tail compaction.
-#[doc(hidden)]
-pub enum CompactIndex {
-    InPlace(crate::Index),
-    Shared(crate::index::SharedIndex),
-}
-
-/// Staged replacement columns for [`DataFrame::commit_compact_tail`], kept inline
-/// for up to 4 columns to avoid heap churn on small frames.
+/// Staged replacement columns for tail compaction, kept inline for up to 4
+/// columns to avoid heap churn on small frames.
 #[doc(hidden)]
 #[allow(clippy::large_enum_variant)]
 pub enum CompactReplacements {
@@ -210,9 +245,9 @@ pub enum CompactReplacements {
 }
 
 impl CompactReplacements {
-    fn with_capacity_in_batch(
+    fn with_capacity_in(
         cap: usize,
-        batch: &mut crate::materialization::AdmittedBatch,
+        sink: &mut crate::materialization::AllocSink<'_, '_>,
     ) -> Result<Self> {
         if cap <= 4 {
             Ok(Self::Inline {
@@ -220,7 +255,7 @@ impl CompactReplacements {
                 items: [None, None, None, None],
             })
         } else {
-            Ok(Self::Heap(batch.take_vec(cap, "compacted columns")?))
+            Ok(Self::Heap(sink.vec(cap)?))
         }
     }
 
@@ -299,7 +334,8 @@ mod tests_budget_rollback {
             None,
         )
         .unwrap();
-        let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+        let handle = crate::BudgetLedgerHandle::with_cap(1024 * 1024);
+        let mut budget = handle.open_budget();
         {
             let _guard = fail_next_alloc_vec(0);
             let err = df_slab
@@ -308,7 +344,7 @@ mod tests_budget_rollback {
             assert!(matches!(err, VolasError::Memory(_)));
         }
         assert_eq!(
-            budget.committed(),
+            handle.committed(),
             0,
             "float slab path leaked committed budget"
         );
@@ -324,7 +360,7 @@ mod tests_budget_rollback {
             assert!(matches!(err, VolasError::Memory(_)));
         }
         assert_eq!(
-            budget.committed(),
+            handle.committed(),
             0,
             "general slice path leaked committed budget"
         );

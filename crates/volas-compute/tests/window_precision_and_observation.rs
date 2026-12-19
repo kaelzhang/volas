@@ -3,7 +3,7 @@
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 use volas_compute::window::{self, WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::{
     Column, MemoryBudget, NanPolicy, Reduction, ReductionOptions, Validity, VolasError,
 };
@@ -29,7 +29,7 @@ fn f32_rolling_sum_dense_and_with_na_are_bit_exact_single_rounded() {
     )
     .unwrap();
 
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let options = ReductionOptions::default();
     let dense_out = window::sum(&dense, 3, 3, options, &mut budget).unwrap();
     let leading_na_out = window::sum(&with_leading_na, 3, 3, options, &mut budget).unwrap();
@@ -59,7 +59,7 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
         window_clock: Clock::Observations,
         ..IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     let run_exact = |req: WindowRequest, col: &Column, label: &str| {
         use volas_core::materialization::{buffer_bytes, validity_bytes, vec_bytes};
@@ -74,16 +74,16 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
             + buffer_bytes::<f64>(n)
             + validity_bytes(n);
         let cap = u64::try_from(phase1.max(phase2)).unwrap();
-        let mut exact = MemoryBudget::with_cap(Some(cap));
+        let mut exact = MemoryBudget::with_cap(cap);
         let exact_out = req
             .run_with_options(col, None, 0, obs, &mut exact)
             .unwrap_or_else(|e| panic!("planned cap ({cap}) must admit {label}: {e:?}"));
-        let mut tight = MemoryBudget::with_cap(Some(buffer_bytes::<f64>(n) as u64 - 1));
+        let (tight_h, mut tight) = volas_core::test_support::capped_budget(buffer_bytes::<f64>(n) as u64 - 1);
         assert!(
             matches!(req.run_with_options(col, None, 0, obs, &mut tight), Err(VolasError::Memory(_))),
             "below output floor must refuse {label}"
         );
-        assert_eq!(tight.committed(), 0);
+        assert_eq!(tight_h.committed(), 0);
         exact_out
     };
 
@@ -170,8 +170,8 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
     let options = ReductionOptions::default();
 
     let sample = Column::f64(vec![1.0; 10]);
-    let mut budget = MemoryBudget::host_default();
-    let mut zero = MemoryBudget::with_cap(Some(0));
+    let mut budget = MemoryBudget::unbounded();
+    let (zero_h, mut zero) = volas_core::test_support::capped_budget(0);
 
     let centered = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
@@ -184,7 +184,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
         centered.run_with_options(&sample, None, 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
-    assert_eq!(zero.committed(), 0);
+    assert_eq!(zero_h.committed(), 0);
     assert!(centered
         .run_with_options(&sample, None, 0, pos, &mut budget)
         .is_ok());
@@ -200,7 +200,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
         count.run_with_options(&sample, None, 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
-    assert_eq!(zero.committed(), 0);
+    assert_eq!(zero_h.committed(), 0);
     assert!(count
         .run_with_options(&sample, None, 0, pos, &mut budget)
         .is_ok());
@@ -216,7 +216,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
         cov.run_with_options(&sample, Some(&sample), 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
-    assert_eq!(zero.committed(), 0);
+    assert_eq!(zero_h.committed(), 0);
     assert!(cov
         .run_with_options(&sample, Some(&sample), 0, pos, &mut budget)
         .is_ok());
@@ -259,7 +259,7 @@ fn observation_clock_f32_and_i32_sum_gap_matches_gap_free() {
         metric: WindowMetric::Sum,
         options: ReductionOptions::default(),
     };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     // F32 Sum: 16_777_216.0_f32 + 1.0_f32 rounds to 16_777_216.0 in f32 (even),
     // whereas promoting to f64 yields 16_777_217.0. Gap and gap-free must match.
@@ -307,10 +307,10 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
         options: ReductionOptions::default(),
     };
     let text = Column::str(vec!["a".into(), "b".into(), "c".into()]);
-    let mut zero = MemoryBudget::with_cap(Some(0));
+    let (zero_h, mut zero) = volas_core::test_support::capped_budget(0);
     let err_col = first.run_with_options(&text, None, 0, obs, &mut zero).unwrap_err();
     assert!(matches!(err_col, VolasError::Value(_)), "expected Value, got {err_col:?}");
-    assert_eq!(zero.committed(), 0);
+    assert_eq!(zero_h.committed(), 0);
     // Numeric-requiring unsupported observation metric rejects DType before observation-clock check.
     let count = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
@@ -321,7 +321,7 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
     };
     let err_dtype = count.run_with_options(&text, None, 0, obs, &mut zero).unwrap_err();
     assert!(matches!(err_dtype, VolasError::DType(_)), "expected DType, got {err_dtype:?}");
-    assert_eq!(zero.committed(), 0);
+    assert_eq!(zero_h.committed(), 0);
     // Parameter validation precedes both operand shape and observation-clock checks.
     let bad_param = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(0)),
@@ -345,7 +345,7 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
         },
     };
     let with_nan = Column::f64(vec![1.0, f64::NAN, 3.0]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let err = raise_req.run_from(&with_nan, None, 100, &mut budget).unwrap_err();
     match err {
         VolasError::Value(msg) => {
@@ -355,9 +355,14 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
     }
 }
 
-fn test_workspace(bytes: u128) -> AdmittedWorkspace {
-    let cap = u64::try_from(bytes).ok();
-    MemoryBudget::with_cap(cap).workspace("window precision and observation contracts")
+fn with_test_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
+    let mut budget = match u64::try_from(bytes) {
+        Ok(cap) => MemoryBudget::with_cap(cap),
+        Err(_) => MemoryBudget::tracked(),
+    };
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("window precision and observation contracts");
+    f(&mut sink)
 }
 
 #[test]
@@ -367,7 +372,7 @@ fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_rin
         window_clock: Clock::Observations,
         ..IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     // Production WindowRequest::Trailing preserves I64 precision when the published
     // minimum/maximum is representable in f64 even while 2^60+1 sits in the window.
@@ -408,35 +413,36 @@ fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_rin
     assert_eq!(max_batch.get_f64(4).to_bits(), 19.0_f64.to_bits());
 
     // Production ring WindowReduction (Min/Max) rejects unrepresentable I64 inputs (> 2^53).
-    let ws = test_workspace(1 << 20);
-    for reduction in [Reduction::Min, Reduction::Max] {
-        let codec = IndicatorCodec::new(
-            IndicatorKernel::WindowReduction {
-                period: 3,
-                reduction,
-            },
-            obs,
-        )
-        .unwrap();
-        let col = Column::i64(vec![10, (1i64 << 53) + 1, 20]);
-        let err = codec
-            .prepare_capture(volas_compute::CaptureRequest {
-                input: volas_compute::IndicatorInput {
-                    columns: &[&col],
-                    origin: volas_core::PhysicalRow(0),
+    with_test_sink(1 << 20, |ws| {
+        for reduction in [Reduction::Min, Reduction::Max] {
+            let codec = IndicatorCodec::new(
+                IndicatorKernel::WindowReduction {
+                    period: 3,
+                    reduction,
                 },
-                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(col.len()),
-                marks: &[],
-                initial: None,
-            })
-            .and_then(|plan| plan.capture(&ws))
-            .err()
-            .expect("expected PrecisionLoss error");
-        assert!(
-            matches!(err, VolasError::PrecisionLoss(_)),
-            "expected PrecisionLoss for {reduction:?} on i64 > 2^53, got {err:?}"
-        );
-    }
+                obs,
+            )
+            .unwrap();
+            let col = Column::i64(vec![10, (1i64 << 53) + 1, 20]);
+            let err = codec
+                .prepare_capture(volas_compute::CaptureRequest {
+                    input: volas_compute::IndicatorInput {
+                        columns: &[&col],
+                        origin: volas_core::PhysicalRow(0),
+                    },
+                    rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(col.len()),
+                    marks: &[],
+                    initial: None,
+                })
+                .and_then(|plan| plan.capture(ws))
+                .err()
+                .expect("expected PrecisionLoss error");
+            assert!(
+                matches!(err, VolasError::PrecisionLoss(_)),
+                "expected PrecisionLoss for {reduction:?} on i64 > 2^53, got {err:?}"
+            );
+        }
+    });
 }
 
 #[test]
@@ -454,68 +460,68 @@ fn ring_window_reduction_reports_true_origin_on_nan_raise() {
         raise,
     )
     .unwrap();
-    let ws = test_workspace(1 << 20);
+    with_test_sink(1 << 20, |ws| {
+        // Batch capture with non-zero origin reports true absolute row.
+        let prefix = Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        let cap = codec
+            .prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput {
+                    columns: &[&prefix],
+                    origin: volas_core::PhysicalRow(20),
+                },
+                rows: volas_core::PhysicalRow(20)..volas_core::PhysicalRow(20 + prefix.len()),
+                marks: &[],
+                initial: None,
+            })
+            .unwrap()
+            .capture(ws)
+            .unwrap();
+        let with_nan = Column::f64(vec![6.0, 7.0, f64::NAN, 9.0]);
+        let batch_err = codec
+            .prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput {
+                    columns: &[&with_nan],
+                    origin: volas_core::PhysicalRow(25),
+                },
+                rows: volas_core::PhysicalRow(25)..volas_core::PhysicalRow(25 + with_nan.len()),
+                marks: &[],
+                initial: None,
+            })
+            .and_then(|plan| plan.capture(ws))
+            .err()
+            .expect("expected NaN Value error");
+        match batch_err {
+            VolasError::Value(msg) => assert_eq!(msg, "NaN in an indicator input at row 27"),
+            other => panic!("expected Value error at row 27, got {other:?}"),
+        }
 
-    // Batch capture with non-zero origin reports true absolute row.
-    let prefix = Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
-    let cap = codec
-        .prepare_capture(volas_compute::CaptureRequest {
-            input: volas_compute::IndicatorInput {
-                columns: &[&prefix],
-                origin: volas_core::PhysicalRow(20),
-            },
-            rows: volas_core::PhysicalRow(20)..volas_core::PhysicalRow(20 + prefix.len()),
-            marks: &[],
-            initial: None,
-        })
-        .unwrap()
-        .capture(&ws)
-        .unwrap();
-    let with_nan = Column::f64(vec![6.0, 7.0, f64::NAN, 9.0]);
-    let batch_err = codec
-        .prepare_capture(volas_compute::CaptureRequest {
-            input: volas_compute::IndicatorInput {
-                columns: &[&with_nan],
-                origin: volas_core::PhysicalRow(25),
-            },
-            rows: volas_core::PhysicalRow(25)..volas_core::PhysicalRow(25 + with_nan.len()),
-            marks: &[],
-            initial: None,
-        })
-        .and_then(|plan| plan.capture(&ws))
-        .err()
-        .expect("expected NaN Value error");
-    match batch_err {
-        VolasError::Value(msg) => assert_eq!(msg, "NaN in an indicator input at row 27"),
-        other => panic!("expected Value error at row 27, got {other:?}"),
-    }
-
-    // Resumed scalar step reports the true absolute row as well.
-    let mut words = vec![0.0; cap.end.word_len()];
-    codec.write_words(&cap.end, &mut words).unwrap();
-    let mut state = codec.restore(&words, &ws).unwrap();
-    let step_input = volas_compute::IndicatorInput {
-        columns: &[&with_nan],
-        origin: volas_core::PhysicalRow(25),
-    };
-    codec
-        .step(&mut state, step_input, volas_core::PhysicalRow(25), &ws)
-        .unwrap();
-    codec
-        .step(&mut state, step_input, volas_core::PhysicalRow(26), &ws)
-        .unwrap();
-    let step_err = codec
-        .step(&mut state, step_input, volas_core::PhysicalRow(27), &ws)
-        .unwrap_err();
-    match step_err {
-        VolasError::Value(msg) => assert_eq!(msg, "NaN in an indicator input at row 27"),
-        other => panic!("expected Value error at row 27, got {other:?}"),
-    }
+        // Resumed scalar step reports the true absolute row as well.
+        let mut words = vec![0.0; cap.end.word_len()];
+        codec.write_words(&cap.end, &mut words).unwrap();
+        let mut state = codec.restore(&words, ws).unwrap();
+        let step_input = volas_compute::IndicatorInput {
+            columns: &[&with_nan],
+            origin: volas_core::PhysicalRow(25),
+        };
+        codec
+            .step(&mut state, step_input, volas_core::PhysicalRow(25), ws)
+            .unwrap();
+        codec
+            .step(&mut state, step_input, volas_core::PhysicalRow(26), ws)
+            .unwrap();
+        let step_err = codec
+            .step(&mut state, step_input, volas_core::PhysicalRow(27), ws)
+            .unwrap_err();
+        match step_err {
+            VolasError::Value(msg) => assert_eq!(msg, "NaN in an indicator input at row 27"),
+            other => panic!("expected Value error at row 27, got {other:?}"),
+        }
+    });
 }
 
 #[test]
 fn period_above_2_53_and_positions_ring_tail_validation() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let huge_period = (1usize << 53) + 17;
     let data = Column::f64(vec![10.0, 20.0, 30.0]);
 
@@ -541,7 +547,9 @@ fn period_above_2_53_and_positions_ring_tail_validation() {
 
     // Ring WindowReduction under Clock::Positions validates retained tail state words
     // and rejects corrupted tail rows or truncated/altered state.
-    let ws = test_workspace(1 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut ws = ws_scope.sink("window precision and observation contracts");
     let pos = IndicatorOptions {
         window_clock: Clock::Positions,
         ..IndicatorOptions::default()
@@ -570,14 +578,14 @@ fn period_above_2_53_and_positions_ring_tail_validation() {
             initial: None,
         })
         .unwrap()
-        .capture(&ws)
+        .capture(&mut ws)
         .unwrap();
     let mut after = vec![0.0; cap.end.word_len()];
     codec.write_words(&cap.end, &mut after).unwrap();
     codec
         .inspect_words(after.len(), |i| after[i])
         .unwrap();
-    codec.restore(&after, &ws).unwrap();
+    codec.restore(&after, &mut ws).unwrap();
 
     // Corrupting the tail (setting an out-of-range row index / NaN sentinel in retained tail)
     // must be rejected by both inspect_words and restore.
@@ -585,5 +593,5 @@ fn period_above_2_53_and_positions_ring_tail_validation() {
     let last = corrupted.len() - 1;
     corrupted[last] = f64::NAN;
     assert!(codec.inspect_words(corrupted.len(), |i| corrupted[i]).is_err());
-    assert!(codec.restore(&corrupted, &ws).is_err());
+    assert!(codec.restore(&corrupted, &mut ws).is_err());
 }

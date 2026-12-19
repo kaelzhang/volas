@@ -8,7 +8,9 @@ use std::sync::{
     Arc, OnceLock,
 };
 
-use volas_core::materialization::BudgetScope;
+use volas_core::materialization::{AllocSink, AllocationOwner, BudgetScope};
+#[cfg(test)]
+use volas_core::MemoryBudget;
 use volas_core::{Result, VolasError};
 
 use crate::types::Ast;
@@ -67,9 +69,13 @@ fn generation_at(spans: &[GenerationSpan], absolute: usize) -> Option<SourceGene
     span.rows.contains(&absolute).then_some(span.generation)
 }
 
-fn spans_intersect(spans: &[GenerationSpan], range: Range<usize>) -> Vec<GenerationSpan> {
-    let mut out = Vec::new();
+fn spans_intersect_in(
+    spans: &[GenerationSpan],
+    range: Range<usize>,
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<(Vec<GenerationSpan>, Option<AllocationOwner>)> {
     let start_idx = spans.partition_point(|span| span.rows.end <= range.start);
+    let mut count = 0usize;
     for span in &spans[start_idx..] {
         if span.rows.start >= range.end {
             break;
@@ -77,13 +83,31 @@ fn spans_intersect(spans: &[GenerationSpan], range: Range<usize>) -> Vec<Generat
         let s = span.rows.start.max(range.start);
         let e = span.rows.end.min(range.end);
         if s < e {
-            out.push(GenerationSpan {
-                rows: s..e,
-                generation: span.generation,
-            });
+            count += 1;
         }
     }
-    out
+    if count == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let mut out = sink.vec::<GenerationSpan>(count)?;
+    for span in &spans[start_idx..] {
+        if span.rows.start >= range.end {
+            break;
+        }
+        let s = span.rows.start.max(range.start);
+        let e = span.rows.end.min(range.end);
+        if s < e {
+            out.try_push(
+                GenerationSpan {
+                    rows: s..e,
+                    generation: span.generation,
+                },
+                sink,
+            )?;
+        }
+    }
+    let (vec, owner) = out.into_parts();
+    Ok((vec, Some(owner)))
 }
 
 fn spans_match(directory: &[GenerationSpan], covered: &Range<usize>, proof: &[GenerationSpan]) -> bool {
@@ -126,6 +150,25 @@ fn spans_match(directory: &[GenerationSpan], covered: &Range<usize>, proof: &[Ge
     true
 }
 
+fn spans_intersect(spans: &[GenerationSpan], range: Range<usize>) -> Vec<GenerationSpan> {
+    let mut out = Vec::new();
+    let start_idx = spans.partition_point(|span| span.rows.end <= range.start);
+    for span in &spans[start_idx..] {
+        if span.rows.start >= range.end {
+            break;
+        }
+        let s = span.rows.start.max(range.start);
+        let e = span.rows.end.min(range.end);
+        if s < e {
+            out.push(GenerationSpan {
+                rows: s..e,
+                generation: span.generation,
+            });
+        }
+    }
+    out
+}
+
 pub(super) fn trim_generations(generations: &mut Vec<GenerationSpan>, min_row: usize) {
     if generations.first().is_some_and(|s| s.rows.start < min_row) {
         *generations = spans_intersect(generations, min_row..usize::MAX);
@@ -156,31 +199,72 @@ impl SourceHistory {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct SourceDirectory {
     spans: Vec<GenerationSpan>,
+    owner: Option<AllocationOwner>,
 }
 
 impl SourceDirectory {
-    pub(super) fn new(rows: Range<usize>) -> Result<Self> {
-        let mut spans = Vec::new();
-        if !rows.is_empty() {
-            spans.push(GenerationSpan {
-                rows,
-                generation: SourceGeneration::issue()?,
+    pub(super) fn new_in(rows: Range<usize>, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+        if rows.is_empty() {
+            return Ok(Self {
+                spans: Vec::new(),
+                owner: None,
             });
         }
-        Ok(Self { spans })
+        let mut out = sink.vec::<GenerationSpan>(1)?;
+        out.try_push(
+            GenerationSpan {
+                rows,
+                generation: SourceGeneration::issue()?,
+            },
+            sink,
+        )?;
+        let (spans, owner) = out.into_parts();
+        Ok(Self {
+            spans,
+            owner: Some(owner),
+        })
     }
 
-    pub(super) fn fork(&self) -> Self {
-        self.clone()
-    }
-
-    pub(super) fn from_history(history: SourceHistory) -> Self {
-        Self {
-            spans: history.spans,
+    pub(super) fn fork_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+        if self.spans.is_empty() {
+            return Ok(Self {
+                spans: Vec::new(),
+                owner: None,
+            });
         }
+        let mut out = sink.vec::<GenerationSpan>(self.spans.len())?;
+        for span in &self.spans {
+            out.try_push(span.clone(), sink)?;
+        }
+        let (spans, owner) = out.into_parts();
+        Ok(Self {
+            spans,
+            owner: Some(owner),
+        })
+    }
+
+    pub(super) fn from_history_in(
+        history: SourceHistory,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Self> {
+        if history.spans.is_empty() {
+            return Ok(Self {
+                spans: Vec::new(),
+                owner: None,
+            });
+        }
+        let mut out = sink.vec::<GenerationSpan>(history.spans.len())?;
+        for span in history.spans {
+            out.try_push(span, sink)?;
+        }
+        let (spans, owner) = out.into_parts();
+        Ok(Self {
+            spans,
+            owner: Some(owner),
+        })
     }
 
     pub(super) fn spans(&self) -> &[GenerationSpan] {
@@ -200,14 +284,15 @@ impl SourceDirectory {
         generation_at(&self.spans, at)
     }
 
-    pub(super) fn record_append(
+    pub(super) fn record_append_in(
         &mut self,
         prev_end: usize,
         added: usize,
         last_changed: bool,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
         if last_changed && prev_end > 0 {
-            self.bump_range(prev_end - 1..prev_end)?;
+            self.bump_range_in(prev_end - 1..prev_end, sink)?;
         }
         if added > 0 {
             let new_end = prev_end
@@ -221,69 +306,105 @@ impl SourceDirectory {
                     return Ok(());
                 }
             }
-            self.spans.push(GenerationSpan {
+            let new_span = GenerationSpan {
                 rows: prev_end..new_end,
                 generation,
-            });
+            };
+            if self.spans.len() < self.spans.capacity() && self.owner.is_some() {
+                self.spans.push(new_span);
+            } else {
+                let mut next = sink.vec::<GenerationSpan>(self.spans.len() + 1)?;
+                for span in self.spans.drain(..) {
+                    next.try_push(span, sink)?;
+                }
+                next.try_push(new_span, sink)?;
+                let (spans, owner) = next.into_parts();
+                self.spans = spans;
+                self.owner = Some(owner);
+            }
         }
         Ok(())
     }
 
-    pub(super) fn bump_range(&mut self, range: Range<usize>) -> Result<()> {
+    pub(super) fn bump_range_in(
+        &mut self,
+        range: Range<usize>,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<()> {
         if range.is_empty() {
             return Ok(());
         }
         let fresh = SourceGeneration::issue()?;
-        let mut next = Vec::with_capacity(self.spans.len() + 2);
+        let mut next = sink.vec::<GenerationSpan>(self.spans.len() + 2)?;
         let mut inserted = false;
         for span in self.spans.drain(..) {
             if span.rows.end <= range.start {
-                next.push(span);
+                next.try_push(span, sink)?;
             } else if span.rows.start >= range.end {
                 if !inserted {
-                    next.push(GenerationSpan {
-                        rows: range.clone(),
-                        generation: fresh,
-                    });
+                    next.try_push(
+                        GenerationSpan {
+                            rows: range.clone(),
+                            generation: fresh,
+                        },
+                        sink,
+                    )?;
                     inserted = true;
                 }
-                next.push(span);
+                next.try_push(span, sink)?;
             } else {
                 if span.rows.start < range.start {
-                    next.push(GenerationSpan {
-                        rows: span.rows.start..range.start,
-                        generation: span.generation,
-                    });
+                    next.try_push(
+                        GenerationSpan {
+                            rows: span.rows.start..range.start,
+                            generation: span.generation,
+                        },
+                        sink,
+                    )?;
                 }
                 if !inserted {
-                    next.push(GenerationSpan {
-                        rows: range.clone(),
-                        generation: fresh,
-                    });
+                    next.try_push(
+                        GenerationSpan {
+                            rows: range.clone(),
+                            generation: fresh,
+                        },
+                        sink,
+                    )?;
                     inserted = true;
                 }
                 if span.rows.end > range.end {
-                    next.push(GenerationSpan {
-                        rows: range.end..span.rows.end,
-                        generation: span.generation,
-                    });
+                    next.try_push(
+                        GenerationSpan {
+                            rows: range.end..span.rows.end,
+                            generation: span.generation,
+                        },
+                        sink,
+                    )?;
                 }
             }
         }
         if !inserted {
-            next.push(GenerationSpan {
-                rows: range,
-                generation: fresh,
-            });
+            next.try_push(
+                GenerationSpan {
+                    rows: range,
+                    generation: fresh,
+                },
+                sink,
+            )?;
         }
-        self.spans = next;
+        let (spans, owner) = next.into_parts();
+        self.spans = spans;
+        self.owner = Some(owner);
         Ok(())
     }
 
-    pub(super) fn select(&self, retained: Range<usize>) -> Self {
-        Self {
-            spans: spans_intersect(&self.spans, retained),
-        }
+    pub(super) fn select_in(
+        &self,
+        retained: Range<usize>,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Self> {
+        let (spans, owner) = spans_intersect_in(&self.spans, retained, sink)?;
+        Ok(Self { spans, owner })
     }
 
     pub(super) fn snapshot(&self, retained: Range<usize>) -> SourceHistory {
@@ -292,7 +413,10 @@ impl SourceDirectory {
         }
     }
 
-    pub(super) fn admit_storage_in(&self, _scope: &mut BudgetScope<'_>) -> Result<()> {
+    pub(super) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+        if let Some(owner) = &self.owner {
+            owner.admit_in(scope)?;
+        }
         Ok(())
     }
 }
@@ -368,13 +492,18 @@ mod tests {
 
     #[test]
     fn source_directory_tracks_appends_and_writes() {
-        let mut dir = SourceDirectory::new(0..5).unwrap();
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("source directory test");
+        let mut dir = SourceDirectory::new_in(0..5, &mut sink).unwrap();
         let g0 = dir.generation_at(2).unwrap();
-        dir.record_append(5, 3, false).unwrap();
+        dir.record_append_in(5, 3, false, &mut sink).unwrap();
         assert_eq!(dir.generation_at(7), Some(g0));
-        dir.bump_range(2..4).unwrap();
+        dir.bump_range_in(2..4, &mut sink).unwrap();
         assert_ne!(dir.generation_at(2), Some(g0));
         assert_eq!(dir.generation_at(1), Some(g0));
         assert_eq!(dir.generation_at(4), Some(g0));
+        drop(sink);
+        scope.commit();
     }
 }

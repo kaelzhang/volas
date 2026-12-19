@@ -1,19 +1,19 @@
 use crate::buf::admit_wide_rings;
 use crate::raw::kernels;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::missing::InputFact;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::SlidingWideSum;
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
 /// Source: TradingView — Choppiness Index.
-pub(crate) fn chop_with_workspace(
+pub(crate) fn chop_in(
     high: &[f64], low: &[f64], close: &[f64], n: usize,
-    fact: Option<InputFact>, workspace: &AdmittedWorkspace,
+    fact: Option<InputFact>, workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let complete = fact.is_some_and(|fact| fact != InputFact::NonFinite);
-    let tr = super::super::tr_with_workspace(high, low, close, complete, workspace, 0)?;
+    let tr = super::super::tr_in(high, low, close, complete, workspace, 0)?;
     let mut ratios = super::super::sum_internal(&tr, n, workspace, 0)?;
     let (hh, ll) = kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, workspace, 0)?;
     let denom = (n as f64).log10();
@@ -46,7 +46,7 @@ pub(crate) fn chop_with_workspace(
 #[allow(clippy::too_many_arguments)]
 fn chop_finish_wide(
     [high, low, close]: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64,
-    ratios: &mut [f64], workspace: &AdmittedWorkspace,
+    ratios: &mut [f64], workspace: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<()> {
     let spill = workspace.admit_wide_spill()?;
     let memory = |_| workspace.over_budget_for_spill("choppiness recovery");
@@ -93,11 +93,11 @@ mod tests {
         let high = [12.0; 16];
         let low = [10.0; 16];
         let close = [11.0; 16];
-        let budget = MemoryBudget::with_cap(Some(64));
-        let workspace = budget.workspace("chop test");
-        let err = chop_with_workspace(
-            &high, &low, &close, 4, None, &workspace,
-        )
+        let mut budget = MemoryBudget::with_cap(64);
+        let mut _workspace_scope = budget.scope();
+        let mut workspace = _workspace_scope.sink("chop test");
+        let err = chop_in(
+            &high, &low, &close, 4, None, &mut workspace)
         .expect_err("ratios output buffer must fail admission under a 64-byte workspace");
         assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
     }

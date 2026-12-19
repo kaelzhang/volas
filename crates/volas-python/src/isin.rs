@@ -46,83 +46,103 @@ pub(crate) fn with_membership<R>(
     values: &Bound<'_, PyAny>, budget: &mut MemoryBudget,
     run: impl FnOnce(&[MembershipInput<'_>], &mut MemoryBudget) -> volas_core::Result<R>,
 ) -> PyResult<R> {
-    let mut scope = budget.scope();
-    let workspace = scope.workspace(VALUES);
     let out = match source(values)? {
         Source::Arrow(source) => {
             let options = volas_arrow::BudgetImportOptions { copy: true, nan_to_na: FloatNaNMode::Preserve };
-            let (import, empty) = crate::arrow::column_import(&source, options, &scope)?;
+            let (import, empty) = crate::arrow::column_import(&source, options, budget)?;
             match empty {
                 Some(_) => {
                     drop(import);
-                    run(&[], &mut scope)
+                    run(&[], budget)
                 }
-                None => import.with_membership(&mut scope, run),
+                None => import.with_membership(budget, run),
             }
         }
         Source::Column => {
-            let input = crate::frame_input::Inspected::inspect(values, None, &scope)?;
-            let column = crate::frame_budget::materialize_input_in_budget(input, None, Some(VALUES), &mut scope)?;
-            let _credit = workspace.reserve(column.len(), column.allocated_bytes()).map_err(pyerr)?;
-            run(&[MembershipInput::Column(&column)], &mut scope)
+            let input = crate::frame_input::Inspected::inspect(values, None, budget)?;
+            let column = crate::frame_budget::materialize_input_in_budget(input, None, Some(VALUES), budget)?;
+            let _credit = crate::frame_budget::reserve_in_budget(
+                budget,
+                column.len(),
+                column.allocated_bytes(),
+                VALUES,
+            )?;
+            run(&[MembershipInput::Column(&column)], budget)
         }
         Source::Items { values, as_list, mode } => {
             let len = crate::sequence::declared_cells(&values)?
                 .ok_or_else(|| isin_values_type_error(&values))?;
-            let _snapshot = workspace.reserve(len, len as u128 * (crate::sequence::LIST_SLOT + size_of::<Bound<'_, PyAny>>()) as u128)
-                .map_err(pyerr)?;
-            let items = if as_list {
-                let list = values.call_method0("tolist")?.cast_into::<PyList>()?;
-                if list.len() != len {
-                    return Err(crate::errors::val_err("isin values changed length during tolist()"));
-                }
-                list
-            } else {
-                PyList::empty(values.py())
-            };
-            let items = if as_list {
-                crate::sequence::SequenceSnapshot::from_list(&items, VALUES)?
-            } else if let Ok(list) = values.cast_exact::<PyList>() {
-                crate::sequence::SequenceSnapshot::from_list(list, VALUES)?
-            } else {
-                if mode == FloatNaNMode::AsNA {
-                    // Read pandas integer-backed cells by position. Its iterator may
-                    // promote a nullable categorical to float before yielding items.
-                    for row in 0..len {
-                        items.append(values.get_item(row)?)?;
-                    }
-                } else {
-                    for item in values.try_iter()? {
-                        if items.len() == len {
-                            return Err(crate::errors::val_err("isin values grew during iteration"));
+            let (_snapshot, _text_credit, probes) = {
+                let mut scope = budget.scope();
+                let res = {
+                    let mut sink = scope.sink(VALUES);
+                    let _snapshot = sink.reserve(len, len as u128 * (crate::sequence::LIST_SLOT + size_of::<Bound<'_, PyAny>>()) as u128)
+                        .map_err(pyerr)?;
+                    let items = if as_list {
+                        let list = values.call_method0("tolist")?.cast_into::<PyList>()?;
+                        if list.len() != len {
+                            return Err(crate::errors::val_err("isin values changed length during tolist()"));
                         }
-                        items.append(item?)?;
+                        list
+                    } else {
+                        PyList::empty(values.py())
+                    };
+                    let items = if as_list {
+                        crate::sequence::SequenceSnapshot::from_list(&items, VALUES)?
+                    } else if let Ok(list) = values.cast_exact::<PyList>() {
+                        crate::sequence::SequenceSnapshot::from_list(list, VALUES)?
+                    } else {
+                        if mode == FloatNaNMode::AsNA {
+                            // Read pandas integer-backed cells by position. Its iterator may
+                            // promote a nullable categorical to float before yielding items.
+                            for row in 0..len {
+                                items.append(values.get_item(row)?)?;
+                            }
+                        } else {
+                            for item in values.try_iter()? {
+                                if items.len() == len {
+                                    return Err(crate::errors::val_err("isin values grew during iteration"));
+                                }
+                                items.append(item?)?;
+                            }
+                        }
+                        crate::sequence::SequenceSnapshot::from_list(&items, VALUES)?
+                    };
+                    let mut utf8 = crate::sequence::Utf8Counter::default();
+                    let (text_count, text_bytes) = preflight_text_bytes(items.as_slice(), &mut utf8)?;
+                    let _text_credit = if text_count > 0 {
+                        Some(sink.reserve(text_count, text_bytes).map_err(pyerr)?)
+                    } else {
+                        None
+                    };
+                    let mut prepaid_text_bytes = text_bytes;
+                    let mut probes = sink.vec(items.as_slice().len()).map_err(pyerr)?;
+                    for item in items.as_slice() {
+                        let probe = read_probe(item, mode, &mut sink, &mut utf8, &mut prepaid_text_bytes)?;
+                        probes.try_push(probe, &mut sink).map_err(pyerr)?;
                     }
-                }
-                crate::sequence::SequenceSnapshot::from_list(&items, VALUES)?
+                    items.check_source_unchanged()?;
+                    (_snapshot, _text_credit, probes)
+                };
+                scope.commit();
+                res
             };
-            let mut utf8 = crate::sequence::Utf8Counter::default();
-            let (text_count, text_bytes) = preflight_text_bytes(items.as_slice(), &mut utf8)?;
-            let _text_credit = if text_count > 0 {
-                Some(workspace.reserve(text_count, text_bytes).map_err(pyerr)?)
-            } else {
-                None
+            let input = {
+                let mut scope = budget.scope();
+                let input = {
+                    let mut sink = scope.sink(VALUES);
+                    let mut input = sink.vec(probes.len()).map_err(pyerr)?;
+                    for probe in probes.as_slice() {
+                        input.try_push(probe.value(), &mut sink).map_err(pyerr)?;
+                    }
+                    input
+                };
+                scope.commit();
+                input
             };
-            let mut prepaid_text_bytes = text_bytes;
-            let mut probes = workspace.vec(items.as_slice().len()).map_err(pyerr)?;
-            for item in items.as_slice() {
-                let probe = read_probe(item, mode, &workspace, &mut utf8, &mut prepaid_text_bytes)?;
-                probes.try_push(probe, &workspace).map_err(pyerr)?;
-            }
-            items.check_source_unchanged()?;
-            let mut input = workspace.vec(probes.len()).map_err(pyerr)?;
-            for probe in probes.as_slice() {
-                input.try_push(probe.value(), &workspace).map_err(pyerr)?;
-            }
-            run(&[MembershipInput::Values(input.as_slice())], &mut scope)
+            run(&[MembershipInput::Values(input.as_slice())], budget)
         }
     }.map_err(pyerr)?;
-    scope.commit();
     Ok(out)
 }
 
@@ -236,7 +256,7 @@ fn preflight_text_bytes<'py>(
 fn read_probe<'py>(
     item: &Bound<'py, PyAny>,
     mode: FloatNaNMode,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    sink: &mut volas_core::AllocSink<'_, '_>,
     utf8: &mut crate::sequence::Utf8Counter<'py>,
     prepaid_text_bytes: &mut u128,
 ) -> PyResult<Probe> {
@@ -252,7 +272,7 @@ fn read_probe<'py>(
             } else if let Ok(value) = value.extract::<u64>() {
                 return Ok(Probe::U64(value));
             } else {
-                return wide_integer(&value, workspace);
+                return wide_integer(&value, sink);
             }
         }
         NormalizedCell::Text(text) => {
@@ -260,7 +280,7 @@ fn read_probe<'py>(
             let extra = len.saturating_sub(*prepaid_text_bytes);
             *prepaid_text_bytes = prepaid_text_bytes.saturating_sub(len);
             let credit = if extra > 0 {
-                Some(workspace.reserve(1, extra).map_err(pyerr)?)
+                Some(sink.reserve(1, extra).map_err(pyerr)?)
             } else {
                 None
             };
@@ -272,13 +292,13 @@ fn read_probe<'py>(
     Ok(Probe::Scalar(present))
 }
 
-fn wide_integer(value: &Bound<'_, PyInt>, workspace: &volas_core::materialization::AdmittedWorkspace) -> PyResult<Probe> {
+fn wide_integer(value: &Bound<'_, PyInt>, sink: &mut volas_core::AllocSink<'_, '_>) -> PyResult<Probe> {
     let ty = value.py().get_type::<PyInt>();
     let bits: usize = ty.getattr("bit_length")?.call1((value,))?.extract()?;
     let len = bits.div_ceil(8);
     let negative = ty.getattr("__lt__")?.call1((value, 0))?.is_truthy()?;
-    let _temporary = workspace.reserve(1, len as u128 * 3 + 128).map_err(pyerr)?;
-    let credit = workspace.reserve(1, len as u128).map_err(pyerr)?;
+    let _temporary = sink.reserve(1, len as u128 * 3 + 128).map_err(pyerr)?;
+    let credit = sink.reserve(1, len as u128).map_err(pyerr)?;
     let abs = ty.getattr("__abs__")?.call1((value,))?;
     let bytes = ty.getattr("to_bytes")?.call1((abs, len, "little"))?;
     let bytes = bytes.cast::<PyBytes>()?.as_bytes();

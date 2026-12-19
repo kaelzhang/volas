@@ -3,7 +3,7 @@
 use crate::bounds::admit_rows;
 use crate::column::Column;
 use crate::dtype::DType;
-use crate::materialization::AdmittedWorkspace;
+use crate::materialization::AllocSink;
 use crate::MemoryBudget;
 use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
@@ -277,44 +277,61 @@ impl DType {
 
 impl Index {
     /// Validate an `int64` label slice against the index uniqueness and row-count invariants.
-    pub fn validate_i64_slice(values: &[i64], ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn validate_i64_slice(values: &[i64], sink: &mut AllocSink<'_, '_>) -> Result<()> {
         admit_rows(values.len())?;
-        require_unique_labels(values, "int64", ws)?;
+        require_unique_labels(values, "int64", sink)?;
         Ok(())
     }
 
     /// Validate a string label slice against the index uniqueness and row-count invariants.
-    pub fn validate_str_slice(values: &[&str], ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn validate_str_slice(values: &[&str], sink: &mut AllocSink<'_, '_>) -> Result<()> {
         admit_rows(values.len())?;
-        require_unique_labels(values, "str", ws)?;
+        require_unique_labels(values, "str", sink)?;
         Ok(())
     }
 
     /// Validate a UTC epoch-nanosecond datetime label slice against the `DatetimeIndex`
     /// no-NaT, uniqueness, strictly-increasing, and row-count invariants.
-    pub fn validate_datetime_slice(values: &[i64], _tz: &Tz, ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn validate_datetime_slice(values: &[i64], _tz: &Tz, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         admit_rows(values.len())?;
-        validate_datetime_slice_order(values, ws)?;
+        validate_datetime_slice_order(values, sink)?;
         Ok(())
     }
     /// Construct an index after validating every label invariant (datetime: no NaT, strictly
     /// increasing; integer/string: unique). # Errors: returns `Value`/`Overflow`/`Memory` on invalid labels or OOM.
     #[inline]
     pub fn new(name: Option<String>, kind: IndexKind) -> Result<Index> {
-        let budget = crate::MemoryBudget::ephemeral_host();
-        let labels = ValidatedLabels::check_in_budget(kind, &budget)?;
-        Ok(Self::from_validated(name, labels))
+        Self::new_in_budget(name, kind, &mut crate::MemoryBudget::unbounded())
+    }
+
+    /// Construct an index after validating every label invariant against `sink`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn new_in(
+        name: Option<String>,
+        kind: IndexKind,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Self> {
+        let mut check_sink = sink.with_role("index label uniqueness table");
+        let labels = ValidatedLabels::check_in(kind, &mut check_sink)?;
+        let index = Self::from_validated(name, labels);
+        index.admit_storage_in(check_sink.scope_mut())?;
+        Ok(index)
     }
 
     /// Construct an index after validating every label invariant against `budget`.
-    #[doc(hidden)] #[inline]
+    #[doc(hidden)]
+    #[inline]
     pub fn new_in_budget(
-        name: Option<String>, kind: IndexKind, budget: &mut MemoryBudget,
+        name: Option<String>,
+        kind: IndexKind,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let mut scope = budget.scope();
-        let labels = ValidatedLabels::check_in_budget(kind, &scope)?;
-        let index = Self::from_validated(name, labels);
-        index.admit_storage_in(&mut scope)?;
+        let index = {
+            let mut sink = scope.sink("index label uniqueness table");
+            Self::new_in(name, kind, &mut sink)?
+        };
         scope.commit();
         Ok(index)
     }
@@ -323,19 +340,32 @@ impl Index {
         self.name.as_ref().map_or(0, |name| name.capacity() as u128)
     }
 
-    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
         match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => Ok(()),
-            IndexKind::Int64(values) => values.admit_storage_in(scope),
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {}
+            IndexKind::Int64(values) => values.visit_owners(f),
             IndexKind::Datetime(values, tz) => {
-                values.admit_storage_in(scope)?;
+                values.visit_owners(f);
                 if let Tz::Named(rules) = tz {
-                    rules.admit_storage_in(scope)?;
+                    rules.visit_owners(f);
                 }
-                Ok(())
             }
-            IndexKind::Str(values) => values.admit_storage_in(scope),
+            IndexKind::Str(values) => {
+                let (offsets, data) = values.buffers();
+                offsets.visit_owners(f);
+                data.visit_owners(f);
+            }
         }
+    }
+
+    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
+        let mut res = Ok(());
+        self.visit_owners(&mut |visit| {
+            if res.is_ok() {
+                res = visit.admit_in(scope);
+            }
+        });
+        res
     }
 
     /// Construct a checked, unnamed positional index without moving a generic
@@ -443,7 +473,7 @@ impl Index {
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
     /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
     #[doc(hidden)] pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
-        Self::from_column_tz_in_budget(col, tz, &crate::MemoryBudget::ephemeral_host())
+        Self::from_column_tz_in_budget(col, tz, &mut crate::MemoryBudget::unbounded())
     }
 
     /// Build and validate column labels against the caller's remaining budget.
@@ -451,7 +481,7 @@ impl Index {
     pub fn from_column_tz_in_budget(
         col: &Column,
         tz: Tz,
-        budget: &crate::MemoryBudget,
+        budget: &mut crate::MemoryBudget,
     ) -> Result<Index> {
         col.dtype().check_label()?;
         let kind_name = match col.dtype() {
@@ -462,10 +492,14 @@ impl Index {
             _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
         };
         require_no_missing_labels(col, kind_name)?;
-        let ws = budget.workspace("integer index labels");
-        let kind = col.to_index_kind(tz, &ws)?;
-        ValidatedLabels::check_in_budget(kind, budget)
-            .map(|labels| Self::from_validated(None, labels))
+        let mut scope = budget.scope();
+        let labels = {
+            let mut sink = scope.sink("integer index labels");
+            let kind = col.to_index_kind_in(tz, &mut sink)?;
+            ValidatedLabels::check_in(kind, &mut sink)?
+        };
+        scope.commit();
+        Ok(Self::from_validated(None, labels))
     }
 
     /// The timezone of a `Datetime` index ([`Tz::Naive`] for every other kind).
@@ -527,12 +561,17 @@ impl Index {
     #[doc(hidden)] pub fn to_i64_labels(&self) -> Result<Vec<i64>> {
         use admission::IndexLabels;
         match self.kind.labels() {
-            IndexLabels::Range(labels) => labels.materialize(&mut crate::MemoryBudget::host_default()),
+            IndexLabels::Range(labels) => labels.materialize(&mut crate::MemoryBudget::unbounded()),
             IndexLabels::Int64(v) | IndexLabels::Datetime(v) => {
-                let budget = crate::MemoryBudget::host_default();
-                let ws = budget.workspace("index labels");
-                let mut out = ws.vec::<i64>(v.len())?;
-                out.try_extend_from_slice(v, &ws)?;
+                let mut budget = crate::MemoryBudget::unbounded();
+                let mut scope = budget.scope();
+                let out = {
+                    let mut sink = scope.sink("index labels");
+                    let mut out = sink.vec::<i64>(v.len())?;
+                    out.try_extend_from_slice(v, &mut sink)?;
+                    out
+                };
+                scope.commit();
                 Ok(out.into_parts().0)
             }
             IndexLabels::Str => Err(VolasError::DType("string indexes have no int64 labels".into())),
@@ -541,7 +580,7 @@ impl Index {
 
     /// Gather the given positions (preserving name and datetime tz). # Errors: `Index`/`Value`/`Memory` on out-of-bounds or invalid labels.
     pub fn take(&self, idx: &[usize]) -> Result<Index> {
-        self.take_in_budget(idx, &mut crate::MemoryBudget::ephemeral_host())
+        self.take_in_budget(idx, &mut crate::MemoryBudget::unbounded())
     }
 
     #[doc(hidden)]
@@ -600,12 +639,17 @@ impl Index {
     /// The positions that sort the index by label (`sort_index`). Numeric kinds
     /// sort numerically, a string index lexicographically.
     #[doc(hidden)] pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
-        let budget = crate::MemoryBudget::host_default();
-        let ws = budget.workspace("row positions for index sorting");
-        let mut idx_buf = ws.vec::<usize>(self.len())?;
-        for i in 0..self.len() {
-            idx_buf.try_push(i, &ws)?;
-        }
+        let mut budget = crate::MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut idx_buf = {
+            let mut sink = scope.sink("row positions for index sorting");
+            let mut idx_buf = sink.vec::<usize>(self.len())?;
+            for i in 0..self.len() {
+                idx_buf.try_push(i, &mut sink)?;
+            }
+            idx_buf
+        };
+        scope.commit();
         let idx = idx_buf.as_mut_slice();
         let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
         match &self.kind {
@@ -624,18 +668,20 @@ impl Index {
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).
     #[doc(hidden)] pub fn to_column(&self) -> Result<Column> {
-        self.to_column_in_budget(&mut crate::MemoryBudget::ephemeral_host())
+        self.to_column_in_budget(&mut crate::MemoryBudget::unbounded())
     }
 
     pub(crate) fn to_column_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let labels = self.range_labels().expect("range index labels");
-                let scope = budget.scope();
-                let workspace = scope.workspace("integer index labels");
-                let mut values = workspace.vec(labels.len())?;
-                for label in labels.iter() { values.try_push(label, &workspace)?; }
-                let column = Column::from_dense_i64_buffer(crate::Buffer::from_admitted(values, &workspace)?);
+                let mut scope = budget.scope();
+                let column = {
+                    let mut sink = scope.sink("integer index labels");
+                    let mut values = sink.vec(labels.len())?;
+                    for label in labels.iter() { values.try_push(label, &mut sink)?; }
+                    Column::from_dense_i64_buffer(sink.buffer(values)?)
+                };
                 scope.commit();
                 column
             }
@@ -713,8 +759,9 @@ impl Index {
     }
 
     /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
-    /// timezone when `tz` is `None`), admitted against `budget`.
-    #[doc(hidden)] pub fn tz_localize(&self, tz: Option<Tz>, budget: &mut crate::MemoryBudget) -> Result<Index> {
+    /// timezone when `tz` is `None`), funding allocations from `sink`.
+    #[doc(hidden)]
+    pub fn tz_localize_in(&self, tz: Option<Tz>, sink: &mut AllocSink<'_, '_>) -> Result<Index> {
         let (values, cur) = match &self.kind {
             IndexKind::Datetime(v, cur) => (v, cur),
             _ => return Err(VolasError::DType("tz_localize requires a DatetimeIndex".into())),
@@ -730,13 +777,34 @@ impl Index {
             None if !cur.is_aware() => return Ok(self.clone()),
             None => Tz::Naive,
         };
-        let n = values.len();
-        let bytes = (n as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
+        let mut loc_sink = sink.with_role("tz_localize index");
+        let shifted = target.localize_values_in(values, cur, &mut loc_sink)?;
+        let buffer = loc_sink.buffer(shifted)?;
+        let kind = IndexKind::Datetime(buffer, target);
+        let labels = ValidatedLabels::check_in(kind, &mut loc_sink)?;
+        let name = match &self.name {
+            Some(name) => {
+                let mut name_sink = loc_sink.with_role("index name");
+                let mut s = name_sink.string(name.len())?;
+                s.try_push_str(name, &mut name_sink)?;
+                Some(s.into_parts().0)
+            }
+            None => None,
+        };
+        let index = Self::from_validated(name, labels);
+        index.admit_storage_in(loc_sink.scope_mut())?;
+        Ok(index)
+    }
+
+    /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
+    /// timezone when `tz` is `None`), admitted against `budget`.
+    #[doc(hidden)]
+    pub fn tz_localize_in_budget(&self, tz: Option<Tz>, budget: &mut crate::MemoryBudget) -> Result<Index> {
         let mut scope = budget.scope();
-        scope.charge_persistent(n, bytes, "tz_localize index")?;
-        let shifted = target.localize_values(values, cur)?;
-        let index = Index::new_in_budget(None, IndexKind::Datetime(shifted.into(), target), &mut scope)?
-            .with_name(self.name.clone());
+        let index = {
+            let mut sink = scope.sink("tz_localize index");
+            self.tz_localize_in(tz, &mut sink)?
+        };
         scope.commit();
         Ok(index)
     }

@@ -66,26 +66,47 @@ impl Column {
         }
     }
 
+    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
+        match &self.data {
+            ColumnValues::F64(b) => b.visit_owners(f),
+            ColumnValues::F32(b) => b.visit_owners(f),
+            ColumnValues::I64(b) | ColumnValues::Datetime(b) => b.visit_owners(f),
+            ColumnValues::I32(b) => b.visit_owners(f),
+            ColumnValues::Bool(b) => b.visit_owners(f),
+            ColumnValues::Str(sb) => {
+                let (offsets, data) = sb.buffers();
+                offsets.visit_owners(f);
+                data.visit_owners(f);
+            }
+        }
+        self.validity.visit_owners(f);
+    }
+
     pub fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
-        dispatch_fixed_buffer!(&self.data, values => values.admit_storage_in(scope), Str(values) => values.admit_storage_in(scope))?;
-        self.validity.admit_storage_in(scope)
+        let mut res = Ok(());
+        self.visit_owners(&mut |visit| {
+            if res.is_ok() {
+                res = visit.admit_in(scope);
+            }
+        });
+        res
     }
 
     /// Convert a validated non-null label column into an [`crate::IndexKind`] without copying.
-    pub(crate) fn to_index_kind(
+    pub(crate) fn to_index_kind_in(
         &self,
         tz: crate::Tz,
-        ws: &crate::materialization::AdmittedWorkspace,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<crate::IndexKind> {
         Ok(match &self.data {
             ColumnValues::Datetime(v) => crate::IndexKind::Datetime(v.clone(), tz),
             ColumnValues::I64(v) => crate::IndexKind::Int64(v.clone()),
             ColumnValues::I32(v) => {
-                let mut labels = ws.vec::<i64>(v.len())?;
+                let mut labels = sink.vec::<i64>(v.len())?;
                 for &x in v.iter() {
-                    labels.try_push(i64::from(x), ws)?;
+                    labels.try_push(i64::from(x), sink)?;
                 }
-                crate::IndexKind::Int64(labels.into_parts().0.into())
+                crate::IndexKind::Int64(sink.buffer(labels)?)
             }
             ColumnValues::Str(v) => crate::IndexKind::Str(v.clone()),
             _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE

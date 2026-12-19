@@ -30,12 +30,12 @@ enum BufferGrowth {
 }
 
 impl BufferGrowth {
-    fn bytes<T>(self) -> u128 {
+    fn bytes<T: Element>(self) -> u128 {
         let capacity = match self {
             Self::Reset => 0,
             Self::Grow(capacity) | Self::Copy(capacity) => capacity,
         };
-        capacity as u128 * std::mem::size_of::<T>() as u128
+        crate::materialization::buffer_bytes::<T>(capacity)
     }
 }
 
@@ -97,12 +97,11 @@ impl<T: Element + Clone> Buffer<T> {
             }
             BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
         };
-        let workspace = scope.workspace("column growth");
-        let bytes = (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128);
-        drop(workspace.reserve(capacity, bytes)?);
-        let mut values = workspace.vec(capacity)?;
-        values.try_extend_from_slice(self.as_slice(), &workspace)?;
-        let output = Self::from_admitted(values, &workspace)?;
+        let mut sink = scope.sink("column growth");
+        let mut values = sink.vec(capacity)?;
+        values.try_extend_from_slice(self.as_slice(), &mut sink)?;
+        let output = sink.buffer(values)?;
+        drop(sink);
         output.facts.update(u64::MAX, self.facts.load());
         if output.nan_state() == IMMUTABLE_UNKNOWN { output.set_nan_state(UNKNOWN); }
         if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN { output.set_input_state(UNKNOWN); }
@@ -130,13 +129,13 @@ impl<T: Element + Clone> Buffer<T> {
     }
 
     /// Copy `[start, end)` into its own mutable owner with room for `spare` future
-    /// appends, funded on `scope`.
+    /// appends, funded from `sink` and preserving NaN/input facts.
     pub(crate) fn try_slice_with_spare_in(
         &self,
         start: usize,
         end: usize,
         spare: usize,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut crate::materialization::AllocSink<'_, '_>,
     ) -> crate::Result<Buffer<T>> {
         let source = &self.as_slice()[start..end];
         let total = source
@@ -148,40 +147,9 @@ impl<T: Element + Clone> Buffer<T> {
         } else {
             UNKNOWN
         };
-        let workspace = scope.workspace("buffer slice values");
-        let mut values = workspace.vec(total)?;
-        values.try_extend_from_slice(source, &workspace)?;
-        let out = Buffer::from_admitted(values, &workspace)?;
-        out.set_nan_state(nan);
-        out.set_input_state(self.subrange_input_state());
-        Ok(out)
-    }
-
-    /// Copy `[start, end)` into its own mutable owner with room for `spare` future
-    /// appends, carved from `batch` and preserving NaN/input facts.
-    pub(crate) fn try_slice_with_spare_in_batch(
-        &self,
-        start: usize,
-        end: usize,
-        spare: usize,
-        batch: &mut crate::materialization::AdmittedBatch,
-    ) -> crate::Result<Buffer<T>> {
-        let source = &self.as_slice()[start..end];
-        let total = source
-            .len()
-            .checked_add(spare)
-            .ok_or_else(|| crate::materialization::capacity_overflow("buffer slice values"))?;
-        let nan = if self.nan_state() == NO_NAN {
-            NO_NAN
-        } else {
-            UNKNOWN
-        };
-        let mut values = batch.take_vec::<T>(total, "buffer slice values")?;
-        if !source.is_empty() {
-            values.resize_within_capacity(source.len(), source[0]);
-            values.as_mut_slice().copy_from_slice(source);
-        }
-        let out = batch.take_buffer(values)?;
+        let mut values = sink.vec::<T>(total)?;
+        values.try_extend_from_slice(source, sink)?;
+        let out = sink.buffer(values)?;
         out.set_nan_state(nan);
         out.set_input_state(self.subrange_input_state());
         Ok(out)

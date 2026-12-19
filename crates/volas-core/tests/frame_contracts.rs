@@ -1,5 +1,5 @@
 use volas_core::datetime::{epoch_value_to_ns, TimeUnit, NAT};
-use volas_core::materialization::MemoryBudget;
+use volas_core::materialization::{BudgetLedgerHandle, MemoryBudget};
 use volas_core::missing::{joint_cell_fact, CellFact, JointCellFact};
 use volas_core::{
     CastTarget, CellWrite, Column, DType, DataFrame, Index, IndexKind, MembershipInput,
@@ -10,7 +10,7 @@ use volas_core::{
 fn replacing_a_dtype_binds_the_next_write_to_the_new_column() {
     let mut frame = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0, 2.0])], None).unwrap();
     let original = frame.try_clone().unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     frame.set_column_in_budget("x", Column::i32(vec![1, 2]), &mut budget).unwrap();
     let writes = [CellWrite { col: 0, rows: vec![1], values: Column::i64(vec![9]) }];
     frame.stage_cell_writes(&writes, &mut budget).unwrap().land();
@@ -21,7 +21,7 @@ fn replacing_a_dtype_binds_the_next_write_to_the_new_column() {
 #[test]
 fn explicit_and_lossless_casts_share_exact_numeric_and_missing_facts() {
     let source = Column::f64_with(vec![0.0, f64::NAN, 1.25], volas_core::Validity::from_valid_iter(3, [false, true, true]).unwrap()).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let explicit = source.astype_in_budget(CastTarget::DType(DType::F32), &mut budget).unwrap();
     let lossless = source.convert_lossless(DType::F32, &mut budget).unwrap();
     assert!(explicit.equals(&lossless));
@@ -46,24 +46,25 @@ fn a_failing_late_write_preserves_the_frame_its_view_and_its_budget() {
         None,
     ).unwrap();
     let view = frame.try_clone().unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     let mut scope = budget.scope();
     frame.admit_storage_in(&mut scope).unwrap();
     scope.commit();
-    let before = budget.committed();
+    let before = budget_h.committed();
     let writes = [
         CellWrite { col: 0, rows: vec![0], values: Column::i64(vec![3]) },
         CellWrite { col: 1, rows: vec![1], values: Column::f64(vec![2.5]) },
     ];
     assert!(matches!(frame.stage_cell_writes(&writes, &mut budget), Err(VolasError::PrecisionLoss(_))));
-    assert_eq!(budget.committed(), before);
+    assert_eq!(budget_h.committed(), before);
     assert!(frame.equals(&view));
     assert_eq!(view.columns()[0], Column::f64(vec![1.0, 2.0]));
 }
 
 #[test]
 fn membership_never_matches_a_rounded_candidate() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let source = Column::f32(vec![(1 << 24) as f32, ((1 << 24) + 2) as f32]);
     let probes = [MembershipValue::Scalar(Scalar::I64((1 << 24) + 1)),
         MembershipValue::Scalar(Scalar::I64((1 << 24) + 2))];
@@ -107,11 +108,12 @@ fn membership_never_matches_a_rounded_candidate() {
 
 #[test]
 fn later_nat_precedes_earlier_duplicate_and_order_diagnostics() {
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     for labels in [[2, 2, NAT], [2, 1, NAT]] {
         let error = Index::new_in_budget(None, IndexKind::Datetime(labels.to_vec().into(), Tz::Utc), &mut budget).unwrap_err();
         assert!(matches!(error, VolasError::Value(message) if message.contains("without NaT")));
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(budget_h.committed(), 0);
     }
 }
 
@@ -131,12 +133,12 @@ fn records_round_trip_float_bits_validity_text_and_label_kinds() {
         vec![f64_cells, Column::str_from_options([Some("β".into()), Some("".into()), None])],
         Some(Index::integer_range(Some("step".into()), 9, -2, 3).unwrap()),
     ).unwrap();
-    let mut budget = MemoryBudget::host_default();
-    let scope = budget.scope();
-    let workspace = scope.workspace("test record");
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut workspace = scope.sink("test record");
     let mut bytes = workspace.vec(0).unwrap();
-    source.encode_record(&mut bytes, &workspace).unwrap();
-    let mut decode_budget = MemoryBudget::host_default();
+    source.encode_record(&mut bytes, &mut workspace).unwrap();
+    let mut decode_budget = MemoryBudget::unbounded();
     let recovered = DataFrame::decode_record(bytes.as_slice(), &mut decode_budget).unwrap();
     assert!(source.equals(&recovered));
     assert_eq!(recovered.index().range_parameters(), Some((9, -2, 3)));
@@ -148,34 +150,39 @@ fn records_round_trip_float_bits_validity_text_and_label_kinds() {
     let empty_out = DataFrame::from_columns(vec![], vec![], 0).unwrap();
     for frame in [empty, empty_out] {
         let mut bytes = workspace.vec(0).unwrap();
-        frame.encode_record(&mut bytes, &workspace).unwrap();
+        frame.encode_record(&mut bytes, &mut workspace).unwrap();
         let out = DataFrame::decode_record(bytes.as_slice(), &mut decode_budget).unwrap();
         assert!(frame.equals(&out));
         assert_eq!(out.height(), frame.height());
     }
+    drop(workspace);
+    scope.commit();
 }
 
 #[test]
 fn truncated_trailing_and_invalid_text_records_rollback() {
-    let mut budget = MemoryBudget::host_default();
-    let scope = budget.scope();
-    let workspace = scope.workspace("test record");
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut workspace = scope.sink("test record");
     let mut record = workspace.vec(0).unwrap();
     let source = Column::str(vec!["last".into()]);
-    source.encode_record(&mut record, &workspace).unwrap();
-    let mut decode_budget = MemoryBudget::host_default();
+    source.encode_record(&mut record, &mut workspace).unwrap();
+    let decode_h = BudgetLedgerHandle::tracked();
+    let mut decode_budget = decode_h.open_budget();
     assert!(Column::decode_record(record.as_slice(), &mut decode_budget).unwrap().equals(&source));
     let mut bad_text = record.as_slice().to_vec();
     *bad_text.last_mut().unwrap() = 0xff;
     for bytes in [&bad_text[..], &record.as_slice()[..record.len() - 1]] {
         assert!(Column::decode_record(bytes, &mut decode_budget).is_err());
-        assert_eq!(decode_budget.committed(), 0);
+        assert_eq!(decode_h.committed(), 0);
     }
 
     let frame = DataFrame::from_columns(vec![], vec![], 3).unwrap();
     let mut record = workspace.vec(0).unwrap();
-    frame.encode_record(&mut record, &workspace).unwrap();
-    record.try_push(1, &workspace).unwrap();
+    frame.encode_record(&mut record, &mut workspace).unwrap();
+    record.try_push(1, &mut workspace).unwrap();
+    drop(workspace);
+    scope.commit();
     assert!(DataFrame::decode_record(record.as_slice(), &mut decode_budget).is_err());
-    assert_eq!(decode_budget.committed(), 0);
+    assert_eq!(decode_h.committed(), 0);
 }

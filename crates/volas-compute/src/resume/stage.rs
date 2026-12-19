@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::Result;
 use crate::Clock;
 
@@ -19,12 +19,11 @@ use crate::raw::indicators::{FiniteKind, MaKind, MaStage, RecursiveKind};
 use crate::raw::smoothing::{SmoothingCodec, Stage};
 
 impl StageSpecs {
-    pub(super) fn start_bank(self, rows: usize, workspace: &AdmittedWorkspace) -> Result<Body> {
+    pub(super) fn start_bank(self, rows: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Body> {
         let (mut stages, stages_owner) = workspace.vec(self.len())?.into_parts();
         let (candidates, candidates_owner) = workspace.vec(self.len())?.into_parts();
-        let workspace = workspace.clone();
         for index in 0..self.len() {
-            stages.push(self.at(index).for_prefix(rows).start(&workspace)?);
+            stages.push(self.at(index).for_prefix(rows).start(workspace)?);
         }
         Ok(Body::Bank { stages, candidates, _owners: [stages_owner, candidates_owner] })
     }
@@ -46,11 +45,10 @@ impl StageSpecs {
         rows: usize,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Body> {
         let (mut stages, stages_owner) = workspace.vec(self.len())?.into_parts();
         let (candidates, candidates_owner) = workspace.vec(self.len())?.into_parts();
-        let workspace = workspace.clone();
         let mut offset = 0usize;
         for index in 0..self.len() {
             let spec = self.at_prefix(index, rows);
@@ -58,7 +56,7 @@ impl StageSpecs {
             if offset + width > words.len {
                 return Err(super::invalid_state());
             }
-            stages.push(spec.decode(words.sub(offset, width), cursor, &workspace)?);
+            stages.push(spec.decode(words.sub(offset, width), cursor, workspace)?);
             offset += width;
         }
         if offset != words.len {
@@ -300,7 +298,7 @@ impl StageSpec {
         }
     }
 
-    pub(super) fn start(self, workspace: &AdmittedWorkspace) -> Result<StageState> {
+    pub(super) fn start(self, workspace: &mut AllocSink<'_, '_>) -> Result<StageState> {
         Ok(match self {
             Self::Smooth { codec, kind, .. } => {
                 StageState::Smooth(Box::new([Stage::cascade(codec, kind.is_t3()); 6]))
@@ -410,7 +408,7 @@ impl StageSpec {
         self,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<StageState> {
         match self {
             Self::Window(spec) => {
@@ -475,7 +473,7 @@ impl StageState {
         value: Option<f64>,
         clock: Clock,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<Projection>> {
         Ok(match (self, spec) {
             (Self::Smooth(stages), spec @ StageSpec::Smooth { .. }) => {

@@ -5,7 +5,7 @@ use std::ops::Deref;
 use crate::Result;
 
 use super::state::RefHandle;
-use super::{AdmittedWorkspace, AllocationOwner};
+use super::{AllocSink, AllocationOwner};
 
 /// Budget-admitted shared pointer backed by a single fallible heap allocation.
 pub struct AdmittedArc<T> {
@@ -52,12 +52,11 @@ impl<T> AdmittedArc<T> {
         RefHandle::<T, AllocationOwner>::allocation_bytes()
     }
 
-    /// Admit and fallibly heap-allocate a shared `value` on `ws`.
-    pub fn try_new(value: T, ws: &AdmittedWorkspace) -> Result<Self> {
+    /// Admit and fallibly heap-allocate a shared `value` on `sink`.
+    pub fn try_new(value: T, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
         let bytes = Self::allocation_bytes();
-        let reservation = ws.reserve(1, bytes)?;
-        let owner = reservation.into_owner(bytes)?;
-        Self::from_parts(value, owner, ws.role)
+        let owner = sink.carve_owner(1, bytes)?;
+        Self::from_parts(value, owner, sink.role())
     }
 
     pub(super) fn from_parts(value: T, owner: AllocationOwner, role: &'static str) -> Result<Self> {
@@ -91,15 +90,15 @@ impl<T> AdmittedArc<T> {
         this.inner.get_mut()
     }
 
-    /// Ensure exclusive mutable access, funding a clone via `ws` when shared.
-    pub fn try_make_mut<'a>(this: &'a mut Self, ws: &AdmittedWorkspace) -> Result<&'a mut T>
+    /// Ensure exclusive mutable access, funding a clone via `sink` when shared.
+    pub fn try_make_mut<'a>(this: &'a mut Self, sink: &mut AllocSink<'_, '_>) -> Result<&'a mut T>
     where
         T: Clone,
     {
         if this.inner.strong_count() == 1 {
             return Ok(this.inner.get_mut().expect("sole strong reference"));
         }
-        let cloned = Self::try_new(this.inner.get().clone(), ws)?;
+        let cloned = Self::try_new(this.inner.get().clone(), sink)?;
         *this = cloned;
         Ok(this.inner.get_mut().expect("fresh single-owner handle"))
     }

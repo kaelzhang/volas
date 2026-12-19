@@ -98,16 +98,16 @@ fn main() {
     let opts = IndicatorOptions::default();
     let kernel = |d: &str| -> Option<f64> {
         Some(match d {
-            "ma:20" => median_us(iters, || volas_compute::kernels::sma(close, 20, 0, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "ema:12" => median_us(iters, || volas_compute::kernels::ema_seeded(close, 12, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "macd" => median_us(iters, || ind::macd(close, 12, 26, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "macd.signal" => median_us(iters, || ind::macd_signal(close, 12, 26, 9, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "boll.upper" => median_us(iters, || ind::boll_upper(close, 20, 2.0, 0, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "bbw" => median_us(iters, || ind::bbw(close, 20, 0, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "rsi:14" => median_us(iters, || ind::rsi(close, 14, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "atr:14" => median_us(iters, || ind::atr(high, low, close, 14, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "llv:10" => median_us(iters, || ind::llv(low, 10, opts, &mut MemoryBudget::host_default()).unwrap()),
-            "hhv:10" => median_us(iters, || ind::hhv(high, 10, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "ma:20" => median_us(iters, || volas_compute::kernels::sma(close, 20, 0, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "ema:12" => median_us(iters, || volas_compute::kernels::ema_seeded(close, 12, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "macd" => median_us(iters, || ind::macd(close, 12, 26, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "macd.signal" => median_us(iters, || ind::macd_signal(close, 12, 26, 9, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "boll.upper" => median_us(iters, || ind::boll_upper(close, 20, 2.0, 0, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "bbw" => median_us(iters, || ind::bbw(close, 20, 0, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "rsi:14" => median_us(iters, || ind::rsi(close, 14, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "atr:14" => median_us(iters, || ind::atr(high, low, close, 14, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "llv:10" => median_us(iters, || ind::llv(low, 10, opts, &mut MemoryBudget::unbounded()).unwrap()),
+            "hhv:10" => median_us(iters, || ind::hhv(high, 10, opts, &mut MemoryBudget::unbounded()).unwrap()),
             _ => return None,
         })
     };

@@ -49,12 +49,15 @@ impl RowStride {
         if usize::try_from(self.last()?).is_err() {
             return Err(VolasError::Index("row stride is out of bounds".into()));
         }
-        let budget = MemoryBudget::host_default();
-        let ws = budget.workspace("strided row positions");
-        let mut positions = ws.vec::<usize>(self.len)?;
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("strided row positions");
+        let mut positions = sink.vec::<usize>(self.len)?;
         for pos in self.iter() {
-            positions.try_push(pos, &ws)?;
+            positions.try_push(pos, &mut sink)?;
         }
+        drop(sink);
+        scope.commit();
         Ok(positions.into_parts().0)
     }
 }
@@ -183,9 +186,9 @@ impl RangeLabels {
     }
 
     pub(super) fn materialize(self, budget: &mut crate::MemoryBudget) -> Result<Vec<i64>> {
-        let scope = budget.scope();
-        let workspace = scope.workspace("integer index labels");
-        let labels = workspace.vec::<i64>(self.len)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("integer index labels");
+        let labels = sink.vec::<i64>(self.len)?;
         let (mut labels, _owner) = labels.into_parts();
         // A plain integer range avoids adding its first label in each SIMD chunk.
         // The last i64 label can exist even when its exclusive end cannot.
@@ -194,6 +197,7 @@ impl RangeLabels {
         } else {
             self.extend_at(&mut labels, 0..self.len);
         }
+        drop(sink);
         scope.commit();
         Ok(labels)
     }

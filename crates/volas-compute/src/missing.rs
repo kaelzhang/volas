@@ -6,7 +6,7 @@ use volas_core::Validity;
 use crate::IndicatorOptions;
 use std::ops::Range;
 
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
+use volas_core::materialization::{AdmittedVec, AllocSink};
 use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use volas_core::{Column, NanPolicy, Result, VolasError};
 
@@ -241,18 +241,43 @@ pub fn observation_end(
 }
 
 impl ObservationPlan {
-    pub(crate) fn classify(
+    pub(crate) fn structural_bytes(
         rows: Range<usize>,
-        workspace: &AdmittedWorkspace,
         classify: impl Fn(usize) -> KernelRow,
-    ) -> Result<Self> {
-        Self::classify_with_preflight(rows, workspace, |_, _| 0, classify)
+    ) -> u128 {
+        if rows.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut participating = rows.end..rows.end;
+        let mut all_values = true;
+        for absolute in rows.clone() {
+            let class = classify(absolute);
+            all_values &= class == KernelRow::Value;
+            if class != KernelRow::Gap {
+                if count == 0 {
+                    participating.start = absolute;
+                }
+                count += 1;
+                participating.end = absolute + 1;
+            }
+        }
+        let classes_bytes = if all_values {
+            0
+        } else {
+            volas_core::materialization::vec_bytes::<KernelRow>(rows.len())
+        };
+        let selected_bytes = if count == participating.len() {
+            0
+        } else {
+            volas_core::materialization::vec_bytes::<usize>(count)
+        };
+        classes_bytes.saturating_add(selected_bytes)
     }
 
-    pub(crate) fn classify_with_preflight(
+    pub(crate) fn classify(
         rows: Range<usize>,
-        workspace: &AdmittedWorkspace,
-        extra_bytes: impl FnOnce(bool, bool) -> u128,
+        sink: &mut AllocSink<'_, '_>,
         classify: impl Fn(usize) -> KernelRow,
     ) -> Result<Self> {
         let mut count = 0usize;
@@ -270,46 +295,39 @@ impl ObservationPlan {
             }
         }
         let dense_participating = count == participating.len();
-        let classes_bytes = if all_values {
-            0
-        } else {
-            (rows.len() as u128).saturating_mul(size_of::<KernelRow>() as u128)
-        };
-        let selected_bytes = if dense_participating {
-            0
-        } else {
-            (count as u128).saturating_mul(size_of::<usize>() as u128)
-        };
-        let extra = extra_bytes(all_values, dense_participating);
-        let preflight = classes_bytes
-            .saturating_add(selected_bytes)
-            .saturating_add(extra);
-        if preflight > 0 {
-            drop(workspace.reserve(rows.len(), preflight)?);
-        }
         let classes = if all_values {
             None
         } else {
-            let mut classes = workspace.vec(rows.len())?;
+            let mut classes = sink.vec(rows.len())?;
             for row in rows.clone() {
-                classes.try_push(classify(row), workspace)?;
+                classes.try_push(classify(row), sink)?;
             }
             Some(classes)
         };
         let selected = if dense_participating {
             None
         } else {
-            let mut selected = workspace.vec(count)?;
+            let mut selected = sink.vec(count)?;
             if let Some(classes) = &classes {
                 for (offset, class) in classes.as_slice().iter().enumerate() {
                     if *class != KernelRow::Gap {
-                        selected.try_push(rows.start + offset, workspace)?;
+                        selected.try_push(rows.start + offset, sink)?;
                     }
                 }
             }
             Some(selected)
         };
         Ok(Self { rows, participating, selected, classes })
+    }
+
+    pub(crate) fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        if let Some(classes) = self.classes {
+            sink.reclaim_scratch(classes)?;
+        }
+        if let Some(selected) = self.selected {
+            sink.reclaim_scratch(selected)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn row(&self, absolute: usize) -> KernelRow {
@@ -342,24 +360,33 @@ pub(crate) fn scatter_f64_column(
     len: usize,
     positions: &[usize],
     compact: &Column,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<Column> {
-    let mut values = workspace.vec(len)?;
-    let mut validity = volas_core::AdmittedValidityBuilder::new(len, workspace)?;
+    let mut values = sink.vec(len)?;
     let mut obs = 0usize;
     for row in 0..len {
         if obs < positions.len() && positions[obs] == row {
             let ok = compact.is_valid(obs);
-            values.try_push(if ok { compact.get_f64(obs) } else { 0.0 }, workspace)?;
-            validity.push(ok)?;
+            values.try_push(if ok { compact.get_f64(obs) } else { 0.0 }, sink)?;
             obs += 1;
         } else {
-            values.try_push(0.0, workspace)?;
-            validity.push(false)?;
+            values.try_push(0.0, sink)?;
         }
     }
-    let validity = validity.finish()?;
-    crate::buf::f64_column_from_admitted(values, validity, workspace)
+    let validity = {
+        let mut valid = sink.validity(len)?;
+        let mut obs = 0usize;
+        for row in 0..len {
+            if obs < positions.len() && positions[obs] == row {
+                valid.push(compact.is_valid(obs))?;
+                obs += 1;
+            } else {
+                valid.push(false)?;
+            }
+        }
+        valid.finish()?
+    };
+    crate::buf::f64_column_from_admitted(values, validity, sink)
 }
 
 /// Whether every input has the same length — the shape a multi-input kernel that reads
@@ -450,10 +477,10 @@ mod tests {
         rows: Range<usize>,
         clock: KernelClock,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<ObservationPlan> {
         validate_inputs(inputs, &rows, clock, options.nan_policy)?;
-        ObservationPlan::classify(rows, workspace, |row| classify_row(inputs, row, options.nan_policy))
+        ObservationPlan::classify(rows, sink, |row| classify_row(inputs, row, options.nan_policy))
     }
 
     impl ObservationPlan {
@@ -461,7 +488,7 @@ mod tests {
             &self,
             values: Vec<f64>,
             validity: Validity,
-            workspace: &AdmittedWorkspace,
+            sink: &mut AllocSink<'_, '_>,
         ) -> Result<Column> {
             let count = self.observed_before(self.rows.end);
             if values.len() != count || !validity.covers(count) {
@@ -471,22 +498,31 @@ mod tests {
                 return Column::f64_with(values, validity);
             }
             let len = self.rows.len();
-            let mut output = workspace.vec(len)?;
-            let mut out_validity = volas_core::AdmittedValidityBuilder::new(len, workspace)?;
+            let mut output = sink.vec(len)?;
             let mut observed = 0;
             for absolute in self.rows.clone() {
                 if self.row(absolute) != KernelRow::Gap {
                     let ok = validity.is_valid(observed);
-                    output.try_push(if ok { values[observed] } else { 0.0 }, workspace)?;
-                    out_validity.push(ok)?;
+                    output.try_push(if ok { values[observed] } else { 0.0 }, sink)?;
                     observed += 1;
                 } else {
-                    output.try_push(0.0, workspace)?;
-                    out_validity.push(false)?;
+                    output.try_push(0.0, sink)?;
                 }
             }
-            let out_validity = out_validity.finish()?;
-            crate::buf::f64_column_from_admitted(output, out_validity, workspace)
+            let out_validity = {
+                let mut out_validity = sink.validity(len)?;
+                let mut observed = 0;
+                for absolute in self.rows.clone() {
+                    if self.row(absolute) != KernelRow::Gap {
+                        out_validity.push(validity.is_valid(observed))?;
+                        observed += 1;
+                    } else {
+                        out_validity.push(false)?;
+                    }
+                }
+                out_validity.finish()?
+            };
+            crate::buf::f64_column_from_admitted(output, out_validity, sink)
         }
     }
 
@@ -500,16 +536,19 @@ mod tests {
             vec![0.0, f64::INFINITY, NAN, NAN, 4.0],
             Validity::from_valid_iter(5, [true, true, false, true, true]).unwrap(),
         ).unwrap();
-        let budget = MemoryBudget::host_default();
-        let workspace = budget.workspace("observation test workspace");
-        let rows = plan_observations(&[&source], 1..5, KernelClock::Recursive, IndicatorOptions::default(), &workspace).unwrap();
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("observation test workspace");
+        let rows = plan_observations(&[&source], 1..5, KernelClock::Recursive, IndicatorOptions::default(), &mut sink).unwrap();
         assert!(matches!(rows.observations(), ObservationRows::Selected([1, 3, 4])));
         assert_eq!(rows.observed_before(3), 1);
         assert_eq!(rows.row(1), KernelRow::Value);
         assert_eq!(rows.row(2), KernelRow::Gap);
         assert_eq!(rows.row(3), KernelRow::NaN);
         let validity = Validity::from_valid_iter(3, [true, true, false]).unwrap();
-        let output = rows.publish(vec![f64::INFINITY, NAN, 0.0], validity, &workspace).unwrap();
+        let output = rows.publish(vec![f64::INFINITY, NAN, 0.0], validity, &mut sink).unwrap();
+        drop(sink);
+        scope.commit();
         assert_eq!(output.validity_mask(true).unwrap(), [true, false, true, false]);
         assert_eq!(output.get_f64(0), f64::INFINITY);
         assert!(output.get_f64(2).is_nan());

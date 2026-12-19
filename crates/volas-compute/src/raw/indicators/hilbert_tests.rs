@@ -201,12 +201,14 @@ fn ht_resume_declines_on_short_state() {
 
 #[test]
 fn dcperiod_single_row_matches_the_batch_resume_state() {
-    use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
+    use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
     use crate::{IndicatorCodec, IndicatorKernel};
     use crate::IndicatorOptions;
     let kernel = IndicatorKernel::Hilbert { line: HilbertLine::DcPeriod, second: false };
     let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
-    let ws = workspace();
+    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("indicator codec test");
     for scale in [1.0, 2f64.powi(-800), 2f64.powi(1001)] {
         let prices: Vec<_> = series(120).into_iter().map(|x| x * scale).collect();
         let row = prices.len() - 1;
@@ -216,7 +218,7 @@ fn dcperiod_single_row_matches_the_batch_resume_state() {
         assert_eq!(value.to_bits(), out[0].to_bits());
         assert_bits(&next, &expected, "single-row state");
         assert!(resume_one(kernel.clone(), &[&prices], 0, row + 1, &state).is_err());
-        assert!(codec.restore(&[0.0], &ws).is_err());
+        assert!(codec.restore(&[0.0], &mut ws).is_err());
     }
 }
 

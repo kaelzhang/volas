@@ -2,7 +2,7 @@
 
 use volas_numeric::algebra::{product_needs_recovery, ratio_needs_recovery};
 use volas_numeric::scale::Total;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{FixedWide, Wide};
 
 #[inline(always)]
 pub(super) fn pvt_term(close: f64, prev: f64, volume: f64, scale: f64) -> f64 {
@@ -32,9 +32,10 @@ fn pvt_term_exact(close: f64, prev: f64, volume: f64, scale: f64) -> f64 {
         return (difference.signum() / prev.signum()) * volume;
     }
     let volume = Wide::of(if prev.is_sign_negative() { -volume } else { volume }) * Wide::of(scale);
-    let mut numerator = WideSum::default();
-    numerator.add_float_product(Wide::of(close), volume);
-    numerator.add_float_product(Wide::of(-prev), volume);
+    let numerator = FixedWide::<4>::from_products([
+        (Wide::of(close), volume),
+        (Wide::of(-prev), volume),
+    ]);
     numerator.divided_by(Wide::of(prev.abs()))
 }
 

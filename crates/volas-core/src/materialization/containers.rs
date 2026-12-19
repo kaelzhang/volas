@@ -11,11 +11,10 @@ use allocator_api2::alloc::{AllocError, Allocator};
 
 use crate::{Result, SeededHashBuilder, VolasError};
 
-use super::alloc::WorkspaceLedger;
-use super::budget::CapSource;
+use super::alloc::AllocSink;
+use super::budget::{BudgetLedger, CapSource};
 use super::{
-    capacity_overflow, growth_target, reservation_error, AdmittedWorkspace, AllocationOwner,
-    StateLock,
+    capacity_overflow, growth_target, reservation_error, AllocationOwner, StateLock,
 };
 
 /// Budget-admitted UTF-8 string (drops the `String` before refunding its debit).
@@ -51,33 +50,37 @@ impl AdmittedString {
         self.value.capacity()
     }
 
-    pub fn try_reserve_exact(&mut self, additional: usize, ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<()> {
         let needed = self
             .len()
             .checked_add(additional)
-            .ok_or_else(|| capacity_overflow(ws.role))?;
+            .ok_or_else(|| capacity_overflow(sink.role()))?;
         if needed > self.capacity() {
-            self.replace(needed, ws)?;
+            self.replace(needed, sink)?;
         }
         Ok(())
     }
 
-    pub fn try_push_str(&mut self, s: &str, ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn try_push_str(&mut self, s: &str, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         let needed = self
             .len()
             .checked_add(s.len())
-            .ok_or_else(|| capacity_overflow(ws.role))?;
+            .ok_or_else(|| capacity_overflow(sink.role()))?;
         if needed > self.capacity() {
-            let target = growth_target(self.capacity(), needed, 1, ws);
-            self.replace(target, ws)?;
+            let target = growth_target(self.capacity(), needed, 1, sink);
+            self.replace(target, sink)?;
         }
         self.value.push_str(s);
         Ok(())
     }
 
-    pub fn try_push(&mut self, ch: char, ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn try_push(&mut self, ch: char, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         let mut buf = [0u8; 4];
-        self.try_push_str(ch.encode_utf8(&mut buf), ws)
+        self.try_push_str(ch.encode_utf8(&mut buf), sink)
     }
 
     #[inline]
@@ -90,8 +93,8 @@ impl AdmittedString {
         (self.value, self.owner)
     }
 
-    fn replace(&mut self, capacity: usize, ws: &AdmittedWorkspace) -> Result<()> {
-        let mut replacement = ws.string(capacity)?;
+    fn replace(&mut self, capacity: usize, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        let mut replacement = sink.string(capacity)?;
         replacement.value.push_str(&self.value);
         *self = replacement;
         Ok(())
@@ -106,6 +109,14 @@ pub struct AdmittedDeque<T> {
 }
 
 impl<T> AdmittedDeque<T> {
+    #[inline]
+    pub(super) fn from_parts(values: VecDeque<T>, owner: AllocationOwner) -> Self {
+        Self {
+            values,
+            _owner: owner,
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.values.len()
@@ -136,29 +147,29 @@ impl<T> AdmittedDeque<T> {
         self.values.pop_back()
     }
 
-    pub fn try_push_back(&mut self, value: T, ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn try_push_back(&mut self, value: T, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         if self.values.len() == self.values.capacity() {
             let needed = self
                 .values
                 .len()
                 .checked_add(1)
-                .ok_or_else(|| capacity_overflow(ws.role))?;
-            let target = growth_target(self.values.capacity(), needed, size_of::<T>(), ws);
-            self.replace(target, ws)?;
+                .ok_or_else(|| capacity_overflow(sink.role()))?;
+            let target = growth_target(self.values.capacity(), needed, size_of::<T>(), sink);
+            self.replace(target, sink)?;
         }
         self.values.push_back(value);
         Ok(())
     }
 
-    pub fn try_push_front(&mut self, value: T, ws: &AdmittedWorkspace) -> Result<()> {
+    pub fn try_push_front(&mut self, value: T, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         if self.values.len() == self.values.capacity() {
             let needed = self
                 .values
                 .len()
                 .checked_add(1)
-                .ok_or_else(|| capacity_overflow(ws.role))?;
-            let target = growth_target(self.values.capacity(), needed, size_of::<T>(), ws);
-            self.replace(target, ws)?;
+                .ok_or_else(|| capacity_overflow(sink.role()))?;
+            let target = growth_target(self.values.capacity(), needed, size_of::<T>(), sink);
+            self.replace(target, sink)?;
         }
         self.values.push_front(value);
         Ok(())
@@ -169,8 +180,8 @@ impl<T> AdmittedDeque<T> {
         self.values.iter()
     }
 
-    fn replace(&mut self, capacity: usize, ws: &AdmittedWorkspace) -> Result<()> {
-        let mut replacement = ws.deque(capacity)?;
+    fn replace(&mut self, capacity: usize, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        let mut replacement = sink.deque(capacity)?;
         replacement.values.extend(self.values.drain(..));
         *self = replacement;
         Ok(())
@@ -178,19 +189,23 @@ impl<T> AdmittedDeque<T> {
 }
 
 struct BudgetAllocatorState {
-    /// Up to two simultaneously live table allocations (old + new during rehash).
-    live: [Option<(usize, WorkspaceLedger)>; 2],
-    /// Target workspace ledger for the next allocation.
-    next_ledger: WorkspaceLedger,
+    /// Up to two simultaneously live table allocations `(addr, bytes, ledger)`
+    /// (old + new during rehash).
+    live: [Option<(usize, usize, BudgetLedger)>; 2],
+    /// Target ledger for the next allocation.
+    next_ledger: BudgetLedger,
     next_cap_source: CapSource,
     next_role: &'static str,
+    /// Active only during a `PreReserved` `try_reserve` call; bytes carved here
+    /// are deducted from the caller's `ReservedCredit` immediately on return.
+    pre_reserved_remaining: Option<u128>,
     last_error: Option<VolasError>,
 }
 
 /// Custom `allocator-api2` allocator backing [`AdmittedHashMap`] and
-/// [`AdmittedHashSet`]. Reserves `layout.size()` on `Capacity` *before*
-/// calling `std::alloc::alloc`, refunds on allocation failure, and frees
-/// before refunding on `deallocate`.
+/// [`AdmittedHashSet`]. Reserves `layout.size()` on `Capacity` (or carves from
+/// an active pre-reserved credit) *before* calling `std::alloc::alloc`, refunds
+/// on allocation failure, and frees before refunding on `deallocate`.
 pub(super) struct BudgetAllocator {
     state: StateLock<BudgetAllocatorState>,
 }
@@ -202,24 +217,47 @@ impl std::fmt::Debug for BudgetAllocator {
 }
 
 impl BudgetAllocator {
-    fn new(ws: &AdmittedWorkspace) -> Self {
+    fn from_sink(sink: &mut AllocSink<'_, '_>) -> Self {
+        let role = sink.role();
+        let pre_reserved_remaining = sink.remaining_credit();
+        let next_ledger = sink.scope_mut().ledger().clone();
+        let next_cap_source = sink.scope_mut().cap_source();
         Self {
             state: StateLock::new(BudgetAllocatorState {
                 live: [None, None],
-                next_ledger: ws.ledger.clone(),
-                next_cap_source: ws.cap_source(),
-                next_role: ws.role,
+                next_ledger,
+                next_cap_source,
+                next_role: role,
+                pre_reserved_remaining,
                 last_error: None,
             }),
         }
     }
 
-    fn set_workspace(&self, ws: &AdmittedWorkspace) {
+    fn prepare_sink(&self, sink: &mut AllocSink<'_, '_>) -> Option<u128> {
+        let role = sink.role();
+        let initial_credit = sink.remaining_credit();
+        let next_ledger = sink.scope_mut().ledger().clone();
+        let next_cap_source = sink.scope_mut().cap_source();
         let mut state = self.state.lock();
-        state.next_ledger = ws.ledger.clone();
-        state.next_cap_source = ws.cap_source();
-        state.next_role = ws.role;
+        state.next_ledger = next_ledger;
+        state.next_cap_source = next_cap_source;
+        state.next_role = role;
+        state.pre_reserved_remaining = initial_credit;
         state.last_error = None;
+        initial_credit
+    }
+
+    fn settle_sink(&self, sink: &mut AllocSink<'_, '_>, initial_credit: Option<u128>) {
+        let final_credit = self.state.lock().pre_reserved_remaining.take();
+        if let (Some(before), Some(after)) = (initial_credit, final_credit) {
+            let consumed = before.saturating_sub(after);
+            if consumed > 0 {
+                if let Some(credit) = sink.credit_mut() {
+                    credit.deduct_pre_reserved(consumed);
+                }
+            }
+        }
     }
 
     fn take_error(
@@ -245,35 +283,48 @@ unsafe impl Allocator for BudgetAllocator {
         if layout.size() == 0 {
             return Ok(NonNull::slice_from_raw_parts(NonNull::dangling(), 0));
         }
-        let (target_ledger, cap_source, role) = {
-            let state = self.state.lock();
-            (
-                state.next_ledger.clone(),
-                state.next_cap_source,
-                state.next_role,
-            )
-        };
-
         let bytes = layout.size() as u128;
-        match &target_ledger {
-            WorkspaceLedger::Shared(capacity) => {
-                let ledger = capacity.get();
-                let Ok(bytes_u64) = u64::try_from(bytes) else {
-                    ledger.record_refusal();
-                    self.state.lock().last_error =
-                        Some(ledger.over_budget_error(1, role, ledger.used(), bytes));
-                    return Err(AllocError);
-                };
-                if let Err(used) = ledger.reserve(bytes_u64, bytes_u64) {
-                    self.state.lock().last_error =
-                        Some(ledger.over_budget_error(1, role, used, bytes));
+        let (target_ledger, cap_source, role, from_pre_reserved) = {
+            let mut state = self.state.lock();
+            let ledger = state.next_ledger.clone();
+            let cap_source = state.next_cap_source;
+            let role = state.next_role;
+            if let Some(rem) = &mut state.pre_reserved_remaining {
+                if bytes > *rem {
+                    if let BudgetLedger::Shared(capacity) = &ledger {
+                        capacity.get().record_refusal();
+                    }
+                    state.last_error = Some(cap_source.workspace_exhausted(1, role, bytes));
                     return Err(AllocError);
                 }
+                *rem -= bytes;
+                (ledger, cap_source, role, true)
+            } else {
+                (ledger, cap_source, role, false)
             }
-            WorkspaceLedger::Ephemeral { limit } => {
-                if bytes > *limit {
-                    self.state.lock().last_error = Some(cap_source.over_limit(1, role, bytes));
-                    return Err(AllocError);
+        };
+
+        if !from_pre_reserved {
+            match &target_ledger {
+                BudgetLedger::Shared(capacity) => {
+                    let ledger = capacity.get();
+                    let Ok(bytes_u64) = u64::try_from(bytes) else {
+                        ledger.record_refusal();
+                        self.state.lock().last_error =
+                            Some(ledger.over_budget_error(1, role, ledger.used(), bytes));
+                        return Err(AllocError);
+                    };
+                    if let Err(used) = ledger.reserve(bytes_u64, bytes_u64) {
+                        self.state.lock().last_error =
+                            Some(ledger.over_budget_error(1, role, used, bytes));
+                        return Err(AllocError);
+                    }
+                }
+                BudgetLedger::Unbounded { limit } => {
+                    if bytes > *limit {
+                        self.state.lock().last_error = Some(cap_source.over_limit(1, role, bytes));
+                        return Err(AllocError);
+                    }
                 }
             }
         }
@@ -281,10 +332,18 @@ unsafe impl Allocator for BudgetAllocator {
         // SAFETY: `layout.size() > 0` checked above.
         let raw = unsafe { std::alloc::alloc(layout) };
         let Some(ptr) = NonNull::new(raw) else {
-            if let WorkspaceLedger::Shared(capacity) = &target_ledger {
-                capacity.get().refund(layout.size() as u64);
+            if from_pre_reserved {
+                let mut state = self.state.lock();
+                if let Some(rem) = &mut state.pre_reserved_remaining {
+                    *rem = rem.saturating_add(bytes);
+                }
+                state.last_error = Some(reservation_error(1, role));
+            } else {
+                if let BudgetLedger::Shared(capacity) = &target_ledger {
+                    capacity.get().refund(layout.size() as u64);
+                }
+                self.state.lock().last_error = Some(reservation_error(1, role));
             }
-            self.state.lock().last_error = Some(reservation_error(1, role));
             return Err(AllocError);
         };
 
@@ -294,7 +353,7 @@ unsafe impl Allocator for BudgetAllocator {
             .iter_mut()
             .find(|slot| slot.is_none())
             .expect("hash table holds at most two live allocations during rehash");
-        *slot = Some((ptr.as_ptr() as usize, target_ledger));
+        *slot = Some((ptr.as_ptr() as usize, layout.size(), target_ledger));
 
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
@@ -312,10 +371,10 @@ unsafe impl Allocator for BudgetAllocator {
             state
                 .live
                 .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|(a, _)| *a == addr))
+                .find(|slot| slot.as_ref().is_some_and(|(a, _, _)| *a == addr))
                 .and_then(Option::take)
         };
-        if let Some((_, WorkspaceLedger::Shared(capacity))) = removed {
+        if let Some((_, _, BudgetLedger::Shared(capacity))) = removed {
             capacity.get().refund(layout.size() as u64);
         }
     }
@@ -328,6 +387,32 @@ pub struct AdmittedHashMap<K, V, S = SeededHashBuilder> {
 }
 
 impl<K: Eq + Hash, V, S: BuildHasher> AdmittedHashMap<K, V, S> {
+    pub(super) fn try_with_capacity(
+        capacity: usize,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Self>
+    where
+        S: Default,
+    {
+        let role = sink.role();
+        if capacity > isize::MAX as usize {
+            return Err(capacity_overflow(role));
+        }
+        let initial_credit = sink.remaining_credit();
+        let alloc = BudgetAllocator::from_sink(sink);
+        let mut inner = hashbrown::HashMap::with_hasher_in(S::default(), alloc);
+        let res = if capacity > 0 {
+            inner
+                .try_reserve(capacity)
+                .map_err(|err| inner.allocator().take_error(err, capacity, role))
+        } else {
+            Ok(())
+        };
+        inner.allocator().settle_sink(sink, initial_credit);
+        res?;
+        Ok(Self { inner })
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.inner.len()
@@ -359,19 +444,36 @@ impl<K: Eq + Hash, V, S: BuildHasher> AdmittedHashMap<K, V, S> {
         self.inner.get_mut(k)
     }
 
-    pub fn try_insert(&mut self, k: K, v: V, ws: &AdmittedWorkspace) -> Result<Option<V>> {
+    #[inline]
+    pub fn contains_key<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.inner.contains_key(k)
+    }
+
+    pub fn try_insert(
+        &mut self,
+        k: K,
+        v: V,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Option<V>> {
         if let Some(slot) = self.inner.get_mut(&k) {
             return Ok(Some(std::mem::replace(slot, v)));
         }
+        let role = sink.role();
         let needed = self
             .inner
             .len()
             .checked_add(1)
-            .ok_or_else(|| capacity_overflow(ws.role))?;
-        self.inner.allocator().set_workspace(ws);
-        self.inner
+            .ok_or_else(|| capacity_overflow(role))?;
+        let initial_credit = self.inner.allocator().prepare_sink(sink);
+        let res = self
+            .inner
             .try_reserve(1)
-            .map_err(|err| self.inner.allocator().take_error(err, needed, ws.role))?;
+            .map_err(|err| self.inner.allocator().take_error(err, needed, role));
+        self.inner.allocator().settle_sink(sink, initial_credit);
+        res?;
         Ok(self.inner.insert(k, v))
     }
 
@@ -387,6 +489,25 @@ impl<K: Eq + Hash, V, S: BuildHasher> AdmittedHashMap<K, V, S> {
     pub fn iter(&self) -> hashbrown::hash_map::Iter<'_, K, V> {
         self.inner.iter()
     }
+
+    #[inline]
+    pub fn keys(&self) -> hashbrown::hash_map::Keys<'_, K, V> {
+        self.inner.keys()
+    }
+}
+
+impl<K, Q, V, S> std::ops::Index<&Q> for AdmittedHashMap<K, V, S>
+where
+    K: Eq + Hash + Borrow<Q>,
+    Q: ?Sized + Eq + Hash,
+    S: BuildHasher,
+{
+    type Output = V;
+
+    #[inline]
+    fn index(&self, key: &Q) -> &V {
+        self.get(key).expect("no entry found for key")
+    }
 }
 
 /// Budget-admitted hash set (defaults to [`SeededHashBuilder`]).
@@ -396,6 +517,32 @@ pub struct AdmittedHashSet<T, S = SeededHashBuilder> {
 }
 
 impl<T: Eq + Hash, S: BuildHasher> AdmittedHashSet<T, S> {
+    pub(super) fn try_with_capacity(
+        capacity: usize,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Self>
+    where
+        S: Default,
+    {
+        let role = sink.role();
+        if capacity > isize::MAX as usize {
+            return Err(capacity_overflow(role));
+        }
+        let initial_credit = sink.remaining_credit();
+        let alloc = BudgetAllocator::from_sink(sink);
+        let mut inner = hashbrown::HashSet::with_hasher_in(S::default(), alloc);
+        let res = if capacity > 0 {
+            inner
+                .try_reserve(capacity)
+                .map_err(|err| inner.allocator().take_error(err, capacity, role))
+        } else {
+            Ok(())
+        };
+        inner.allocator().settle_sink(sink, initial_credit);
+        res?;
+        Ok(Self { inner })
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.inner.len()
@@ -427,98 +574,28 @@ impl<T: Eq + Hash, S: BuildHasher> AdmittedHashSet<T, S> {
         self.inner.remove(value)
     }
 
-    pub fn try_insert(&mut self, value: T, ws: &AdmittedWorkspace) -> Result<bool> {
+    pub fn try_insert(&mut self, value: T, sink: &mut AllocSink<'_, '_>) -> Result<bool> {
         if self.inner.contains(&value) {
             return Ok(false);
         }
+        let role = sink.role();
         let needed = self
             .inner
             .len()
             .checked_add(1)
-            .ok_or_else(|| capacity_overflow(ws.role))?;
-        self.inner.allocator().set_workspace(ws);
-        self.inner
+            .ok_or_else(|| capacity_overflow(role))?;
+        let initial_credit = self.inner.allocator().prepare_sink(sink);
+        let res = self
+            .inner
             .try_reserve(1)
-            .map_err(|err| self.inner.allocator().take_error(err, needed, ws.role))?;
+            .map_err(|err| self.inner.allocator().take_error(err, needed, role));
+        self.inner.allocator().settle_sink(sink, initial_credit);
+        res?;
         Ok(self.inner.insert(value))
     }
 }
 
-impl AdmittedWorkspace {
-    /// Allocate a UTF-8 string with a checked exact capacity request.
-    pub fn string(&self, capacity: usize) -> Result<AdmittedString> {
-        if capacity > isize::MAX as usize {
-            return Err(capacity_overflow(self.role));
-        }
-        let bytes = capacity as u128;
-        let reservation = self.reserve(capacity, bytes)?;
-        let mut value = String::new();
-        value
-            .try_reserve_exact(capacity)
-            .map_err(|_| reservation_error(capacity, self.role))?;
-        let actual = value.capacity() as u128;
-        let owner = reservation.into_owner(actual)?;
-        Ok(AdmittedString { value, owner })
-    }
-
-    /// Allocate a double-ended queue with a checked capacity request.
-    pub fn deque<T>(&self, capacity: usize) -> Result<AdmittedDeque<T>> {
-        let upper_cap = deque_upper_capacity::<T>(capacity, self.role)?;
-        let upper_bytes = Layout::array::<T>(upper_cap)
-            .map_err(|_| capacity_overflow(self.role))?
-            .size() as u128;
-        let reservation = self.reserve(capacity, upper_bytes)?;
-        let mut values = VecDeque::new();
-        values
-            .try_reserve_exact(capacity)
-            .map_err(|_| reservation_error(capacity, self.role))?;
-        let actual = Layout::array::<T>(values.capacity())
-            .map_err(|_| capacity_overflow(self.role))?
-            .size() as u128;
-        let owner = reservation.into_owner(actual)?;
-        Ok(AdmittedDeque {
-            values,
-            _owner: owner,
-        })
-    }
-
-    /// Allocate a hash map backed by `hashbrown` + [`BudgetAllocator`].
-    pub fn hash_map<K: Eq + Hash, V>(&self, capacity: usize) -> Result<AdmittedHashMap<K, V>> {
-        if capacity > isize::MAX as usize {
-            return Err(capacity_overflow(self.role));
-        }
-        let alloc = BudgetAllocator::new(self);
-        let mut inner = hashbrown::HashMap::with_hasher_in(SeededHashBuilder::default(), alloc);
-        if capacity > 0 {
-            inner
-                .try_reserve(capacity)
-                .map_err(|err| inner.allocator().take_error(err, capacity, self.role))?;
-        }
-        Ok(AdmittedHashMap { inner })
-    }
-
-    /// Allocate a hash set backed by `hashbrown` + [`BudgetAllocator`].
-    pub fn hash_set<T: Eq + Hash>(&self, capacity: usize) -> Result<AdmittedHashSet<T>> {
-        if capacity > isize::MAX as usize {
-            return Err(capacity_overflow(self.role));
-        }
-        let alloc = BudgetAllocator::new(self);
-        let mut inner = hashbrown::HashSet::with_hasher_in(SeededHashBuilder::default(), alloc);
-        if capacity > 0 {
-            inner
-                .try_reserve(capacity)
-                .map_err(|err| inner.allocator().take_error(err, capacity, self.role))?;
-        }
-        Ok(AdmittedHashSet { inner })
-    }
-
-    /// Allocate a budget-admitted shared pointer.
-    pub fn arc<T>(&self, value: T) -> Result<super::AdmittedArc<T>> {
-        super::AdmittedArc::try_new(value, self)
-    }
-}
-
-fn deque_upper_capacity<T>(capacity: usize, role: &str) -> Result<usize> {
+pub(super) fn deque_upper_capacity<T>(capacity: usize, role: &str) -> Result<usize> {
     if capacity == 0 || std::mem::size_of::<T>() == 0 {
         return Ok(0);
     }

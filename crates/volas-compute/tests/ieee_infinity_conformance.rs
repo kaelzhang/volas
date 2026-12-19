@@ -246,10 +246,11 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
         for &(scen_name, inf_rows) in scenarios {
             let cols = build_inputs(&kernel, len, inf_rows);
             let refs: Vec<&Column> = cols.iter().collect();
-            let mut budget = MemoryBudget::host_default();
+            let mut budget = MemoryBudget::unbounded();
             let batch = codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap();
 
-            let ws = budget.workspace("ieee infinity conformance");
+            let mut scope = budget.scope();
+            let mut ws = scope.sink("ieee infinity conformance");
 
             if matches!(kernel, IndicatorKernel::TtmSqueeze { .. }) {
                 let cap = codec
@@ -260,26 +261,28 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
                         initial: None,
                     })
                     .unwrap()
-                    .capture(&ws)
+                    .capture(&mut ws)
                     .unwrap();
                 assert_eq!(cap.values.len(), batch.len());
-                let mut st = cap.marks.as_slice()[0].1.fork(&ws).unwrap();
+                let mut st = cap.marks.as_slice()[0].1.fork(&mut ws).unwrap();
                 assert_eq!(
-                    codec.step(&mut st, IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(split), &ws).unwrap(),
+                    codec.step(&mut st, IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(split), &mut ws).unwrap(),
                     IndicatorStep::ReplayRequired
                 );
+                drop(ws);
+                scope.commit();
                 continue;
             }
 
-            let captured = codec.capture(&refs, 0, 0..split, &ws).unwrap();
+            let captured = codec.capture(&refs, 0, 0..split, &mut ws).unwrap();
             let mut words = vec![0.0; captured.word_len()];
             codec.write_words(&captured, &mut words).unwrap();
-            let mut state = codec.restore(&words, &ws).unwrap();
+            let mut state = codec.restore(&words, &mut ws).unwrap();
 
             for i in split..len {
                 let row_vals: Vec<Option<f64>> = cols.iter().map(|c| Some(c.get_f64(i))).collect();
                 let StepOutcome::Value(got) =
-                    codec.advance_row(&mut state, i, &row_vals, codec.clock(), &ws).unwrap()
+                    codec.advance_row(&mut state, i, &row_vals, codec.clock(), &mut ws).unwrap()
                 else {
                     panic!("{name}/{scen_name}: unexpected StepOutcome at row {i}");
                 };
@@ -292,6 +295,8 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
                     assert_bits_equal(batch.get_f64(i), v, &format!("{name}/{scen_name} row {i}"));
                 }
             }
+            drop(ws);
+            scope.commit();
 
             if scen_name == "pos_inf" && preserves_single_pos_inf && batch.is_valid(12) {
                 let v = batch.get_f64(12);
@@ -306,7 +311,7 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
 
 #[test]
 fn non_kernel_indicator_entries_propagate_signed_infinities() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let opts = IndicatorOptions::default();
     let pos = Column::f64(vec![1.0, 2.0, 3.0, f64::INFINITY, 5.0, 6.0]);
     let neg = Column::f64(vec![1.0, 2.0, 3.0, f64::NEG_INFINITY, 5.0, 6.0]);
@@ -348,8 +353,9 @@ fn non_kernel_indicator_entries_propagate_signed_infinities() {
 
 #[test]
 fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
-    let budget = MemoryBudget::host_default();
-    let ws = budget.workspace("malformed state");
+    let mut budget = MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("malformed state");
 
     // 1. Table of malformed carried state blobs passed to IndicatorCodec::restore.
     let codecs = [
@@ -369,9 +375,10 @@ fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
     ];
     for codec in &codecs {
         for &blob in bad_blobs {
-            assert!(codec.restore(blob, &ws).is_err(), "restore must reject malformed blob of len {}", blob.len());
+            assert!(codec.restore(blob, &mut ws).is_err(), "restore must reject malformed blob of len {}", blob.len());
         }
-        assert!(codec.decode_state(&[], &ws).is_err());
-        assert!(codec.decode_state(b"VOLASIS1\x00\x00\x00\x00", &ws).is_err());
+        assert!(codec.decode_state(&[], &mut ws).is_err());
+        assert!(codec.decode_state(b"VOLASIS1\x00\x00\x00\x00", &mut ws).is_err());
     }
+    drop(ws);
 }

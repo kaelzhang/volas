@@ -213,6 +213,11 @@ def test_a_count_past_the_address_space_is_refused_like_any_other():
     _refused("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=Lying('a', length=2**62)))", 2**62, 24, "column labels", 1)
 
 
+# Buffer::<T>::VEC_OWNER_BYTES (152) and Validity::OWNER_BYTES (152 + 144 = 296).
+_BUFFER_OWNER_BYTES = 152
+_VALIDITY_OWNER_BYTES = 296
+
+
 # A zero-stride array declares 2**45 cells over one element of memory: its values are
 # admitted before they are read, wherever NumPy values enter.
 @pytest.mark.parametrize(("code", "size"), [
@@ -232,9 +237,12 @@ def test_a_count_past_the_address_space_is_refused_like_any_other():
 ])
 def test_a_zero_stride_array_past_the_host_is_refused_before_it_is_read(code, size):
     count = 2**45
-    bitmap = count // 8 if "'M8[ns]'" in code else 0
+    mask_only = "df[M]" in code or "(M, 0)" in code
+    has_bitmap = "'M8[ns]'" in code
+    bitmap = count // 8 if has_bitmap else 0
+    owner = 0 if mask_only else _BUFFER_OWNER_BYTES + (_VALIDITY_OWNER_BYTES if has_bitmap else 0)
     storage = "isin values" if "s.isin(" in code else "NumPy values"
-    _refused(code, count, size, storage, held=bitmap)
+    _refused(code, count, size, storage, held=bitmap + owner)
 
 
 # Int64 positions are read where the array holds them, straight into the positions they
@@ -326,8 +334,11 @@ class Shaped:
     ("outcome(lambda: DataFrame({'a': np.ma.array(zero_stride('f8', Z), mask=zero_stride('bool', Z))}))", Z, 9, "NumPy values"),
 ])
 def test_what_python_or_numpy_would_expand_is_admitted_first(code, count, size, storage):
-    bitmap = count // 8 if "'>M8[ns]'" in code or "np.ma.array" in code else 0
-    _refused(_SHAPED + code, count, size, storage, held=bitmap)
+    has_bitmap = "'>M8[ns]'" in code or "np.ma.array" in code
+    has_buffer = has_bitmap or "'i2'" in code
+    bitmap = count // 8 if has_bitmap else 0
+    owner = (_BUFFER_OWNER_BYTES if has_buffer else 0) + (_VALIDITY_OWNER_BYTES if has_bitmap else 0)
+    _refused(_SHAPED + code, count, size, storage, held=bitmap + owner)
 
 
 def test_a_mask_of_another_length_is_refused_before_the_values_expand():
@@ -366,7 +377,8 @@ def test_ordinary_inputs_keep_their_columns():
 
 def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit():
     # 2**40 float64 cells: 8 TiB the allocator would grant, then the host would kill
-    _refused("outcome(lambda: DataFrame({'a': zero_stride('f8', 2**40)}))", 2**40, 8, "NumPy values")
+    _refused("outcome(lambda: DataFrame({'a': zero_stride('f8', 2**40)}))", 2**40, 8, "NumPy values",
+             held=_BUFFER_OWNER_BYTES)
 
 
 # A pickle state is input like any other: an untrusted one naming `range(2**50)` or a

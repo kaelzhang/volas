@@ -12,12 +12,12 @@ use super::{
 use crate::buf::{
     admit_f64_vec, bool_column_from_admitted, contiguous_input,
     dense_batch_output, f64_column_from_admitted, stage_contiguous_inputs,
-    stage_contiguous_slice, try_dense_batch_output,
+    stage_contiguous_slice, try_dense_batch_output, SinkValidity,
 };
 use crate::missing::{validate_inputs_at, KernelClock};
 use crate::raw::indicators::MaStage;
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace};
-use volas_core::{AdmittedValidityBuilder, Column, DType, MemoryBudget, NanPolicy, PhysicalRow, Reduction, Result, VolasError};
+use volas_core::materialization::{AdmittedVec, AllocSink};
+use volas_core::{Column, DType, MemoryBudget, NanPolicy, PhysicalRow, Reduction, Result, VolasError};
 use crate::Clock;
 
 /// Bound column operands anchored at an absolute `origin` row.
@@ -42,14 +42,14 @@ pub struct IndicatorCapture {
     pub marks: AdmittedVec<(usize, IndicatorState)>,
 }
 
-/// Validated indicator capture plan ready to execute against an [`AdmittedWorkspace`].
+/// Validated indicator capture plan ready to execute against an [`AllocSink`].
 pub struct CapturePlan<'a> {
     codec: IndicatorCodec,
     request: CaptureRequest<'a>,
 }
 
 impl CapturePlan<'_> {
-    pub fn capture(self, workspace: &AdmittedWorkspace) -> Result<IndicatorCapture> {
+    pub fn capture(self, sink: &mut AllocSink<'_, '_>) -> Result<IndicatorCapture> {
         let request = self.request;
         let origin = request.input.origin.0;
         let row_start = request.rows.start.0;
@@ -58,32 +58,32 @@ impl CapturePlan<'_> {
         let local_start = row_start - origin;
         let local_end = row_end - origin;
         let local_rows = local_start..local_end;
-        let mut marks_out = workspace.vec::<(usize, IndicatorState)>(request.marks.len())?;
+        let mut marks_out = sink.vec::<(usize, IndicatorState)>(request.marks.len())?;
 
         if let IndicatorKernel::TtmSqueeze { period, bb_mult, kc_mult, on } = self.codec.kernel {
             return self.codec.capture_ttm_squeeze(
-                request, period, bb_mult, kc_mult, on, marks_out, workspace,
+                request, period, bb_mult, kc_mult, on, marks_out, sink,
             );
         }
 
         if matches!(self.codec.kernel, IndicatorKernel::Mavp { .. })
             && request.initial.is_none_or(|s| matches!(s.body, Body::MavpCovered(_)))
         {
-            return self.codec.capture_mavp_covered(request, marks_out, workspace);
+            return self.codec.capture_mavp_covered(request, marks_out, sink);
         }
 
         let out_dtype = self.codec.output_dtype();
         let mut f64_values = if out_dtype == DType::F64 {
-            workspace.vec::<f64>(out_len)?
+            sink.vec::<f64>(out_len)?
         } else {
-            workspace.vec::<f64>(0)?
+            sink.vec::<f64>(0)?
         };
         let mut bool_values = if out_dtype == DType::Bool {
-            workspace.vec::<bool>(out_len)?
+            sink.vec::<bool>(out_len)?
         } else {
-            workspace.vec::<bool>(0)?
+            sink.vec::<bool>(0)?
         };
-        let mut validity = AdmittedValidityBuilder::new(out_len, workspace)?;
+        let mut validity = SinkValidity::new(out_len);
 
         let scalar_tail = PipelineSpec::of(&self.codec.kernel).filter(|spec| spec.can_finish_from_scalar_tail());
         let fresh_mavp_warmup = request.initial.is_some_and(|initial| {
@@ -91,21 +91,21 @@ impl CapturePlan<'_> {
                 && initial.cursor == IndicatorCursor::new(row_start)
         });
         let mut state = if let Some(initial) = request.initial.filter(|_| !fresh_mavp_warmup) {
-            CaptureState::Owned(initial.fork(workspace)?)
+            CaptureState::Owned(initial.fork(sink)?)
         } else if let Some(dense) = self.codec.dense_mavp(
-            request.input.columns, origin, local_rows.clone(), workspace,
+            request.input.columns, origin, local_rows.clone(), sink,
         )? {
             CaptureState::DenseMavp(dense)
         } else if let Some(initial) = request.initial {
-            CaptureState::Owned(initial.fork(workspace)?)
+            CaptureState::Owned(initial.fork(sink)?)
         } else if let Some(spec) = scalar_tail {
-            let pipeline = Pipeline::start_scalar_capture(spec, out_len, workspace)?;
+            let pipeline = Pipeline::start_scalar_capture(spec, out_len, sink)?;
             CaptureState::Owned(self.codec.assemble(
                 IndicatorCursor::new(row_start),
                 Body::Pipeline(Box::new(pipeline)),
             ))
         } else {
-            CaptureState::Owned(self.codec.start_prefix(row_start, out_len, workspace)?)
+            CaptureState::Owned(self.codec.start_prefix(row_start, out_len, sink)?)
         };
 
         let mut marks_iter = request.marks.iter().map(|m| m.0).peekable();
@@ -114,29 +114,29 @@ impl CapturePlan<'_> {
         });
 
         for local_row in local_rows {
-            let value = state.step(request.input.columns, origin, local_row, workspace)?;
+            let value = state.step(request.input.columns, origin, local_row, sink)?;
             for observe in observers.iter_mut().flatten() {
                 observe(local_row);
             }
             if out_dtype == DType::Bool {
-                bool_values.try_push(value.is_some_and(super::decode_bool_word), workspace)?;
+                bool_values.try_push(value.is_some_and(super::decode_bool_word), sink)?;
             } else {
-                f64_values.try_push(value.unwrap_or_default(), workspace)?;
+                f64_values.try_push(value.unwrap_or_default(), sink)?;
             }
-            validity.push(value.is_some())?;
+            validity.push(value.is_some(), sink)?;
             let abs_end = origin + local_row + 1;
             if marks_iter.next_if_eq(&abs_end).is_some() {
-                let mark_state = state.fork_owned(&self.codec, workspace)?;
-                marks_out.try_push((abs_end, mark_state), workspace)?;
+                let mark_state = state.fork_owned(&self.codec, sink)?;
+                marks_out.try_push((abs_end, mark_state), sink)?;
             }
         }
 
-        let end = state.into_owned(&self.codec, workspace)?;
-        let validity = validity.finish()?;
+        let end = state.into_owned(&self.codec, sink)?;
+        let validity = validity.finish(sink)?;
         let values = if out_dtype == DType::Bool {
-            bool_column_from_admitted(bool_values, validity, workspace)?
+            bool_column_from_admitted(bool_values, validity, sink)?
         } else {
-            f64_column_from_admitted(f64_values, validity, workspace)?
+            f64_column_from_admitted(f64_values, validity, sink)?
         };
         Ok(IndicatorCapture { values, end, marks: marks_out })
     }
@@ -183,7 +183,7 @@ impl IndicatorCodec {
         &self,
         request: CaptureRequest<'_>,
         mut marks_out: AdmittedVec<(usize, IndicatorState)>,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<IndicatorCapture> {
         let origin = request.input.origin.0;
         let row_start = request.rows.start.0;
@@ -204,22 +204,23 @@ impl IndicatorCodec {
         )?;
         let specs = self.kernel.stage_specs().expect("MAVP stages");
         let mut state = match request.initial {
-            Some(initial) => initial.fork(workspace)?,
+            Some(initial) => initial.fork(sink)?,
             None => self.assemble(
                 IndicatorCursor::new(row_start),
                 Body::MavpCovered(mavp::covered::Covered::new(row_start)),
             ),
         };
         if out_len == 0 {
+            let empty = sink.vec(0)?;
             let values = f64_column_from_admitted(
-                workspace.vec(0)?,
+                empty,
                 volas_core::Validity::dense(),
-                workspace,
+                sink,
             )?;
             return Ok(IndicatorCapture { values, end: state, marks: marks_out });
         }
-        let mut f64_values = workspace.vec::<f64>(out_len)?;
-        let mut validity = AdmittedValidityBuilder::new(out_len, workspace)?;
+        let mut f64_values = sink.vec::<f64>(out_len)?;
+        let mut validity = SinkValidity::new(out_len);
         let mut marks_iter = request.marks.iter().map(|m| m.0).peekable();
         let mut observers: [_; 2] = std::array::from_fn(|slot| {
             request.input.columns[slot].capture_nan_fact(local_start..local_end)
@@ -230,20 +231,21 @@ impl IndicatorCodec {
                 return Err(invalid_state());
             };
             let (next_cursor, value) =
-                activity.advance(specs, state.cursor, &source, self.options, workspace)?;
+                activity.advance(specs, state.cursor, &source, self.options, sink)?;
             state.cursor = next_cursor;
             for observe in observers.iter_mut().flatten() {
                 observe(local_row);
             }
-            f64_values.try_push(value.unwrap_or_default(), workspace)?;
-            validity.push(value.is_some())?;
+            f64_values.try_push(value.unwrap_or_default(), sink)?;
+            validity.push(value.is_some(), sink)?;
             let abs_end = row + 1;
             if marks_iter.next_if_eq(&abs_end).is_some() {
-                marks_out.try_push((abs_end, state.fork(workspace)?), workspace)?;
+                let forked = state.fork(sink)?;
+                marks_out.try_push((abs_end, forked), sink)?;
             }
         }
-        let validity = validity.finish()?;
-        let values = f64_column_from_admitted(f64_values, validity, workspace)?;
+        let validity = validity.finish(sink)?;
+        let values = f64_column_from_admitted(f64_values, validity, sink)?;
         Ok(IndicatorCapture { values, end: state, marks: marks_out })
     }
 
@@ -258,19 +260,19 @@ impl IndicatorCodec {
         bb_mult: f64,
         kc_mult: f64,
         on: bool,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
         if on {
             let hl = [(0, period - 1)];
             let cl = [(0, period)];
             let omit = self.options.nan_policy == NanPolicy::Omit;
-            crate::column_kernel::batch::evaluate_projected_in_workspace(
+            crate::column_kernel::batch::evaluate_projected_admitted_in(
                 [high, low, close], period, Some([hl.as_slice(), hl.as_slice(), cl.as_slice()]),
-                origin, self.options, workspace, !omit,
+                origin, self.options, sink, !omit,
                 |value| (!omit || !value.is_nan()).then_some(value),
-                |bars, ws, layout| {
+                |bars, sink, layout| {
                     crate::raw::indicators::group_b::ttm_squeeze_on_projected(
-                        bars, period, [bb_mult, kc_mult], &ws,
+                        bars, period, [bb_mult, kc_mult], sink,
                         omit && self.options.window_clock == Clock::Observations,
                         |row, range| {
                             let position = layout.position(row);
@@ -286,10 +288,10 @@ impl IndicatorCodec {
             )
         } else {
             crate::raw::indicators::group_b::validate_momentum_period(period)?;
-            crate::column_kernel::batch::evaluate_projected_in_workspace(
+            crate::column_kernel::batch::evaluate_projected_in(
                 [high, low, close], period.saturating_sub(1).saturating_mul(2), None,
-                origin, self.options, workspace, true, Some,
-                |bars, ws, _| crate::raw::indicators::group_b::ttm_squeeze_momentum_with_workspace(bars, period, &ws),
+                origin, self.options, sink, true, Some,
+                |bars, sink, _| crate::raw::indicators::group_b::ttm_squeeze_momentum_in(bars, period, sink),
             )
         }
     }
@@ -303,7 +305,7 @@ impl IndicatorCodec {
         kc_mult: f64,
         on: bool,
         mut marks_out: AdmittedVec<(usize, IndicatorState)>,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<IndicatorCapture> {
         let origin = request.input.origin.0;
         let row_start = request.rows.start.0;
@@ -318,11 +320,12 @@ impl IndicatorCodec {
         };
         if out_len == 0 {
             let end = match request.initial {
-                Some(initial) => initial.fork(workspace)?,
+                Some(initial) => initial.fork(sink)?,
                 None => make_state(row_start),
             };
+            let empty = sink.vec(0)?;
             let values = f64_column_from_admitted(
-                workspace.vec(0)?, volas_core::Validity::dense(), workspace,
+                empty, volas_core::Validity::dense(), sink,
             )?;
             return Ok(IndicatorCapture { values, end, marks: marks_out });
         }
@@ -331,23 +334,27 @@ impl IndicatorCodec {
         let (h_col, l_col, c_col) = if local_end == full_len {
             (high.clone(), low.clone(), close.clone())
         } else {
-            (high.slice(0, local_end)?, low.slice(0, local_end)?, close.slice(0, local_end)?)
+            (
+                high.slice_in(0, local_end, sink)?,
+                low.slice_in(0, local_end, sink)?,
+                close.slice_in(0, local_end, sink)?,
+            )
         };
         let full_out = self.eval_ttm_squeeze_column(
-            &h_col, &l_col, &c_col, origin, period, bb_mult, kc_mult, on, workspace,
+            &h_col, &l_col, &c_col, origin, period, bb_mult, kc_mult, on, sink,
         )?;
-        let mut f64_values = workspace.vec::<f64>(out_len)?;
-        let mut validity = AdmittedValidityBuilder::new(out_len, workspace)?;
+        let mut f64_values = sink.vec::<f64>(out_len)?;
+        let mut validity = SinkValidity::new(out_len);
         for local_row in local_start..local_end {
             let valid = full_out.is_valid(local_row);
-            f64_values.try_push(if valid { full_out.get_f64(local_row) } else { 0.0 }, workspace)?;
-            validity.push(valid)?;
+            f64_values.try_push(if valid { full_out.get_f64(local_row) } else { 0.0 }, sink)?;
+            validity.push(valid, sink)?;
         }
         for mark in request.marks {
-            marks_out.try_push((mark.0, make_state(mark.0)), workspace)?;
+            marks_out.try_push((mark.0, make_state(mark.0)), sink)?;
         }
-        let validity = validity.finish()?;
-        let values = f64_column_from_admitted(f64_values, validity, workspace)?;
+        let validity = validity.finish(sink)?;
+        let values = f64_column_from_admitted(f64_values, validity, sink)?;
         Ok(IndicatorCapture { values, end: make_state(row_end), marks: marks_out })
     }
     /// Output column dtype produced by this codec.
@@ -361,7 +368,7 @@ impl IndicatorCodec {
     }
 
     pub fn capture(&self, inputs: &[&Column], origin: usize, rows: Range<usize>,
-        workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+        workspace: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
         self.validate_inputs(inputs, origin, &rows)?;
         if let Some(mut dense) = self.dense_mavp(inputs, origin, rows.clone(), workspace)? {
             for _ in rows { dense.step(); }
@@ -376,7 +383,7 @@ impl IndicatorCodec {
     }
 
     fn dense_mavp<'a>(&self, inputs: &[&'a Column], origin: usize, rows: Range<usize>,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<mavp::DenseEma<'a>>> {
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
             return mavp::DenseEma::new(specs, inputs, origin, rows, workspace);
@@ -390,11 +397,12 @@ impl IndicatorCodec {
             if inputs.len() != 3 {
                 return Err(VolasError::Shape("incorrect number of indicator operands".into()));
             }
-            let scope = budget.scope();
-            let workspace = scope.workspace("indicator column bytes");
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("indicator column bytes");
             let col = self.eval_ttm_squeeze_column(
-                inputs[0], inputs[1], inputs[2], origin, period, bb_mult, kc_mult, on, &workspace,
+                inputs[0], inputs[1], inputs[2], origin, period, bb_mult, kc_mult, on, &mut sink,
             )?;
+            drop(sink);
             scope.commit();
             return Ok(col);
         }
@@ -433,34 +441,35 @@ impl IndicatorCodec {
         let mut admitted_output = false;
         let out_dtype = self.kernel.output_dtype();
         let result = (|| {
-            let scope = budget.scope();
-            let workspace = scope.workspace("indicator column bytes");
-            let mut state = self.start_prefix(origin, len, &workspace)?;
-            let mut validity = AdmittedValidityBuilder::new(len, &workspace)?;
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("indicator column bytes");
+            let mut state = self.start_prefix(origin, len, &mut sink)?;
+            let mut validity = SinkValidity::new(len);
             let col = match out_dtype {
                 DType::Bool => {
-                    let mut values = workspace.vec(len)?;
+                    let mut values = sink.vec(len)?;
                     admitted_output = true;
                     for row in 0..len {
-                        let value = state.step_columns(inputs, origin, row, &workspace)?;
-                        values.try_push(value.is_some_and(super::decode_bool_word), &workspace)?;
-                        validity.push(value.is_some())?;
+                        let value = state.step_columns(inputs, origin, row, &mut sink)?;
+                        values.try_push(value.is_some_and(super::decode_bool_word), &mut sink)?;
+                        validity.push(value.is_some(), &mut sink)?;
                     }
-                    let validity = validity.finish()?;
-                    bool_column_from_admitted(values, validity, &workspace)?
+                    let validity = validity.finish(&mut sink)?;
+                    bool_column_from_admitted(values, validity, &mut sink)?
                 }
                 _ => {
-                    let mut values = workspace.vec(len)?;
+                    let mut values = sink.vec(len)?;
                     admitted_output = true;
                     for row in 0..len {
-                        let value = state.step_columns(inputs, origin, row, &workspace)?;
-                        values.try_push(value.unwrap_or_default(), &workspace)?;
-                        validity.push(value.is_some())?;
+                        let value = state.step_columns(inputs, origin, row, &mut sink)?;
+                        values.try_push(value.unwrap_or_default(), &mut sink)?;
+                        validity.push(value.is_some(), &mut sink)?;
                     }
-                    let validity = validity.finish()?;
-                    f64_column_from_admitted(values, validity, &workspace)?
+                    let validity = validity.finish(&mut sink)?;
+                    f64_column_from_admitted(values, validity, &mut sink)?
                 }
             };
+            drop(sink);
             scope.commit();
             Ok(col)
         })();
@@ -602,7 +611,7 @@ impl IndicatorCodec {
                 let cols = <[&Column; 2]>::try_from(inputs).expect("admitted CV operands");
                 dense_batch_output(len, *period, budget, |workspace| {
                     let [close, volume] = stage_contiguous_inputs(cols, workspace)?;
-                    admit_f64_vec(raw::vr_pass_with(&close, &volume, *period, origin, true, workspace)?, workspace)
+                    raw::vr_pass_with(&close, &volume, *period, origin, true, workspace)
                 }).map(Some)
             }
             IndicatorKernel::FiniteComposition(composition) => {
@@ -628,7 +637,7 @@ impl IndicatorCodec {
                 let lookback = fast.lookback().max(slow.lookback());
                 dense_batch_output(len, lookback, budget, |workspace| {
                     let data = contiguous_input(source, workspace)?;
-                    admit_f64_vec(Self::contiguous_difference(&data, *fast, *slow, workspace)?, workspace)
+                    Self::contiguous_difference(&data, *fast, *slow, workspace)
                 }).map(Some)
             }
             IndicatorKernel::RecursivePpo(ppo) => {
@@ -653,7 +662,7 @@ impl IndicatorCodec {
                         };
                         if !(lookback..len).any(selected) { continue; }
                         let start = mavp::covered::alignment(specs, period - min_period);
-                        let values = admitted_generic_ma(&data[start..], stage, workspace)?;
+                        let values = admitted_generic_ma_vec(&data[start..], stage, workspace)?;
                         let dst = out.as_mut_slice();
                         for row in (lookback..len).filter(|&row| selected(row)) {
                             dst[row] = values[row - start];
@@ -677,16 +686,16 @@ impl IndicatorCodec {
 
     fn contiguous_difference(
         data: &[f64], fast: MaStage, slow: MaStage,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Vec<f64>> {
+        workspace: &mut AllocSink<'_, '_>,
+    ) -> Result<AdmittedVec<f64>> {
         use crate::raw::exact_average::RollingNumerator;
         let (fp, _) = fast.parameters();
         let (sp, _) = slow.parameters();
-        let mut main = admitted_generic_ma(data, fast, workspace)?;
-        let slower = admitted_generic_ma(data, slow, workspace)?;
+        let mut main = admitted_generic_ma_vec(data, fast, workspace)?;
+        let slower = admitted_generic_ma_vec(data, slow, workspace)?;
         let mut fast_exact = RollingNumerator::new(data, fp, fast.kind().finite());
         let mut slow_exact = RollingNumerator::new(data, sp, slow.kind().finite());
-        for (row, (fast, slow)) in main.iter_mut().zip(slower).enumerate() {
+        for (row, (fast, slow)) in main.as_mut_slice().iter_mut().zip(slower.as_slice().iter().copied()).enumerate() {
             let left = fast_exact.as_mut().and_then(|state| state.advance(row));
             let right = slow_exact.as_mut().and_then(|state| state.advance(row));
             *fast = Projection::average(*fast, left).difference(Projection::average(slow, right)).value;
@@ -739,40 +748,27 @@ fn dense_ma_admitted(kind: crate::raw::indicators::MaKind, input: &Column) -> bo
 
 fn admitted_generic_ma_vec(
     data: &[f64], stage: MaStage,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<f64>> {
-    use crate::raw::indicators::{self as raw, FiniteKind, MaKind};
-    let (period, _) = stage.parameters();
-    match stage.kind() {
-        MaKind::Finite(FiniteKind::Wma) => {
-            let spill = workspace.admit_wide_spill()?;
-            raw::wma_finite_admitted(data, period, workspace, &spill)
-        }
-        MaKind::Finite(FiniteKind::Trima) => raw::trima_pass_admitted(data, period, workspace),
-        _ => admit_f64_vec(admitted_generic_ma(data, stage, workspace)?, workspace),
-    }
-}
-
-fn admitted_generic_ma(
-    data: &[f64], stage: MaStage,
-    workspace: &AdmittedWorkspace,
-) -> Result<Vec<f64>> {
     use crate::raw::indicators::{self as raw, FiniteKind, MaKind, RecursiveKind};
     let (period, _) = stage.parameters();
-    match stage.kind() {
-        MaKind::Finite(FiniteKind::Sma) => crate::raw::kernels::sma_value_kernel(data, period, workspace),
-        MaKind::Recursive(RecursiveKind::Ema) => raw::ema_pass(data, period, workspace),
+    let raw = match stage.kind() {
         MaKind::Finite(FiniteKind::Wma) => {
             let spill = workspace.admit_wide_spill()?;
-            raw::wma_finite_in(data, period, workspace, &spill)
+            return raw::wma_finite_admitted(data, period, workspace, &spill);
         }
-        MaKind::Recursive(RecursiveKind::Dema) => raw::dema_pass(data, period, workspace),
-        MaKind::Recursive(RecursiveKind::Tema) => raw::tema_pass(data, period, workspace),
-        MaKind::Finite(FiniteKind::Trima) => raw::trima_pass(data, period, workspace),
-        MaKind::Recursive(RecursiveKind::Kama) => raw::kama_pass(data, period, workspace),
-        MaKind::Recursive(RecursiveKind::Mama) => raw::mama_pass(data, 0.5, 0.05, false, workspace),
-        MaKind::Recursive(RecursiveKind::T3) => raw::t3_pass(data, period, 0.7, workspace),
-    }
+        MaKind::Finite(FiniteKind::Trima) => {
+            return raw::trima_pass_admitted(data, period, workspace);
+        }
+        MaKind::Finite(FiniteKind::Sma) => crate::raw::kernels::sma_value_kernel(data, period, workspace)?,
+        MaKind::Recursive(RecursiveKind::Ema) => raw::ema_pass(data, period, workspace)?,
+        MaKind::Recursive(RecursiveKind::Dema) => raw::dema_pass(data, period, workspace)?,
+        MaKind::Recursive(RecursiveKind::Tema) => raw::tema_pass(data, period, workspace)?,
+        MaKind::Recursive(RecursiveKind::Kama) => raw::kama_pass(data, period, workspace)?,
+        MaKind::Recursive(RecursiveKind::Mama) => raw::mama_pass(data, 0.5, 0.05, false, workspace)?,
+        MaKind::Recursive(RecursiveKind::T3) => raw::t3_pass(data, period, 0.7, workspace)?,
+    };
+    admit_f64_vec(raw, workspace)
 }
 
 fn dense_sum(data: &[f64], period: usize, budget: &mut MemoryBudget) -> Result<Option<Column>> {
@@ -803,14 +799,14 @@ enum CaptureState<'a> {
 }
 
 impl CaptureState<'_> {
-    fn step(&mut self, inputs: &[&Column], origin: usize, row: usize, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
+    fn step(&mut self, inputs: &[&Column], origin: usize, row: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Option<f64>> {
         match self {
             Self::Owned(state) => state.step_columns(inputs, origin, row, workspace),
             Self::DenseMavp(state) => Ok(state.step()),
         }
     }
 
-    fn fork_owned(&self, codec: &IndicatorCodec, workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+    fn fork_owned(&self, codec: &IndicatorCodec, workspace: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
         match self {
             Self::Owned(state) => state.fork(workspace),
             Self::DenseMavp(state) => {
@@ -825,7 +821,7 @@ impl CaptureState<'_> {
         }
     }
 
-    fn into_owned(self, codec: &IndicatorCodec, workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+    fn into_owned(self, codec: &IndicatorCodec, workspace: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
         match self {
             Self::Owned(state) => Ok(state),
             Self::DenseMavp(state) => {

@@ -8,8 +8,7 @@ use std::path::Path;
 
 use volas_core::datetime::{self, FractionalSeconds};
 use volas_core::materialization::{
-    capacity_overflow, vec_bytes, AdmittedString, AdmittedVec, AdmittedWorkspace, AllocationOwner,
-    BudgetScope,
+    capacity_overflow, vec_bytes, AdmittedString, AdmittedVec, AllocSink, AllocationOwner,
 };
 use volas_core::{
     Column, ColumnView, DataFrame, Index, IndexKind, InstantNs, MemoryBudget, Result, VolasError,
@@ -84,20 +83,25 @@ impl FloatFormat {
     }
 
     /// Apply this float format specification to `x`.
-    pub fn format(self, x: f64) -> String {
-        let [field_cap, rounded_cap] = self.workspace();
-        let budget = MemoryBudget::host_default();
-        let ws = budget.workspace("CSV float format");
-        let mut field = ws.string(field_cap).expect("host budget admits float scratch");
-        let mut rounded = ws
-            .string(rounded_cap)
-            .expect("host budget admits float scratch");
-        self.write_admitted(x, &mut field, &mut rounded, &ws)
-            .expect("host budget admits float format");
-        field.into_parts().0
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Memory`] if scratch allocation fails under an unbounded
+    /// (host-memory-capped) budget or if the allocator refuses the request.
+    pub fn try_format(self, x: f64) -> Result<String> {
+        let [field_cap, rounded_cap] = self.scratch_caps();
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("CSV float format");
+        let mut field = sink.string(field_cap)?;
+        let mut rounded = sink.string(rounded_cap)?;
+        self.write_admitted(x, &mut field, &mut rounded, &mut sink)?;
+        drop(sink);
+        scope.commit();
+        Ok(field.into_parts().0)
     }
 
-    fn workspace(self) -> [usize; 2] {
+    fn scratch_caps(self) -> [usize; 2] {
         let p = self.precision.unwrap_or(6);
         match self.kind {
             'e' => [p + 8, p + 8],
@@ -111,14 +115,14 @@ impl FloatFormat {
         x: f64,
         field: &mut AdmittedString,
         rounded: &mut AdmittedString,
-        ws: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
         if !x.is_finite() {
-            return fmt_into(field, ws, format_args!("{x}"));
+            return fmt_into(field, sink, format_args!("{x}"));
         }
         let p = self.precision.unwrap_or(6);
         if self.kind == 'f' {
-            return fmt_into(field, ws, format_args!("{x:.p$}"));
+            return fmt_into(field, sink, format_args!("{x:.p$}"));
         }
         let digits = if self.kind == 'g' {
             p.saturating_sub(1)
@@ -126,39 +130,39 @@ impl FloatFormat {
             p
         };
         rounded.clear();
-        fmt_into(rounded, ws, format_args!("{x:.digits$e}"))?;
+        fmt_into(rounded, sink, format_args!("{x:.digits$e}"))?;
         let (mantissa, exponent) = rounded
             .as_str()
             .split_once('e')
             .expect("scientific form");
         let exponent: i32 = exponent.parse().expect("decimal exponent");
         if self.kind == 'e' {
-            fmt_into(field, ws, format_args!("{mantissa}e{exponent:+03}"))
+            fmt_into(field, sink, format_args!("{mantissa}e{exponent:+03}"))
         } else if exponent < -4 || exponent >= p.max(1) as i32 {
             fmt_into(
                 field,
-                ws,
+                sink,
                 format_args!("{}e{exponent:+03}", trim_fraction(mantissa)),
             )
         } else {
             let decimals = (p.max(1) as i64 - 1 - i64::from(exponent)).max(0) as usize;
             rounded.clear();
-            fmt_into(rounded, ws, format_args!("{x:.decimals$}"))?;
+            fmt_into(rounded, sink, format_args!("{x:.decimals$}"))?;
             let trimmed = trim_fraction(rounded.as_str());
-            field.try_push_str(trimmed, ws)
+            field.try_push_str(trimmed, sink)
         }
     }
 }
 
-struct AdmittedFmt<'a> {
+struct AdmittedFmt<'a, 's, 'b> {
     out: &'a mut AdmittedString,
-    ws: &'a AdmittedWorkspace,
+    sink: &'a mut AllocSink<'s, 'b>,
     err: Option<VolasError>,
 }
 
-impl fmt::Write for AdmittedFmt<'_> {
+impl fmt::Write for AdmittedFmt<'_, '_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if let Err(err) = self.out.try_push_str(s, self.ws) {
+        if let Err(err) = self.out.try_push_str(s, self.sink) {
             self.err = Some(err);
             return Err(fmt::Error);
         }
@@ -168,12 +172,12 @@ impl fmt::Write for AdmittedFmt<'_> {
 
 fn fmt_into(
     out: &mut AdmittedString,
-    ws: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
     args: fmt::Arguments<'_>,
 ) -> Result<()> {
     let mut writer = AdmittedFmt {
         out,
-        ws,
+        sink,
         err: None,
     };
     if writer.write_fmt(args).is_err() {
@@ -215,14 +219,36 @@ impl Default for WriteCsvOptions<'static> {
     }
 }
 
+const INDEX_DATETIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f%:z";
+
+fn index_format_scratch_bytes() -> u128 {
+    static BYTES: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let handle = volas_core::BudgetLedgerHandle::tracked();
+        let mut budget = handle.open_budget();
+        let fmt = datetime::Strftime::new_in_budget(INDEX_DATETIME_FORMAT, &mut budget)
+            .expect("constant CSV index strftime format is valid");
+        let bytes = handle.committed();
+        drop(fmt);
+        bytes
+    })
+}
+
 impl WriteCsvOptions<'_> {
-    /// Exact scratch buffer bytes (column precisions, field formatter, and float
-    /// rounding workspace) allocated when serializing `frame` with these options.
+    /// Exact scratch buffer bytes (column precisions, field formatter, float
+    /// rounding workspace, and datetime-index `Strftime` tokens) allocated when
+    /// serializing `frame` with these options.
     pub fn scratch_bytes(&self, frame: &DataFrame) -> u128 {
         let plan = CsvScratchPlan::for_frame(frame, self);
+        let format_bytes = if plan.datetime_index {
+            index_format_scratch_bytes()
+        } else {
+            0
+        };
         vec_bytes::<FractionalSeconds>(plan.selected)
             .saturating_add(vec_bytes::<u8>(plan.field_cap))
             .saturating_add(vec_bytes::<u8>(plan.rounded_cap))
+            .saturating_add(format_bytes)
     }
 }
 
@@ -239,7 +265,7 @@ pub fn write_csv(
     writer: impl std::io::Write,
     opts: &WriteCsvOptions<'_>,
 ) -> std::result::Result<(), IoError> {
-    write_csv_in(frame, writer, opts, &mut MemoryBudget::ephemeral_host())
+    write_csv_in(frame, writer, opts, &mut MemoryBudget::unbounded())
 }
 
 pub fn write_csv_in(
@@ -248,10 +274,15 @@ pub fn write_csv_in(
     opts: &WriteCsvOptions<'_>,
     budget: &mut MemoryBudget,
 ) -> std::result::Result<(), IoError> {
-    let mut writer = writer;
     let mut scope = budget.scope();
-    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut scope, false)?;
-    write_csv_rows(frame, &mut writer, opts, &mut workspace, None)
+    let mut sink = scope.sink("CSV workspace");
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut sink, false)?;
+    let mut out = IoOutput { writer, path: None };
+    write_csv_rows(frame, &mut out, opts, &mut workspace, &mut sink)?;
+    drop(workspace);
+    drop(sink);
+    scope.commit();
+    Ok(())
 }
 
 /// Stream `frame` as RFC-4180 CSV directly to `path` via a buffered file writer.
@@ -265,7 +296,7 @@ pub fn write_csv_path(
     path: &std::path::Path,
     opts: &WriteCsvOptions<'_>,
 ) -> std::result::Result<(), IoError> {
-    write_csv_path_in(frame, path, opts, &mut MemoryBudget::ephemeral_host())
+    write_csv_path_in(frame, path, opts, &mut MemoryBudget::unbounded())
 }
 
 pub fn write_csv_path_in(
@@ -275,9 +306,10 @@ pub fn write_csv_path_in(
     budget: &mut MemoryBudget,
 ) -> std::result::Result<(), IoError> {
     let mut scope = budget.scope();
-    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut scope, false)?;
-    let (buffer, owner) = scope
-        .workspace("CSV writer buffer")
+    let mut sink = scope.sink("CSV workspace");
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut sink, false)?;
+    let (buffer, owner) = sink
+        .with_role("CSV writer buffer")
         .vec(FILE_BUFFER_BYTES)?
         .into_parts();
     let file =
@@ -287,47 +319,50 @@ pub fn write_csv_path_in(
         buffer,
         _owner: owner,
     };
-    write_csv_rows(frame, &mut writer, opts, &mut workspace, Some(path))?;
+    {
+        let mut out = IoOutput {
+            writer: &mut writer,
+            path: Some(path),
+        };
+        write_csv_rows(frame, &mut out, opts, &mut workspace, &mut sink)?;
+    }
     writer
         .flush()
-        .map_err(|error| IoError::io(error, Some(path.to_path_buf())))
+        .map_err(|error| IoError::io(error, Some(path.to_path_buf())))?;
+    drop(writer);
+    drop(workspace);
+    drop(sink);
+    scope.commit();
+    Ok(())
 }
 
-/// Serialize `frame` into a CSV `String` admitted against `budget`.
+/// Serialize `frame` into a budget-admitted CSV string whose charge is released when dropped.
 pub fn frame_to_csv_string(
     frame: &DataFrame,
     opts: &WriteCsvOptions<'_>,
     budget: &mut MemoryBudget,
-) -> Result<String> {
+) -> Result<AdmittedString> {
     let mut scope = budget.scope();
-    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut scope, true)?;
+    let mut sink = scope.sink("CSV workspace");
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut sink, true)?;
     let fields = workspace.precisions.len() + usize::from(opts.index);
     let minimum = frame
         .height()
         .checked_mul(fields)
         .ok_or_else(|| capacity_overflow("CSV bytes"))?;
-    let output = scope.workspace("CSV bytes");
-    let mut writer = BudgetedStringWriter {
-        bytes: output.string(minimum)?,
-        workspace: output,
-        error: None,
+    let mut output = sink.with_role("CSV bytes").string(minimum)?;
+    let result = {
+        let mut writer = StringOutput { bytes: &mut output };
+        write_csv_rows(frame, &mut writer, opts, &mut workspace, &mut sink)
     };
-    let result = write_csv_rows(frame, &mut writer, opts, &mut workspace, None);
-    if let Some(error) = writer.error {
-        return Err(error);
-    }
     if let Err(err) = result {
         return Err(match err {
             IoError::Core(core) => core,
             IoError::Io { source, .. } => VolasError::Value(source.to_string()),
         });
     }
-    let (output, owner) = writer.bytes.into_parts();
-    let capacity = owner.bytes();
     drop(workspace);
-    drop(owner);
-    // The plain String leaves this writer with its capacity charged to the request.
-    scope.charge_persistent(frame.height(), capacity, "CSV bytes")?;
+    drop(sink);
     scope.commit();
     Ok(output)
 }
@@ -392,7 +427,7 @@ impl CsvScratchPlan {
                 match col.view() {
                     ColumnView::F64(..) | ColumnView::F32(..) => {
                         let [formatted, scientific] =
-                            opts.float_format.map_or([32, 0], FloatFormat::workspace);
+                            opts.float_format.map_or([32, 0], FloatFormat::scratch_caps);
                         field_cap = field_cap.max(formatted);
                         rounded_cap = rounded_cap.max(scientific);
                     }
@@ -416,14 +451,13 @@ struct CsvWorkspace {
     field: AdmittedString,
     rounded: AdmittedString,
     index_format: Option<datetime::Strftime<'static>>,
-    workspace: AdmittedWorkspace,
 }
 
 impl CsvWorkspace {
     fn prepare(
         frame: &DataFrame,
         opts: &WriteCsvOptions<'_>,
-        scope: &mut BudgetScope<'_>,
+        sink: &mut AllocSink<'_, '_>,
         string_output: bool,
     ) -> Result<Self> {
         validate_write_options(frame, opts)?;
@@ -435,9 +469,8 @@ impl CsvWorkspace {
 
         let plan = CsvScratchPlan::for_frame(frame, opts);
         let pos_at = |k: usize| opts.columns.map_or(k, |cols| cols[k]);
-        let allocation = scope.workspace("CSV workspace");
-        let prec_ws = allocation.with_role("CSV column precisions");
-        let mut precisions = prec_ws.vec(plan.selected)?;
+        let mut prec_sink = sink.with_role("CSV column precisions");
+        let mut precisions = prec_sink.vec(plan.selected)?;
         for k in 0..plan.selected {
             let precision = match frame.columns()[pos_at(k)].view() {
                 ColumnView::Datetime(values, valid) => datetime_precision(
@@ -447,19 +480,19 @@ impl CsvWorkspace {
                 ),
                 _ => FractionalSeconds::Seconds,
             };
-            precisions.try_push(precision, &prec_ws)?;
+            precisions.try_push(precision, &mut prec_sink)?;
         }
-        let field = allocation
+        drop(prec_sink);
+        let field = sink
             .with_role("CSV field formatting")
             .string(plan.field_cap)?;
-        let rounded = allocation
+        let rounded = sink
             .with_role("CSV float rounding")
             .string(plan.rounded_cap)?;
         let index_format = if plan.datetime_index {
-            let formatter_ws = allocation.with_role("CSV index format");
-            Some(datetime::Strftime::new_in_budget(
-                "%Y-%m-%d %H:%M:%S%.f%:z",
-                &formatter_ws,
+            Some(datetime::Strftime::new_in(
+                INDEX_DATETIME_FORMAT,
+                &mut sink.with_role("CSV index format"),
             )?)
         } else {
             None
@@ -469,7 +502,6 @@ impl CsvWorkspace {
             field,
             rounded,
             index_format,
-            workspace: allocation,
         })
     }
 }
@@ -496,17 +528,59 @@ fn validate_write_options(frame: &DataFrame, opts: &WriteCsvOptions<'_>) -> Resu
     Ok(())
 }
 
+trait CsvOutput {
+    fn write_bytes(
+        &mut self,
+        bytes: &[u8],
+        sink: &mut AllocSink<'_, '_>,
+    ) -> std::result::Result<(), IoError>;
+}
+
+struct IoOutput<'a, W> {
+    writer: W,
+    path: Option<&'a Path>,
+}
+
+impl<W: Write> CsvOutput for IoOutput<'_, W> {
+    fn write_bytes(
+        &mut self,
+        bytes: &[u8],
+        _sink: &mut AllocSink<'_, '_>,
+    ) -> std::result::Result<(), IoError> {
+        self.writer
+            .write_all(bytes)
+            .map_err(|err| IoError::io(err, self.path.map(Path::to_path_buf)))
+    }
+}
+
+struct StringOutput<'a> {
+    bytes: &'a mut AdmittedString,
+}
+
+impl CsvOutput for StringOutput<'_> {
+    fn write_bytes(
+        &mut self,
+        bytes: &[u8],
+        sink: &mut AllocSink<'_, '_>,
+    ) -> std::result::Result<(), IoError> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| VolasError::Value("non-UTF-8 CSV output".into()))?;
+        self.bytes
+            .try_push_str(text, &mut sink.with_role("CSV bytes"))?;
+        Ok(())
+    }
+}
+
 fn write_csv_rows(
     frame: &DataFrame,
-    writer: &mut dyn Write,
+    writer: &mut impl CsvOutput,
     opts: &WriteCsvOptions<'_>,
     workspace: &mut CsvWorkspace,
-    path: Option<&Path>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> std::result::Result<(), IoError> {
     let selected_count = workspace.precisions.len();
     let pos_at = |k: usize| opts.columns.map_or(k, |cols| cols[k]);
 
-    let map_io = |err: io::Error| IoError::io(err, path.map(Path::to_path_buf));
     let field_count = selected_count + usize::from(opts.index);
     if opts.header {
         let index_name = opts.index.then(|| frame.index().name().unwrap_or(""));
@@ -517,8 +591,8 @@ fn write_csv_rows(
             opts.sep,
             field_count,
             true,
-        )
-        .map_err(map_io)?;
+            sink,
+        )?;
     }
 
     for row in 0..frame.height() {
@@ -528,11 +602,7 @@ fn write_csv_rows(
             let label = match frame.index().kind() {
                 IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
                     let value = frame.index().label_at(row).as_i64().unwrap();
-                    fmt_into(
-                        &mut workspace.field,
-                        &workspace.workspace,
-                        format_args!("{value}"),
-                    )?;
+                    fmt_into(&mut workspace.field, sink, format_args!("{value}"))?;
                     Cow::Borrowed(workspace.field.as_str())
                 }
                 IndexKind::Datetime(values, tz) => {
@@ -540,18 +610,12 @@ fn write_csv_rows(
                         .index_format
                         .as_ref()
                         .expect("prepared datetime index format")
-                        .format_into(
-                            InstantNs(values[row]),
-                            tz,
-                            &mut workspace.field,
-                            &workspace.workspace,
-                        )?;
+                        .format_into(InstantNs(values[row]), tz, &mut workspace.field, sink)?;
                     Cow::Borrowed(workspace.field.as_str())
                 }
                 IndexKind::Str(values) => Cow::Borrowed(values.get(row)),
             };
-            write_row_field(writer, &label, opts.sep, field_count, 0, first_row)
-                .map_err(map_io)?;
+            write_row_field(writer, &label, opts.sep, field_count, 0, first_row, sink)?;
         }
         for k in 0..selected_count {
             workspace.field.clear();
@@ -564,7 +628,7 @@ fn write_csv_rows(
                 precision,
                 &mut workspace.field,
                 &mut workspace.rounded,
-                &workspace.workspace,
+                sink,
             )?;
             write_row_field(
                 writer,
@@ -573,70 +637,81 @@ fn write_csv_rows(
                 field_count,
                 k + usize::from(opts.index),
                 first_row,
-            )
-            .map_err(map_io)?;
+                sink,
+            )?;
         }
-        writer.write_all(b"\n").map_err(map_io)?;
+        writer.write_bytes(b"\n", sink)?;
     }
     Ok(())
 }
 
 fn write_csv_row(
-    writer: &mut dyn Write,
+    writer: &mut impl CsvOutput,
     fields: impl Iterator<Item = impl AsRef<str>>,
     sep: u8,
     field_count: usize,
     first_row: bool,
-) -> io::Result<()> {
+    sink: &mut AllocSink<'_, '_>,
+) -> std::result::Result<(), IoError> {
     for (position, field) in fields.enumerate() {
-        write_row_field(writer, field.as_ref(), sep, field_count, position, first_row)?;
+        write_row_field(
+            writer,
+            field.as_ref(),
+            sep,
+            field_count,
+            position,
+            first_row,
+            sink,
+        )?;
     }
-    writer.write_all(b"\n")
+    writer.write_bytes(b"\n", sink)
 }
 
 fn write_row_field(
-    writer: &mut dyn Write,
+    writer: &mut impl CsvOutput,
     field: &str,
     sep: u8,
     field_count: usize,
     position: usize,
     first_row: bool,
-) -> io::Result<()> {
+    sink: &mut AllocSink<'_, '_>,
+) -> std::result::Result<(), IoError> {
     if position != 0 {
-        writer.write_all(&[sep])?;
+        writer.write_bytes(&[sep], sink)?;
     }
     // A singleton empty field resembles a blank line. U+FEFF at byte zero
     // resembles a stream BOM.
     let force_quotes = (field_count == 1 && field.is_empty())
         || (first_row && position == 0 && field.starts_with('\u{feff}'));
-    write_escaped_field(writer, field, sep, force_quotes)
+    write_escaped_field(writer, field, sep, force_quotes, sink)
 }
 
 fn write_escaped_field(
-    writer: &mut dyn Write,
+    writer: &mut impl CsvOutput,
     field: &str,
     sep: u8,
     force_quotes: bool,
-) -> io::Result<()> {
+    sink: &mut AllocSink<'_, '_>,
+) -> std::result::Result<(), IoError> {
     let bytes = field.as_bytes();
     let needs_quotes = force_quotes
         || bytes
             .iter()
             .any(|&b| b == sep || b == b'"' || b == b'\n' || b == b'\r');
     if !needs_quotes {
-        return writer.write_all(bytes);
+        return writer.write_bytes(bytes, sink);
     }
-    writer.write_all(b"\"")?;
+    writer.write_bytes(b"\"", sink)?;
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'"' {
-            writer.write_all(&bytes[start..=i])?;
-            writer.write_all(b"\"")?;
+            writer.write_bytes(&bytes[start..=i], sink)?;
+            writer.write_bytes(b"\"", sink)?;
             start = i + 1;
         }
     }
-    writer.write_all(&bytes[start..])?;
-    writer.write_all(b"\"")
+    writer.write_bytes(&bytes[start..], sink)?;
+    writer.write_bytes(b"\"", sink)
 }
 
 /// Common fractional precision for a sequence of datetime instants.
@@ -672,7 +747,7 @@ fn cell_to_csv<'a>(
     precision: FractionalSeconds,
     field: &'a mut AdmittedString,
     rounded: &mut AdmittedString,
-    ws: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<Cow<'a, str>> {
     if !col.is_valid(i) {
         return Ok(Cow::Borrowed(na_rep));
@@ -680,23 +755,23 @@ fn cell_to_csv<'a>(
     match col.view() {
         ColumnView::F64(v, _) if v[i].is_nan() => return Ok(Cow::Borrowed("NaN")),
         ColumnView::F64(v, _) => match ff {
-            Some(ff) => ff.write_admitted(v[i], field, rounded, ws)?,
-            None => fmt_into(field, ws, format_args!("{:?}", v[i]))?,
+            Some(ff) => ff.write_admitted(v[i], field, rounded, sink)?,
+            None => fmt_into(field, sink, format_args!("{:?}", v[i]))?,
         },
         ColumnView::F32(v, _) if v[i].is_nan() => return Ok(Cow::Borrowed("NaN")),
         ColumnView::F32(v, _) => match ff {
-            Some(ff) => ff.write_admitted(v[i] as f64, field, rounded, ws)?,
-            None => fmt_into(field, ws, format_args!("{:?}", v[i]))?,
+            Some(ff) => ff.write_admitted(v[i] as f64, field, rounded, sink)?,
+            None => fmt_into(field, sink, format_args!("{:?}", v[i]))?,
         },
         ColumnView::Bool(v, _) => return Ok(Cow::Borrowed(if v[i] { "True" } else { "False" })),
-        ColumnView::I64(v, _) => fmt_into(field, ws, format_args!("{}", v[i]))?,
-        ColumnView::I32(v, _) => fmt_into(field, ws, format_args!("{}", v[i]))?,
+        ColumnView::I64(v, _) => fmt_into(field, sink, format_args!("{}", v[i]))?,
+        ColumnView::I32(v, _) => fmt_into(field, sink, format_args!("{}", v[i]))?,
         ColumnView::Str(v, _) => return Ok(Cow::Borrowed(v.get(i))),
         ColumnView::Datetime(v, _) => {
             {
                 let mut writer = AdmittedFmt {
                     out: field,
-                    ws,
+                    sink,
                     err: None,
                 };
                 if datetime::write_ns(&mut writer, v[i]).is_err() {
@@ -709,10 +784,10 @@ fn cell_to_csv<'a>(
             let wanted = precision as usize * 3;
             if digits < wanted {
                 if digits == 0 {
-                    field.try_push('.', ws)?;
+                    field.try_push('.', sink)?;
                 }
                 for _ in 0..(wanted - digits) {
-                    field.try_push('0', ws)?;
+                    field.try_push('0', sink)?;
                 }
             }
         }
@@ -725,33 +800,6 @@ fn trim_fraction(s: &str) -> &str {
         s.trim_end_matches('0').trim_end_matches('.')
     } else {
         s
-    }
-}
-
-struct BudgetedStringWriter {
-    bytes: AdmittedString,
-    workspace: AdmittedWorkspace,
-    error: Option<VolasError>,
-}
-
-impl Write for BudgetedStringWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let text = match std::str::from_utf8(buf) {
-            Ok(text) => text,
-            Err(_) => {
-                self.error = Some(VolasError::Value("non-UTF-8 CSV output".into()));
-                return Err(io::Error::other("non-UTF-8 CSV output"));
-            }
-        };
-        if let Err(error) = self.bytes.try_push_str(text, &self.workspace) {
-            self.error = Some(error);
-            return Err(io::Error::other("CSV budget exceeded"));
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -769,15 +817,17 @@ mod tests {
         .unwrap();
         let opts = WriteCsvOptions::default();
 
-        let mut budget = MemoryBudget::with_cap(Some(1100));
-        {
+        let handle = volas_core::BudgetLedgerHandle::with_cap(1100);
+        let mut budget = handle.open_budget();
+        let preexisting = {
             let mut scope = budget.scope();
-            scope
-                .charge_persistent(1, 800, "preexisting")
-                .unwrap();
+            let mut sink = scope.sink("preexisting");
+            let held = sink.vec::<u8>(800).unwrap();
+            drop(sink);
             scope.commit();
-        }
-        assert_eq!(budget.remaining(), 300);
+            held
+        };
+        assert_eq!(handle.limit() - handle.committed(), 300);
 
         let csv = frame_to_csv_string(&df, &opts, &mut budget).unwrap();
         assert!(
@@ -786,7 +836,7 @@ mod tests {
             csv.len()
         );
         assert_eq!(
-            budget.committed(),
+            handle.committed(),
             800 + csv.capacity() as u128,
             "frame_to_csv_string must commit the returned CSV buffer capacity to the caller budget",
         );
@@ -801,10 +851,14 @@ mod tests {
             "second CSV string must be refused once the first is committed: {second:?}",
         );
         assert_eq!(
-            budget.committed(),
+            handle.committed(),
             800 + csv.capacity() as u128,
             "refused second CSV string must leave committed bytes unchanged",
         );
+        drop(csv);
+        assert_eq!(handle.committed(), 800);
+        drop(preexisting);
+        assert_eq!(handle.committed(), 0);
     }
 
     #[test]
@@ -818,7 +872,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
 
         let repeated = frame_to_csv_string(
             &df,
@@ -830,7 +884,7 @@ mod tests {
             &mut budget,
         )
         .unwrap();
-        assert_eq!(repeated, "a,b,a\n1,x,1\n2,y,2\n");
+        assert_eq!(repeated.as_str(), "a,b,a\n1,x,1\n2,y,2\n");
 
         let with_index = frame_to_csv_string(
             &df,
@@ -841,7 +895,7 @@ mod tests {
             &mut budget,
         )
         .unwrap();
-        assert_eq!(with_index, ",a,a\n0,1,1\n1,2,2\n");
+        assert_eq!(with_index.as_str(), ",a,a\n0,1,1\n1,2,2\n");
 
         let empty_err = frame_to_csv_string(
             &df,
@@ -881,12 +935,16 @@ mod tests {
             header: false,
             ..Default::default()
         };
-        let mut budget = MemoryBudget::with_cap(Some(100));
+        let handle = volas_core::BudgetLedgerHandle::with_cap(100);
+        let mut budget = handle.open_budget();
         let failure = frame_to_csv_string(&frame, &options, &mut budget);
         assert!(matches!(failure, Err(VolasError::Memory(_))));
-        assert_eq!(budget.committed(), 0);
-        let output =
-            frame_to_csv_string(&frame, &options, &mut MemoryBudget::with_cap(Some(128))).unwrap();
-        assert_eq!(output, format!("{text}\n"));
+        assert_eq!(handle.committed(), 0);
+        let exact_handle = volas_core::BudgetLedgerHandle::with_cap(128);
+        let mut exact = exact_handle.open_budget();
+        let output = frame_to_csv_string(&frame, &options, &mut exact).unwrap();
+        assert_eq!(output.as_str(), format!("{text}\n"));
+        drop(output);
+        assert_eq!(exact_handle.committed(), 0);
     }
 }

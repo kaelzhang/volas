@@ -15,7 +15,7 @@ use std::ops::Range;
 use crate::exact::Csum;
 use crate::ieee::{level, shift, unbiased_exponent};
 use crate::partials::ordinary;
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{FixedWide, Wide, WideExpansion};
 use crate::SpillBudget;
 
 mod exp;
@@ -174,16 +174,20 @@ fn csum_to_wide<'a>(sum: Csum, exp: i32, budget: &'a SpillBudget) -> WideExpansi
     wide
 }
 
-/// Convert a scaled `Csum` at `2^exp` into an exact `WideSum`.
+/// Convert a scaled `Csum` at `2^exp` into a proof-bounded `FixedWide<2>`.
 #[inline]
-fn csum_to_wide_sum(sum: Csum, exp: i32) -> WideSum {
-    csum_to_wide(sum, exp, &crate::partials::INLINE_ONLY)
+fn csum_to_wide_fixed(sum: Csum, exp: i32) -> FixedWide<2> {
+    let (hi, lo) = sum.words();
+    FixedWide::<2>::from_terms([
+        if hi != 0.0 { Wide::new(hi, i64::from(exp)) } else { Wide::of(0.0) },
+        if lo != 0.0 { Wide::new(lo, i64::from(exp)) } else { Wide::of(0.0) },
+    ])
 }
 
 /// Exact correctly-rounded quotient `(sum * 2^exp) / denom` from an exact scaled `Csum`.
 #[inline]
 fn exact_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> f64 {
-    csum_to_wide_sum(sum, exp).divided_by_wide(Wide::of(denom))
+    csum_to_wide_fixed(sum, exp).divided_by_wide(Wide::of(denom))
 }
 
 /// Convert a scaled exact `Csum` at `2^exp` into an unscaled `Csum` (for sum output

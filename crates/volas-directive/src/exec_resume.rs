@@ -37,85 +37,86 @@ pub(crate) fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
 /// Build a single-row [`Column`] preserving the exact [`DType`] of `scalar`
 /// (including `F32` and `I32`, without silent widening to `F64`).
 pub(crate) fn scalar_to_unit_column(scalar: Scalar, budget: &mut MemoryBudget) -> Result<Column> {
-    let scope = budget.scope();
-    let workspace = scope.workspace("unit scalar column");
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("unit scalar column");
     let col = match scalar {
         Scalar::F64(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_f64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+            let mut vec = sink.vec(1)?;
+            vec.try_push(v, &mut sink)?;
+            Column::from_f64_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
         }
         Scalar::F32(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_f32_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+            let mut vec = sink.vec(1)?;
+            vec.try_push(v, &mut sink)?;
+            Column::from_f32_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
         }
         Scalar::I64(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_i64_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+            let mut vec = sink.vec(1)?;
+            vec.try_push(v, &mut sink)?;
+            Column::from_i64_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
         }
         Scalar::I32(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_i32_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+            let mut vec = sink.vec(1)?;
+            vec.try_push(v, &mut sink)?;
+            Column::from_i32_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
         }
         Scalar::Bool(v) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(v, &workspace)?;
-            Column::from_bool_buffer(Buffer::from_admitted(vec, &workspace)?, Validity::dense())?
+            let mut vec = sink.vec(1)?;
+            vec.try_push(v, &mut sink)?;
+            Column::from_bool_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
         }
         Scalar::NA(DType::Bool) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(false, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
+            let mut vec = sink.vec(1)?;
+            vec.try_push(false, &mut sink)?;
+            let mut words = sink.vec(1)?;
+            words.try_push(0u64, &mut sink)?;
             Column::from_bool_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
+                Buffer::from_admitted(vec, &mut sink)?,
+                Validity::from_admitted_words(words, 1, &mut sink)?,
             )?
         }
         Scalar::NA(DType::I64) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(0i64, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
+            let mut vec = sink.vec(1)?;
+            vec.try_push(0i64, &mut sink)?;
+            let mut words = sink.vec(1)?;
+            words.try_push(0u64, &mut sink)?;
             Column::from_i64_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
+                Buffer::from_admitted(vec, &mut sink)?,
+                Validity::from_admitted_words(words, 1, &mut sink)?,
             )?
         }
         Scalar::NA(DType::I32) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(0i32, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
+            let mut vec = sink.vec(1)?;
+            vec.try_push(0i32, &mut sink)?;
+            let mut words = sink.vec(1)?;
+            words.try_push(0u64, &mut sink)?;
             Column::from_i32_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
+                Buffer::from_admitted(vec, &mut sink)?,
+                Validity::from_admitted_words(words, 1, &mut sink)?,
             )?
         }
         Scalar::NA(DType::F32) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(0.0f32, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
+            let mut vec = sink.vec(1)?;
+            vec.try_push(0.0f32, &mut sink)?;
+            let mut words = sink.vec(1)?;
+            words.try_push(0u64, &mut sink)?;
             Column::from_f32_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
+                Buffer::from_admitted(vec, &mut sink)?,
+                Validity::from_admitted_words(words, 1, &mut sink)?,
             )?
         }
         Scalar::NA(_) => {
-            let mut vec = workspace.vec(1)?;
-            vec.try_push(0.0f64, &workspace)?;
-            let mut words = workspace.vec(1)?;
-            words.try_push(0u64, &workspace)?;
+            let mut vec = sink.vec(1)?;
+            vec.try_push(0.0f64, &mut sink)?;
+            let mut words = sink.vec(1)?;
+            words.try_push(0u64, &mut sink)?;
             Column::from_f64_buffer(
-                Buffer::from_admitted(vec, &workspace)?,
-                Validity::from_admitted_words(words, 1, &workspace)?,
+                Buffer::from_admitted(vec, &mut sink)?,
+                Validity::from_admitted_words(words, 1, &mut sink)?,
             )?
         }
     };
+    drop(sink);
     scope.commit();
     Ok(col)
 }

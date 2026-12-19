@@ -49,7 +49,8 @@ fn squeeze_bars(bars: &[(f64, f64)]) -> DataFrame {
 #[test]
 fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
     const NAME: &str = "ttm_squeeze.on:2,1,1";
-    let mut budget = MemoryBudget::host_default();
+    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
+    let mut budget = budget_handle.open_budget();
     let node = parse(NAME).unwrap();
     for options in [
         observations(),
@@ -78,7 +79,7 @@ fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
         }
         drop(live);
         drop(bars);
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(budget_handle.committed(), 0);
     }
 }
 
@@ -95,7 +96,8 @@ fn squeeze_keeps_both_observation_clocks_across_repeated_head_cuts() {
         ("ttm_squeeze.on:2,1,1+midpoint:2", 3.0),
         ("median:2@(ttm_squeeze.on:2,1,1)", 1.0),
     ] {
-        let mut budget = MemoryBudget::host_default();
+        let budget_handle = volas_core::BudgetLedgerHandle::tracked();
+    let mut budget = budget_handle.open_budget();
         let mut live = LiveFrame::bounded(data.slice_data(0, 4).unwrap(), 2, &[name], observations(), &mut budget).unwrap();
         let cache = live.frame().names().iter().find(|n| live.is_computed(n)).unwrap().clone();
         let mut cycle_committed = Vec::new();
@@ -108,8 +110,8 @@ fn squeeze_keeps_both_observation_clocks_across_repeated_head_cuts() {
             // range is positive and the intervening infinite bars are omitted.
             assert_value(got, got.len() - 1, high.is_finite().then_some(expected));
             if (row - 4) % 19 == 18 {
-                cycle_committed.push(budget.committed());
-                let mut enc_budget = MemoryBudget::host_default();
+                cycle_committed.push(budget_handle.committed());
+                let mut enc_budget = MemoryBudget::unbounded();
                 cycle_continuation.push(live.encode_continuation(&mut enc_budget).unwrap().as_bytes().len());
             }
         }
@@ -183,7 +185,7 @@ fn packed_multi_output_windows_keep_their_declared_dispatch_arity() {
             (format!("hhv:3+{command}"), false),
             (format!("{command}@(hhv:2@high),low,close"), true),
         ] {
-            let mut budget = MemoryBudget::host_default();
+            let mut budget = MemoryBudget::unbounded();
             let mut parent = LiveFrame::new(data.slice_data(0, 48).unwrap()).unwrap();
             let node = bind_live_frame(&parent, &parse(&name).unwrap()).unwrap();
             parent.install_computed(&name, node.clone(), observations(), &mut budget).unwrap();
@@ -239,7 +241,7 @@ fn bounded_execution_preserves_native_booleans_and_float_precision_errors() {
     ).unwrap();
     let opts = observations();
     let bounds = BoundedOptions::new(3, BoundedLookback::Count(20), opts).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut live = LiveFrame::bounded_with(source, bounds, &mut budget).unwrap();
     assert!(live.origin() > 0);
     for (name, expected) in [
@@ -258,7 +260,7 @@ fn bounded_execution_preserves_native_booleans_and_float_precision_errors() {
     }
     for name in ["style.doji", "minmax.min:2", "repeat:1@(minmax.min:2)",
         "mike.strongr:3", "ichimoku.tenkan:3,5,8"] {
-        let result = { let mut scope = budget.scope(); live.evaluate_visible_in(name, None, opts, &mut scope) };
+        let result = live.evaluate_visible_in_budget(name, None, opts, &mut budget);
         let Err(ServiceError::Core(VolasError::PrecisionLoss(message))) = result else {
             panic!("{name}: {result:?}");
         };
@@ -276,7 +278,7 @@ fn bounded_admission_checks_indicator_dtypes_before_integer_rows() {
     use volas_directive::live::ServiceError;
 
     let opts = observations();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for close in [(1_i64 << 53) + 1, 8] {
         let source = DataFrame::new(
             vec!["high".into(), "low".into(), "close".into()],
@@ -290,7 +292,7 @@ fn bounded_admission_checks_indicator_dtypes_before_integer_rows() {
             let Err(ServiceError::Core(VolasError::DType(batch))) = execute(&source, &parse(name).unwrap(), opts) else {
                 panic!("{name} must reject its text input");
             };
-            let result = { let mut scope = budget.scope(); live.evaluate_visible_in(name, None, opts, &mut scope) };
+            let result = live.evaluate_visible_in_budget(name, None, opts, &mut budget);
             assert!(matches!(result, Err(ServiceError::Core(VolasError::DType(ref bounded))) if *bounded == batch),
                 "{name} with close={close}: {result:?}");
         }
@@ -311,15 +313,17 @@ fn retained_lookback_stays_funded_during_nested_suffix_proof() {
         None,
     ).unwrap();
     let opts = observations();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut live = LiveFrame::bounded(source, 3, &["llv:1025@open"], opts, &mut budget).unwrap();
     assert_eq!(live.origin(), head);
     let expression = "llv:1025@(close+0)";
-    let mut tight = MemoryBudget::with_cap(Some(35_000));
+    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(35_000);
+    let mut tight = tight_handle.open_budget();
     let err = live.with_series(expression, Some(opts), &mut tight, |e| e, |_, _| Ok(())).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tight.committed(), 0);
-    let mut ample = MemoryBudget::with_cap(Some(300_000));
+    assert_eq!(tight_handle.committed(), 0);
+    let ample_handle = volas_core::BudgetLedgerHandle::with_cap(300_000);
+    let mut ample = ample_handle.open_budget();
     let (col, _) = live.with_series(expression, Some(opts), &mut ample, |e| e, |series, _| Ok(series.data().clone())).unwrap();
     assert_eq!(col.len(), 3);
     for row in 0..3 {
@@ -327,7 +331,7 @@ fn retained_lookback_stays_funded_during_nested_suffix_proof() {
     }
     drop(col);
     drop(live);
-    assert_eq!(ample.committed(), 0);
+    assert_eq!(ample_handle.committed(), 0);
 }
 
 #[test]
@@ -340,7 +344,7 @@ fn periodic_anchors_and_replay_keep_boolean_chain_stages() {
         None,
     ).unwrap();
     let opts = observations();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut live = LiveFrame::new(source.slice_data(0, 1030).unwrap()).unwrap();
     let node = bind_live_frame(&live, &parse(name).unwrap()).unwrap();
     live.install_computed(name, node, opts, &mut budget).unwrap();

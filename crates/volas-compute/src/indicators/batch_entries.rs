@@ -15,7 +15,7 @@ pub fn accbands_lower(
 ) -> Result<Column> {
     validate_period(period)?;
     evaluate([high, low], warmup(period), origin, options, budget, |[high, low], workspace| {
-        raw::accbands_band_pass(high, low, period, false, false, &workspace)
+        raw::accbands_band_pass(high, low, period, false, false, workspace)
     })
 }
 pub fn accbands_upper(
@@ -24,7 +24,7 @@ pub fn accbands_upper(
 ) -> Result<Column> {
     validate_period(period)?;
     evaluate([high, low], warmup(period), origin, options, budget, |[high, low], workspace| {
-        raw::accbands_band_pass(high, low, period, true, false, &workspace)
+        raw::accbands_band_pass(high, low, period, true, false, workspace)
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -35,7 +35,7 @@ pub fn alma(
     validate_period(period)?;
     require_finite(&[offset, sigma])?;
     evaluate([close], warmup(period), origin, options, budget, |[close], workspace| {
-        raw::alma_with_workspace(close, period, offset, sigma, &workspace)
+        raw::alma_in(close, period, offset, sigma, workspace)
     })
 }
 pub fn aroon_down(
@@ -44,7 +44,7 @@ pub fn aroon_down(
 ) -> Result<Column> {
     validate_period(period)?;
     crate::column_kernel::batch::evaluate_admitted([high, low], period, origin, options, budget, |[high, low], workspace| {
-        raw::aroon_down_in(high, low, period, &workspace)
+        raw::aroon_down_in(high, low, period, workspace)
     })
 }
 pub fn aroon_up(
@@ -53,7 +53,7 @@ pub fn aroon_up(
 ) -> Result<Column> {
     validate_period(period)?;
     crate::column_kernel::batch::evaluate_admitted([high, low], period, origin, options, budget, |[high, low], workspace| {
-        raw::aroon_up_in(high, low, period, &workspace)
+        raw::aroon_up_in(high, low, period, workspace)
     })
 }
 pub fn aroonosc(
@@ -62,7 +62,7 @@ pub fn aroonosc(
 ) -> Result<Column> {
     validate_period(period)?;
     evaluate([high, low], period, origin, options, budget, |[high, low], workspace| {
-        raw::aroonosc_in(high, low, period, &workspace)
+        raw::aroonosc_in(high, low, period, workspace)
     })
 }
 pub fn asi(
@@ -99,8 +99,8 @@ pub fn beta(
     validate_period(period)?;
     evaluate_with_layout([x, y], period, None, origin, options, budget, |[x, y], workspace, layout| {
         match layout {
-            Layout::Positions(rows) => raw::beta_pass(x, y, period, origin.saturating_add(rows.start), &workspace),
-            Layout::Selected(positions) => raw::beta_selected_pass(x, y, period, origin, positions, &workspace),
+            Layout::Positions(rows) => raw::beta_pass(x, y, period, origin.saturating_add(rows.start), workspace),
+            Layout::Selected(positions) => raw::beta_selected_pass(x, y, period, origin, positions, workspace),
         }
     })
 }
@@ -109,8 +109,8 @@ pub fn brar_ar(
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(n)?;
-    evaluate([open, high, low], warmup(n), origin, options, budget, |[open, high, low], workspace| {
-        raw::brar_ar_with_workspace(open, high, low, n, &workspace)
+    crate::column_kernel::batch::evaluate_admitted([open, high, low], warmup(n), origin, options, budget, |[open, high, low], workspace| {
+        raw::brar_ar_in(open, high, low, n, workspace)
     })
 }
 pub fn brar_br(
@@ -120,10 +120,10 @@ pub fn brar_br(
     validate_period(n)?;
     let support = [(0, n - 1)];
     let close_support = [(1, n)];
-    crate::column_kernel::batch::evaluate_with_support(
+    crate::column_kernel::batch::evaluate_with_support_admitted(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
-            raw::brar_br_with_workspace(high, low, close, n, &workspace)
+            raw::brar_br_in(high, low, close, n, workspace)
         },
     )
 }
@@ -133,7 +133,7 @@ pub fn cci(
 ) -> Result<Column> {
     validate_period(period)?;
     evaluate([high, low, close], warmup(period), origin, options, budget, |[high, low, close], workspace| {
-        raw::cci_pass(high, low, close, period, &workspace)
+        raw::cci_pass(high, low, close, period, workspace)
     })
 }
 pub fn chop(
@@ -146,7 +146,7 @@ pub fn chop(
     crate::column_kernel::batch::evaluate_with_support(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
-            raw::chop_with_workspace(high, low, close, n, None, &workspace)
+            raw::chop_in(high, low, close, n, None, workspace)
         },
     )
 }
@@ -158,7 +158,7 @@ pub fn cmf(
     validate_period(n)?;
     evaluate([high, low, close, volume], warmup(n), origin, options, budget,
         |[high, low, close, volume], workspace| {
-            raw::cmf_pass(high, low, close, volume, n, &workspace)
+            raw::cmf_pass(high, low, close, volume, n, workspace)
         })
 }
 pub fn cog(
@@ -179,9 +179,9 @@ pub fn coppock(
         (roc_long, roc_long.saturating_add(warmup(w))),
         (roc_short, roc_short.saturating_add(warmup(w))),
     ];
-    crate::column_kernel::batch::evaluate_with_support([close], lookback, [lags.as_slice()], origin, options, budget,
+    crate::column_kernel::batch::evaluate_with_support_admitted([close], lookback, [lags.as_slice()], origin, options, budget,
         |[close], workspace| {
-            raw::coppock_pass(close, w, roc_long, roc_short, &workspace)
+            raw::coppock_pass(close, w, roc_long, roc_short, workspace)
         })
 }
 pub fn correl(
@@ -250,7 +250,7 @@ pub fn iii(
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     crate::column_kernel::batch::evaluate_admitted([high, low, close, volume], 0, origin, options, budget, |[high, low, close, volume], workspace| {
-        raw::iii_with_workspace(high, low, close, volume, &workspace)
+        raw::iii_in(high, low, close, volume, workspace)
     })
 }
 pub fn imi(
@@ -259,14 +259,14 @@ pub fn imi(
 ) -> Result<Column> {
     validate_period(period)?;
     evaluate([open, close], warmup(period), origin, options, budget, |[open, close], workspace| {
-        raw::imi_pass(open, close, period, origin, &workspace)
+        raw::imi_pass(open, close, period, origin, workspace)
     })
 }
 pub fn kst(
     close: &Column, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     evaluate([close], 44, origin, options, budget, |[close], workspace| {
-        raw::kst_pass(close, &workspace)
+        raw::kst_pass(close, workspace)
     })
 }
 
@@ -352,7 +352,7 @@ pub fn mike(
         MikeLine::StrongR | MikeLine::StrongS => {
             crate::validate_f64_inputs_in_range(&[close], 0..close.len(), origin)?;
             evaluate([high, low], warmup(n), origin, options, budget, |[high, low], workspace| {
-                raw::mike_with_workspace(high, low, high, n, line, false, &workspace)
+                raw::mike_in(high, low, high, n, line, false, workspace)
             })
         }
         _ => {
@@ -360,7 +360,7 @@ pub fn mike(
             let low_lags = if matches!(line, MikeLine::WeakS) { &current } else { &span };
             evaluate_with_support([high, low, close], warmup(n), [high_lags, low_lags, &current], origin, options,
                 budget, |[high, low, close], workspace| {
-                    raw::mike_with_workspace(high, low, close, n, line, false, &workspace)
+                    raw::mike_in(high, low, close, n, line, false, workspace)
                 })
         }
     }
@@ -382,7 +382,7 @@ pub fn psy(
 ) -> Result<Column> {
     validate_period(n)?;
     evaluate([close], n, origin, options, budget, |[close], workspace| {
-        raw::psy_with_workspace(close, n, false, &workspace)
+        raw::psy_in(close, n, false, workspace)
     })
 }
 pub fn rci(
@@ -391,7 +391,7 @@ pub fn rci(
 ) -> Result<Column> {
     validate_period(period)?;
     evaluate([close], warmup(period), origin, options, budget, |[close], workspace| {
-        raw::rci_with_workspace(close, period, &workspace)
+        raw::rci_in(close, period, workspace)
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -402,7 +402,7 @@ pub fn relative_vigor(
     validate_period(n)?;
     evaluate([open, high, low, close], n.saturating_add(2), origin, options, budget,
         |[open, high, low, close], workspace| {
-            raw::relative_vigor_pass(open, high, low, close, n, &workspace)
+            raw::relative_vigor_pass(open, high, low, close, n, workspace)
         })
 }
 #[allow(clippy::too_many_arguments)]
@@ -413,7 +413,7 @@ pub fn relative_vigor_signal(
     validate_period(n)?;
     evaluate([open, high, low, close], n.saturating_add(5), origin, options, budget,
         |[open, high, low, close], workspace| {
-            raw::relative_vigor_signal_pass(open, high, low, close, n, &workspace)
+            raw::relative_vigor_signal_pass(open, high, low, close, n, workspace)
         })
 }
 pub fn sar(
@@ -454,7 +454,7 @@ pub fn swma(
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     evaluate([close], 3, origin, options, budget, |[close], workspace| {
-        raw::swma_with_workspace(close, false, &workspace)
+        raw::swma_in(close, false, workspace)
     })
 }
 pub fn tema(
@@ -516,11 +516,11 @@ pub fn vortex(
     let high_support = [(0, if plus { n - 1 } else { n })];
     let low_support = [(0, if plus { n } else { n - 1 })];
     let close_support = [(1, n)];
-    crate::column_kernel::batch::evaluate_with_support(
+    crate::column_kernel::batch::evaluate_with_support_admitted(
         [high, low, close], n,
         [high_support.as_slice(), low_support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
-            raw::vortex_with_workspace([high, low, close], n, plus, false, &workspace)
+            raw::vortex_in([high, low, close], n, plus, false, workspace)
         },
     )
 }
@@ -556,7 +556,7 @@ pub fn wvad(
     validate_period(n)?;
     evaluate([open, high, low, close, volume], warmup(n), origin, options, budget,
         |[open, high, low, close, volume], workspace| {
-            raw::wvad_pass(open, high, low, close, volume, n, &workspace)
+            raw::wvad_pass(open, high, low, close, volume, n, workspace)
         })
 }
 

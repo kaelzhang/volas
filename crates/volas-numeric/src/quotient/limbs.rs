@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::wide::{Wide, WideSum};
+use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted, SpillVec};
 
 pub(crate) fn storage<T>(capacity: usize) -> u128 {
@@ -419,7 +419,7 @@ impl<'a> LimbRatio<'a> {
 
     pub(crate) fn try_divided_by_sum(
         &self,
-        divisor: &WideSum,
+        divisor: &WideExpansion<'_>,
         budget: &SpillBudget,
     ) -> Result<f64, SpillExhausted> {
         if !divisor.is_finite() {

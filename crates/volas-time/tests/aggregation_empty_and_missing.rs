@@ -48,7 +48,7 @@ fn one_period_aggregator_keeps_last_duplicate_and_grid_label() {
         )
         .unwrap()
     };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     cum.append(&bar(60_000_000_000, 1., 10.), &mut budget).unwrap();
     cum.append(&bar(60_000_000_000, 2., 20.), &mut budget).unwrap();

@@ -225,15 +225,17 @@ fn generated_typical_price_infinity_is_a_flat_mfi_term() {
     let out = values(prod::mfi(&xc, &xc, &xc, &vc, 2, 0, opt, &mut budget()).unwrap());
     assert!(out[..2].iter().all(|x| x.is_nan()));
     assert!(out[2..].iter().all(|&x| x == 0.0));
-    let ws = super::test_ws(1 << 16);
+    let mut _ws_budget = volas_core::MemoryBudget::with_cap(1 << 16);
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("raw_tests");
     let mfi_codec = crate::IndicatorCodec::new(
         K::MoneyFlowIndex { period: 2 },
         crate::IndicatorOptions::default(),
     )
     .unwrap();
-    let mut state = mfi_codec.capture(&[&xc, &xc, &xc, &vc], 0, 0..4, &ws).unwrap();
+    let mut state = mfi_codec.capture(&[&xc, &xc, &xc, &vc], 0, 0..4, &mut ws).unwrap();
     assert_eq!(
-        mfi_codec.advance_row(&mut state, 4, &[Some(x[4]), Some(x[4]), Some(x[4]), Some(v[4])], crate::Clock::Observations, &ws).unwrap(),
+        mfi_codec.advance_row(&mut state, 4, &[Some(x[4]), Some(x[4]), Some(x[4]), Some(v[4])], crate::Clock::Observations, &mut ws).unwrap(),
         crate::resume::StepOutcome::Value(Some(0.0)),
     );
 }
@@ -263,13 +265,15 @@ fn generated_kst_zero_base_ratio_infinity_matches_every_checkpoint_step() {
     let full = values(prod::kst(&col(&close), 0, prop_options(), &mut budget()).unwrap());
     assert_eq!(full[54], f64::INFINITY);
     assert_eq!(full[99].to_bits(), 0.0f64.to_bits());
-    let ws = super::test_ws(1 << 18);
+    let mut _ws_budget = volas_core::MemoryBudget::with_cap(1 << 18);
+    let mut _ws_scope = _ws_budget.scope();
+    let mut ws = _ws_scope.sink("raw_tests");
     let col = volas_core::Column::f64(close.clone());
     let kst_codec = crate::IndicatorCodec::new(K::Kst, crate::IndicatorOptions::default()).unwrap();
-    let mut state = kst_codec.capture(&[&col], 0, 0..45, &ws).unwrap();
+    let mut state = kst_codec.capture(&[&col], 0, 0..45, &mut ws).unwrap();
     for (row, expected) in full.iter().enumerate().skip(45) {
         let crate::resume::StepOutcome::Value(got) =
-            kst_codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &ws).unwrap()
+            kst_codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &mut ws).unwrap()
         else { panic!("unexpected rescale decline at row {row}"); };
         let got = got.unwrap_or(f64::NAN);
         assert_eq!(got.is_nan(), expected.is_nan(), "row {row}");

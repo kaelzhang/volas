@@ -5,7 +5,7 @@ use crate::raw::smoothing::{SmoothingCodec, Smoothed, Wilder};
 use volas_core::{Result, VolasError};
 use std::cmp::Ordering;
 use volas_numeric::algebra::midpoint;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{FixedWide, Wide};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Projection {
@@ -92,10 +92,8 @@ impl Threshold {
         if !high.is_finite() || !low.is_finite() || !width.is_finite() || !mult.is_finite() {
             return Self { rounded: band_value(atr, midpoint(high, low), mult), side: Ordering::Equal };
         }
-        let mut exact = WideSum::default();
-        exact.add(Wide::new(high, -1));
-        exact.add(Wide::new(low, -1));
-        exact.add_float_product(width, Wide::of(mult));
+        let exact = FixedWide::<2>::from_terms([Wide::new(high, -1), Wide::new(low, -1)])
+            .add_product::<1, 4>([(width, Wide::of(mult))]);
         let estimate = exact.rounded_value();
         let rounded = if estimate.abs() <= f64::MIN_POSITIVE {
             exact.divided_by_wide(Wide::of(1.0))
@@ -103,8 +101,7 @@ impl Threshold {
             estimate
         };
         let side = if rounded.is_finite() {
-            exact.add_f64(-rounded);
-            exact.cmp_zero()
+            exact.add_f64::<1, 5>([-rounded]).cmp_zero()
         } else {
             Ordering::Equal
         };

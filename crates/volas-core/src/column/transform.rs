@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::materialization::{
-    buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes, AdmittedBatch, AdmittedVec,
-    AdmittedWorkspace, BudgetScope,
+    buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes, AdmittedVec, AllocSink,
+    BudgetScope,
 };
 use volas_numeric::decimal;
 
@@ -29,15 +29,15 @@ fn checked_negation<T: Numeric>(value: Option<T>) -> Result<T> {
     value.ok_or_else(|| overflow(T::DTYPE, "neg"))
 }
 
-/// A checked map over the present values carved from `batch`. Missing slots keep zero placeholders.
-fn try_map_present_in_batch<T: Numeric>(
+/// A checked map over the present values carved from `sink`. Missing slots keep zero placeholders.
+fn try_map_present_in<T: Numeric>(
     v: &[T],
     val: &Validity,
     f: impl Fn(T) -> Result<T>,
-    batch: &mut AdmittedBatch,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
     let dense = !val.has_nulls();
-    stats::try_collect_in_batch(
+    stats::try_collect(
         v.len(),
         (0..v.len()).map(|i| {
             if dense || val.is_valid_in_bounds(i) {
@@ -46,36 +46,36 @@ fn try_map_present_in_batch<T: Numeric>(
                 Ok(T::ZERO)
             }
         }),
-        batch,
+        sink,
     )
 }
 
-fn map_present_in_batch<T: Numeric>(
+fn map_present_in<T: Numeric>(
     v: &[T],
     val: &Validity,
     f: impl Fn(T) -> Option<T>,
     op: &str,
-    batch: &mut AdmittedBatch,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
-    try_map_present_in_batch(v, val, |x| f(x).ok_or_else(|| overflow(T::DTYPE, op)), batch)
+    try_map_present_in(v, val, |x| f(x).ok_or_else(|| overflow(T::DTYPE, op)), sink)
 }
 
-fn clip_vec_in_batch<T: Numeric>(
+fn clip_vec_in<T: Numeric>(
     v: &[T],
     valid: &Validity,
     lo: Option<T>,
     hi: Option<T>,
-    batch: &mut AdmittedBatch,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
     if valid.has_nulls() {
-        stats::collect_rows_in_batch(
+        stats::collect_rows(
             (0..v.len()).map(|i| {
                 if valid.is_valid_in_bounds(i) { clip_value(v[i], lo, hi) } else { T::ZERO }
             }),
-            batch,
+            sink,
         )
     } else {
-        stats::collect_rows_in_batch(v.iter().map(|&x| clip_value(x, lo, hi)), batch)
+        stats::collect_rows(v.iter().map(|&x| clip_value(x, lo, hi)), sink)
     }
 }
 
@@ -148,103 +148,34 @@ impl ClipBound {
 }
 
 impl Column {
-    pub(super) fn cumsum_kernel(&self) -> Result<Column> {
-        let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let out = if let ColumnValues::Bool(values) = &self.data {
-            let mut acc = 0i64;
-            let vec = stats::collect_rows(
-                values.iter().map(|&b| {
-                    acc += i64::from(b);
-                    acc
-                }),
-                &mut scope,
-            )?;
-            Column::i64(vec.into_parts().0)
-        } else {
-            numeric_dispatch!(self, values => Numeric::into_column(stats::cumsum(values, &mut scope)?.into_parts().0))?
-        };
-        scope.commit();
-        Ok(out)
-    }
-
-    pub(super) fn cummax_kernel(&self) -> Result<Column> {
-        let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let out = match &self.data {
-            ColumnValues::Bool(values) => Column::bool(bool_running(values, true, &mut scope)?.into_parts().0),
-            _ => numeric_dispatch!(self, values => Numeric::into_column(stats::cummax(values, &mut scope)?.into_parts().0))?,
-        };
-        scope.commit();
-        Ok(out)
-    }
-
-    pub(super) fn cummin_kernel(&self) -> Result<Column> {
-        let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let out = match &self.data {
-            ColumnValues::Bool(values) => Column::bool(bool_running(values, false, &mut scope)?.into_parts().0),
-            _ => numeric_dispatch!(self, values => Numeric::into_column(stats::cummin(values, &mut scope)?.into_parts().0))?,
-        };
-        scope.commit();
-        Ok(out)
-    }
-
-    pub(super) fn cumprod_kernel(&self) -> Result<Column> {
-        let mut budget = MemoryBudget::host_default();
-        let mut scope = budget.scope();
-        let out = if let ColumnValues::Bool(values) = &self.data {
-            let mut acc = 1i64;
-            let vec = stats::collect_rows(
-                values.iter().map(|&b| {
-                    acc &= i64::from(b);
-                    acc
-                }),
-                &mut scope,
-            )?;
-            Column::i64(vec.into_parts().0)
-        } else {
-            numeric_dispatch!(self, values => Numeric::into_column(stats::cumprod(values, &mut scope)?.into_parts().0))?
-        };
-        scope.commit();
-        Ok(out)
-    }
-
-    pub(super) fn abs_kernel(&self, scope: &mut BudgetScope<'_>) -> Result<Column> {
-        let val = &self.validity;
-        let len = self.len();
-        let ws = scope.workspace("column values");
+    pub(super) fn cumsum_kernel(&self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
         match &self.data {
-            ColumnValues::Bool(_) => Ok(self.clone()),
-            ColumnValues::I64(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<i64>(len))?;
-                let out = map_present_in_batch(v, val, i64::checked_abs, "abs", &mut batch)?;
-                Ok(Column { data: ColumnValues::I64(batch.take_buffer(out)?), validity: val.clone() })
+            ColumnValues::Bool(values) => {
+                let mut acc = 0i64;
+                let vec = stats::collect_rows(
+                    values.iter().map(|&b| {
+                        acc += i64::from(b);
+                        acc
+                    }),
+                    sink,
+                )?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(vec)?), validity: Validity::dense() })
             }
-            ColumnValues::I32(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<i32>(len))?;
-                let out = map_present_in_batch(v, val, i32::checked_abs, "abs", &mut batch)?;
-                Ok(Column { data: ColumnValues::I32(batch.take_buffer(out)?), validity: val.clone() })
+            ColumnValues::F64(values) => {
+                let vec = stats::cumsum(values, sink)?;
+                Column::from_f64_buffer(sink.buffer(vec)?, Validity::dense())
             }
-            ColumnValues::F64(v) if val.has_nulls() => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f64>(len))?;
-                let out = map_present_in_batch(v, val, |x| Some(x.abs()), "abs", &mut batch)?;
-                Column::from_f64_buffer(batch.take_buffer(out)?, val.clone())
+            ColumnValues::F32(values) => {
+                let vec = stats::cumsum(values, sink)?;
+                Column::from_f32_buffer(sink.buffer(vec)?, Validity::dense())
             }
-            ColumnValues::F32(v) if val.has_nulls() => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f32>(len))?;
-                let out = map_present_in_batch(v, val, |x| Some(x.abs()), "abs", &mut batch)?;
-                Column::from_f32_buffer(batch.take_buffer(out)?, val.clone())
+            ColumnValues::I64(values) => {
+                let vec = stats::cumsum(values, sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(vec)?), validity: Validity::dense() })
             }
-            ColumnValues::F64(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f64>(len))?;
-                let out = stats::abs_in_batch(v, &mut batch)?;
-                Column::from_f64_buffer(batch.take_buffer(out)?, Validity::dense())
-            }
-            ColumnValues::F32(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f32>(len))?;
-                let out = stats::abs_in_batch(v, &mut batch)?;
-                Column::from_f32_buffer(batch.take_buffer(out)?, Validity::dense())
+            ColumnValues::I32(values) => {
+                let vec = stats::cumsum(values, sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(vec)?), validity: Validity::dense() })
             }
             _ => Err(VolasError::DType(format!(
                 "a numeric operation is not supported on a {} column",
@@ -253,44 +184,176 @@ impl Column {
         }
     }
 
-    pub(super) fn neg_kernel(&self, scope: &mut BudgetScope<'_>) -> Result<Column> {
-        let valid = &self.validity;
-        let len = self.len();
-        let ws = scope.workspace("column values");
+    pub(super) fn cummax_kernel(&self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
         match &self.data {
-            ColumnValues::F64(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f64>(len))?;
-                let values = if valid.has_nulls() {
-                    stats::collect_rows_in_batch(
-                        (0..v.len()).map(|i| if valid.is_valid_in_bounds(i) { -v[i] } else { 0.0 }),
-                        &mut batch,
-                    )?
-                } else {
-                    stats::collect_rows_in_batch(v.iter().map(|&x| -x), &mut batch)?
-                };
-                Column::from_f64_buffer(batch.take_buffer(values)?, valid.clone())
+            ColumnValues::Bool(values) => {
+                let vec = bool_running(values, true, sink)?;
+                Ok(Column { data: ColumnValues::Bool(sink.buffer(vec)?), validity: Validity::dense() })
             }
-            ColumnValues::F32(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f32>(len))?;
-                let values = if valid.has_nulls() {
-                    stats::collect_rows_in_batch(
-                        (0..v.len()).map(|i| if valid.is_valid_in_bounds(i) { -v[i] } else { 0.0 }),
-                        &mut batch,
-                    )?
-                } else {
-                    stats::collect_rows_in_batch(v.iter().map(|&x| -x), &mut batch)?
-                };
-                Column::from_f32_buffer(batch.take_buffer(values)?, valid.clone())
+            ColumnValues::F64(values) => {
+                let vec = stats::cummax(values, sink)?;
+                Column::from_f64_buffer(sink.buffer(vec)?, Validity::dense())
             }
+            ColumnValues::F32(values) => {
+                let vec = stats::cummax(values, sink)?;
+                Column::from_f32_buffer(sink.buffer(vec)?, Validity::dense())
+            }
+            ColumnValues::I64(values) => {
+                let vec = stats::cummax(values, sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            ColumnValues::I32(values) => {
+                let vec = stats::cummax(values, sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            _ => Err(VolasError::DType(format!(
+                "a numeric operation is not supported on a {} column",
+                self.dtype()
+            ))),
+        }
+    }
+
+    pub(super) fn cummin_kernel(&self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+        match &self.data {
+            ColumnValues::Bool(values) => {
+                let vec = bool_running(values, false, sink)?;
+                Ok(Column { data: ColumnValues::Bool(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            ColumnValues::F64(values) => {
+                let vec = stats::cummin(values, sink)?;
+                Column::from_f64_buffer(sink.buffer(vec)?, Validity::dense())
+            }
+            ColumnValues::F32(values) => {
+                let vec = stats::cummin(values, sink)?;
+                Column::from_f32_buffer(sink.buffer(vec)?, Validity::dense())
+            }
+            ColumnValues::I64(values) => {
+                let vec = stats::cummin(values, sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            ColumnValues::I32(values) => {
+                let vec = stats::cummin(values, sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            _ => Err(VolasError::DType(format!(
+                "a numeric operation is not supported on a {} column",
+                self.dtype()
+            ))),
+        }
+    }
+
+    pub(super) fn cumprod_kernel(&self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+        match &self.data {
+            ColumnValues::Bool(values) => {
+                let mut acc = 1i64;
+                let vec = stats::collect_rows(
+                    values.iter().map(|&b| {
+                        acc &= i64::from(b);
+                        acc
+                    }),
+                    sink,
+                )?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            ColumnValues::F64(values) => {
+                let vec = stats::cumprod(values, sink)?;
+                Column::from_f64_buffer(sink.buffer(vec)?, Validity::dense())
+            }
+            ColumnValues::F32(values) => {
+                let vec = stats::cumprod(values, sink)?;
+                Column::from_f32_buffer(sink.buffer(vec)?, Validity::dense())
+            }
+            ColumnValues::I64(values) => {
+                let vec = stats::cumprod(values, sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            ColumnValues::I32(values) => {
+                let vec = stats::cumprod(values, sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(vec)?), validity: Validity::dense() })
+            }
+            _ => Err(VolasError::DType(format!(
+                "a numeric operation is not supported on a {} column",
+                self.dtype()
+            ))),
+        }
+    }
+
+    pub(super) fn abs_kernel_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+        let val = &self.validity;
+        match &self.data {
+            ColumnValues::Bool(_) => Ok(self.clone()),
             ColumnValues::I64(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<i64>(len))?;
-                let values = try_map_present_in_batch(v, valid, |x| checked_negation(x.checked_neg()), &mut batch)?;
-                Ok(Column { data: ColumnValues::I64(batch.take_buffer(values)?), validity: valid.clone() })
+                let out = map_present_in(v, val, i64::checked_abs, "abs", sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(out)?), validity: val.clone() })
             }
             ColumnValues::I32(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<i32>(len))?;
-                let values = try_map_present_in_batch(v, valid, |x| checked_negation(x.checked_neg()), &mut batch)?;
-                Ok(Column { data: ColumnValues::I32(batch.take_buffer(values)?), validity: valid.clone() })
+                let out = map_present_in(v, val, i32::checked_abs, "abs", sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(out)?), validity: val.clone() })
+            }
+            ColumnValues::F64(v) if val.has_nulls() => {
+                let out = map_present_in(v, val, |x| Some(x.abs()), "abs", sink)?;
+                Column::from_f64_buffer(sink.buffer(out)?, val.clone())
+            }
+            ColumnValues::F32(v) if val.has_nulls() => {
+                let out = map_present_in(v, val, |x| Some(x.abs()), "abs", sink)?;
+                Column::from_f32_buffer(sink.buffer(out)?, val.clone())
+            }
+            ColumnValues::F64(v) => {
+                let out = stats::abs_in(v, sink)?;
+                Column::from_f64_buffer(sink.buffer(out)?, Validity::dense())
+            }
+            ColumnValues::F32(v) => {
+                let out = stats::abs_in(v, sink)?;
+                Column::from_f32_buffer(sink.buffer(out)?, Validity::dense())
+            }
+            _ => Err(VolasError::DType(format!(
+                "a numeric operation is not supported on a {} column",
+                self.dtype()
+            ))),
+        }
+    }
+
+    pub(super) fn abs_kernel(&self, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        let bytes = self.unary_peak_bytes(UnaryOp::Abs)?;
+        if bytes == 0 {
+            return Ok(self.clone());
+        }
+        let mut sink = scope.pre_reserve("column values", self.len(), bytes)?;
+        self.abs_kernel_in(&mut sink)
+    }
+
+    pub(super) fn neg_kernel_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+        let valid = &self.validity;
+        match &self.data {
+            ColumnValues::F64(v) => {
+                let values = if valid.has_nulls() {
+                    stats::collect_rows(
+                        (0..v.len()).map(|i| if valid.is_valid_in_bounds(i) { -v[i] } else { 0.0 }),
+                        sink,
+                    )?
+                } else {
+                    stats::collect_rows(v.iter().map(|&x| -x), sink)?
+                };
+                Column::from_f64_buffer(sink.buffer(values)?, valid.clone())
+            }
+            ColumnValues::F32(v) => {
+                let values = if valid.has_nulls() {
+                    stats::collect_rows(
+                        (0..v.len()).map(|i| if valid.is_valid_in_bounds(i) { -v[i] } else { 0.0 }),
+                        sink,
+                    )?
+                } else {
+                    stats::collect_rows(v.iter().map(|&x| -x), sink)?
+                };
+                Column::from_f32_buffer(sink.buffer(values)?, valid.clone())
+            }
+            ColumnValues::I64(v) => {
+                let values = try_map_present_in(v, valid, |x| checked_negation(x.checked_neg()), sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(values)?), validity: valid.clone() })
+            }
+            ColumnValues::I32(v) => {
+                let values = try_map_present_in(v, valid, |x| checked_negation(x.checked_neg()), sink)?;
+                Ok(Column { data: ColumnValues::I32(sink.buffer(values)?), validity: valid.clone() })
             }
             _ => Err(VolasError::DType(format!(
                 "cannot negate a {} column",
@@ -299,37 +362,37 @@ impl Column {
         }
     }
 
-    pub(super) fn round_kernel(&self, decimals: i32, scope: &mut BudgetScope<'_>) -> Result<Column> {
+    pub(super) fn neg_kernel(&self, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        let bytes = self.unary_peak_bytes(UnaryOp::Neg)?;
+        let mut sink = scope.pre_reserve("column values", self.len(), bytes)?;
+        self.neg_kernel_in(&mut sink)
+    }
+
+    pub(super) fn round_kernel_in(&self, decimals: i32, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
         let valid = &self.validity;
-        let len = self.len();
-        let ws = scope.workspace("column values");
         match &self.data {
             ColumnValues::F64(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f64>(len))?;
-                let values = map_present_in_batch(v, valid, |x| decimal::round(x, decimals), "round", &mut batch)?;
-                Column::from_f64_buffer(batch.take_buffer(values)?, valid.clone())
+                let values = map_present_in(v, valid, |x| decimal::round(x, decimals), "round", sink)?;
+                Column::from_f64_buffer(sink.buffer(values)?, valid.clone())
             }
             ColumnValues::F32(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<f32>(len))?;
-                let values = map_present_in_batch(v, valid, |x| decimal::round(x, decimals), "round", &mut batch)?;
-                Column::from_f32_buffer(batch.take_buffer(values)?, valid.clone())
+                let values = map_present_in(v, valid, |x| decimal::round(x, decimals), "round", sink)?;
+                Column::from_f32_buffer(sink.buffer(values)?, valid.clone())
             }
             // a power-of-ten multiple past the dtype's range overflows
             ColumnValues::I64(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<i64>(len))?;
-                let values = map_present_in_batch(v, valid, |x| decimal::round_i64(x, decimals), "round", &mut batch)?;
-                Ok(Column { data: ColumnValues::I64(batch.take_buffer(values)?), validity: valid.clone() })
+                let values = map_present_in(v, valid, |x| decimal::round_i64(x, decimals), "round", sink)?;
+                Ok(Column { data: ColumnValues::I64(sink.buffer(values)?), validity: valid.clone() })
             }
             ColumnValues::I32(v) => {
-                let mut batch = ws.admit_batch(len, buffer_bytes::<i32>(len))?;
-                let values = map_present_in_batch(
+                let values = map_present_in(
                     v,
                     valid,
                     |x| decimal::round_i64(x as i64, decimals).and_then(|r| i32::try_from(r).ok()),
                     "round",
-                    &mut batch,
+                    sink,
                 )?;
-                Ok(Column { data: ColumnValues::I32(batch.take_buffer(values)?), validity: valid.clone() })
+                Ok(Column { data: ColumnValues::I32(sink.buffer(values)?), validity: valid.clone() })
             }
             ColumnValues::Bool(_) => Ok(self.clone()), // round(bool) == bool (pandas no-op)
             _ => Err(VolasError::DType(format!(
@@ -339,11 +402,20 @@ impl Column {
         }
     }
 
-    pub(super) fn clip_kernel(
+    pub(super) fn round_kernel(&self, decimals: i32, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        let bytes = self.unary_peak_bytes(UnaryOp::Round { decimals })?;
+        if bytes == 0 {
+            return Ok(self.clone());
+        }
+        let mut sink = scope.pre_reserve("column values", self.len(), bytes)?;
+        self.round_kernel_in(decimals, &mut sink)
+    }
+
+    pub(super) fn clip_kernel_in(
         &self,
         lower: Option<ClipBound>,
         upper: Option<ClipBound>,
-        scope: &mut BudgetScope<'_>,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
         let dtype = self.dtype();
         let lower_clean = lower.filter(|b| !b.is_nan());
@@ -358,49 +430,39 @@ impl Column {
             Ok((lower.map(ClipBound::float).transpose()?, upper.map(ClipBound::float).transpose()?))
         };
         let validity = &self.validity;
-        let len = self.len();
-        let out_bytes = match output {
-            DType::Bool => buffer_bytes::<bool>(len),
-            DType::I64 => buffer_bytes::<i64>(len),
-            DType::I32 => buffer_bytes::<i32>(len),
-            DType::F32 => buffer_bytes::<f32>(len),
-            _ => buffer_bytes::<f64>(len),
-        };
-        let ws = scope.workspace("column values");
-        let mut batch = ws.admit_batch(len, out_bytes)?;
         let output = match (&self.data, output) {
             (ColumnValues::Bool(v), DType::Bool) => {
                 let force_true = lower.map(as_int) == Some(1);
                 let force_false = upper.map(as_int) == Some(0);
-                let clipped = stats::collect_rows_in_batch(
+                let clipped = stats::collect_rows(
                     (0..v.len()).map(|i| validity.is_valid_in_bounds(i) && !force_false && (force_true || v[i])),
-                    &mut batch,
+                    sink,
                 )?;
-                Column { data: ColumnValues::Bool(batch.take_buffer(clipped)?), validity: validity.clone() }
+                Column { data: ColumnValues::Bool(sink.buffer(clipped)?), validity: validity.clone() }
             }
             (ColumnValues::I64(v), DType::I64) => {
-                let clipped = clip_vec_in_batch(v, validity, lower.map(as_int), upper.map(as_int), &mut batch)?;
-                Column { data: ColumnValues::I64(batch.take_buffer(clipped)?), validity: validity.clone() }
+                let clipped = clip_vec_in(v, validity, lower.map(as_int), upper.map(as_int), sink)?;
+                Column { data: ColumnValues::I64(sink.buffer(clipped)?), validity: validity.clone() }
             }
             (ColumnValues::I32(v), DType::I32) => {
                 let narrow = |b| as_int(b) as i32;
-                let clipped = clip_vec_in_batch(v, validity, lower.map(narrow), upper.map(narrow), &mut batch)?;
-                Column { data: ColumnValues::I32(batch.take_buffer(clipped)?), validity: validity.clone() }
+                let clipped = clip_vec_in(v, validity, lower.map(narrow), upper.map(narrow), sink)?;
+                Column { data: ColumnValues::I32(sink.buffer(clipped)?), validity: validity.clone() }
             }
             (ColumnValues::F32(v), DType::F32) => {
                 let (lo, hi) = float_bounds()?;
-                let clipped = clip_vec_in_batch(v, validity, lo.map(|b| b as f32), hi.map(|b| b as f32), &mut batch)?;
-                Column::from_f32_buffer(batch.take_buffer(clipped)?, validity.clone())?
+                let clipped = clip_vec_in(v, validity, lo.map(|b| b as f32), hi.map(|b| b as f32), sink)?;
+                Column::from_f32_buffer(sink.buffer(clipped)?, validity.clone())?
             }
             (ColumnValues::F64(v), _) => {
                 let (lo, hi) = float_bounds()?;
-                let clipped = clip_vec_in_batch(v, validity, lo, hi, &mut batch)?;
-                Column::from_f64_buffer(batch.take_buffer(clipped)?, validity.clone())?
+                let clipped = clip_vec_in(v, validity, lo, hi, sink)?;
+                Column::from_f64_buffer(sink.buffer(clipped)?, validity.clone())?
             }
             _ => {
                 let (lo, hi) = float_bounds()?;
                 self.check_f64_domain("clip")?;
-                let values = stats::collect_rows_in_batch(
+                let values = stats::collect_rows(
                     (0..self.len()).map(|row| {
                         if self.is_valid_in_bounds(row) {
                             let value = self.get_f64(row);
@@ -409,25 +471,28 @@ impl Column {
                             0.0
                         }
                     }),
-                    &mut batch,
+                    sink,
                 )?;
-                Column::from_f64_buffer(batch.take_buffer(values)?, validity.clone())?
+                Column::from_f64_buffer(sink.buffer(values)?, validity.clone())?
             }
         };
         Ok(output)
     }
 
-    pub(super) fn shift_kernel(&self, n: isize, scope: &mut BudgetScope<'_>) -> Result<Column> {
+    pub(super) fn clip_kernel(
+        &self,
+        lower: Option<ClipBound>,
+        upper: Option<ClipBound>,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<Column> {
+        let out_bytes = self.unary_peak_bytes(UnaryOp::Clip { lower, upper })?;
+        let mut sink = scope.pre_reserve("column values", self.len(), out_bytes)?;
+        self.clip_kernel_in(lower, upper, &mut sink)
+    }
+
+    pub(super) fn shift_layout(&self, n: isize) -> Result<(bool, usize)> {
         let len = self.len();
-        let ws = scope.workspace("shifted values");
-        let has_missing = if len == 0 {
-            false
-        } else if !self.has_missing() {
-            n != 0
-        } else {
-            true
-        };
-        let val_bytes = if has_missing { validity_bytes(len) } else { 0 };
+        let has_missing = len != 0 && (self.has_missing() || n != 0);
         let data_len = match &self.data {
             ColumnValues::Str(v) => {
                 let mut payload = 0u128;
@@ -441,6 +506,17 @@ impl Column {
             }
             _ => 0,
         };
+        Ok((has_missing, data_len))
+    }
+
+    pub(super) fn shift_kernel_sink(&self, n: isize, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+        let (has_missing, data_len) = self.shift_layout(n)?;
+        self.shift_kernel_in(n, has_missing, data_len, sink)
+    }
+
+    pub(super) fn shift_peak_bytes_for(&self, has_missing: bool, data_len: usize) -> u128 {
+        let len = self.len();
+        let val_bytes = if has_missing { validity_bytes(len) } else { 0 };
         let out_bytes = match &self.data {
             ColumnValues::F64(_) => buffer_bytes::<f64>(len),
             ColumnValues::F32(_) => buffer_bytes::<f32>(len),
@@ -449,30 +525,35 @@ impl Column {
             ColumnValues::Bool(_) => buffer_bytes::<bool>(len),
             ColumnValues::Str(_) => utf8_buffer_bytes(len, data_len),
         };
-        let mut batch = ws.admit_batch(len, out_bytes.saturating_add(val_bytes))?;
-        self.shift_kernel_in_batch(n, has_missing, data_len, &ws, &mut batch)
+        out_bytes.saturating_add(val_bytes)
     }
 
-    fn shift_kernel_in_batch(
+    pub(super) fn shift_kernel(&self, n: isize, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        let (has_missing, data_len) = self.shift_layout(n)?;
+        let peak = self.shift_peak_bytes_for(has_missing, data_len);
+        let mut sink = scope.pre_reserve("shifted values", self.len(), peak)?;
+        self.shift_kernel_in(n, has_missing, data_len, &mut sink)
+    }
+
+    fn shift_kernel_in(
         &self,
         n: isize,
         has_missing: bool,
         data_len: usize,
-        ws: &AdmittedWorkspace,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
         let len = self.len();
         let validity = if !has_missing {
             Validity::dense()
         } else {
-            Validity::from_packed_flags_in_batch(
+            Validity::from_packed_flags_in(
                 (0..len).map(|i| super::shift_source(i, n, len).is_some_and(|s| self.is_valid(s))),
-                batch,
+                sink,
             )?
         };
         macro_rules! shift_fixed {
             ($v:expr, $fill:expr) => {{
-                let mut out_buf = batch.take_vec(len, "shifted values")?;
+                let mut out_buf = sink.vec(len)?;
                 for _ in 0..len {
                     out_buf.push_reserved($fill);
                 }
@@ -484,7 +565,7 @@ impl Column {
                     let k = n.unsigned_abs().min(len);
                     out[..len - k].copy_from_slice(&$v[k..]);
                 }
-                batch.take_buffer(out_buf)?
+                sink.buffer(out_buf)?
             }};
         }
         Ok(match &self.data {
@@ -497,22 +578,24 @@ impl Column {
             ColumnValues::Str(v) => {
                 let off_count = len.checked_add(1)
                     .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-                let off_ws = ws.with_role("string offsets");
-                let mut offsets = batch.take_vec::<i64>(off_count, "string offsets")?;
-                offsets.try_push(0, &off_ws)?;
-                let mut data = batch.take_vec::<u8>(data_len, "shifted values")?;
+                let mut offsets = {
+                    let mut off_sink = sink.with_role("string offsets");
+                    off_sink.vec::<i64>(off_count)?
+                };
+                offsets.push_reserved(0);
+                let mut data = sink.vec::<u8>(data_len)?;
                 for i in 0..len {
                     let cell = super::shift_source(i, n, len)
                         .filter(|&s| self.is_valid_in_bounds(s))
                         .map_or("", |s| v.get(s));
-                    data.try_extend_from_slice(cell.as_bytes(), ws)?;
+                    data.try_extend_from_slice(cell.as_bytes(), sink)?;
                     let end = i64::try_from(data.len())
                         .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-                    offsets.try_push(end, &off_ws)?;
+                    offsets.push_reserved(end);
                 }
                 let shifted = StrBuffer::try_from_buffers(
-                    batch.take_buffer(offsets)?,
-                    batch.take_buffer(data)?,
+                    sink.buffer(offsets)?,
+                    sink.buffer(data)?,
                     &validity,
                 )?;
                 Column { data: ColumnValues::Str(shifted), validity }
@@ -520,7 +603,7 @@ impl Column {
         })
     }
 
-    pub(super) fn diff_kernel(&self, n: isize, scope: &mut BudgetScope<'_>) -> Result<Column> {
+    pub(super) fn diff_kernel_in(&self, n: isize, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
         self.require_numeric()?;
         let rows = self.len();
         let has_missing = if rows == 0 {
@@ -530,74 +613,61 @@ impl Column {
         } else {
             true
         };
-        let val_bytes = if has_missing { validity_bytes(rows) } else { 0 };
         let present = |row| {
             super::shift_source(row, n, rows)
                 .filter(|&previous| self.is_valid_in_bounds(row) && self.is_valid_in_bounds(previous))
         };
-        let ws = scope.workspace("column values");
         match &self.data {
             ColumnValues::Bool(values) => {
-                let mut batch = ws.admit_batch(rows, buffer_bytes::<bool>(rows).saturating_add(val_bytes))?;
-                let mut data = batch.take_vec::<bool>(rows, "column values")?;
+                let mut data = sink.vec::<bool>(rows)?;
                 for row in 0..rows {
-                    data.try_push(present(row).is_some_and(|previous| values[row] ^ values[previous]), &ws)?;
+                    data.push_reserved(present(row).is_some_and(|previous| values[row] ^ values[previous]));
                 }
                 let valid = if !has_missing {
                     Validity::dense()
                 } else {
-                    Validity::from_packed_flags_in_batch((0..rows).map(|row| present(row).is_some()), &mut batch)?
+                    Validity::from_flags_in((0..rows).map(|row| present(row).is_some()), false, sink)?
                 };
-                Ok(Column { data: ColumnValues::Bool(batch.take_buffer(data)?), validity: valid })
+                Ok(Column { data: ColumnValues::Bool(sink.buffer(data)?), validity: valid })
             }
             ColumnValues::F64(values) => {
-                let mut batch = ws.admit_batch(rows, buffer_bytes::<f64>(rows).saturating_add(val_bytes))?;
-                let mut result = batch.take_vec::<f64>(rows, "column values")?;
+                let mut result = sink.vec::<f64>(rows)?;
                 for row in 0..rows {
-                    result.try_push(present(row).map_or(0.0, |prev| values[row] - values[prev]), &ws)?;
+                    result.push_reserved(present(row).map_or(0.0, |prev| values[row] - values[prev]));
                 }
                 let validity = if !has_missing {
                     Validity::dense()
                 } else {
-                    Validity::from_packed_flags_in_batch((0..rows).map(|row| present(row).is_some()), &mut batch)?
+                    Validity::from_flags_in((0..rows).map(|row| present(row).is_some()), false, sink)?
                 };
-                Column::from_f64_buffer(batch.take_buffer(result)?, validity)
+                Column::from_f64_buffer(sink.buffer(result)?, validity)
             }
             ColumnValues::F32(values) => {
-                let mut batch = ws.admit_batch(rows, buffer_bytes::<f32>(rows).saturating_add(val_bytes))?;
-                let mut result = batch.take_vec::<f32>(rows, "column values")?;
+                let mut result = sink.vec::<f32>(rows)?;
                 for row in 0..rows {
-                    result.try_push(present(row).map_or(0.0, |prev| values[row] - values[prev]), &ws)?;
+                    result.push_reserved(present(row).map_or(0.0, |prev| values[row] - values[prev]));
                 }
                 let validity = if !has_missing {
                     Validity::dense()
                 } else {
-                    Validity::from_packed_flags_in_batch((0..rows).map(|row| present(row).is_some()), &mut batch)?
+                    Validity::from_flags_in((0..rows).map(|row| present(row).is_some()), false, sink)?
                 };
-                Column::from_f32_buffer(batch.take_buffer(result)?, validity)
+                Column::from_f32_buffer(sink.buffer(result)?, validity)
             }
             _ => {
-                let buf = match self.dtype() {
-                    DType::I32 => buffer_bytes::<i32>(rows),
-                    _ => buffer_bytes::<i64>(rows),
-                };
-                let shifted_val = if has_missing { validity_bytes(rows) } else { 0 };
-                let diffed_val = if self.has_missing() { validity_bytes(rows) } else { 0 };
-                let peak = buf
-                    .saturating_mul(2)
-                    .saturating_add(shifted_val)
-                    .saturating_add(diffed_val);
-                let mut batch = ws.admit_batch(rows, peak)?;
-                let shifted = self.shift_kernel_in_batch(n, has_missing, 0, &ws, &mut batch)?;
-                self.arith_kernel_in_batch(Operand::Column(&shifted), ArithOp::Bin(BinOp::Sub), false, &mut batch)
+                let shifted = self.shift_kernel_in(n, has_missing, 0, sink)?;
+                self.arith_kernel_in(Operand::Column(&shifted), ArithOp::Bin(BinOp::Sub), false, sink)
             }
         }
     }
 
-    pub(super) fn fill_dir_kernel(&self, forward: bool, scope: &mut BudgetScope<'_>) -> Result<Column> {
-        if !self.has_missing() {
-            return Ok(self.clone());
-        }
+    pub(super) fn diff_kernel(&self, n: isize, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        let peak = self.unary_peak_bytes(UnaryOp::Diff { n })?;
+        let mut sink = scope.pre_reserve("column values", self.len(), peak)?;
+        self.diff_kernel_in(n, &mut sink)
+    }
+
+    pub(super) fn fill_dir_layout(&self, forward: bool) -> Result<(bool, usize)> {
         let len = self.len();
         let str_buf = match &self.data {
             ColumnValues::Str(v) => Some(v),
@@ -621,6 +691,19 @@ impl Column {
         }
         let data_len = usize::try_from(payload)
             .map_err(|_| crate::materialization::capacity_overflow("column values"))?;
+        Ok((has_missing, data_len))
+    }
+
+    pub(super) fn fill_dir_kernel_in(&self, forward: bool, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+        if !self.has_missing() {
+            return Ok(self.clone());
+        }
+        let (has_missing, data_len) = self.fill_dir_layout(forward)?;
+        self.fill_dir_inner(forward, has_missing, data_len, sink)
+    }
+
+    pub(super) fn fill_dir_peak_bytes_for(&self, has_missing: bool, data_len: usize) -> u128 {
+        let len = self.len();
         let out_bytes = match &self.data {
             ColumnValues::F64(_) => buffer_bytes::<f64>(len),
             ColumnValues::F32(_) => buffer_bytes::<f32>(len),
@@ -630,15 +713,35 @@ impl Column {
             ColumnValues::Str(_) => utf8_buffer_bytes(len, data_len),
         };
         let val_bytes = if has_missing { validity_bytes(len) } else { 0 };
-        let peak = vec_bytes::<Option<usize>>(len)
+        vec_bytes::<Option<usize>>(len)
             .saturating_add(out_bytes)
-            .saturating_add(val_bytes);
-        let ws = scope.workspace("column values");
-        let mut batch = ws.admit_batch(len, peak)?;
-        let src_ws = ws.with_role("fill direction sources");
-        let mut src_buf = batch.take_vec::<Option<usize>>(len, "fill direction sources")?;
+            .saturating_add(val_bytes)
+    }
+
+    pub(super) fn fill_dir_kernel(&self, forward: bool, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        if !self.has_missing() {
+            return Ok(self.clone());
+        }
+        let (has_missing, data_len) = self.fill_dir_layout(forward)?;
+        let peak = self.fill_dir_peak_bytes_for(has_missing, data_len);
+        let mut sink = scope.pre_reserve("column values", self.len(), peak)?;
+        self.fill_dir_inner(forward, has_missing, data_len, &mut sink)
+    }
+
+    fn fill_dir_inner(
+        &self,
+        forward: bool,
+        has_missing: bool,
+        data_len: usize,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Column> {
+        let len = self.len();
+        let mut src_buf = {
+            let mut src_sink = sink.with_role("fill direction sources");
+            src_sink.vec::<Option<usize>>(len)?
+        };
         for _ in 0..len {
-            src_buf.try_push(None, &src_ws)?;
+            src_buf.push_reserved(None);
         }
         let src = src_buf.as_mut_slice();
         let mut last: Option<usize> = None;
@@ -652,73 +755,52 @@ impl Column {
         let validity = if !has_missing {
             Validity::dense()
         } else {
-            Validity::from_packed_flags_in_batch(src.iter().map(|s| s.is_some()), &mut batch)?
+            Validity::from_flags_in(src.iter().map(|s| s.is_some()), false, sink)?
         };
-        Ok(match &self.data {
-            ColumnValues::F64(v) => {
-                let mut out = batch.take_vec::<f64>(len, "column values")?;
-                for s in src.iter() {
-                    out.try_push(s.map_or(0.0, |j| v[j]), &ws)?;
-                }
-                Column::from_f64_buffer(batch.take_buffer(out)?, validity)?
+        fn fill_copy_in<T: Copy + crate::Element>(
+            v: &[T],
+            src: &[Option<usize>],
+            default: T,
+            sink: &mut AllocSink<'_, '_>,
+        ) -> Result<Buffer<T>> {
+            let mut out = sink.vec::<T>(src.len())?;
+            for s in src {
+                out.push_reserved(s.map_or(default, |j| v[j]));
             }
-            ColumnValues::F32(v) => {
-                let mut out = batch.take_vec::<f32>(len, "column values")?;
-                for s in src.iter() {
-                    out.try_push(s.map_or(0.0, |j| v[j]), &ws)?;
-                }
-                Column::from_f32_buffer(batch.take_buffer(out)?, validity)?
-            }
-            ColumnValues::I64(v) => {
-                let mut out = batch.take_vec::<i64>(len, "column values")?;
-                for s in src.iter() {
-                    out.try_push(s.map_or(0, |j| v[j]), &ws)?;
-                }
-                Column { data: ColumnValues::I64(batch.take_buffer(out)?), validity }
-            }
-            ColumnValues::I32(v) => {
-                let mut out = batch.take_vec::<i32>(len, "column values")?;
-                for s in src.iter() {
-                    out.try_push(s.map_or(0, |j| v[j]), &ws)?;
-                }
-                Column { data: ColumnValues::I32(batch.take_buffer(out)?), validity }
-            }
-            ColumnValues::Bool(v) => {
-                let mut out = batch.take_vec::<bool>(len, "column values")?;
-                for s in src.iter() {
-                    out.try_push(s.is_some_and(|j| v[j]), &ws)?;
-                }
-                Column { data: ColumnValues::Bool(batch.take_buffer(out)?), validity }
-            }
-            ColumnValues::Datetime(v) => {
-                let mut out = batch.take_vec::<i64>(len, "column values")?;
-                for s in src.iter() {
-                    out.try_push(s.map_or(0, |j| v[j]), &ws)?;
-                }
-                Column::from_datetime_buffer(batch.take_buffer(out)?, validity)?
-            }
+            sink.buffer(out)
+        }
+        let col = match &self.data {
+            ColumnValues::F64(v) => Column::from_f64_buffer(fill_copy_in(v.as_slice(), src, 0.0, sink)?, validity)?,
+            ColumnValues::F32(v) => Column::from_f32_buffer(fill_copy_in(v.as_slice(), src, 0.0, sink)?, validity)?,
+            ColumnValues::I64(v) => Column { data: ColumnValues::I64(fill_copy_in(v.as_slice(), src, 0, sink)?), validity },
+            ColumnValues::I32(v) => Column { data: ColumnValues::I32(fill_copy_in(v.as_slice(), src, 0, sink)?), validity },
+            ColumnValues::Bool(v) => Column { data: ColumnValues::Bool(fill_copy_in(v.as_slice(), src, false, sink)?), validity },
+            ColumnValues::Datetime(v) => Column::from_datetime_buffer(fill_copy_in(v.as_slice(), src, 0, sink)?, validity)?,
             ColumnValues::Str(v) => {
                 let off_count = len.checked_add(1)
                     .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-                let off_ws = ws.with_role("string offsets");
-                let mut offsets = batch.take_vec::<i64>(off_count, "string offsets")?;
-                offsets.try_push(0, &off_ws)?;
-                let mut data = batch.take_vec::<u8>(data_len, "column values")?;
+                let mut offsets = {
+                    let mut off_sink = sink.with_role("string offsets");
+                    off_sink.vec::<i64>(off_count)?
+                };
+                offsets.push_reserved(0);
+                let mut data = sink.vec::<u8>(data_len)?;
                 for s in src.iter() {
                     let cell = s.map_or("", |j| v.get(j));
-                    data.try_extend_from_slice(cell.as_bytes(), &ws)?;
+                    data.try_extend_from_slice(cell.as_bytes(), sink)?;
                     let end = i64::try_from(data.len())
                         .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-                    offsets.try_push(end, &off_ws)?;
+                    offsets.push_reserved(end);
                 }
                 let strbuf = StrBuffer::try_from_buffers(
-                    batch.take_buffer(offsets)?,
-                    batch.take_buffer(data)?,
+                    sink.buffer(offsets)?,
+                    sink.buffer(data)?,
                     &validity,
                 )?;
                 Column { data: ColumnValues::Str(strbuf), validity }
             }
-        })
+        };
+        Ok(col)
     }
 
     #[doc(hidden)]
@@ -730,14 +812,16 @@ impl Column {
         let is_kept = |row| !self.valid_float_at(row).is_some_and(f64::is_nan);
         let rows = (0..self.len()).filter(|&row| is_kept(row)).count();
         let mut scope = budget.scope();
-        let workspace = scope.workspace(role);
-        let mut kept = workspace.vec::<usize>(rows)?;
-        for row in 0..self.len() {
-            if is_kept(row) {
-                kept.try_push(row, &workspace)?;
+        let result = {
+            let mut sink = scope.sink(role);
+            let mut kept = sink.vec::<usize>(rows)?;
+            for row in 0..self.len() {
+                if is_kept(row) {
+                    kept.push_reserved(row);
+                }
             }
-        }
-        let result = self.gather_in(kept.as_slice().iter().copied(), 0, 0, &mut scope)?;
+            self.gather_with_spare_in(kept.as_slice().iter().copied(), 0, 0, &mut sink)?
+        };
         scope.commit();
         Ok(result)
     }
@@ -746,36 +830,35 @@ impl Column {
     #[doc(hidden)]
     pub fn interpolate(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
-        let mut scope = budget.scope();
-        let vec_peak = vec_bytes::<f64>(self.len());
-        let mut batch = scope
-            .workspace("interpolated column bytes")
-            .admit_batch(self.len(), vec_peak)?;
-        self.check_f64_domain("interpolate")?;
-        let extra = buffer_bytes::<f64>(self.len())
-            .saturating_sub(vec_peak)
+        let peak = buffer_bytes::<f64>(self.len())
             .saturating_add(if self.has_missing() { validity_bytes(self.len()) } else { 0 });
-        batch.reserve_more(self.len(), extra, "interpolated column bytes")?;
-        let col = self.interpolate_in_batch(&mut scope, &mut batch)?;
+        let mut scope = budget.scope();
+        let col = {
+            let mut sink = scope.pre_reserve("interpolated column bytes", self.len(), peak)?;
+            self.check_f64_domain("interpolate")?;
+            self.interpolate_in(&mut sink)?
+        };
         scope.commit();
         Ok(col)
     }
 
     /// Interpolate between present neighbors, carving the value buffer and
-    /// optional validity bitmap from `batch` while using `scope` for wide spill.
-    pub(crate) fn interpolate_in_batch(
+    /// optional validity bitmap from `sink`.
+    pub(crate) fn interpolate_in(
         &self,
-        scope: &mut BudgetScope<'_>,
-        batch: &mut AdmittedBatch,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
         self.require_numeric()?;
-        let mut out = batch.take_vec::<f64>(self.len(), "interpolated column bytes")?;
+        let mut out = sink.vec::<f64>(self.len())?;
         self.check_f64_domain("interpolate")?;
         for i in 0..self.len() {
             let val = if self.is_valid_in_bounds(i) { self.get_f64(i) } else { 0.0 };
             out.push_reserved(val);
         }
-        let spill = scope.workspace("linear interpolation recovery").admit_wide_spill()?;
+        let spill = {
+            let mut spill_sink = sink.scope_mut().sink("linear interpolation recovery");
+            spill_sink.admit_wide_spill()?
+        };
         let mut previous = None;
         let slice = out.as_mut_slice();
         for i in 0..slice.len() {
@@ -786,7 +869,7 @@ impl Column {
                         volas_numeric::quotient::interpolate_linear_gap(
                             a, b, &mut slice[left + 1..i], &spill,
                         )
-                        .map_err(|_| scope.spill_over_budget(self.len(), "linear interpolation recovery"))?;
+                        .map_err(|_| sink.over_budget_for_spill("linear interpolation recovery"))?;
                     }
                 }
                 previous = Some(i);
@@ -794,16 +877,17 @@ impl Column {
         }
         let first = (0..slice.len()).find(|&i| self.is_valid_in_bounds(i));
         let validity = if self.has_missing() {
-            Validity::from_packed_flags_in_batch(
+            Validity::from_flags_in(
                 (0..self.len()).map(|i| {
                     first.zip(previous).is_some_and(|(first, last)| (first..=last).contains(&i))
                 }),
-                batch,
+                false,
+                sink,
             )?
         } else {
             Validity::dense()
         };
-        Ok(Column { data: ColumnValues::F64(batch.take_buffer(out)?), validity })
+        Ok(Column { data: ColumnValues::F64(sink.buffer(out)?), validity })
     }
 
     /// Evaluate a float-domain transform directly in its admitted result buffer.
@@ -811,16 +895,18 @@ impl Column {
     pub fn math_transform(&self, map: impl Fn(f64) -> f64, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
         let mut scope = budget.scope();
-        let workspace = scope.workspace("math transform bytes");
-        let mut out = workspace.vec::<f64>(self.len())?;
-        self.check_f64_domain("a math transform")?;
-        for i in 0..self.len() {
-            let v = if self.is_valid_in_bounds(i) { map(self.get_f64(i)) } else { 0.0 };
-            out.try_push(v, &workspace)?;
-        }
-        let validity = self.validity().clone();
-        validity.admit_storage_in(&mut scope)?;
-        let col = Column { data: ColumnValues::F64(Buffer::from_admitted(out, &workspace)?), validity };
+        let col = {
+            let mut sink = scope.sink("math transform bytes");
+            let mut out = sink.vec::<f64>(self.len())?;
+            self.check_f64_domain("a math transform")?;
+            for i in 0..self.len() {
+                let v = if self.is_valid_in_bounds(i) { map(self.get_f64(i)) } else { 0.0 };
+                out.push_reserved(v);
+            }
+            let validity = self.validity().clone();
+            validity.admit_storage_in(sink.scope_mut())?;
+            Column { data: ColumnValues::F64(sink.buffer(out)?), validity }
+        };
         scope.commit();
         Ok(col)
     }

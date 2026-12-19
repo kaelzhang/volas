@@ -1,7 +1,7 @@
 use super::{mask, scalars};
 use volas_core::column::selection::{Keep, Selection};
 use volas_core::{
-    arith_f64, compare_numeric, kleene, neg_numeric, ArithOp, BinOp, BoolOp,
+    arith_f64, compare_numeric, kleene, neg_numeric, ArithOp, BinOp, BoolOp, BudgetLedgerHandle,
     CastTarget, CellKey, CmpOp, Column, ColumnView, DType, DatetimeParseErrors, FloatNaNMode,
     MemoryBudget, Operand, Placement, RankMethod, ReductionOptions, Replacement, Scalar,
     SortOptions, Tz, Validity, VolasError,
@@ -105,7 +105,7 @@ fn masked_arithmetic_checks_only_valid_pairs_in_both_operand_orders() {
     for (op, value) in [
         (ArithOp::Bin(BinOp::Add), 7.0), (ArithOp::Div, 2.5), (ArithOp::FloorDiv, 2.0),
     ] {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let out = lhs.arith_in_budget(Operand::Column(&rhs), op, &mut budget).unwrap();
         assert_eq!(scalars(&out), [Scalar::NA(DType::F64), Scalar::F64(value)]);
     }
@@ -128,7 +128,7 @@ fn scalar_f64_arithmetic_matches_promoted_columns() {
     ];
     for (op, lhs, rhs, x, y, expected) in cases {
         let column = Column::f64(vec![x])
-            .arith_in_budget((&Column::f64(vec![y])).into(), op, &mut MemoryBudget::host_default())
+            .arith_in_budget((&Column::f64(vec![y])).into(), op, &mut MemoryBudget::tracked())
             .unwrap();
         assert_eq!(arith_f64(lhs, rhs, op).unwrap(), Scalar::F64(expected));
         assert_eq!(column.numeric_scalar_at(0).unwrap(), Scalar::F64(expected));
@@ -155,7 +155,7 @@ fn scalar_f64_arithmetic_checks_precision_only_for_present_pairs() {
     for value in [limit + 1, -limit - 1] {
         let integer = Scalar::I64(value);
         let column_error = Column::i64(vec![value])
-            .arith_in_budget((&Column::f64(vec![0.0])).into(), op, &mut MemoryBudget::host_default())
+            .arith_in_budget((&Column::f64(vec![0.0])).into(), op, &mut MemoryBudget::tracked())
             .unwrap_err();
         assert!(matches!(column_error, VolasError::PrecisionLoss(_)));
         assert_eq!(arith_f64(integer, zero, op).unwrap_err(), column_error);
@@ -200,22 +200,25 @@ fn comparison_budget_includes_the_bitmap_when_it_must_be_built() {
     let source = Column::f64_with(vec![0.0; 65], Validity::from_valid_iter(65, (0..65).map(|i| i != 64)).unwrap()).unwrap();
     let rhs = Column::f64(vec![0.0]);
     let cap = buffer_bytes::<bool>(65) as u64;
-    let mut short = MemoryBudget::with_cap(Some(cap - 1));
+    let short_h = BudgetLedgerHandle::with_cap(cap - 1);
+    let mut short = short_h.open_budget();
     assert!(matches!(
         source.compare_in_budget(Operand::Cell { cell: &rhs, reflected: false }, CmpOp::Eq, &mut short),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(short.report().committed_bytes, 0);
-    let mut shared = MemoryBudget::with_cap(Some(cap));
+    assert_eq!(short_h.report().committed_bytes, 0);
+    let shared_h = BudgetLedgerHandle::with_cap(cap);
+    let mut shared = shared_h.open_budget();
     let result = source.compare_in_budget(Operand::Cell { cell: &rhs, reflected: false }, CmpOp::Eq, &mut shared).unwrap();
     assert_eq!(result.validity_mask(true).unwrap(), source.validity_mask(true).unwrap());
-    assert_eq!(shared.committed(), u128::from(cap));
+    assert_eq!(shared_h.committed(), u128::from(cap));
 
     let rhs = Column::f64_with(vec![0.0; 65], Validity::from_valid_iter(65, (0..65).map(|i| i != 0)).unwrap()).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(cap));
+    let budget_h = BudgetLedgerHandle::with_cap(cap);
+    let mut budget = budget_h.open_budget();
     let result = source.compare_in_budget((&rhs).into(), CmpOp::Eq, &mut budget);
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 #[test]
@@ -224,7 +227,7 @@ fn missing_scalar_short_circuits_promotion_in_both_directions() {
     for source in [Column::i64(vec![i64::MAX]), Column::i32(vec![7]), Column::f32(vec![7.0])] {
         for reflected in [false, true] {
             for op in [ArithOp::Div, ArithOp::FloorDiv, ArithOp::Bin(BinOp::Add)] {
-                let mut budget = MemoryBudget::host_default();
+                let mut budget = MemoryBudget::tracked();
                 let out = source.arith_in_budget(Operand::Cell { cell: &missing, reflected }, op, &mut budget).unwrap();
                 assert_eq!(out.dtype(), DType::F64);
                 assert_eq!(scalars(&out), [Scalar::NA(DType::F64)]);
@@ -257,7 +260,7 @@ fn kleene_and_selection_observe_only_selected_cells() {
         [Scalar::Bool(false), Scalar::NA(DType::Bool), Scalar::NA(DType::Bool)]);
     assert_eq!(kleene(None, Some(true), BoolOp::Or), Some(true));
     assert!(condition.logical(&Column::i64(vec![1; 3]), BoolOp::And).is_err());
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     assert_eq!(condition.true_positions(&mut budget).unwrap(), [2]);
 
     let source = Column::bool(vec![false, false, true]);
@@ -305,9 +308,10 @@ fn datetime_ingest_applies_parse_policy_per_text_cell() {
     let target = |errors| CastTarget::Ingest {
         unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y/%m/%d"), tz: &Tz::Utc, errors, nan_to_na: FloatNaNMode::Preserve,
     };
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     assert!(matches!(source.astype_in_budget(target(DatetimeParseErrors::Raise), &mut budget), Err(VolasError::Value(_))));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 
     let parsed = source.astype_in_budget(target(DatetimeParseErrors::Coerce), &mut budget).unwrap();
     assert_eq!(parsed.dtype(), DType::Datetime);
@@ -327,22 +331,26 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
     for source in [Column::f32(vec![1.5, f32::NAN]), Column::f64(vec![1.5, f64::NAN])] {
         let rows = source.len();
         let values_bytes = (rows * size_of::<i64>()) as u64;
-        let mut budget = MemoryBudget::host_default();
+        let budget_h = BudgetLedgerHandle::tracked();
+        let mut budget = budget_h.open_budget();
         assert!(matches!(source.astype_in_budget(target(Raise, Preserve), &mut budget), Err(VolasError::InvalidCastValue(_))));
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(budget_h.committed(), 0);
 
         for cast in [target(Coerce, Preserve), target(Raise, AsNA)] {
             use volas_core::materialization::{buffer_bytes, validity_bytes};
             let peak = buffer_bytes::<i64>(rows) + validity_bytes(rows);
-            let mut tight = MemoryBudget::with_cap(Some(values_bytes));
+            let tight_h = BudgetLedgerHandle::with_cap(values_bytes);
+            let mut tight = tight_h.open_budget();
             assert!(matches!(source.astype_in_budget(cast, &mut tight), Err(VolasError::Memory(_))));
-            assert_eq!(tight.committed(), 0);
-            let mut one_short = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap() - 1));
+            assert_eq!(tight_h.committed(), 0);
+            let one_short_h = BudgetLedgerHandle::with_cap(u64::try_from(peak).unwrap() - 1);
+            let mut one_short = one_short_h.open_budget();
             assert!(matches!(source.astype_in_budget(cast, &mut one_short), Err(VolasError::Memory(_))));
-            assert_eq!(one_short.committed(), 0);
-            let mut exact = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap()));
+            assert_eq!(one_short_h.committed(), 0);
+            let exact_h = BudgetLedgerHandle::with_cap(u64::try_from(peak).unwrap());
+            let mut exact = exact_h.open_budget();
             let parsed = source.astype_in_budget(cast, &mut exact).unwrap();
-            assert_eq!(exact.report().committed_bytes, peak);
+            assert_eq!(exact_h.report().committed_bytes, peak);
             assert_eq!(parsed.validity_mask(true).unwrap(), [true, false]);
             assert_eq!(parsed.as_datetime().unwrap()[0], 1_500_000_000);
             assert!(source.is_valid(1));
@@ -377,7 +385,7 @@ fn keys_normalize_nan_and_zero_independently_of_na() {
     assert_eq!(source.cell_key(0), source.cell_key(1));
     assert_eq!(source.cell_key(2), Some(CellKey::Float(0)));
     assert_eq!(source.cell_key(4), None);
-    assert_eq!(source.group_records_in_budget(&MemoryBudget::host_default()).unwrap(),
+    assert_eq!(source.group_records_in_budget(&mut MemoryBudget::tracked()).unwrap(),
         [(0, 2, false), (2, 2, false), (4, 1, true)]);
     let unique = source.take(&source.unique_indices().unwrap()).unwrap();
     assert_eq!(unique.as_f64().unwrap()[0].to_bits(), first_nan.to_bits());
@@ -387,7 +395,7 @@ fn keys_normalize_nan_and_zero_independently_of_na() {
 #[test]
 fn membership_matches_exact_numeric_values_and_preserves_na_and_nan() {
     use volas_core::{MembershipInput, MembershipValue};
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let wide = Column::f64_with(
         vec![-0.0, 1.0, f64::from_bits(0xfff8_0000_0000_1234), 1.0],
         mask(&[true, true, true, false]),
@@ -448,7 +456,7 @@ fn predicates_fill_and_join_keep_na_nan_and_infinity_distinct() {
         vec![f64::NAN, f64::NAN, f64::INFINITY, 2.0],
         mask(&[true, false, true, true]),
     ).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     assert_eq!(source.isnan_in_budget(&mut budget).unwrap().as_bool().unwrap(),
         [true, false, false, false]);
     assert_eq!(source.isfinite_in_budget(&mut budget).unwrap().as_bool().unwrap(),
@@ -460,7 +468,14 @@ fn predicates_fill_and_join_keep_na_nan_and_infinity_distinct() {
     let forwarded = source.fill_dir(true).unwrap();
     assert_eq!(forwarded.validity_mask(true).unwrap(), [true; 4]);
     assert_eq!(forwarded.nan_count(), 2);
-    let joined = source.join_lossless_in(&filled, &budget.workspace("joined column bytes"), 0).unwrap();
+    let joined = {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("joined column bytes");
+        let col = source.join_lossless_in(&filled, &mut sink, 0).unwrap();
+        drop(sink);
+        scope.commit();
+        col
+    };
     assert_eq!(joined.validity_mask(true).unwrap(), [true, false, true, true, true, false, true, true]);
     assert_eq!(joined.nan_count(), 1);
 }

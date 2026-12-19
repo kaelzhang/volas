@@ -1,13 +1,13 @@
 //! RAII memory-reservation, streaming-budget, and index-bounds tests for
 //! `FormingBar` and `Cumulator`.
 
-#[path = "support/forming_bar.rs"]
-mod forming_bar;
+mod support;
 
-use forming_bar::{capture_batch, restore_raw_period};
+use support::forming_bar::{capture_batch, restore_raw_period};
+use support::{assert_reclaimed, capped_budget, tracked_budget};
 
 use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes};
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::{Column, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;
@@ -58,7 +58,7 @@ fn ohlcv_bars(ts: &[i64]) -> DataFrame {
 fn forming_bar_canceling_i64_sum_succeeds_across_all_paths() {
     let spec = AggSpec::new(CombineOp::Sum, []);
     let canceling = i64_bars(&[0, MIN, 2 * MIN], &[i64::MAX, 1, -1]);
-    let mut budget = MemoryBudget::host_default();
+    let (_, mut budget) = tracked_budget();
 
     let mut fb =
         FormingBar::from_bars(canceling.clone(), TimeFrame::Min5, spec.clone(), &mut budget)
@@ -142,82 +142,90 @@ fn cumulator_streaming_methods_enforce_tight_memory_budget() {
     let two_periods = str_bars(&[0, MIN], vec!["a".repeat(4096), "b".repeat(4096)]);
 
     let mut cum = Cumulator::new(TimeFrame::Min1, spec);
-    let mut tight = MemoryBudget::with_cap(Some(64));
+    let (tight_handle, mut tight) = capped_budget(64);
     let err = cum
         .append(&two_periods, &mut tight)
         .expect_err("append must fail under 64B budget");
     assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_handle.committed(), 0);
     assert!(cum.forming_bar().is_none());
 
-    let mut generous = MemoryBudget::host_default();
+    let (_, mut generous) = tracked_budget();
     cum.append(&two_periods, &mut generous).unwrap();
 
-    let mut tight_last = MemoryBudget::with_cap(Some(0));
+    let (tight_last_handle, mut tight_last) = capped_budget(0);
     let err = cum
         .last(&mut tight_last)
         .expect_err("last must fail under 0B budget");
     assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-    assert_eq!(tight_last.committed(), 0);
+    assert_eq!(tight_last_handle.committed(), 0);
     assert!(cum.last(&mut generous).unwrap().is_some());
 
-    let mut tight_frame = MemoryBudget::with_cap(Some(256));
+    let (tight_frame_handle, mut tight_frame) = capped_budget(256);
     let err = cum
         .frame(&mut tight_frame)
         .expect_err("frame must fail under 256B budget");
     assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-    assert_eq!(tight_frame.committed(), 0);
+    assert_eq!(tight_frame_handle.committed(), 0);
     assert_eq!(cum.frame(&mut generous).unwrap().height(), 2);
 
-    let mut tight_into = MemoryBudget::with_cap(Some(256));
+    let (tight_into_handle, mut tight_into) = capped_budget(256);
     let err = cum
         .into_frame(&mut tight_into)
         .expect_err("into_frame must fail under 256B budget");
     assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-    assert_eq!(tight_into.committed(), 0);
+    assert_eq!(tight_into_handle.committed(), 0);
 }
 
 #[test]
 fn forming_bar_refold_rolls_back_budget_on_failure() {
     let spec = AggSpec::new(CombineOp::Replace, []);
     let bars = str_bars(&[0, MIN], vec!["a".repeat(4096), "b".repeat(4096)]);
-    let mut source = MemoryBudget::host_default();
+    let (_, mut source) = tracked_budget();
     let mut fb = restore_raw_period(TimeFrame::Min5, spec, &bars, &mut source).unwrap();
 
     let baseline = 128_u128;
-    let mut tight = MemoryBudget::with_cap(Some((baseline + 512) as u64));
-    {
+    let (tight_handle, mut tight) = capped_budget((baseline + 512) as u64);
+    let _tight_baseline = {
         let mut s = tight.scope();
-        s.charge_persistent(1, baseline, "baseline").unwrap();
+        let v = {
+            let mut sink = s.sink("baseline");
+            sink.vec::<u8>(baseline as usize).unwrap()
+        };
         s.commit();
-    }
+        v
+    };
     let err = fb
         .refold(&mut tight)
         .expect_err("refold must fail under tight budget");
     assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tight.committed(), baseline);
+    assert_eq!(tight_handle.committed(), baseline);
 
     let overflow_bars = i64_bars(&[0, MIN], &[i64::MAX, 1]);
     let overflow = Cumulator::from_frame_in_budget(
         &overflow_bars, TimeFrame::Min5, AggSpec::new(CombineOp::Sum, []), &mut source,
     ).unwrap();
     let mut overflow_fb = overflow.forming_bar().unwrap().try_clone(&mut source).unwrap();
-    let mut generous = MemoryBudget::host_default();
-    {
+    let (generous_handle, mut generous) = tracked_budget();
+    let _generous_baseline = {
         let mut s = generous.scope();
-        s.charge_persistent(1, baseline, "baseline").unwrap();
+        let v = {
+            let mut sink = s.sink("baseline");
+            sink.vec::<u8>(baseline as usize).unwrap()
+        };
         s.commit();
-    }
+        v
+    };
     let err = overflow_fb
         .refold(&mut generous)
         .expect_err("overflowing refold must return Overflow");
     assert!(matches!(err, volas_time::TimeError::Core(VolasError::Overflow(_))), "{err:?}");
-    assert_eq!(generous.committed(), baseline);
+    assert_eq!(generous_handle.committed(), baseline);
 }
 
 #[test]
 fn forming_bar_out_of_bounds_row_returns_index_error() {
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let seed = ohlcv_bars(&[0]);
     let mut fb = FormingBar::from_bars(seed.clone(), TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
 
@@ -231,42 +239,42 @@ fn forming_bar_out_of_bounds_row_returns_index_error() {
         matches!(err_roll, volas_time::TimeError::Core(VolasError::Index(_))),
         "expected VolasError::Index from rollover OOB, got {err_roll:?}"
     );
-    assert!(budget.committed() > 0);
+    assert!(handle.committed() > 0);
     drop((fb, seed));
-    assert_eq!(budget.committed(), 0);
+    assert_reclaimed(&handle, 1);
 }
 
 
 #[test]
 fn detached_last_and_frame_hold_their_capacity_until_the_last_view() {
     let source = str_bars(&[0, MIN], vec!["early".repeat(1024), "late".repeat(1024)]);
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let cumulator = Cumulator::from_frame_in_budget(
         &source, TimeFrame::Min1, AggSpec::new(CombineOp::Replace, []), &mut budget,
     ).unwrap();
     drop(source);
-    let baseline = budget.committed();
+    let baseline = handle.committed();
     let last = cumulator.last(&mut budget).unwrap().unwrap();
-    let one_snapshot = budget.committed();
+    let one_snapshot = handle.committed();
     assert!(one_snapshot > baseline);
     let second = cumulator.last(&mut budget).unwrap().unwrap();
-    assert_eq!(budget.committed() - one_snapshot, one_snapshot - baseline);
+    assert_eq!(handle.committed() - one_snapshot, one_snapshot - baseline);
     let full = cumulator.frame(&mut budget).unwrap();
     let last_view = last.columns()[0].clone();
     let full_view = full.columns()[0].clone();
     drop((last, second, full, cumulator));
     assert!(
-        budget.committed() >= utf8_buffer_bytes(1, 4096) + utf8_buffer_bytes(2, 5120 + 4096)
+        handle.committed() >= utf8_buffer_bytes(1, 4096) + utf8_buffer_bytes(2, 5120 + 4096)
     );
     assert_eq!(last_view.str_at(0).unwrap().len(), 4096);
     assert_eq!(full_view.str_at(0).unwrap().len(), 5120);
     drop((last_view, full_view));
-    assert_eq!(budget.committed(), 0);
+    assert_reclaimed(&handle, 1);
 }
 
 #[test]
 fn returned_forming_row_keeps_storage_after_its_period_rolls_over() {
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let mut forming = FormingBar::from_bars(
         str_bars(&[0], vec!["old".into()]), TimeFrame::Min1,
         AggSpec::new(CombineOp::Replace, []), &mut budget,
@@ -281,15 +289,15 @@ fn returned_forming_row_keeps_storage_after_its_period_rolls_over() {
     let rolled = forming.rollover(&str_bars(&[MIN], vec!["new".into()]), 0, &mut budget).unwrap();
     assert_eq!(rolled.columns()[0].str_at(0), Some("new"));
     drop((rolled, forming));
-    assert!(budget.committed() >= utf8_buffer_bytes(1, 4096));
+    assert!(handle.committed() >= utf8_buffer_bytes(1, 4096));
     assert_eq!(view.str_at(0).unwrap().len(), 4096);
     drop(view);
-    assert_eq!(budget.committed(), 0);
+    assert_reclaimed(&handle, 1);
 }
 
 #[test]
 fn a_snapshot_refusal_with_a_second_holder_can_be_retried() {
-    let mut budget = MemoryBudget::with_cap(Some(256 * 1024));
+    let (handle, mut budget) = capped_budget(256 * 1024);
     let source = str_bars(&[0, MIN], vec!["one".repeat(1024), "two".repeat(1024)]);
     let sibling = FormingBar::from_bars(
         str_bars(&[0], vec!["sibling".repeat(1024)]), TimeFrame::Min1,
@@ -299,44 +307,52 @@ fn a_snapshot_refusal_with_a_second_holder_can_be_retried() {
         &source, TimeFrame::Min1, AggSpec::new(CombineOp::Replace, []), &mut budget,
     ).unwrap();
     drop(source);
-    let limit = budget.limit();
-    let remaining = budget.remaining();
-    let filler = budget.workspace("held allocation").reserve(1, remaining).unwrap();
+    let limit = handle.limit();
+    let remaining = limit - handle.committed();
+    let filler = {
+        let mut s = budget.scope();
+        let v = {
+            let mut sink = s.sink("held allocation");
+            sink.vec::<u8>(remaining as usize).unwrap()
+        };
+        s.commit();
+        v
+    };
     assert!(matches!(cumulator.frame(&mut budget), Err(VolasError::Memory(_))));
-    assert_eq!(budget.committed(), limit);
+    assert_eq!(handle.committed(), limit);
     assert_eq!(sibling.bars().unwrap().columns()[0].str_at(0).unwrap().len(), 7168);
     drop(filler);
     let frame = cumulator.frame(&mut budget).unwrap();
     assert_eq!(frame.height(), 2);
     drop((frame, cumulator, sibling));
-    assert_eq!(budget.committed(), 0);
+    assert_reclaimed(&handle, 1);
 }
 
 #[test]
 fn foreign_budget_refusal_preserves_source_and_retry_uses_the_serving_budget() {
-    let mut source = MemoryBudget::host_default();
+    let (source_handle, mut source) = tracked_budget();
     let mut forming = FormingBar::from_bars(
         str_bars(&[0], vec!["old".repeat(4096)]), TimeFrame::Min5,
         AggSpec::new(CombineOp::Keep, []), &mut source,
     ).unwrap();
     let old_view = forming.bars().unwrap().columns()[0].clone();
-    let source_bytes = source.committed();
+    let source_bytes = source_handle.committed();
     let fine = str_bars(&[1], vec![String::new()]);
-    let mut foreign = MemoryBudget::with_cap(Some(4096));
+    let (foreign_handle, mut foreign) = capped_budget(4096);
     assert!(matches!(forming.fold_bar(&fine, 0, &mut foreign), Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
-    assert_eq!(foreign.committed(), 0);
-    assert_eq!(source.committed(), source_bytes);
+    assert_eq!(foreign_handle.committed(), 0);
+    assert_eq!(source_handle.committed(), source_bytes);
     assert_eq!(forming.last_ts(), Some(0));
     assert_eq!(old_view.str_at(0).unwrap().len(), 12_288);
 
-    let mut foreign = MemoryBudget::host_default();
+    let (foreign_handle, mut foreign) = tracked_budget();
     let row = forming.rollover(&str_bars(&[5 * MIN], vec!["next".into()]), 0, &mut foreign).unwrap();
     assert_eq!(row.columns()[0].str_at(0), Some("next"));
-    assert!(source.committed() >= utf8_buffer_bytes(1, 12_288));
-    assert!(foreign.committed() > 0);
+    assert!(source_handle.committed() >= utf8_buffer_bytes(1, 12_288));
+    assert!(foreign_handle.committed() > 0);
     drop((forming, old_view, row));
-    assert_eq!(source.committed(), 0);
-    assert_eq!(foreign.committed(), 0);
+    assert_reclaimed(&source_handle, 1);
+    assert_reclaimed(&foreign_handle, 1);
 }
 
 #[test]
@@ -344,28 +360,132 @@ fn cumulator_snapshot_enforces_exact_buffer_layout_lower_bound() {
     let payload_a = "a".repeat(2048);
     let payload_b = "b".repeat(2048);
     let source = str_bars(&[0, MIN], vec![payload_a, payload_b]);
-    let mut build_budget = MemoryBudget::host_default();
+    let (build_handle, mut build_budget) = tracked_budget();
     let cumulator = Cumulator::from_frame_in_budget(
         &source, TimeFrame::Min1, AggSpec::new(CombineOp::Replace, []), &mut build_budget,
     ).unwrap();
     drop(source);
 
     let min_snapshot = buffer_bytes::<i64>(2) + utf8_buffer_bytes(2, 4096);
-    let mut short = MemoryBudget::with_cap(Some((min_snapshot - 1) as u64));
+    let (short_handle, mut short) = capped_budget((min_snapshot - 1) as u64);
     assert!(matches!(cumulator.frame(&mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.committed(), 0);
+    assert_eq!(short_handle.committed(), 0);
 
-    let mut serve = MemoryBudget::host_default();
+    let (serve_handle, mut serve) = tracked_budget();
     let frame = cumulator.frame(&mut serve).unwrap();
     assert_eq!(frame.height(), 2);
-    let served = serve.committed();
+    let served = serve_handle.committed();
     assert!(served >= min_snapshot);
     drop(frame);
     // `Cumulator::frame` admits `cumulator`'s closed and forming storage into `serve`,
     // so dropping `frame` releases the snapshot's own buffers while `cumulator` keeps
     // its admitted storage until dropped.
-    assert!(serve.committed() < served);
+    assert!(serve_handle.committed() < served);
     drop(cumulator);
-    assert_eq!(serve.committed(), 0);
-    assert_eq!(build_budget.committed(), 0);
+    assert_reclaimed(&serve_handle, min_snapshot);
+    assert_reclaimed(&build_handle, 1);
+}
+
+#[test]
+fn forming_bar_try_clone_admits_checkpoint_and_multi_row_rollover_admits_seed() {
+    let spec = AggSpec::new(CombineOp::Replace, []);
+    let (source_handle, mut source) = tracked_budget();
+    let bars = str_bars(&[0, MIN], vec!["a".repeat(4096), "b".repeat(4096)]);
+    let fb = FormingBar::from_bars(bars, TimeFrame::Min5, spec.clone(), &mut source).unwrap();
+
+    // V-06(b): cloning onto a foreign budget admits both current and checkpoint text payloads.
+    let (foreign_handle, mut foreign) = tracked_budget();
+    let cloned = fb.try_clone(&mut foreign).unwrap();
+    let foreign_committed = foreign_handle.committed();
+    assert!(foreign_committed >= utf8_buffer_bytes(1, 4096) + 8192);
+    drop(cloned);
+    // V-01 owner co-ownership: foreign keeps the shared-owner debits while `fb` is live.
+    assert!(foreign_handle.committed() >= utf8_buffer_bytes(1, 4096) + 8192);
+    assert!(foreign_handle.committed() <= foreign_committed);
+    drop(fb);
+    assert_reclaimed(&foreign_handle, 1);
+    assert_reclaimed(&source_handle, 1);
+
+    // V-08: multi-row new-period append accounts for both run copy and checkpoint seed bytes.
+    let (_, mut open_budget) = tracked_budget();
+    let mut open = FormingBar::from_bars(
+        str_bars(&[0], vec!["x".into()]),
+        TimeFrame::Min5,
+        spec,
+        &mut open_budget,
+    )
+    .unwrap();
+    let multi_row_next = str_bars(&[5 * MIN, 6 * MIN], vec!["p".repeat(4096), "q".repeat(4096)]);
+    let (tight_handle, mut tight) = capped_budget(9000);
+    let err = capture_batch(&mut open, &multi_row_next, &Tz::Utc, None, &mut tight).unwrap_err();
+    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "{err:?}");
+    assert_eq!(tight_handle.committed(), 0);
+}
+
+#[test]
+fn held_pre_reserve_single_funds_cumulation_and_checkpoint_advance_without_leak() {
+    let spec = AggSpec::new(CombineOp::Replace, []);
+    let input = str_bars(
+        &[0, MIN, 2 * MIN, 2 * MIN + SEC],
+        vec![
+            "a".repeat(2048),
+            "b".repeat(2048),
+            "c".repeat(2048),
+            "d".repeat(2048),
+        ],
+    );
+
+    // Measure exact peak required by Cumulator::from_frame_in_budget under a tracked ledger.
+    let (probe_handle, mut probe_budget) = tracked_budget();
+    let probe = Cumulator::from_frame_in_budget(&input, TimeFrame::Min1, spec.clone(), &mut probe_budget)
+        .unwrap();
+    let peak = probe_handle.report().peak_committed_bytes;
+    drop(probe);
+    assert_reclaimed(&probe_handle, 1);
+
+    // Under a cap equal to the exact peak, held pre_reserve must succeed without double-charging.
+    let (exact_handle, mut exact_budget) = capped_budget(peak as u64);
+    let cum = Cumulator::from_frame_in_budget(&input, TimeFrame::Min1, spec.clone(), &mut exact_budget)
+        .expect("exact-peak cap must succeed when pre_reserve is held and spent directly");
+    drop(cum);
+    assert_reclaimed(&exact_handle, 1);
+
+    // Under a cap just below the peak, held pre_reserve must refuse and reclaim to zero.
+    let (tight_handle, mut tight_budget) = capped_budget(peak.saturating_sub(512) as u64);
+    let err = Cumulator::from_frame_in_budget(&input, TimeFrame::Min1, spec.clone(), &mut tight_budget)
+        .err()
+        .expect("sub-peak cap must refuse");
+    assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "{err:?}");
+    assert_eq!(tight_handle.committed(), 0);
+
+    // Same exact-peak + rollback verification for CheckpointFold::advance via fold_bar.
+    let (adv_probe_handle, mut adv_probe_budget) = tracked_budget();
+    let mut fb_probe = FormingBar::from_bars(
+        str_bars(&[0], vec!["seed".repeat(512)]),
+        TimeFrame::Min5,
+        spec.clone(),
+        &mut adv_probe_budget,
+    )
+    .unwrap();
+    adv_probe_handle.reset_peak();
+    let next_bar = str_bars(&[SEC], vec!["next".repeat(1024)]);
+    let _ = fb_probe.fold_bar(&next_bar, 0, &mut adv_probe_budget).unwrap();
+    let advance_peak = adv_probe_handle.report().peak_committed_bytes;
+    drop(fb_probe);
+    assert_reclaimed(&adv_probe_handle, 1);
+
+    let (adv_exact_handle, mut adv_exact_budget) = capped_budget(advance_peak as u64);
+    let mut fb_exact = FormingBar::from_bars(
+        str_bars(&[0], vec!["seed".repeat(512)]),
+        TimeFrame::Min5,
+        spec,
+        &mut adv_exact_budget,
+    )
+    .unwrap();
+    let outcome = fb_exact
+        .fold_bar(&next_bar, 0, &mut adv_exact_budget)
+        .expect("exact-peak cap must succeed for checkpoint advance");
+    assert!(matches!(outcome, FoldOutcome::Updated { replaced_last_fine: false, .. }));
+    drop((outcome, fb_exact));
+    assert_reclaimed(&adv_exact_handle, 1);
 }

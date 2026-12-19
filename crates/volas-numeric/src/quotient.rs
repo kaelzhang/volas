@@ -16,7 +16,7 @@ pub(crate) use limbs::{
 };
 
 use crate::ieee::shift;
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{FixedWide, Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted, SpillVec};
 use limbs::{centered_ratio_limbs, sum_limb_ratios, Dyadic, LimbRatio};
 use std::cmp::Ordering;
@@ -166,10 +166,15 @@ impl<'a> QuotientSum<'a> {
         }
         match self.terms() {
             [ExactTerm::WeightedRatio { num, den, weight }] => {
-                Self::try_project_weighted_ratio(&WideSum::from_wide(*num), &WideSum::from_wide(*den), *weight, budget)
+                Self::try_project_weighted_ratio(
+                    FixedWide::<1>::from_wide(*num).as_expansion(),
+                    FixedWide::<1>::from_wide(*den).as_expansion(),
+                    *weight,
+                    budget,
+                )
             }
             [ExactTerm::WeightedSumRatio { parts, weight }]
-                if 2 * parts.0.word_count() + 4 * parts.1.word_count() <= WideSum::INLINE_WORDS =>
+                if 2 * parts.0.word_count() + 4 * parts.1.word_count() <= WideExpansion::INLINE_WORDS =>
             {
                 let _terms = self.projection_charge(budget)?;
                 Self::try_project_weighted_ratio(&parts.0, &parts.1, *weight, budget)
@@ -255,7 +260,7 @@ impl<'a> QuotientSum<'a> {
             if let ([n], [d]) = (num.words_slice(), den.words_slice()) {
                 return self.try_add_weighted_ratio_in(*n, *d, weight, budget);
             }
-            let extra = size_of::<(WideSum, WideSum)>() as u128;
+            let extra = size_of::<(WideExpansion<'static>, WideExpansion<'static>)>() as u128;
             self.try_push_term(budget, extra, || {
                 let num_sum = num.try_copy_in(budget)?;
                 let den_sum = den.try_copy_in(budget)?;
@@ -311,14 +316,14 @@ impl<'a> QuotientSum<'a> {
     #[cold]
     #[inline(never)]
     pub fn divided_by(&self, divisor: Wide, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-        self.divided_by_sum(WideSum::from_wide(divisor), budget)
+        self.divided_by_sum(WideExpansion::from_wide_in(divisor, budget), budget)
     }
 
-    /// Divide the accumulated sum by a finite `WideSum` divisor and round once to `f64`.
+    /// Divide the accumulated sum by a finite `WideExpansion` divisor and round once to `f64`.
     #[cold]
     #[inline(never)]
     pub(crate) fn divided_by_sum(
-        &self, mut divisor: WideSum, budget: &SpillBudget,
+        &self, mut divisor: WideExpansion<'_>, budget: &SpillBudget,
     ) -> Result<f64, SpillExhausted> {
         if self.special != 0.0 {
             return Ok(self.special / divisor.sign_f64());
@@ -690,7 +695,7 @@ mod tests {
         let mut bounded = QuotientSum::default();
         bounded.try_add_weighted_ratio_in(Wide::of(0.0), Wide::of(3.0), Wide::of(1.0), &budget).unwrap();
         bounded.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(3.0), Wide::of(0.0), &budget).unwrap();
-        bounded.try_add_weighted_expansion_ratio_in(&WideSum::of(1.0), &WideSum::of(3.0), Wide::of(1.0), &budget).unwrap();
+        bounded.try_add_weighted_expansion_ratio_in(FixedWide::<1>::of(1.0).as_expansion(), FixedWide::<1>::of(3.0).as_expansion(), Wide::of(1.0), &budget).unwrap();
         assert_eq!(bounded.divided_by(Wide::of(1.0), &budget).unwrap(), 1.0 / 3.0);
 
         let mut multi = QuotientSum::default();
@@ -698,32 +703,25 @@ mod tests {
         multi.try_add_product_in(Wide::of(2.0), Wide::of(-2.5), &budget).unwrap();
         multi.try_add_weighted_ratio_in(Wide::of(big), Wide::of(3.0 * tiny), Wide::of(1.0), &budget).unwrap();
         multi.try_add_weighted_ratio_in(Wide::of(big), Wide::of(-6.0 * tiny), Wide::of(-1.0), &budget).unwrap();
-        let mut num_ws = WideSum::default();
-        num_ws.add(Wide::of(big));
-        num_ws.add(Wide::of(1.0));
-        let mut den_ws = WideSum::default();
-        den_ws.add(Wide::of(-2.0 * tiny));
-        multi.try_add_weighted_expansion_ratio_in(&num_ws, &den_ws, Wide::of(1.0), &budget).unwrap();
-        multi.try_add_weighted_expansion_ratio_in(&WideSum::default(), &WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
+        let num_ws = FixedWide::<2>::from_f64_terms([big, 1.0]);
+        let den_ws = FixedWide::<1>::of(-2.0 * tiny);
+        multi.try_add_weighted_expansion_ratio_in(num_ws.as_expansion(), den_ws.as_expansion(), Wide::of(1.0), &budget).unwrap();
+        multi.try_add_weighted_expansion_ratio_in(FixedWide::<0>::default().as_expansion(), FixedWide::<1>::of(1.0).as_expansion(), Wide::of(1.0), &budget).unwrap();
         assert_eq!(multi.divided_by(Wide::of(1.0), &budget).unwrap(), -2.0_f64.powi(599));
 
-        let mut pos_ws = WideSum::default();
-        pos_ws.add(Wide::of(big));
-        pos_ws.add(Wide::of(1.0));
-        let mut neg_ws = WideSum::default();
-        neg_ws.add(Wide::of(-big));
-        neg_ws.add(Wide::of(-1.0));
-        assert_eq!(QuotientSum::try_ratio_of_expansions(&pos_ws, neg_ws.clone()).unwrap(), -1.0);
-        assert!(QuotientSum::try_ratio_of_expansions(&WideSum::default(), WideSum::default()).unwrap().is_nan());
-        assert_eq!(QuotientSum::try_ratio_of_expansions(&WideSum::of(1.0), WideSum::default()).unwrap(), f64::INFINITY);
+        let pos_ws = FixedWide::<2>::from_f64_terms([big, 1.0]);
+        let neg_ws = FixedWide::<2>::from_f64_terms([-big, -1.0]);
+        assert_eq!(QuotientSum::try_ratio_of_expansions(pos_ws.as_expansion(), neg_ws.clone().into_expansion()).unwrap(), -1.0);
+        assert!(QuotientSum::try_ratio_of_expansions(FixedWide::<0>::default().as_expansion(), FixedWide::<0>::default().into_expansion()).unwrap().is_nan());
+        assert_eq!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(1.0).as_expansion(), FixedWide::<0>::default().into_expansion()).unwrap(), f64::INFINITY);
 
         let mut t1_pos = QuotientSum::default();
         t1_pos.try_add_wide_in(Wide::of(1.0), &budget).unwrap();
-        assert_eq!(t1_pos.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
+        assert_eq!(t1_pos.divided_by_sum(FixedWide::<0>::default().into_expansion(), &budget).unwrap(), f64::INFINITY);
         let mut t1_neg = QuotientSum::default();
         t1_neg.try_add_wide_in(Wide::of(-1.0), &budget).unwrap();
-        assert_eq!(t1_neg.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::NEG_INFINITY);
-        assert!(QuotientSum::default().divided_by_sum(WideSum::default(), &budget).unwrap().is_nan());
+        assert_eq!(t1_neg.divided_by_sum(FixedWide::<0>::default().into_expansion(), &budget).unwrap(), f64::NEG_INFINITY);
+        assert!(QuotientSum::default().divided_by_sum(FixedWide::<0>::default().into_expansion(), &budget).unwrap().is_nan());
 
         let zero_cancel = |extra: f64| {
             let mut s = QuotientSum::default();
@@ -731,19 +729,19 @@ mod tests {
                 s.try_add_weighted_ratio_in(Wide::of(big), Wide::of(k * tiny), Wide::of(1.0), &budget).unwrap();
             }
             s.try_add_wide_in(Wide::of(extra), &budget).unwrap();
-            s.divided_by_sum(WideSum::default(), &budget).unwrap()
+            s.divided_by_sum(FixedWide::<0>::default().into_expansion(), &budget).unwrap()
         };
         assert!(zero_cancel(0.0).is_nan());
         assert_eq!(zero_cancel(1.0), f64::INFINITY);
         assert_eq!(zero_cancel(-1.0), f64::NEG_INFINITY);
         let mut exact_zero_div = QuotientSum::default();
-        exact_zero_div.try_add_weighted_expansion_ratio_in(&pos_ws, &WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
-        assert_eq!(exact_zero_div.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
+        exact_zero_div.try_add_weighted_expansion_ratio_in(pos_ws.as_expansion(), FixedWide::<1>::of(1.0).as_expansion(), Wide::of(1.0), &budget).unwrap();
+        assert_eq!(exact_zero_div.divided_by_sum(FixedWide::<0>::default().into_expansion(), &budget).unwrap(), f64::INFINITY);
 
         let mut s_inf = QuotientSum::default();
         s_inf.try_add_wide_in(Wide::of(f64::INFINITY), &budget).unwrap();
         assert_eq!(s_inf.divided_by(Wide::of(-2.0), &budget).unwrap(), f64::NEG_INFINITY);
-        assert_eq!(s_inf.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
+        assert_eq!(s_inf.divided_by_sum(FixedWide::<0>::default().into_expansion(), &budget).unwrap(), f64::INFINITY);
 
         let mut s_prod = QuotientSum::default();
         s_prod.try_add_product_in(Wide::of(f64::INFINITY), Wide::of(-1.0), &budget).unwrap();
@@ -754,7 +752,7 @@ mod tests {
         assert_eq!(s_ratio.divided_by(Wide::of(1.0), &budget).unwrap(), f64::INFINITY);
 
         let mut s_sum_ratio = QuotientSum::default();
-        s_sum_ratio.try_add_weighted_expansion_ratio_in(&WideSum::of(1.0), &WideSum::default(), Wide::of(1.0), &budget).unwrap();
+        s_sum_ratio.try_add_weighted_expansion_ratio_in(FixedWide::<1>::of(1.0).as_expansion(), FixedWide::<0>::default().as_expansion(), Wide::of(1.0), &budget).unwrap();
         assert_eq!(s_sum_ratio.divided_by(Wide::of(1.0), &budget).unwrap(), f64::INFINITY);
     }
 
@@ -840,41 +838,41 @@ mod tests {
 
     #[test]
     fn quotient_sum_preserves_ieee_non_finite_semantics() {
-        assert!(QuotientSum::try_ratio_of_expansions(&WideSum::of(f64::NAN), WideSum::default()).unwrap().is_nan());
-        assert_eq!(QuotientSum::try_ratio_of_expansions(&WideSum::of(f64::INFINITY), WideSum::default()).unwrap(), f64::INFINITY);
-        assert_eq!(QuotientSum::try_ratio_of_expansions(&WideSum::of(f64::NEG_INFINITY), WideSum::default()).unwrap(), f64::NEG_INFINITY);
+        assert!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(f64::NAN).as_expansion(), FixedWide::<0>::default().into_expansion()).unwrap().is_nan());
+        assert_eq!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(f64::INFINITY).as_expansion(), FixedWide::<0>::default().into_expansion()).unwrap(), f64::INFINITY);
+        assert_eq!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(f64::NEG_INFINITY).as_expansion(), FixedWide::<0>::default().into_expansion()).unwrap(), f64::NEG_INFINITY);
         for num in [f64::INFINITY, f64::NEG_INFINITY] {
             for den in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                assert!(QuotientSum::try_ratio_of_expansions(&WideSum::of(num), WideSum::of(den)).unwrap().is_nan());
+                assert!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(num).as_expansion(), FixedWide::<1>::of(den).into_expansion()).unwrap().is_nan());
             }
         }
-        assert!(QuotientSum::try_ratio_of_expansions(&WideSum::of(1.0), WideSum::of(f64::NAN)).unwrap().is_nan());
-        assert_eq!(QuotientSum::try_ratio_of_expansions(&WideSum::of(1.0), WideSum::of(f64::INFINITY)).unwrap().to_bits(), 0.0_f64.to_bits());
-        assert_eq!(QuotientSum::try_ratio_of_expansions(&WideSum::of(1.0), WideSum::of(f64::NEG_INFINITY)).unwrap().to_bits(), (-0.0_f64).to_bits());
+        assert!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(1.0).as_expansion(), FixedWide::<1>::of(f64::NAN).into_expansion()).unwrap().is_nan());
+        assert_eq!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(1.0).as_expansion(), FixedWide::<1>::of(f64::INFINITY).into_expansion()).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(QuotientSum::try_ratio_of_expansions(FixedWide::<1>::of(1.0).as_expansion(), FixedWide::<1>::of(f64::NEG_INFINITY).into_expansion()).unwrap().to_bits(), (-0.0_f64).to_bits());
 
         let budget = SpillBudget::new(1 << 20);
         let mut try_nan_over_zero = QuotientSum::default();
         try_nan_over_zero
-            .try_add_weighted_expansion_ratio_in(&WideSum::of(f64::NAN), &WideSum::default(), Wide::of(1.0), &budget)
+            .try_add_weighted_expansion_ratio_in(FixedWide::<1>::of(f64::NAN).as_expansion(), FixedWide::<0>::default().as_expansion(), Wide::of(1.0), &budget)
             .unwrap();
-        assert!(try_nan_over_zero.divided_by_sum(WideSum::of(1.0), &budget).unwrap().is_nan());
+        assert!(try_nan_over_zero.divided_by_sum(FixedWide::<1>::of(1.0).into_expansion(), &budget).unwrap().is_nan());
 
         for special in [f64::INFINITY, f64::NEG_INFINITY] {
             for divisor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 let mut sum = QuotientSum::default();
                 sum.try_add_wide_in(Wide::of(special), &budget).unwrap();
-                assert!(sum.divided_by_sum(WideSum::of(divisor), &budget).unwrap().is_nan());
+                assert!(sum.divided_by_sum(FixedWide::<1>::of(divisor).into_expansion(), &budget).unwrap().is_nan());
             }
             let mut neg_div = QuotientSum::default();
             neg_div.try_add_wide_in(Wide::of(special), &budget).unwrap();
-            assert_eq!(neg_div.divided_by_sum(WideSum::of(-2.0), &budget).unwrap(), -special);
+            assert_eq!(neg_div.divided_by_sum(FixedWide::<1>::of(-2.0).into_expansion(), &budget).unwrap(), -special);
         }
 
         let mut finite = QuotientSum::default();
         finite.try_add_wide_in(Wide::of(3.0), &budget).unwrap();
-        assert!(finite.divided_by_sum(WideSum::of(f64::NAN), &budget).unwrap().is_nan());
-        assert_eq!(finite.divided_by_sum(WideSum::of(f64::INFINITY), &budget).unwrap().to_bits(), 0.0_f64.to_bits());
-        assert_eq!(finite.divided_by_sum(WideSum::of(f64::NEG_INFINITY), &budget).unwrap().to_bits(), (-0.0_f64).to_bits());
+        assert!(finite.divided_by_sum(FixedWide::<1>::of(f64::NAN).into_expansion(), &budget).unwrap().is_nan());
+        assert_eq!(finite.divided_by_sum(FixedWide::<1>::of(f64::INFINITY).into_expansion(), &budget).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(finite.divided_by_sum(FixedWide::<1>::of(f64::NEG_INFINITY).into_expansion(), &budget).unwrap().to_bits(), (-0.0_f64).to_bits());
     }
 
     #[test]

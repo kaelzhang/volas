@@ -219,13 +219,18 @@ impl Tz {
     #[doc(hidden)]
     pub fn localize_from(&self, ns: i64, from: &Tz) -> Result<i64> { self.localize(from.wall(ns)) }
 
-    /// Localize an array using interval cursors, keeping fractions and NaT.
+    /// Localize an array using interval cursors, keeping fractions and NaT,
+    /// funding the output vector from `sink`.
     #[doc(hidden)]
-    pub fn localize_values(&self, values: &[i64], from: &Tz) -> Result<Vec<i64>> {
+    pub fn localize_values_in(
+        &self,
+        values: &[i64],
+        from: &Tz,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<crate::AdmittedVec<i64>> {
         let (mut source, mut target) = (from.cursor(), self.cursor());
-        let budget = crate::MemoryBudget::host_default();
-        let ws = budget.workspace("localized datetime values");
-        let mut out = ws.vec::<i64>(values.len())?;
+        let mut val_sink = sink.with_role("localized datetime values");
+        let mut out = val_sink.vec::<i64>(values.len())?;
         for &ns in values {
             let localized = if ns == datetime::NAT {
                 ns
@@ -233,8 +238,21 @@ impl Tz {
                 let wall = ns as i128 + source.offset_secs_at(ns) as i128 * 1_000_000_000;
                 target.localize_wall_ns(wall)?
             };
-            out.try_push(localized, &ws)?;
+            out.try_push(localized, &mut val_sink)?;
         }
+        drop(val_sink);
+        Ok(out)
+    }
+
+    /// Localize an array using interval cursors, keeping fractions and NaT.
+    #[doc(hidden)]
+    pub fn localize_values(&self, values: &[i64], from: &Tz) -> Result<Vec<i64>> {
+        let mut budget = crate::MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("localized datetime values");
+        let out = self.localize_values_in(values, from, &mut sink)?;
+        drop(sink);
+        scope.commit();
         Ok(out.into_parts().0)
     }
 

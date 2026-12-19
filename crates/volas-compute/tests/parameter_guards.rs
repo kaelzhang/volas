@@ -23,7 +23,7 @@ fn assert_error<T: std::fmt::Debug>(result: Result<T, VolasError>, expected: &st
 
 #[test]
 fn ewm_rejects_alpha_outside_its_domain() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for a in [0., -1., 2., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for data in [Column::f64(vec![]), Column::f64(vec![1., 3.])] {
             assert_error(
@@ -107,7 +107,7 @@ fn ewm_rejects_alpha_outside_its_domain() {
 
 #[test]
 fn quantile_rejects_infinite_q_without_panicking() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for q in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1., 2.] {
         for data in [Column::f64(vec![]), Column::f64(vec![1., 3.])] {
             assert_error(
@@ -128,7 +128,7 @@ fn quantile_rejects_infinite_q_without_panicking() {
 
 #[test]
 fn quantile_rejects_unknown_interpolation() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let options = ReductionOptions::default();
     assert_error(
         w::validate_quantile(2.0),
@@ -155,7 +155,7 @@ fn quantile_rejects_unknown_interpolation() {
 #[test]
 fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
     let options = ReductionOptions::default();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for (p, min, err) in [(0, 0, WINDOW_ERR), (1, 2, MIN_PERIODS_ERR)] {
         for data in [Column::f64(vec![]), Column::f64(vec![1., 3.])] {
             for result in [
@@ -223,7 +223,7 @@ fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
 
 #[test]
 fn pairwise_entries_reject_unequal_lengths() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let options = ReductionOptions::default();
     let full = Column::f64(vec![1.]);
     let empty = Column::f64(vec![]);
@@ -262,7 +262,7 @@ fn pairwise_entries_reject_unequal_lengths() {
 
 #[test]
 fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let options = ReductionOptions::default();
     let sample = Column::f64(vec![1.0, 2.0, 3.0]);
     assert_error(
@@ -308,7 +308,7 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
 
 #[test]
 fn errors_are_typed_and_display_the_public_contract() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let full = Column::f64(vec![1.]);
     let empty = Column::f64(vec![]);
     for err in [
@@ -334,7 +334,7 @@ fn errors_are_typed_and_display_the_public_contract() {
 
 #[test]
 fn a_large_valid_window_does_not_overflow_its_deque_position() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let options = ReductionOptions::default();
     let x = Column::f64(vec![4., 3., 2., 1.]);
     let y = Column::f64(vec![1., 2., 3., 4.]);

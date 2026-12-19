@@ -56,7 +56,7 @@ mod publication_tests {
     fn crsi_reports_when_only_one_rsi_line_fits() {
         use volas_core::{MemoryBudget, VolasError};
         let close = [1.0, 2.0, 3.0];
-        let mut tight = MemoryBudget::with_cap(Some(3 * size_of_val(&close) as u64));
+        let mut tight = MemoryBudget::with_cap(3 * size_of_val(&close) as u64);
         assert!(matches!(
             crate::indicators::crsi(&col(&close), 1, 1, 1, prop_options(), &mut tight),
             Err(VolasError::Memory(_))

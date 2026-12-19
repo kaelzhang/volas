@@ -18,7 +18,7 @@ fn missing_history_carries_a_bounded_seed_through_completion() {
         .unwrap();
         let node = parse(d).unwrap();
         let full = execute(&df, &node, Default::default()).unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let mut live = LiveFrame::new(df.slice_data(0, 100).unwrap()).unwrap();
         let bound = bind_live_frame(&live, &node).unwrap();
         live.install_computed(d, bound, Default::default(), &mut budget).unwrap();

@@ -64,9 +64,11 @@ fn shared_and_borrowed_growth_keeps_amortized_spare() {
 fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
     let buffer = Buffer::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0]);
     let try_slice = |spare: usize| -> crate::Result<Buffer<f64>> {
-        let mut budget = crate::MemoryBudget::host_default();
+        let mut budget = crate::MemoryBudget::tracked();
         let mut scope = budget.scope();
-        let out = buffer.try_slice_with_spare_in(0, 2, spare, &mut scope)?;
+        let mut sink = scope.sink("buffer slice values");
+        let out = buffer.try_slice_with_spare_in(0, 2, spare, &mut sink)?;
+        drop(sink);
         scope.commit();
         Ok(out)
     };

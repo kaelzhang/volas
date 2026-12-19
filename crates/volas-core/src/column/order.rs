@@ -46,12 +46,12 @@ impl Column {
     /// Number of distinct present values (pandas `nunique`, `dropna=True`).
     #[doc(hidden)]
     pub fn nunique(&self) -> Result<usize> {
-        self.nunique_in_budget(&crate::MemoryBudget::ephemeral_host())
+        self.nunique_in_budget(&mut crate::MemoryBudget::unbounded())
     }
 
     /// Number of distinct present values bounded by `budget`.
     #[doc(hidden)]
-    pub fn nunique_in_budget(&self, budget: &MemoryBudget) -> Result<usize> {
+    pub fn nunique_in_budget(&self, budget: &mut MemoryBudget) -> Result<usize> {
         Ok(self
             .group_records_in_budget(budget)?
             .iter()
@@ -64,18 +64,21 @@ impl Column {
     /// indices yields the distinct values with a single `NA` where present.
     #[doc(hidden)]
     pub fn unique_indices(&self) -> Result<Vec<usize>> {
-        self.unique_indices_in_budget(&crate::MemoryBudget::ephemeral_host())
+        self.unique_indices_in_budget(&mut crate::MemoryBudget::unbounded())
     }
 
     /// First-appearance indices bounded by `budget`.
     #[doc(hidden)]
-    pub fn unique_indices_in_budget(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
+    pub fn unique_indices_in_budget(&self, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
         let records = self.group_records_in_budget(budget)?;
-        let ws = budget.workspace("unique value positions");
-        let mut out = ws.vec::<usize>(records.len())?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("unique value positions");
+        let mut out = sink.vec::<usize>(records.len())?;
         for (first, _, _) in records {
-            out.try_push(first, &ws)?;
+            out.try_push(first, &mut sink)?;
         }
+        drop(sink);
+        scope.commit();
         Ok(out.into_parts().0)
     }
 
@@ -84,7 +87,7 @@ impl Column {
     #[doc(hidden)]
     pub fn group_records_in_budget(
         &self,
-        budget: &MemoryBudget,
+        budget: &mut MemoryBudget,
     ) -> Result<Vec<(usize, usize, bool)>> {
         match &self.data {
             ColumnValues::I32(values) => {
@@ -128,24 +131,26 @@ impl Column {
         let live_bytes =
             (records.capacity() as u128).saturating_mul(size_of::<(usize, usize, bool)>() as u128);
         let mut scope = budget.scope();
-        let workspace = scope.workspace("value_counts");
-        let _live = workspace.reserve(n, live_bytes)?;
-        let values = self.gather_in(
+        let mut sink = scope.sink("value_counts");
+        let _live = sink.reserve(n, live_bytes)?;
+        let values = self.gather_with_spare_in(
             records.iter().map(|&(first, _, _)| first),
             0,
             0,
-            &mut scope,
+            &mut sink,
         )?;
-        let mut counts = workspace.vec::<i64>(n)?;
+        let mut counts = sink.vec::<i64>(n)?;
         for &(_, count, _) in &records {
             let count = i64::try_from(count)
                 .map_err(|_| crate::materialization::capacity_overflow("top counts"))?;
-            counts.try_push(count, &workspace)?;
+            counts.try_push(count, &mut sink)?;
         }
         let counts = Column {
-            data: ColumnValues::I64(Buffer::from_admitted(counts, &workspace)?),
+            data: ColumnValues::I64(sink.buffer(counts)?),
             validity: Validity::dense(),
         };
+        drop(_live);
+        drop(sink);
         scope.commit();
         Ok((values, counts))
     }
@@ -185,13 +190,16 @@ impl Column {
         let live_bytes =
             (records.capacity() as u128).saturating_mul(size_of::<(usize, usize, bool)>() as u128);
         let mut scope = budget.scope();
-        let _live = scope.workspace("mode").reserve(records.len(), live_bytes)?;
-        let out = self.gather_in(
+        let mut sink = scope.sink("mode");
+        let _live = sink.reserve(records.len(), live_bytes)?;
+        let out = self.gather_with_spare_in(
             records.iter().map(|&(first, _, _)| first),
             0,
             0,
-            &mut scope,
+            &mut sink,
         )?;
+        drop(_live);
+        drop(sink);
         scope.commit();
         Ok(out)
     }
@@ -210,34 +218,35 @@ impl Column {
         if n == 0 {
             return Ok(Column::bool(Vec::new()));
         }
-        let scope = budget.scope();
-        let workspace = scope.workspace("duplicate flags");
-        let mut out = workspace.vec::<bool>(n)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("duplicate flags");
+        let mut out = sink.vec::<bool>(n)?;
         for _ in 0..n {
-            out.try_push(false, &workspace)?;
+            out.try_push(false, &mut sink)?;
         }
         match &self.data {
-            ColumnValues::I32(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
+            ColumnValues::I32(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &mut sink, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::I64(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
+            ColumnValues::I64(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &mut sink, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::Bool(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
+            ColumnValues::Bool(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &mut sink, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::Datetime(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
+            ColumnValues::Datetime(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &mut sink, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v[i])
             })?,
-            ColumnValues::Str(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| {
+            ColumnValues::Str(v) => mark_duplicates_typed(n, keep, out.as_mut_slice(), &mut sink, |i| {
                 self.validity.is_valid_in_bounds(i).then(|| v.get(i))
             })?,
-            _ => mark_duplicates_typed(n, keep, out.as_mut_slice(), &scope, |i| self.cell_key(i))?,
+            _ => mark_duplicates_typed(n, keep, out.as_mut_slice(), &mut sink, |i| self.cell_key(i))?,
         };
         let col = Column {
-            data: ColumnValues::Bool(Buffer::from_admitted(out, &workspace)?),
+            data: ColumnValues::Bool(sink.buffer(out)?),
             validity: Validity::dense(),
         };
+        drop(sink);
         scope.commit();
         Ok(col)
     }
@@ -247,7 +256,7 @@ impl Column {
     /// Missing (`NA`) cells count as one shared identity and valid `NaN` floats
     /// count as one shared identity.
     #[doc(hidden)]
-    pub fn is_unique(&self, budget: &MemoryBudget) -> Result<bool> {
+    pub fn is_unique(&self, budget: &mut MemoryBudget) -> Result<bool> {
         let n = self.len();
         if n <= 1 {
             return Ok(true);
@@ -275,7 +284,7 @@ impl Column {
     /// Stably order positions with independently placed NA and NaN groups.
     #[doc(hidden)]
     pub fn argsort(&self, options: SortOptions) -> Result<Vec<usize>> {
-        self.argsort_in_budget(options, &mut crate::MemoryBudget::ephemeral_host())
+        self.argsort_in_budget(options, &mut crate::MemoryBudget::unbounded())
     }
 
     /// Stable sort positions admitted against `budget`.
@@ -286,12 +295,13 @@ impl Column {
         budget: &mut MemoryBudget,
     ) -> Result<Vec<usize>> {
         let n = self.len();
-        let scope = budget.scope();
-        let workspace = scope.workspace("sort positions");
-        let mut idx = workspace.vec::<usize>(n)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("sort positions");
+        let mut idx = sink.vec::<usize>(n)?;
         for i in 0..n {
-            idx.try_push(i, &workspace)?;
+            idx.try_push(i, &mut sink)?;
         }
+        drop(sink);
         let category = |row| {
             if !self.is_valid_in_bounds(row) {
                 if options.na_position == Placement::First {
@@ -372,26 +382,22 @@ impl Column {
     }
 
 
-    pub(super) fn rank_kernel(
+    pub(super) fn rank_kernel_in(
         &self,
         method: stats::RankMethod,
         ascending: bool,
         pct: bool,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Column> {
         let n = self.len();
-        let peak = crate::materialization::vec_bytes::<usize>(n)
-            .saturating_add(crate::materialization::buffer_bytes::<f64>(n));
-        let mut batch = scope.workspace("rank values").admit_batch(n, peak)?;
-        let mut ranks = stats::rank_by_in_batch(
+        let mut ranks = stats::rank_by_in(
             n,
             |i| self.is_valid_in_bounds(i) && !self.valid_float_at(i).is_some_and(f64::is_nan),
             |a, b| self.cmp_at(a, b),
             method,
             ascending,
             pct,
-            &mut batch,
-            scope,
+            sink,
         )?;
         if self.dtype().is_float() {
             for (row, rank) in ranks.as_mut_slice().iter_mut().enumerate() {
@@ -400,7 +406,20 @@ impl Column {
                 }
             }
         }
-        Column::from_f64_buffer(batch.take_buffer(ranks)?, self.validity.clone())
+        let buf = sink.buffer(ranks)?;
+        Column::from_f64_buffer(buf, self.validity.clone())
+    }
+
+    pub(super) fn rank_kernel(
+        &self,
+        method: stats::RankMethod,
+        ascending: bool,
+        pct: bool,
+        scope: &mut crate::BudgetScope<'_>,
+    ) -> Result<Column> {
+        let peak = self.unary_peak_bytes(UnaryOp::Rank { method, ascending, pct })?;
+        let mut sink = scope.pre_reserve("rank values", self.len(), peak)?;
+        self.rank_kernel_in(method, ascending, pct, &mut sink)
     }
 
     /// Equality for change detection: present floats must have identical bits
@@ -471,38 +490,38 @@ fn mark_duplicates_typed<K: Eq + std::hash::Hash + Copy>(
     n: usize,
     keep: DuplicateKeep,
     out: &mut [bool],
-    budget: &MemoryBudget,
+    sink: &mut crate::AllocSink<'_, '_>,
     key_at: impl Fn(usize) -> K,
 ) -> Result<()> {
-    let ws = budget.workspace("duplicate value set");
+    let mut set_sink = sink.with_role("duplicate value set");
     match keep {
         DuplicateKeep::First => {
-            let mut seen = ws.hash_set::<K>(0)?;
+            let mut seen = set_sink.hash_set::<K, crate::SeededHashBuilder>(0)?;
             for (i, slot) in out.iter_mut().enumerate().take(n) {
                 let k = key_at(i);
-                if !seen.try_insert(k, &ws)? {
+                if !seen.try_insert(k, &mut set_sink)? {
                     *slot = true;
                 }
             }
         }
         DuplicateKeep::Last => {
-            let mut seen = ws.hash_set::<K>(0)?;
+            let mut seen = set_sink.hash_set::<K, crate::SeededHashBuilder>(0)?;
             for i in (0..n).rev() {
                 let k = key_at(i);
-                if !seen.try_insert(k, &ws)? {
+                if !seen.try_insert(k, &mut set_sink)? {
                     out[i] = true;
                 }
             }
         }
         DuplicateKeep::None => {
-            let mut first = ws.hash_map::<K, usize>(0)?;
+            let mut first = set_sink.hash_map::<K, usize, crate::SeededHashBuilder>(0)?;
             for i in 0..n {
                 let k = key_at(i);
                 if let Some(&prev) = first.get(&k) {
                     out[prev] = true;
                     out[i] = true;
                 } else {
-                    first.try_insert(k, i, &ws)?;
+                    first.try_insert(k, i, &mut set_sink)?;
                 }
             }
         }
@@ -512,17 +531,22 @@ fn mark_duplicates_typed<K: Eq + std::hash::Hash + Copy>(
 
 fn is_unique_typed<K: Eq + std::hash::Hash + Copy>(
     n: usize,
-    budget: &MemoryBudget,
+    budget: &mut MemoryBudget,
     key_at: impl Fn(usize) -> K,
 ) -> Result<bool> {
-    let ws = budget.workspace("unique value set");
-    let mut seen = ws.hash_set::<K>(0)?;
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("unique value set");
+    let mut seen = sink.hash_set::<K, crate::SeededHashBuilder>(0)?;
     for i in 0..n {
         let k = key_at(i);
-        if !seen.try_insert(k, &ws)? {
+        if !seen.try_insert(k, &mut sink)? {
+            drop(sink);
+            scope.commit();
             return Ok(false);
         }
     }
+    drop(sink);
+    scope.commit();
     Ok(true)
 }
 
@@ -538,7 +562,7 @@ mod tests_order_admission {
         let val_bytes = col.slice_bytes(0, 20);
         let cnt_bytes = (20 * size_of::<i64>()) as u128;
 
-        let mut vc_budget = MemoryBudget::with_cap(Some((val_bytes + cnt_bytes + 64) as u64));
+        let mut vc_budget = MemoryBudget::with_cap((val_bytes + cnt_bytes + 64) as u64);
         let err = col
             .value_counts(false, false, false, &mut vc_budget)
             .unwrap_err();
@@ -547,7 +571,7 @@ mod tests_order_admission {
             "value_counts should fail: {err:?}"
         );
 
-        let mut mode_budget = MemoryBudget::with_cap(Some((val_bytes + 64) as u64));
+        let mut mode_budget = MemoryBudget::with_cap((val_bytes + 64) as u64);
         let err = col.mode(false, &mut mode_budget).unwrap_err();
         assert!(
             matches!(err, VolasError::Memory(_)),
@@ -557,7 +581,7 @@ mod tests_order_admission {
         // isin: 64-entry probe set (~2-3 KiB live) + 4000-row bool output (4000 B).
         let probe = Column::i64((0..64).collect());
         let data = Column::i64((0..4000).collect());
-        let mut isin_budget = MemoryBudget::with_cap(Some(4100));
+        let mut isin_budget = MemoryBudget::with_cap(4100);
         let err = data.isin_many(&[crate::column::MembershipInput::Column(&probe)], &mut isin_budget).unwrap_err();
         assert!(
             matches!(err, VolasError::Memory(_)),
@@ -572,7 +596,7 @@ mod tests_order_admission {
             Validity::from_valid_iter(6, [true, true, false, true, true, false]).unwrap(),
         )
         .unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let first = col
             .duplicated(DuplicateKeep::First, &mut budget)
             .unwrap();
@@ -594,22 +618,23 @@ mod tests_order_admission {
             none.as_bool().unwrap(),
             &[true, true, true, true, true, true]
         );
-        assert!(!col.is_unique(&budget).unwrap());
+        assert!(!col.is_unique(&mut budget).unwrap());
 
         let unique = Column::f64_with(
             vec![1.0, f64::NAN, 0.0],
             Validity::from_valid_iter(3, [true, true, false]).unwrap(),
         )
         .unwrap();
-        assert!(unique.is_unique(&budget).unwrap());
+        assert!(unique.is_unique(&mut budget).unwrap());
 
-        let mut tight = MemoryBudget::with_cap(Some(20));
+        let tight_handle = crate::BudgetLedgerHandle::with_cap(20);
+        let mut tight = tight_handle.open_budget();
         let many = Column::i64((0..16).collect());
         assert!(matches!(
             many.duplicated(DuplicateKeep::First, &mut tight),
             Err(VolasError::Memory(_))
         ));
-        assert_eq!(tight.committed(), 0);
+        assert_eq!(tight_handle.committed(), 0);
     }
 
     #[test]
@@ -618,7 +643,8 @@ mod tests_order_admission {
 
         let col = Column::i64(vec![3, 1, 2, 1]);
         let probe = Column::i64(vec![1, 3]);
-        let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+        let handle = crate::BudgetLedgerHandle::with_cap(1024 * 1024);
+        let mut budget = handle.open_budget();
 
         {
             let _guard = fail_next_alloc_vec(0);
@@ -628,7 +654,7 @@ mod tests_order_admission {
             assert!(matches!(err, VolasError::Memory(_)));
         }
         assert_eq!(
-            budget.committed(),
+            handle.committed(),
             0,
             "argsort_in_budget leaked committed budget"
         );
@@ -641,7 +667,7 @@ mod tests_order_admission {
             assert!(matches!(err, VolasError::Memory(_)));
         }
         assert_eq!(
-            budget.committed(),
+            handle.committed(),
             0,
             "value_counts leaked committed budget"
         );
@@ -651,13 +677,13 @@ mod tests_order_admission {
             let err = col.mode(false, &mut budget).unwrap_err();
             assert!(matches!(err, VolasError::Memory(_)));
         }
-        assert_eq!(budget.committed(), 0, "mode leaked committed budget");
+        assert_eq!(handle.committed(), 0, "mode leaked committed budget");
 
         {
             let _guard = fail_next_alloc_vec(0);
             let err = col.isin_many(&[crate::column::MembershipInput::Column(&probe)], &mut budget).unwrap_err();
             assert!(matches!(err, VolasError::Memory(_)));
         }
-        assert_eq!(budget.committed(), 0, "isin leaked committed budget");
+        assert_eq!(handle.committed(), 0, "isin leaked committed budget");
     }
 }

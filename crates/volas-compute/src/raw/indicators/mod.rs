@@ -120,7 +120,7 @@ pub(crate) mod test_support {
     }
 
     pub fn budget() -> volas_core::MemoryBudget {
-        volas_core::MemoryBudget::host_default()
+        volas_core::MemoryBudget::unbounded()
     }
 }
 
@@ -172,7 +172,7 @@ mod tests {
         use volas_core::{Column, MemoryBudget};
         let (t, f) = (Some(true), Some(false));
         let run = |vals: &[Option<bool>], k: usize| {
-            let mut budget = MemoryBudget::with_cap(None);
+            let mut budget = MemoryBudget::tracked();
             let col = Column::bool_from_options(vals.to_vec());
             bool_options(&crate::indicators::repeat(&col, k, &mut budget).unwrap())
         };
@@ -180,13 +180,13 @@ mod tests {
         assert_eq!(run(&[t, t, t, f], 2), vec![None, t, t, f]);
         assert_eq!(run(&[f, t, None, t], 2), vec![f, f, None, None]);
         assert_eq!(run(&[t, None], 1), vec![t, None]);
-        let mut budget = MemoryBudget::host_default();
+        let (handle, mut budget) = volas_core::test_support::tracked_budget();
         let col = Column::bool_from_options(vec![t, f]);
         assert!(matches!(
             crate::indicators::repeat(&col, 0, &mut budget),
             Err(volas_core::VolasError::Value(message)) if message == "rolling window must be >= 1"
         ));
-        assert_eq!(budget.committed(), 0);
+        assert_eq!(handle.committed(), 0);
     }
 
     #[test]
@@ -199,7 +199,7 @@ mod tests {
             Validity::from_valid_iter(7, [true, true, true, true, false, true, true]).unwrap(),
         ).unwrap();
         let run = |col: &Column, k: usize, dir: i32, clock: Clock| {
-            let mut budget = MemoryBudget::with_cap(None);
+            let mut budget = MemoryBudget::tracked();
             let opts = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
             bool_options(&crate::indicators::increase(col, k, dir, opts, &mut budget).unwrap())
         };
@@ -221,7 +221,7 @@ mod tests {
         let r = values(prod::rsi(&col(&[1.0, f64::NAN, 3.0, 4.0, 5.0]), 2, prop_options(), &mut budget()).unwrap());
         assert_eq!(r.len(), 5);
         // increase / repeat are missing while the window exceeds the rows so far
-        let mut budget = MemoryBudget::with_cap(None);
+        let mut budget = MemoryBudget::tracked();
         let pair = Column::f64(vec![1.0, 2.0]);
         assert_eq!(bool_options(&crate::indicators::increase(&pair, 5, 1, IndicatorOptions::default(), &mut budget).unwrap()), vec![None, None]);
         let trues = Column::bool_from_options(vec![Some(true), Some(true)]);

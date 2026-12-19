@@ -82,27 +82,36 @@ impl DataFrame {
         let count = writes.iter().filter(|write| !write.rows.is_empty()).count();
         let row_count = writes.iter().try_fold(0usize, |sum, write| sum.checked_add(write.rows.len()))
             .ok_or_else(|| crate::materialization::capacity_overflow("cell write positions"))?;
-        let workspace = scope.workspace("staged cell writes");
-        let mut checked = workspace.vec(count)?;
-        let mut rows = workspace.with_role("cell write positions").vec(row_count)?;
-        let mut order = workspace.with_role("cell write grouping").vec(count)?;
-        for write in writes.iter().filter(|write| !write.rows.is_empty()) {
-            crate::bounds::check_pos(write.col, self.columns.len(), "column position")?;
-            let n = write.rows.len();
-            if write.values.len() != 1 && write.values.len() != n {
-                return Err(VolasError::Shape(format!(
-                    "cannot assign {} values to {n} selected rows", write.values.len()
-                )));
+        let (checked, rows, mut order) = {
+            let mut sink = scope.sink("staged cell writes");
+            let mut checked = sink.vec(count)?;
+            let mut rows = {
+                let mut rows_sink = sink.with_role("cell write positions");
+                rows_sink.vec(row_count)?
+            };
+            let mut order = {
+                let mut order_sink = sink.with_role("cell write grouping");
+                order_sink.vec(count)?
+            };
+            for write in writes.iter().filter(|write| !write.rows.is_empty()) {
+                crate::bounds::check_pos(write.col, self.columns.len(), "column position")?;
+                let n = write.rows.len();
+                if write.values.len() != 1 && write.values.len() != n {
+                    return Err(VolasError::Shape(format!(
+                        "cannot assign {} values to {n} selected rows", write.values.len()
+                    )));
+                }
+                crate::bounds::check_positions(write.rows.iter().copied(), self.height, "row position")?;
+                let target = &self.columns[write.col];
+                target.check_write_dtype(write.values.dtype())?;
+                let values = write.values.convert_for_write_in(target.dtype(), &mut sink)?;
+                let start = rows.len();
+                rows.try_extend_from_slice(&write.rows, &mut sink)?;
+                order.push_reserved((write.col, checked.len()));
+                checked.push_reserved(CheckedWrite { col: write.col, rows: start..rows.len(), values });
             }
-            crate::bounds::check_positions(write.rows.iter().copied(), self.height, "row position")?;
-            let target = &self.columns[write.col];
-            target.check_write_dtype(write.values.dtype())?;
-            let values = write.values.convert_for_write(target.dtype(), &mut scope)?;
-            let start = rows.len();
-            rows.try_extend_from_slice(&write.rows, &workspace)?;
-            order.try_push((write.col, checked.len()), &workspace)?;
-            checked.try_push(CheckedWrite { col: write.col, rows: start..rows.len(), values }, &workspace)?;
-        }
+            (checked, rows, order)
+        };
         order.as_mut_slice().sort_unstable();
         let groups = order.as_slice().chunk_by(|a, b| a.0 == b.0);
         let group_count = groups.clone().count();
@@ -142,38 +151,37 @@ impl DataFrame {
             }
         }
         let peak = persistent.saturating_add(max_text_scratch);
-        let mut batch = scope
-            .workspace("cell write bytes")
-            .admit_batch(self.height, peak)?;
-        let mut columns = batch.take_vec(group_count, "staged cell writes")?;
-        for group in groups {
-            let col = group[0].0;
-            let target = &self.columns[col];
-            let writes = || group.iter().map(|&(_, i)| {
-                let write = &checked.as_slice()[i];
-                (&rows.as_slice()[write.rows.clone()], &write.values)
-            });
-            let candidate = if target.dtype() == DType::Utf8 {
-                let (pre_reserved_out, _) = target.text_staging_bytes_and_scratch(writes());
-                StagedColumn::Text(target.stage_text_cells_in_batch(
-                    writes(),
-                    pre_reserved_out,
-                    &mut batch,
-                )?)
-            } else {
-                let from = writes().flat_map(|(rows, _)| rows.iter().copied()).min().expect("nonempty checked write");
-                let missing = writes().any(|(_, values)| values.has_missing());
-                let (values, validity) = target.stage_cell_scatter_in_batch(
-                    from,
-                    missing,
-                    &mut batch,
-                    &mut scope,
-                )?;
-                StagedColumn::Fixed(values, validity)
-            };
-            columns.push_reserved((col, candidate));
-        }
-        drop(batch);
+        let columns = {
+            let mut sink = scope.pre_reserve("cell write bytes", self.height, peak)?;
+            let mut columns = sink.vec(group_count)?;
+            for group in groups {
+                let col = group[0].0;
+                let target = &self.columns[col];
+                let writes = || group.iter().map(|&(_, i)| {
+                    let write = &checked.as_slice()[i];
+                    (&rows.as_slice()[write.rows.clone()], &write.values)
+                });
+                let candidate = if target.dtype() == DType::Utf8 {
+                    let (out_bytes, _) = target.text_staging_bytes_and_scratch(writes());
+                    StagedColumn::Text(target.stage_text_cells_in(
+                        writes(),
+                        out_bytes,
+                        &mut sink,
+                    )?)
+                } else {
+                    let from = writes().flat_map(|(rows, _)| rows.iter().copied()).min().expect("nonempty checked write");
+                    let missing = writes().any(|(_, values)| values.has_missing());
+                    let (values, validity) = target.stage_cell_scatter_in(
+                        from,
+                        missing,
+                        &mut sink,
+                    )?;
+                    StagedColumn::Fixed(values, validity)
+                };
+                columns.push_reserved((col, candidate));
+            }
+            columns
+        };
         scope.commit();
         Ok(StagedCellWrites { frame: self, writes: checked, rows, columns })
     }
@@ -184,16 +192,21 @@ impl DataFrame {
         &'a self,
         mut plan: impl FnMut(usize, &'a Column) -> Result<std::result::Result<CellReplacement<'a, F>, E>>,
         budget: &mut crate::MemoryBudget,
-    ) -> Result<std::result::Result<Vec<Column>, E>> {
+    ) -> Result<std::result::Result<AdmittedVec<Column>, E>> {
         let mut scope = budget.scope();
-        let plan_ws = scope.workspace("frame replacement plans");
-        let mut plans = plan_ws.vec(self.width())?;
-        for (pos, col) in self.columns().iter().enumerate() {
-            match plan(pos, col)? {
-                Ok(planned) => plans.try_push(planned.prepare(&mut scope)?, &plan_ws)?,
-                Err(error) => return Ok(Err(error)),
+        let plans = {
+            let mut plan_sink = scope.sink("frame replacement plans");
+            let mut plans = plan_sink.vec(self.width())?;
+            for (pos, col) in self.columns().iter().enumerate() {
+                match plan(pos, col)? {
+                    Ok(planned) => plans.push_reserved(planned.prepare(plan_sink.scope_mut().budget_mut())?),
+                    Err(error) => {
+                        return Ok(Err(error));
+                    }
+                }
             }
-        }
+            plans
+        };
         let mut persistent = 0u128;
         let mut max_scratch = 0u128;
         for planned in plans.as_slice() {
@@ -203,17 +216,17 @@ impl DataFrame {
         }
         let dir_bytes = crate::materialization::vec_bytes::<Column>(plans.len());
         let peak = persistent.saturating_add(max_scratch).saturating_add(dir_bytes);
-        let mut batch = scope
-            .workspace("replacement values")
-            .admit_batch(self.height(), peak)?;
-        let mut columns = batch.take_vec(plans.len(), "frame replacement columns")?;
-        let (plans_vec, _plans_owner) = plans.into_parts();
-        for planned in plans_vec {
-            columns.push_reserved(planned.execute_in_batch(&mut batch, &mut scope)?);
-        }
-        drop(batch);
+        let columns = {
+            let mut sink = scope.pre_reserve("replacement values", self.height, peak)?;
+            let mut columns = sink.vec(plans.len())?;
+            let (plans_vec, _plans_owner) = plans.into_parts();
+            for planned in plans_vec {
+                columns.push_reserved(planned.execute_in(&mut sink)?);
+            }
+            columns
+        };
         scope.commit();
-        Ok(Ok(columns.into_parts().0))
+        Ok(Ok(columns))
     }
 }
 
@@ -222,7 +235,7 @@ impl DataFrame {
     pub(crate) fn write_one(&mut self, col: usize, rows: &[usize], values: &Column) -> Result<()> {
         self.stage_cell_writes(
             &[CellWrite { col, rows: rows.to_vec(), values: values.clone() }],
-            &mut MemoryBudget::host_default(),
+            &mut MemoryBudget::unbounded(),
         )?.land();
         Ok(())
     }

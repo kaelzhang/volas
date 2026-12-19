@@ -2,10 +2,10 @@
 //! [`kernels::cascade_warmup`] and the cascade lattice resume.
 
 use super::finite_linear::TrimaNumerator;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideExpansion};
 mod trima_row;
 use crate::raw::kernels;
 use crate::raw::smoothing::{self, ema_k, Weighted};
@@ -16,7 +16,7 @@ pub(super) use trima_row::{trima_admits, trima_write_initial, TRIMA_STATE_WORDS}
 pub fn dema_pass(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<Vec<f64>> {
     ema_cascade_pass::<2>(data, period, workspace, |[e0, e1]| dema_of(e0, e1))
 }
@@ -25,7 +25,7 @@ pub fn dema_pass(
 fn ema_cascade_pass<const STAGES: usize>(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
     combine: impl Copy + Fn([f64; STAGES]) -> f64,
 ) -> VolasResult<Vec<f64>> {
     if period == 1 {
@@ -48,7 +48,7 @@ fn ema_cascade_pass_with<
 >(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
     combine: impl Copy + Fn([f64; STAGES]) -> f64,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
@@ -135,13 +135,13 @@ pub(super) fn tema_wide_value(e1: f64, e2: f64, e3: f64) -> volas_numeric::wide:
 pub fn tema_pass(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<Vec<f64>> {
     ema_cascade_pass::<3>(data, period, workspace, |[e0, e1, e2]| tema_of(e0, e1, e2))
 }
 
 /// Fused TRIMA batch pass admitted under `workspace`.
-pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
+pub fn trima_pass(data: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>) -> VolasResult<Vec<f64>> {
     trima_pass_admitted(data, period, workspace).map(|out| out.into_parts().0)
 }
 
@@ -150,7 +150,7 @@ volas_numeric::fma_dispatch! {
 pub(crate) fn trima_pass_admitted(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
@@ -275,7 +275,7 @@ pub(crate) fn trima_pass_admitted(
 fn trima_composed(
     data: &[f64],
     period: usize,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<Vec<f64>> {
     let (a, b) = trima_windows(period);
     let inner = kernels::sma_pass(data, a, workspace)?;
@@ -375,20 +375,33 @@ impl T3 {
     fn polynomial(&self, e: &[f64; 6]) -> Wide {
         let [_, _, e3, e4, e5, e6] = *e;
         let v = self.vfactor;
-        let mut cubic = WideSum::of(e3);
-        cubic.add_float_product(Wide::of(e4), Wide::of(-3.0));
-        cubic.add_float_product(Wide::of(e5), Wide::of(3.0));
-        cubic.add_f64(-e6);
-        let mut quadratic = cubic.scaled(v);
-        quadratic.add_float_product(Wide::of(e3), Wide::of(3.0));
-        quadratic.add_float_product(Wide::of(e4), Wide::of(-6.0));
-        quadratic.add_float_product(Wide::of(e5), Wide::of(3.0));
-        let mut linear = quadratic.scaled(v);
-        linear.add_float_product(Wide::of(e3), Wide::of(3.0));
-        linear.add_float_product(Wide::of(e4), Wide::of(-3.0));
-        let mut result = linear.scaled(v);
-        result.add_f64(e3);
-        result.mean(1)
+        let eval = || -> std::result::Result<Wide, volas_numeric::SpillExhausted> {
+            let spill = volas_numeric::SpillBudget::new(8192);
+            let mut cubic = WideExpansion::of_in(e3, &spill);
+            cubic.try_add_float_product(Wide::of(e4), Wide::of(-3.0))?;
+            cubic.try_add_float_product(Wide::of(e5), Wide::of(3.0))?;
+            cubic.try_add_f64(-e6)?;
+            cubic.compress();
+            let mut quadratic = WideExpansion::with_budget(&spill);
+            quadratic.try_add_scaled(&cubic, v)?;
+            quadratic.try_add_float_product(Wide::of(e3), Wide::of(3.0))?;
+            quadratic.try_add_float_product(Wide::of(e4), Wide::of(-6.0))?;
+            quadratic.try_add_float_product(Wide::of(e5), Wide::of(3.0))?;
+            quadratic.compress();
+            let mut linear = WideExpansion::with_budget(&spill);
+            linear.try_add_scaled(&quadratic, v)?;
+            linear.try_add_float_product(Wide::of(e3), Wide::of(3.0))?;
+            linear.try_add_float_product(Wide::of(e4), Wide::of(-3.0))?;
+            linear.compress();
+            let mut result = WideExpansion::with_budget(&spill);
+            result.try_add_scaled(&linear, v)?;
+            result.try_add_f64(e3)?;
+            result.try_mean(1)
+        };
+        eval().unwrap_or_else(|_| {
+            let [c1, c2, c3, c4] = self.c;
+            Wide::of(c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
+        })
     }
 }
 
@@ -444,7 +457,7 @@ pub fn t3_pass(
     data: &[f64],
     period: usize,
     vfactor: f64,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<Vec<f64>> {
     t3_admitted_pass(data, period, vfactor, false, workspace)
 }
@@ -455,7 +468,7 @@ pub fn t3_admitted_pass(
     period: usize,
     vfactor: f64,
     bounded: bool,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<Vec<f64>> {
     // With these coefficients all the nonzero terms of the combination
     // stay normal when the stages stay in the signed input band.
@@ -477,7 +490,7 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool>(
     data: &[f64],
     period: usize,
     vfactor: f64,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
     let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;

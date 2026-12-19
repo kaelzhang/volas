@@ -7,7 +7,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
 use volas_core::{
-    Column, DataFrame, Index, IndexKind, Label, MemoryBudget, SliceBound, Tz, VolasError,
+    BudgetLedgerHandle, Column, DataFrame, Index, IndexKind, Label, MemoryBudget, SliceBound, Tz,
+    VolasError,
 };
 thread_local! {
     static REFUSE_LARGE: Cell<bool> = const { Cell::new(false) };
@@ -34,12 +35,13 @@ static ALLOCATOR: FailReservation = FailReservation;
 #[test]
 fn lossless_cast_reports_reservation_failure() {
     let source = Column::i64(vec![3; 8192]);
-    let mut budget = MemoryBudget::host_default();
+    let budget_h = BudgetLedgerHandle::tracked();
+    let mut budget = budget_h.open_budget();
     REFUSE_LARGE.with(|refuse| refuse.set(true));
     let result = source.convert_lossless(volas_core::DType::F64, &mut budget);
     REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
     assert_eq!(source.as_i64().unwrap()[0], 3);
     assert_eq!(source.convert_lossless(volas_core::DType::F64, &mut budget).unwrap().get_f64(0), 3.0);
 }
@@ -49,9 +51,10 @@ fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     let mut target = DataFrame::new(vec!["a".into(), "b".into()], vec![Column::i64(vec![1]), Column::f64(vec![2.])], None).unwrap();
     let before = target.clone();
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(80_000));
+    let budget_h = BudgetLedgerHandle::with_cap(80_000);
+    let mut budget = budget_h.open_budget();
     let error = target.append_in_window(&rows, 0, 0, &mut budget).unwrap_err();
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
     assert!(matches!(error, VolasError::Memory(_)));
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
@@ -83,9 +86,10 @@ fn warmed_shared_computed_append_does_not_allocate_again() {
     let snapshot = target.series("cached").unwrap();
     let row = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], None).unwrap();
     target.append(&row).unwrap();
-    let mut warm_only = MemoryBudget::with_cap(Some(0));
+    let warm_h = BudgetLedgerHandle::with_cap(0);
+    let mut warm_only = warm_h.open_budget();
     target.append_in_window(&row, 0, 0, &mut warm_only).unwrap();
-    assert_eq!(warm_only.committed(), 0);
+    assert_eq!(warm_h.committed(), 0);
     assert_eq!(snapshot.data().len(), 128);
     assert_eq!(snapshot.data().get_f64(127), 7.);
     assert_eq!(target.height(), 130);
@@ -98,7 +102,7 @@ fn last_string_replacement_reserves_only_its_net_payload_growth() {
     let snapshot = target.series("s").unwrap();
     let label = Index::new(None, IndexKind::Int64(vec![31].into())).unwrap();
     let replacement = DataFrame::new(source.names().to_vec(), source.columns().to_vec(), Some(label)).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(70_000));
+    let mut budget = MemoryBudget::with_cap(70_000);
     target.append_in_window(&replacement, 0, 0, &mut budget).unwrap();
     assert_eq!(snapshot.data().str_at(31).unwrap(), "a".repeat(2048));
     assert_eq!(target.column("s").unwrap().str_at(31).unwrap(), "b".repeat(2048));
@@ -112,7 +116,7 @@ fn warm_range_materialization_keeps_the_next_labels_spare() {
     let warm = row(128);
     let next = row(129);
     target.append(&warm).unwrap();
-    target.append_in_window(&next, 0, 0, &mut MemoryBudget::with_cap(Some(0))).unwrap();
+    target.append_in_window(&next, 0, 0, &mut MemoryBudget::with_cap(0)).unwrap();
     assert_eq!(snapshot.index().len(), 128);
     assert_eq!(target.index().len(), 130);
     assert!(matches!(target.index().kind(), IndexKind::Int64(v) if v.last() == Some(&129)));
@@ -273,10 +277,11 @@ fn index_growth_refusal_preserves_append_and_replace_for_each_label_domain() {
                 vec!["value".into()], vec![Column::i64(vec![2; labels.len()])],
                 Some(make_index(labels, false)),
             ).unwrap();
-            let mut tight = MemoryBudget::with_cap(Some(0));
+            let tight_h = BudgetLedgerHandle::with_cap(0);
+            let mut tight = tight_h.open_budget();
             assert!(matches!(target.append_in_window(&rows, 0, 0, &mut tight), Err(VolasError::Memory(_))));
             assert!(target.equals(&old));
-            assert_eq!(tight.committed(), 0);
+            assert_eq!(tight_h.committed(), 0);
             target.append(&rows).unwrap();
             assert_eq!(target.height(), 129);
             assert_eq!(target.columns()[0].as_i64().unwrap()[0], if replaces { 2 } else { 1 });

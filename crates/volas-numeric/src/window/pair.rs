@@ -4,7 +4,7 @@ mod beta;
 pub use beta::SlidingBetaState;
 
 use crate::moments;
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 #[derive(Clone, Copy)]
@@ -125,7 +125,7 @@ impl<'a> SlidingPairState<'a> {
                 .word_count()
                 .max(self.sxx.word_count())
                 .max(self.syy.word_count())
-                <= WideSum::INLINE_WORDS
+                <= WideExpansion::INLINE_WORDS
     }
 
     /// Number of finite pairs in the current window.
@@ -138,7 +138,7 @@ impl<'a> SlidingPairState<'a> {
 mod tests {
     use super::{PairStatistic, SlidingPairState};
     use crate::ieee::shift;
-    use crate::wide::WideSum;
+    use crate::wide::FixedWide;
     use crate::SpillBudget;
 
     fn correlation(x: &[f64], y: &[f64]) -> f64 {
@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn shifted_sum_reports_overflow_in_its_requested_units() {
-        assert_eq!(WideSum::of(1.0).try_shifted_csum_words(-2048).unwrap(), (f64::INFINITY, 0.0));
+        assert_eq!(FixedWide::<1>::of(1.0).as_expansion().try_shifted_csum_words(-2048).unwrap(), (f64::INFINITY, 0.0));
     }
 
     #[test]

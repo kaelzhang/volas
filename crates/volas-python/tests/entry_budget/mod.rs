@@ -1,7 +1,10 @@
 //! Observe entry-point work through buffer facts and the allocator.
-#[path = "../../../volas-core/tests/support/allocation.rs"]
-mod allocation;
-pub(crate) use allocation::{measure, measure_layout, refuse_next_layout};
+#[global_allocator]
+static ALLOCATOR: volas_core::test_support::CountingAllocator =
+    volas_core::test_support::CountingAllocator;
+
+pub(crate) use volas_core::test_support as allocation;
+pub(crate) use volas_core::test_support::{measure, measure_layout, refuse_next_layout};
 
 thread_local! {
     static NATIVE_MATRIX_START: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
@@ -9,11 +12,11 @@ thread_local! {
 }
 
 pub(crate) fn record_native_matrix_start() {
-    NATIVE_MATRIX_START.set(allocation::measured_allocations());
+    NATIVE_MATRIX_START.set(volas_core::test_support::measured_allocations());
 }
 
 pub(crate) fn record_native_matrix_end() {
-    let totals = NATIVE_MATRIX_START.take().zip(allocation::measured_allocations());
+    let totals = NATIVE_MATRIX_START.take().zip(volas_core::test_support::measured_allocations());
     NATIVE_MATRIX_ALLOCATIONS.set(totals.map(|((calls, bytes), (end_calls, end_bytes))| {
         (end_calls - calls, end_bytes - bytes)
     }));
@@ -406,12 +409,12 @@ fn export_refusal_leaves_native_values_and_budget_available_for_retry() {
         use volas_core::MemoryBudget;
         let values = Column::f64(vec![2.5; 4096]);
         let cols = std::slice::from_ref(&values);
-        let failure_budget = MemoryBudget::with_cap(Some(256));
+        let (failure_handle, failure_budget) = volas_core::test_support::capped_budget(256);
         let error = crate::numpy_export::matrix_to_numpy(py, cols, values.len(), None, &failure_budget)
             .unwrap_err();
         assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-        assert_eq!(failure_budget.committed(), 0);
-        let budget = MemoryBudget::host_default();
+        assert_eq!(failure_handle.committed(), 0);
+        let budget = MemoryBudget::unbounded();
         let result = crate::numpy_export::matrix_to_numpy(py, cols, values.len(), None, &budget).unwrap();
         let output = result.cast::<numpy::PyArray2<f64>>().unwrap().readonly();
         assert_eq!(output.as_slice().unwrap(), values.as_f64().unwrap());
@@ -433,7 +436,7 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let bad = 123i64.into_pyobject(py).unwrap().into_any();
-        let err = crate::export_target::flexible::admit_fill(&bad, &plain, &volas_core::MemoryBudget::host_default()).unwrap_err();
+        let err = crate::export_target::flexible::admit_fill(&bad, &plain, &volas_core::MemoryBudget::unbounded()).unwrap_err();
         assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py), "{err}");
 
         let kwargs = PyDict::new(py);
@@ -444,8 +447,8 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let none_val = py.None().into_bound(py);
-        assert!(crate::export_target::flexible::admit_fill(&none_val, &with_none, &volas_core::MemoryBudget::host_default()).is_ok());
-        assert!(crate::export_target::flexible::admit_fill(&bad, &with_none, &volas_core::MemoryBudget::host_default()).is_err());
+        assert!(crate::export_target::flexible::admit_fill(&none_val, &with_none, &volas_core::MemoryBudget::unbounded()).is_ok());
+        assert!(crate::export_target::flexible::admit_fill(&bad, &with_none, &volas_core::MemoryBudget::unbounded()).is_err());
 
         let kwargs_nan = PyDict::new(py);
         kwargs_nan.set_item("na_object", f64::NAN).unwrap();
@@ -455,8 +458,8 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let fresh_nan = f64::NAN.into_pyobject(py).unwrap().into_any();
-        assert!(crate::export_target::flexible::admit_fill(&fresh_nan, &with_nan, &volas_core::MemoryBudget::host_default()).is_ok());
-        assert!(crate::export_target::flexible::admit_fill(&bad, &with_nan, &volas_core::MemoryBudget::host_default()).is_err());
+        assert!(crate::export_target::flexible::admit_fill(&fresh_nan, &with_nan, &volas_core::MemoryBudget::unbounded()).is_ok());
+        assert!(crate::export_target::flexible::admit_fill(&bad, &with_nan, &volas_core::MemoryBudget::unbounded()).is_err());
     });
 }
 
@@ -468,10 +471,10 @@ fn arrow_integer_labels_keep_their_values_after_widening() {
         let array = pa.call_method1("array", (
             vec![10i32, 30i32], pa.call_method0("int32").unwrap(),
         )).unwrap();
-        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut budget = volas_core::MemoryBudget::unbounded();
         let labels = crate::coerce::pyany_to_column_named_in(&array, None, None, &mut budget).unwrap();
         let index = volas_core::Index::from_column_tz_in_budget(
-            &labels, volas_core::Tz::Naive, &budget,
+            &labels, volas_core::Tz::Naive, &mut budget,
         ).unwrap();
         assert_eq!(index.label_at(0), volas_core::index::Label::I64(10));
         assert_eq!(index.label_at(1), volas_core::index::Label::I64(30));

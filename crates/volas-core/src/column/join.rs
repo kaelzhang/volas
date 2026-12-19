@@ -3,7 +3,16 @@
 
 use std::ops::Range;
 
-use crate::materialization::{AdmittedWorkspace, MemoryBudget};
+use crate::materialization::{AllocSink, MemoryBudget};
+
+/// Materialize `segments` into one funded column on `sink`.
+#[doc(hidden)]
+pub fn join_segments_in(
+    segments: &[ColumnSegment<'_>],
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<Column> {
+    Column::join_segments_with_dtype_in(segments, DType::F64, sink)
+}
 
 use super::*;
 
@@ -113,43 +122,53 @@ impl Column {
         })
     }
 
-    /// Materialize `segments` into one funded column on `budget`.
+    /// Materialize `segments` into one funded column on `sink`.
     #[doc(hidden)]
     pub fn join_segments_in(
         segments: &[ColumnSegment<'_>],
-        budget: &mut MemoryBudget,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
-        Self::join_segments_with_dtype(segments, DType::F64, budget)
+        Self::join_segments_with_dtype_in(segments, DType::F64, sink)
     }
 
-    fn join_segments_with_dtype(
+    /// Materialize `segments` into one funded column on `budget`.
+    #[doc(hidden)]
+    pub fn join_segments_in_budget(
+        segments: &[ColumnSegment<'_>],
+        budget: &mut MemoryBudget,
+    ) -> Result<Column> {
+        Self::join_segments_with_dtype_in_budget(segments, DType::F64, budget)
+    }
+
+    fn join_segments_with_dtype_in_budget(
         segments: &[ColumnSegment<'_>],
         fallback_dtype: DType,
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
-        let scope = budget.scope();
-        let workspace = scope.workspace("joined column bytes");
-        let out = Self::join_segments_on_workspace(segments, fallback_dtype, &workspace)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("joined column bytes");
+        let out = Self::join_segments_with_dtype_in(segments, fallback_dtype, &mut sink)?;
+        drop(sink);
         scope.commit();
         Ok(out)
     }
 
-    fn join_segments_on_workspace(
+    pub(crate) fn join_segments_with_dtype_in(
         segments: &[ColumnSegment<'_>],
         fallback_dtype: DType,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Column> {
         let plan = Self::plan_join_segments(segments, fallback_dtype)?;
         let n = plan.total_len;
-        let build_validity = || -> Result<Validity> {
+        let build_validity = |sink: &mut AllocSink<'_, '_>| -> Result<Validity> {
             if !plan.has_nulls {
                 return Ok(Validity::dense());
             }
-            let words_ws = workspace.with_role("validity words");
+            let mut words_sink = sink.with_role("validity words");
             let count = crate::validity::words_for(n);
-            let mut words = words_ws.vec(count)?;
+            let mut words = words_sink.vec(count)?;
             for _ in 0..count {
-                words.try_push(0u64, &words_ws)?;
+                words.try_push(0u64, &mut words_sink)?;
             }
             let mut row = 0usize;
             for seg in segments {
@@ -165,7 +184,9 @@ impl Column {
                     }
                 }
             }
-            Validity::from_admitted_words(words, n, &words_ws)
+            let v = Validity::from_admitted_words(words, n, &mut words_sink)?;
+            drop(words_sink);
+            Ok(v)
         };
         let all_clean = matches!(plan.dtype, DType::F64 | DType::F32)
             && segments.iter().all(|seg| match seg {
@@ -178,37 +199,37 @@ impl Column {
             });
         Ok(match plan.dtype {
             DType::F64 => {
-                let mut out = workspace.vec::<f64>(n)?;
+                let mut out = sink.vec::<f64>(n)?;
                 for seg in segments {
                     match seg {
                         ColumnSegment::Missing(k) => {
                             for _ in 0..*k {
-                                out.try_push(0.0, workspace)?;
+                                out.try_push(0.0, sink)?;
                             }
                         }
                         ColumnSegment::Slice(col, r) => {
                             let v = &col.validity;
                             match &col.data {
-                                ColumnValues::F64(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], workspace)?,
+                                ColumnValues::F64(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], sink)?,
                                 ColumnValues::F32(b) => {
                                     for i in r.clone() {
-                                        out.try_push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 }, workspace)?;
+                                        out.try_push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 }, sink)?;
                                     }
                                 }
                                 ColumnValues::I64(b) => {
                                     for i in r.clone() {
-                                        out.try_push(if v.is_valid_in_bounds(i) { b[i] as f64 } else { 0.0 }, workspace)?;
+                                        out.try_push(if v.is_valid_in_bounds(i) { b[i] as f64 } else { 0.0 }, sink)?;
                                     }
                                 }
                                 ColumnValues::I32(b) => {
                                     for i in r.clone() {
-                                        out.try_push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 }, workspace)?;
+                                        out.try_push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 }, sink)?;
                                     }
                                 }
                                 ColumnValues::Bool(b) => {
                                     for i in r.clone() {
                                         let val = if v.is_valid_in_bounds(i) && b[i] { 1.0 } else { 0.0 };
-                                        out.try_push(val, workspace)?;
+                                        out.try_push(val, sink)?;
                                     }
                                 }
                                 _ => unreachable!("checked common F64 dtype"), // LCOV_EXCL_LINE
@@ -217,116 +238,116 @@ impl Column {
                     }
                 }
                 let buf = if all_clean {
-                    Buffer::from_admitted_no_nan(out, workspace)?
+                    Buffer::from_admitted_no_nan(out, sink)?
                 } else {
-                    Buffer::from_admitted(out, workspace)?
+                    Buffer::from_admitted(out, sink)?
                 };
-                Column { data: ColumnValues::F64(buf), validity: build_validity()? }
+                Column { data: ColumnValues::F64(buf), validity: build_validity(sink)? }
             }
             DType::F32 => {
-                let mut out = workspace.vec::<f32>(n)?;
+                let mut out = sink.vec::<f32>(n)?;
                 for seg in segments {
                     match seg {
                         ColumnSegment::Missing(k) => {
                             for _ in 0..*k {
-                                out.try_push(0.0, workspace)?;
+                                out.try_push(0.0, sink)?;
                             }
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnValues::F32(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], workspace)?,
+                            ColumnValues::F32(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], sink)?,
                             _ => unreachable!("checked common F32 dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
                 let buf = if all_clean {
-                    Buffer::from_admitted_no_nan(out, workspace)?
+                    Buffer::from_admitted_no_nan(out, sink)?
                 } else {
-                    Buffer::from_admitted(out, workspace)?
+                    Buffer::from_admitted(out, sink)?
                 };
-                Column { data: ColumnValues::F32(buf), validity: build_validity()? }
+                Column { data: ColumnValues::F32(buf), validity: build_validity(sink)? }
             }
             DType::I64 => {
-                let mut out = workspace.vec::<i64>(n)?;
+                let mut out = sink.vec::<i64>(n)?;
                 for seg in segments {
                     match seg {
                         ColumnSegment::Missing(k) => {
                             for _ in 0..*k {
-                                out.try_push(0, workspace)?;
+                                out.try_push(0, sink)?;
                             }
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnValues::I64(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], workspace)?,
+                            ColumnValues::I64(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], sink)?,
                             ColumnValues::I32(b) => {
                                 for &x in &b.as_slice()[r.clone()] {
-                                    out.try_push(i64::from(x), workspace)?;
+                                    out.try_push(i64::from(x), sink)?;
                                 }
                             }
                             ColumnValues::Bool(b) => {
                                 for &x in &b.as_slice()[r.clone()] {
-                                    out.try_push(i64::from(x), workspace)?;
+                                    out.try_push(i64::from(x), sink)?;
                                 }
                             }
                             _ => unreachable!("checked common I64 dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
-                Column { data: ColumnValues::I64(Buffer::from_admitted(out, workspace)?), validity: build_validity()? }
+                Column { data: ColumnValues::I64(Buffer::from_admitted(out, sink)?), validity: build_validity(sink)? }
             }
             DType::I32 => {
-                let mut out = workspace.vec::<i32>(n)?;
+                let mut out = sink.vec::<i32>(n)?;
                 for seg in segments {
                     match seg {
                         ColumnSegment::Missing(k) => {
                             for _ in 0..*k {
-                                out.try_push(0, workspace)?;
+                                out.try_push(0, sink)?;
                             }
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnValues::I32(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], workspace)?,
+                            ColumnValues::I32(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], sink)?,
                             ColumnValues::Bool(b) => {
                                 for &x in &b.as_slice()[r.clone()] {
-                                    out.try_push(i32::from(x), workspace)?;
+                                    out.try_push(i32::from(x), sink)?;
                                 }
                             }
                             _ => unreachable!("checked common I32 dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
-                Column { data: ColumnValues::I32(Buffer::from_admitted(out, workspace)?), validity: build_validity()? }
+                Column { data: ColumnValues::I32(Buffer::from_admitted(out, sink)?), validity: build_validity(sink)? }
             }
             DType::Bool => {
-                let mut out = workspace.vec::<bool>(n)?;
+                let mut out = sink.vec::<bool>(n)?;
                 for seg in segments {
                     match seg {
                         ColumnSegment::Missing(k) => {
                             for _ in 0..*k {
-                                out.try_push(false, workspace)?;
+                                out.try_push(false, sink)?;
                             }
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnValues::Bool(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], workspace)?,
+                            ColumnValues::Bool(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], sink)?,
                             _ => unreachable!("checked common Bool dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
-                Column { data: ColumnValues::Bool(Buffer::from_admitted(out, workspace)?), validity: build_validity()? }
+                Column { data: ColumnValues::Bool(Buffer::from_admitted(out, sink)?), validity: build_validity(sink)? }
             }
             DType::Datetime => {
-                let mut out = workspace.vec::<i64>(n)?;
+                let mut out = sink.vec::<i64>(n)?;
                 for seg in segments {
                     match seg {
                         ColumnSegment::Missing(k) => {
                             for _ in 0..*k {
-                                out.try_push(0, workspace)?;
+                                out.try_push(0, sink)?;
                             }
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnValues::Datetime(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], workspace)?,
+                            ColumnValues::Datetime(b) => out.try_extend_from_slice(&b.as_slice()[r.clone()], sink)?,
                             _ => unreachable!("checked common Datetime dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
-                Column { data: ColumnValues::Datetime(Buffer::from_admitted(out, workspace)?), validity: build_validity()? }
+                Column { data: ColumnValues::Datetime(Buffer::from_admitted(out, sink)?), validity: build_validity(sink)? }
             }
             DType::Utf8 => {
                 let payload = usize::try_from(plan.str_payload)
@@ -334,38 +355,44 @@ impl Column {
                 let offsets_len = n
                     .checked_add(1)
                     .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-                let off_ws = workspace.with_role("string offsets");
-                let data_ws = workspace.with_role("string bytes");
-                let mut offsets = off_ws.vec::<i64>(offsets_len)?;
-                offsets.try_push(0, &off_ws)?;
-                let mut data = data_ws.vec::<u8>(payload)?;
+                let mut off_sink = sink.with_role("string offsets");
+                let mut offsets = off_sink.vec::<i64>(offsets_len)?;
+                offsets.try_push(0, &mut off_sink)?;
+                drop(off_sink);
+                let mut data_sink = sink.with_role("string bytes");
+                let mut data = data_sink.vec::<u8>(payload)?;
                 for seg in segments {
                     match seg {
                         ColumnSegment::Missing(k) => {
                             let cur = data.len() as i64;
+                            let mut off_sink = data_sink.with_role("string offsets");
                             for _ in 0..*k {
-                                offsets.try_push(cur, &off_ws)?;
+                                offsets.try_push(cur, &mut off_sink)?;
                             }
+                            drop(off_sink);
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
                             ColumnValues::Str(b) => {
                                 let valid = &col.validity;
                                 for i in r.clone() {
                                     if valid.is_valid_in_bounds(i) {
-                                        data.try_extend_from_slice(b.get(i).as_bytes(), &data_ws)?;
+                                        data.try_extend_from_slice(b.get(i).as_bytes(), &mut data_sink)?;
                                     }
                                     let offset = i64::try_from(data.len())
                                         .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-                                    offsets.try_push(offset, &off_ws)?;
+                                    let mut off_sink = data_sink.with_role("string offsets");
+                                    offsets.try_push(offset, &mut off_sink)?;
+                                    drop(off_sink);
                                 }
                             }
                             _ => unreachable!("checked common Utf8 dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
-                let valid = build_validity()?;
+                drop(data_sink);
+                let valid = build_validity(sink)?;
                 Column {
-                    data: ColumnValues::Str(StrBuffer::from_admitted_parts(offsets, data, workspace)?),
+                    data: ColumnValues::Str(StrBuffer::from_admitted_parts_in(offsets, data, sink)?),
                     validity: valid,
                 }
             }
@@ -391,25 +418,26 @@ impl Column {
         ];
         let mut scope = budget.scope();
         self.admit_storage_in(&mut scope)?;
-        let workspace = scope.workspace("padded column bytes");
-        let out = Self::join_segments_on_workspace(&segments, self.dtype(), &workspace)?;
+        let mut sink = scope.sink("padded column bytes");
+        let out = Self::join_segments_with_dtype_in(&segments, self.dtype(), &mut sink)?;
+        drop(sink);
         scope.commit();
         Ok(out)
     }
 
-    /// Materialize the join within the workspace of the replay that needs it.
+    /// Materialize the join within the sink of the replay that needs it.
     #[doc(hidden)]
     pub fn join_lossless_in(
         self,
         tail: &Column,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
         _live_bytes: u128,
     ) -> Result<Column> {
         let segments = [
             ColumnSegment::Slice(&self, 0..self.len()),
             ColumnSegment::Slice(tail, 0..tail.len()),
         ];
-        Self::join_segments_on_workspace(&segments, self.dtype(), workspace)
+        Self::join_segments_with_dtype_in(&segments, self.dtype(), sink)
     }
 
     /// Validate a history join without copying or converting either side.
@@ -475,8 +503,8 @@ mod tests_join_nan {
         assert!(!col_f64.has_nan());
         assert_eq!(col_f64.known_has_nan(), Some(false));
         let segs_f64 = [ColumnSegment::Slice(&col_f64, 0..2)];
-        let mut budget = MemoryBudget::host_default();
-        let joined_f64 = Column::join_segments_in(&segs_f64, &mut budget).unwrap();
+        let mut budget = MemoryBudget::unbounded();
+        let joined_f64 = Column::join_segments_in_budget(&segs_f64, &mut budget).unwrap();
         match &joined_f64.data {
             ColumnValues::F64(buf) => {
                 assert!(buf.as_slice()[1].is_nan());
@@ -494,7 +522,7 @@ mod tests_join_nan {
         assert!(!col_f32.has_nan());
         assert_eq!(col_f32.known_has_nan(), Some(false));
         let segs_f32 = [ColumnSegment::Slice(&col_f32, 0..2)];
-        let joined_f32 = Column::join_segments_in(&segs_f32, &mut budget).unwrap();
+        let joined_f32 = Column::join_segments_in_budget(&segs_f32, &mut budget).unwrap();
         match &joined_f32.data {
             ColumnValues::F32(buf) => {
                 assert!(buf.as_slice()[1].is_nan());

@@ -2,14 +2,14 @@
 
 use super::{DataFrame, SharedIndex, StorageCharge};
 use crate::column::record::{invalid_record, RecordReader, RecordWriter};
-use crate::materialization::{AdmittedVec, AdmittedWorkspace, BudgetScope, MemoryBudget};
+use crate::materialization::{AdmittedVec, AllocSink, BudgetScope, MemoryBudget};
 use crate::{Column, Index, IndexKind, RangeLabels, Result, Tz};
 
 impl DataFrame {
     pub fn encode_record(
-        &self, out: &mut AdmittedVec<u8>, workspace: &AdmittedWorkspace,
+        &self, out: &mut AdmittedVec<u8>, sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
-        let mut writer = RecordWriter::new(out, workspace)?;
+        let mut writer = RecordWriter::new(out, sink)?;
         write_index(self.index(), &mut writer)?;
         writer.len(self.width())?;
         for name in self.names() {
@@ -27,8 +27,6 @@ impl DataFrame {
         let index = read_index(&mut reader, &mut scope)?;
         let width = reader.len()?;
         reader.require_items(width, 17)?; // A name length and a column tag/length.
-        let workspace = scope.workspace("record frame columns");
-        let mut columns = workspace.vec(width)?;
         let mut names_reader = reader;
         for _ in 0..width {
             reader.text()?;
@@ -36,27 +34,31 @@ impl DataFrame {
         let names = Self::fund_names(width,
             (0..width).map(move |_| names_reader.text().expect("checked record name")), &mut scope,
         )?;
-        Self::validate_schema_names(names.values.iter().map(String::as_str), |_| Ok(()), &scope)?;
+        Self::validate_schema_names(names.values.iter().map(String::as_str), |_| Ok(()), scope.budget_mut())?;
+        let mut columns = {
+            let mut sink = scope.sink("record frame columns");
+            sink.vec(width)?
+        };
         for _ in 0..width {
             let column = Column::read_record(&mut reader, &mut scope)?;
             if column.len() != index.len() {
                 return Err(invalid_record("column length does not match the index"));
             }
-            columns.try_push(column, &workspace)?;
+            columns.push_reserved(column);
         }
         reader.finish()?;
         let (columns, columns_owner) = columns.into_parts();
         let height = index.len();
-        let index = SharedIndex::try_new_in(index, &mut scope)?;
+        let index = SharedIndex::try_new_in_budget(index, scope.budget_mut())?;
         let mut frame = Self::assemble_schema(names, columns, index, height, &mut scope)?;
         frame.columns_charge = StorageCharge::owned(columns_owner);
         frame.admit_storage_in(&mut scope)?;
-        scope.commit();
+        frame.serving_leases = scope.commit_leased();
         Ok(frame)
     }
 }
 
-fn write_index(index: &Index, writer: &mut RecordWriter<'_>) -> Result<()> {
+fn write_index(index: &Index, writer: &mut RecordWriter<'_, '_, '_>) -> Result<()> {
     writer.optional_text(index.name())?;
     writer.len(index.len())?;
     match index.kind() {
@@ -106,13 +108,15 @@ fn read_index(reader: &mut RecordReader<'_>, scope: &mut BudgetScope<'_>) -> Res
         }
         _ => return Err(invalid_record("unknown index kind")),
     };
-    let workspace = scope.workspace("record index name");
-    let _reservation = workspace.reserve(1, name.map_or(0, |name| name.len() as u128))?;
+    let _reservation = {
+        let mut sink = scope.sink("record index name");
+        sink.reserve(1, name.map_or(0, |name| name.len() as u128))?
+    };
     let name = name.map(DataFrame::copy_name).transpose()?;
-    Index::new_in_budget(name, kind, scope)
+    Index::new_in_budget(name, kind, scope.budget_mut())
 }
 
-fn write_tz(tz: &Tz, writer: &mut RecordWriter<'_>) -> Result<()> {
+fn write_tz(tz: &Tz, writer: &mut RecordWriter<'_, '_, '_>) -> Result<()> {
     match tz {
         Tz::Naive => writer.byte(0),
         Tz::Utc => writer.byte(1),
@@ -163,12 +167,15 @@ mod tests {
         let zone = Tz::from_tzif("Test/Record", bytes, "fixture".into(), Some("2026b".into())).unwrap();
         let index = Index::new(Some("time".into()), IndexKind::Datetime(vec![0, 1].into(), zone.clone())).unwrap();
         let frame = DataFrame::new(vec!["flag".into()], vec![Column::bool(vec![true, false])], Some(index)).unwrap();
-        let mut budget = MemoryBudget::host_default();
-        let scope = budget.scope();
-        let workspace = scope.workspace("timezone record");
-        let mut record = workspace.vec(0).unwrap();
-        frame.encode_record(&mut record, &workspace).unwrap();
-        let recovered = DataFrame::decode_record(record.as_slice(), &mut MemoryBudget::host_default()).unwrap();
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let record = {
+            let mut sink = scope.sink("timezone record");
+            let mut record = sink.vec(0).unwrap();
+            frame.encode_record(&mut record, &mut sink).unwrap();
+            record
+        };
+        let recovered = DataFrame::decode_record(record.as_slice(), &mut MemoryBudget::unbounded()).unwrap();
 
         assert!(recovered.equals(&frame));
         assert_eq!(recovered.index().name(), Some("time"));

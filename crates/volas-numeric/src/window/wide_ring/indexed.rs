@@ -1,5 +1,5 @@
 use crate::exact::Csum;
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::super::shifted::NonFinite;
@@ -62,10 +62,10 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
     }
 
     /// Read at most the intervening rows and their evictions under the spill budget.
-    pub fn try_step(
+    pub fn try_step<T: AsRef<[Wide]>>(
         &mut self,
         row: usize,
-        mut at: impl FnMut(usize) -> [Option<WideSum>; K],
+        mut at: impl FnMut(usize) -> [Option<T>; K],
     ) -> Result<(), SpillExhausted> {
         self.try_advance(row, |this, i, entering| this.try_update(at(i), entering))
     }
@@ -80,10 +80,10 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
         self.try_advance(row, |this, i, entering| this.try_update_values(at(i), entering))
     }
 
-    fn try_update(&mut self, terms: [Option<WideSum>; K], entering: bool) -> Result<(), SpillExhausted> {
+    fn try_update<T: AsRef<[Wide]>>(&mut self, terms: [Option<T>; K], entering: bool) -> Result<(), SpillExhausted> {
         for (k, term) in terms.into_iter().enumerate() {
             if let Some(term) = term {
-                self.sums[k].try_add_signed_sum(&term, if entering { 1.0 } else { -1.0 })?;
+                self.sums[k].try_add_signed_words(term.as_ref(), if entering { 1.0 } else { -1.0 })?;
             } else if entering {
                 self.missing[k] += 1;
             } else {

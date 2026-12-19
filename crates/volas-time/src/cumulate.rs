@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use volas_core::column::join::ColumnSegment;
-use volas_core::materialization::{buffer_bytes, capacity_overflow, vec_bytes, AdmittedVec};
+use volas_core::materialization::{capacity_overflow, AdmittedVec, AllocSink};
 use volas_core::{
     DataFrame, IndexKind, InstantNs, MemoryBudget, Result, RowGroups, Tz, VolasError,
 };
@@ -11,8 +11,8 @@ use volas_core::{
 use crate::agg::AggSpec;
 use crate::error::TimeError;
 use crate::fold_plan::{
-    defer_overflow, own_slice, row_positions, slice_copy_bytes, FrameFold, GridLabels, OpenSpare,
-    ROLE,
+    defer_overflow, own_slice_bytes, own_slice_parts_in, row_positions, FrameFold, GridLabels,
+    OpenSpare, ROLE,
 };
 use crate::forming_bar::{FormingBar, FormingEdit, FormingState, RunningAggregate, RunningAggregatePlan};
 use crate::time_frame::{period_key, TimeFrame};
@@ -38,7 +38,7 @@ impl Cumulator {
         tf: TimeFrame,
         spec: AggSpec,
     ) -> std::result::Result<Self, TimeError> {
-        Self::from_frame_in_budget(fine, tf, spec, &mut MemoryBudget::host_default())
+        Self::from_frame_in_budget(fine, tf, spec, &mut MemoryBudget::unbounded())
     }
 
     /// Ingest an initial batch. A representability error in the open period
@@ -51,15 +51,15 @@ impl Cumulator {
     ) -> std::result::Result<Self, TimeError> {
         spec.check(fine)?;
         cumulation_index(fine)?;
-        let mut scope = budget.scope();
         let mut cumulator = Self::new(tf, spec);
         let (closed, state) = if fine.height() == 0 {
-            let empty = fine.try_clone_in_budget(&mut scope)?;
-            let closed = cumulator.spec.empty_aggregate_frame(&empty, &mut scope)?;
+            let empty = fine.try_clone_in_budget(budget)?;
+            let closed = cumulator.spec.empty_aggregate_frame(&empty, budget)?;
             (Some(closed), FormingState::EmptySeed(empty))
         } else {
-            cumulator.stage_grouped(fine, true, &mut scope)?
+            cumulator.stage_grouped(fine, true, budget)?
         };
+        let mut scope = budget.scope();
         let admitted_spec = cumulator.spec.admitted_in(&mut scope)?;
         let forming = FormingBar::from_admitted(tf, admitted_spec, state);
         forming.admit_in(&mut scope)?;
@@ -85,36 +85,45 @@ impl Cumulator {
         let (timestamps, fine_tz) = cumulation_index(fine)?;
         if timestamps.is_empty() {
             if let Some(raw) = raw {
-                let mut scope = budget.scope();
-                raw.plan_append_in_window(fine, 0, 0, &mut scope)?;
+                raw.plan_append_in_window(fine, 0, 0, budget)?;
             }
             return Err(VolasError::Value("the data frame to be appended is empty".into()).into());
         }
-        let mut scope = budget.scope();
-        if let Some(closed) = &self.closed {
-            closed.admit_storage_in(&mut scope)?;
-        }
-        if let Some(forming) = &self.forming {
-            forming.admit_in(&mut scope)?;
-        }
+        let _held = {
+            let mut scope = budget.scope();
+            if let Some(closed) = &self.closed {
+                closed.admit_storage_in(&mut scope)?;
+            }
+            if let Some(forming) = &self.forming {
+                forming.admit_in(&mut scope)?;
+            }
+            scope.commit_leased()
+        };
 
         if let Some(forming) = &mut self.forming {
             if let (1, Some(current)) = (timestamps.len(), forming.current_row()) {
                 let tz = current.index().tz();
                 let key = InstantNs(self.tf.period_start(timestamps[0], &tz)?);
                 let closing = if forming.open_key_ns().is_some_and(|open| key > open) {
-                    Some(current.try_clone_in_budget(&mut scope)?)
+                    Some(current.try_clone_in_budget(budget)?)
                 } else {
                     None
                 };
                 match forming.prepare(
                     FormingEdit::Append { fine, tz: fine_tz, index_name: fine.index().name() },
                     |_, _| Ok(()),
-                    &mut scope,
+                    budget,
                 ) {
                     Ok(transition) => {
-                        land_closed(&mut self.closed, closing, &mut scope)?;
+                        land_closed(&mut self.closed, closing, budget)?;
                         transition.land();
+                        let mut scope = budget.scope();
+                        if let Some(closed) = &self.closed {
+                            closed.admit_storage_in(&mut scope)?;
+                        }
+                        if let Some(forming) = &self.forming {
+                            forming.admit_in(&mut scope)?;
+                        }
                         scope.commit();
                         return Ok(());
                     }
@@ -124,19 +133,39 @@ impl Cumulator {
             }
         }
 
-        let (closing, state) = self.stage_grouped(fine, false, &mut scope)?;
+        let (closing, state) = self.stage_grouped(fine, false, budget)?;
         if let Some(forming) = &mut self.forming {
             let transition = forming.transition(Some(state), None, false);
-            land_closed(&mut self.closed, closing, &mut scope)?;
+            land_closed(&mut self.closed, closing, budget)?;
             transition.land();
+            let mut scope = budget.scope();
+            if let Some(closed) = &self.closed {
+                closed.admit_storage_in(&mut scope)?;
+            }
+            if let Some(forming) = &self.forming {
+                forming.admit_in(&mut scope)?;
+            }
+            scope.commit();
         } else {
-            let admitted_spec = self.spec.admitted_in(&mut scope)?;
-            let forming = FormingBar::from_admitted(self.tf, admitted_spec, state);
-            forming.admit_in(&mut scope)?;
-            land_closed(&mut self.closed, closing, &mut scope)?;
+            let forming = {
+                let mut scope = budget.scope();
+                let admitted_spec = self.spec.admitted_in(&mut scope)?;
+                let forming = FormingBar::from_admitted(self.tf, admitted_spec, state);
+                forming.admit_in(&mut scope)?;
+                scope.commit();
+                forming
+            };
+            land_closed(&mut self.closed, closing, budget)?;
             self.forming = Some(forming);
+            let mut scope = budget.scope();
+            if let Some(closed) = &self.closed {
+                closed.admit_storage_in(&mut scope)?;
+            }
+            if let Some(forming) = &self.forming {
+                forming.admit_in(&mut scope)?;
+            }
+            scope.commit();
         }
-        scope.commit();
         Ok(())
     }
 
@@ -146,21 +175,21 @@ impl Cumulator {
         materializing: bool,
         budget: &mut MemoryBudget,
     ) -> Result<(Option<DataFrame>, FormingState)> {
-        let mut scope = budget.scope();
         let raw = match self.forming.as_ref().and_then(FormingBar::raw_bars_or_seed) {
             Some(held) => {
-                let mut raw = held.try_clone_in_budget(&mut scope)?;
-                raw.append_in_window(fine, 0, 0, &mut scope)?;
+                let mut raw = held.try_clone_in_budget(budget)?;
+                raw.append_in_window(fine, 0, 0, budget)?;
                 Cow::Owned(raw)
             }
             None => Cow::Borrowed(fine),
         };
         let (ts, tz) = cumulation_index(&raw)?;
-        let runs = PeriodRuns::new(ts, self.tf, tz, &mut scope)?;
+        let runs = PeriodRuns::new(ts, self.tf, tz, budget)?;
         let (closing, bars, aggregate) =
-            CumulatePlan::new(&raw, ts, &runs, &self.spec, materializing, &mut scope)?
-                .execute(&mut scope, &self.spec, tz)?;
+            CumulatePlan::new(&raw, ts, &runs, &self.spec, materializing, budget)?
+                .execute(budget, &self.spec, tz)?;
         let key = InstantNs(*runs.keys.as_slice().last().expect("non-empty cumulation has a period"));
+        let mut scope = budget.scope();
         bars.admit_storage_in(&mut scope)?;
         if let Some(aggregate) = &aggregate {
             aggregate.current().admit_storage_in(&mut scope)?;
@@ -176,19 +205,20 @@ impl Cumulator {
     /// the returned storage charged through its last view. Shared capacity
     /// is charged once.
     pub fn frame(&self, budget: &mut MemoryBudget) -> Result<DataFrame> {
-        let mut scope = budget.scope();
-        let open = self.last(&mut scope)?;
-        let frame = match (&self.closed, open) {
-            (Some(closed), Some(open)) => {
+        let _held = {
+            let mut scope = budget.scope();
+            if let Some(closed) = &self.closed {
                 closed.admit_storage_in(&mut scope)?;
-                concat_snapshot(closed, &open, &mut scope)?
             }
-            (Some(closed), None) => closed.try_clone_in_budget(&mut scope)?,
-            (None, Some(open)) => open,
-            (None, None) => DataFrame::from_columns_in_budget(Vec::new(), Vec::new(), 0, &mut scope)?,
+            scope.commit_leased()
         };
-        scope.commit();
-        Ok(frame)
+        let open = self.last(budget)?;
+        match (&self.closed, open) {
+            (Some(closed), Some(open)) => concat_snapshot(closed, &open, budget),
+            (Some(closed), None) => closed.try_clone_in_budget(budget),
+            (None, Some(open)) => Ok(open),
+            (None, None) => DataFrame::from_columns_in_budget(Vec::new(), Vec::new(), 0, budget),
+        }
     }
 
     /// Consume this cumulator and return its frame and independently owned
@@ -207,22 +237,30 @@ impl Cumulator {
         keep_forming: bool,
         budget: &mut MemoryBudget,
     ) -> Result<(DataFrame, Option<FormingBar>)> {
-        let mut scope = budget.scope();
-        let open = self.last(&mut scope)?;
+        let open = self.last(budget)?;
         if !keep_forming {
             self.forming = None;
         }
+        let _held = {
+            let mut scope = budget.scope();
+            if let Some(forming) = &self.forming {
+                forming.admit_in(&mut scope)?;
+            }
+            if let Some(closed) = &self.closed {
+                closed.admit_storage_in(&mut scope)?;
+            }
+            scope.commit_leased()
+        };
+        land_closed(&mut self.closed, open, budget)?;
+        let frame = match self.closed {
+            Some(frame) => frame,
+            None => DataFrame::from_columns_in_budget(Vec::new(), Vec::new(), 0, budget)?,
+        };
+        let mut scope = budget.scope();
         if let Some(forming) = &self.forming {
             forming.admit_in(&mut scope)?;
         }
-        if let Some(closed) = &self.closed {
-            closed.admit_storage_in(&mut scope)?;
-        }
-        land_closed(&mut self.closed, open, &mut scope)?;
-        let frame = match self.closed {
-            Some(frame) => frame,
-            None => DataFrame::from_columns_in_budget(Vec::new(), Vec::new(), 0, &mut scope)?,
-        };
+        frame.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok((frame, self.forming))
     }
@@ -231,17 +269,18 @@ impl Cumulator {
     /// stay charged until the last view drops. Shared capacity counts once.
     pub fn last(&self, budget: &mut MemoryBudget) -> Result<Option<DataFrame>> {
         let Some(forming) = &self.forming else { return Ok(None) };
-        let mut scope = budget.scope();
-        let row = match (forming.current_row(), forming.bars()) {
-            (Some(row), _) => Some(row.try_clone_in_budget(&mut scope)?),
-            (None, Some(bars)) => {
-                Some(aggregate_bound_period(bars, &self.spec, self.tf, &bars.index().tz(),
-                    bars.index().name(), &mut scope)?)
-            }
-            (None, None) => None,
-        };
-        scope.commit();
-        Ok(row)
+        match (forming.current_row(), forming.bars()) {
+            (Some(row), _) => Ok(Some(row.try_clone_in_budget(budget)?)),
+            (None, Some(bars)) => Ok(Some(aggregate_bound_period(
+                bars,
+                &self.spec,
+                self.tf,
+                &bars.index().tz(),
+                bars.index().name(),
+                budget,
+            )?)),
+            (None, None) => Ok(None),
+        }
     }
 
     /// The retained period or raw schema seed.
@@ -282,33 +321,32 @@ fn concat_snapshot(
     let (open_ts, _) = cumulation_index(open)?;
     let width = closed.width();
     let mut scope = budget.scope();
-    let shell_bytes = buffer_bytes::<i64>(total_rows)
-        .saturating_add(vec_bytes::<volas_core::Column>(width))
-        .saturating_add(vec_bytes::<String>(width));
-    let ws = scope.workspace(ROLE);
-    let mut batch = ws.admit_batch(width, shell_bytes)?;
-    let mut ts = batch.take_vec::<i64>(total_rows, ROLE)?;
-    ts.try_extend_from_slice(closed_ts, &ws)?;
-    ts.try_extend_from_slice(open_ts, &ws)?;
-    let ts_buf = batch.take_buffer(ts)?;
-    let mut columns = batch.take_vec::<volas_core::Column>(width, ROLE)?;
-    let mut names = batch.take_vec::<String>(width, ROLE)?;
-    drop(batch);
-    let index = volas_core::Index::new_in_budget(
-        closed.index().name().map(str::to_owned),
-        IndexKind::Datetime(ts_buf, tz.clone()),
-        &mut scope,
-    )?;
-    for (c_col, o_col) in closed.columns().iter().zip(open.columns()) {
-        let segs = [
-            ColumnSegment::Slice(c_col, 0..c_col.len()),
-            ColumnSegment::Slice(o_col, 0..o_col.len()),
-        ];
-        columns.try_push(volas_core::Column::join_segments_in(&segs, &mut scope)?, &ws)?;
-    }
-    for name in closed.names() {
-        names.try_push(name.clone(), &ws)?;
-    }
+    let (names, columns, index) = {
+        let mut sink = scope.sink(ROLE);
+        let mut ts = sink.vec::<i64>(total_rows)?;
+        ts.try_extend_from_slice(closed_ts, &mut sink)?;
+        ts.try_extend_from_slice(open_ts, &mut sink)?;
+        let ts_buf = sink.buffer(ts)?;
+        let mut columns = sink.vec::<volas_core::Column>(width)?;
+        let mut names = sink.vec::<String>(width)?;
+        let index = volas_core::Index::new_in(
+            closed.index().name().map(str::to_owned),
+            IndexKind::Datetime(ts_buf, tz.clone()),
+            &mut sink,
+        )?;
+        for (c_col, o_col) in closed.columns().iter().zip(open.columns()) {
+            let segs = [
+                ColumnSegment::Slice(c_col, 0..c_col.len()),
+                ColumnSegment::Slice(o_col, 0..o_col.len()),
+            ];
+            let joined = volas_core::column::join::join_segments_in(&segs, &mut sink)?;
+            columns.try_push(joined, &mut sink)?;
+        }
+        for name in closed.names() {
+            names.try_push(name.clone(), &mut sink)?;
+        }
+        (names, columns, index)
+    };
     let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
     scope.commit();
     Ok(frame)
@@ -325,7 +363,7 @@ pub fn cumulate(
     tf: TimeFrame,
     spec: &AggSpec,
 ) -> std::result::Result<DataFrame, TimeError> {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     Cumulator::from_frame_in_budget(df, tf, spec.clone(), &mut budget)?
         .into_frame(&mut budget)
         .map_err(Into::into)
@@ -341,17 +379,22 @@ struct PeriodRuns {
 
 impl PeriodRuns {
     fn new(ts: &[i64], tf: TimeFrame, tz: &Tz, budget: &mut MemoryBudget) -> Result<Self> {
-        let workspace = budget.workspace("period runs");
         let kept = row_positions(ts.len(), budget)?;
-        let mut runs = Self { keys: workspace.vec(0)?, starts: workspace.vec(0)?, kept };
-        let mut cursor = tf.period_cursor(tz);
-        for (i, &stamp) in ts.iter().enumerate() {
-            let key = cursor.period_start(stamp)?;
-            if runs.keys.as_slice().last() != Some(&key) {
-                push_run(&mut runs.keys, key, &workspace)?;
-                push_run(&mut runs.starts, i, &workspace)?;
+        let mut scope = budget.scope();
+        let runs = {
+            let mut sink = scope.sink("period runs");
+            let mut runs = Self { keys: sink.vec(0)?, starts: sink.vec(0)?, kept };
+            let mut cursor = tf.period_cursor(tz);
+            for (i, &stamp) in ts.iter().enumerate() {
+                let key = cursor.period_start(stamp)?;
+                if runs.keys.as_slice().last() != Some(&key) {
+                    push_run(&mut runs.keys, key, &mut sink)?;
+                    push_run(&mut runs.starts, i, &mut sink)?;
+                }
             }
-        }
+            runs
+        };
+        scope.commit();
         Ok(runs)
     }
 
@@ -364,13 +407,13 @@ impl PeriodRuns {
 }
 
 fn push_run<T>(
-    runs: &mut AdmittedVec<T>, value: T, workspace: &volas_core::materialization::AdmittedWorkspace,
+    runs: &mut AdmittedVec<T>, value: T, sink: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     if runs.len() == runs.capacity() {
         let additional = runs.capacity().max(4);
-        runs.try_reserve_exact(additional, workspace)?;
+        runs.try_reserve_exact(additional, sink)?;
     }
-    runs.try_push(value, workspace)
+    runs.try_push(value, sink)
 }
 
 struct CumulatePlan<'g, 's> {
@@ -435,36 +478,62 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         spec: &AggSpec,
         tz: &Tz,
     ) -> Result<(Option<DataFrame>, DataFrame, Option<RunningAggregate>)> {
-        let mut scope = budget.scope();
-        let closing_bytes = self.closing.as_ref().map_or(0, |(fold, _)| fold.output_bytes());
-        let open_bytes = slice_copy_bytes(self.source, self.open_start..self.source.height());
+        let closing_bytes = self.closing.as_ref().map_or(0, |(fold, labels)| {
+            labels.bytes().saturating_add(fold.execute_bytes())
+        });
+        let open_bytes = own_slice_bytes(
+            self.source,
+            self.open_start..self.source.height(),
+            self.open_ts,
+        );
         let agg_bytes = self.aggregate.output_bytes(spec);
         let total_bytes = closing_bytes
             .saturating_add(open_bytes)
             .saturating_add(agg_bytes);
-        let mut prefund = scope
-            .workspace(ROLE)
-            .admit_batch(self.source.width(), total_bytes)?;
         let name = self.source.index().name();
-        prefund.release(closing_bytes);
-        let closing = match self.closing {
-            Some((fold, labels)) => {
-                Some(fold.execute(labels.execute(name, tz, &mut scope)?, &mut scope, None)?)
+        let width = self.source.width();
+        let mut scope = budget.scope();
+        if let Some((fold, _)) = &self.closing {
+            fold.admit_shared(&mut scope)?;
+        }
+        self.aggregate.admit_shared(&mut scope)?;
+        let (closing_parts, open_parts, agg_parts) = {
+            let mut sink = scope.pre_reserve(ROLE, width, total_bytes)?;
+            let closing_parts = match self.closing {
+                Some((fold, labels)) => {
+                    let index = labels.execute_in(name, tz, &mut sink)?;
+                    let (names, columns) = fold.execute_parts_in(&mut sink, None, None)?;
+                    Some((names, columns, index))
+                }
+                None => None,
+            };
+            let open_parts = own_slice_parts_in(
+                self.source,
+                self.open_start..self.source.height(),
+                self.open_ts,
+                name,
+                tz,
+                &mut sink,
+            )?;
+            let agg_parts = defer_overflow(
+                self.aggregate.execute_parts_in(spec, name, tz, None, None, &mut sink),
+            )?;
+            (closing_parts, open_parts, agg_parts)
+        };
+        let closing = match closing_parts {
+            Some((names, columns, index)) => {
+                Some(DataFrame::from_admitted_parts(names, columns, index, &mut scope)?)
             }
             None => None,
         };
-        prefund.release(open_bytes);
-        let open = own_slice(
-            self.source,
-            self.open_start..self.source.height(),
-            self.open_ts,
-            name,
-            tz,
-            &mut scope,
-        )?;
-        prefund.release(agg_bytes);
-        let aggregate = defer_overflow(self.aggregate.execute(spec, tz, None, &mut scope))?;
-        drop(prefund);
+        let (open_names, open_cols, open_index) = open_parts;
+        let open = DataFrame::from_admitted_parts(open_names, open_cols, open_index, &mut scope)?;
+        let aggregate = match agg_parts {
+            Some((names, columns, index, checkpoint)) => Some(RunningAggregate::from_parts(
+                names, columns, index, checkpoint, &mut scope,
+            )?),
+            None => None,
+        };
         scope.commit();
         Ok((closing, open, aggregate))
     }
@@ -492,7 +561,7 @@ pub fn aggregate_period(
         tf,
         tz,
         period.index().name(),
-        &mut MemoryBudget::host_default(),
+        &mut MemoryBudget::unbounded(),
     )
 }
 
@@ -517,14 +586,15 @@ fn aggregate_bound_period(
     budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
     let key = [period_key(period, tf, tz)?.0];
-    let mut scope = budget.scope();
-    let positions = row_positions(period.height(), &mut scope)?;
+    let positions = row_positions(period.height(), budget)?;
     let groups = RowGroups::single(positions.as_slice(), period.height()).map_err(|(_, error)| error)?;
-    let fold = FrameFold::new(period, groups, spec, None, &mut scope)?;
+    let fold = FrameFold::new(period, groups, spec, None, budget)?;
     fold.check()?;
     let labels = GridLabels::new(&key, 1);
-    let output = fold.execute(labels.execute(name, tz, &mut scope)?, &mut scope, None)?;
+    let index = labels.execute(name, tz, budget)?;
+    let output = fold.execute(index, budget, None)?;
     drop(positions);
+    let mut scope = budget.scope();
     output.admit_storage_in(&mut scope)?;
     scope.commit();
     Ok(output)

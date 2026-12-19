@@ -8,8 +8,7 @@
 
 use super::{cascade::trima_windows, generic::FiniteKind, MaStage};
 use volas_core::Result;
-use volas_numeric::{exact::Csum, wide::{Wide, WideSum},
-};
+use volas_numeric::{exact::Csum, wide::{FixedWide, Wide, WideExpansion}};
 
 mod coefficients;
 mod polynomial;
@@ -19,27 +18,22 @@ use coefficients::{Coeff, Divisor, Dyadic, Uint, SUM_BITS, SUM_WORDS};
 use polynomial::{Kernel, Polynomial};
 pub(super) use trima::TrimaNumerator;
 
-pub(crate) fn add_terms(
-    sum: &mut WideSum, terms: impl IntoIterator<Item = (f64, f64)>,
-) -> Option<()> {
-    for (value, weight) in terms {
-        if !value.is_finite() {
-            return None;
-        }
-        sum.add_float_product(Wide::of(value), Wide::of(weight));
-    }
-    Some(())
-}
-
 volas_numeric::fma_dispatch! {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-pub(crate) fn project_with(
-    terms: impl Iterator<Item = (f64, f64)> + Clone, divisor: f64, complete: bool,
+pub(crate) fn project_with[const K: usize]::[K](
+    values: [f64; K], weights: [f64; K], divisor: f64, complete: bool,
 ) -> f64 {
+    const {
+        assert!(
+            2 * K + 4 <= WideExpansion::INLINE_WORDS,
+            "finite_linear::project_with requires 2 * K + 4 <= INLINE_WORDS"
+        );
+    }
     let mut bounded = Csum::default();
-    for (value, weight) in terms.clone() {
+    for i in 0..K {
+        let (value, weight) = (values[i], weights[i]);
         if !complete && !value.is_finite() {
-            return terms.fold(0.0, |sum, (value, weight)| sum + value * weight) / divisor;
+            return (0..K).fold(0.0, |sum, j| sum + values[j] * weights[j]) / divisor;
         }
         bounded.add_prod(value, weight);
         if !bounded.is_exact() { break; }
@@ -47,11 +41,11 @@ pub(crate) fn project_with(
     if bounded.is_exact() {
         return bounded.mean(divisor);
     }
-    let mut numerator = WideSum::default();
-    match add_terms(&mut numerator, terms.clone()) {
-        Some(()) => numerator.divided_by(Wide::of(divisor)),
-        None => terms.fold(0.0, |sum, (value, weight)| sum + value * weight) / divisor,
+    if values.iter().any(|v| !v.is_finite()) {
+        return (0..K).fold(0.0, |sum, j| sum + values[j] * weights[j]) / divisor;
     }
+    let pairs: [(f64, f64); K] = std::array::from_fn(|i| (values[i], weights[i]));
+    FixedWide::<12>::from_f64_products(pairs).divided_by(Wide::of(divisor))
 }
 }
 
@@ -753,7 +747,7 @@ impl FiniteComposition {
         &self,
         rows: usize,
         at: impl Fn(usize, usize) -> Option<f64>,
-        workspace: &volas_core::materialization::AdmittedWorkspace,
+        workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     ) -> volas_core::Result<Vec<f64>> {
         let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, rows, f64::NAN)?;
         let mut state = Checkpoint::empty();

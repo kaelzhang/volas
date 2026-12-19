@@ -1,4 +1,7 @@
-use volas_core::{BudgetScope, DataFrame, MemoryBudget, Result, RowGroups, Tz};
+use volas_core::materialization::{AdmittedVec, AllocSink};
+use volas_core::{
+    BudgetScope, Column, DataFrame, Index, MemoryBudget, Result, RowGroups, ServingLeases, Tz,
+};
 
 use crate::agg::AggSpec;
 use crate::fold_input::CheckpointFold;
@@ -9,6 +12,7 @@ use crate::time_frame::{period_key, TimeFrame};
 pub(crate) struct RunningAggregate {
     current: DataFrame,
     checkpoint: CheckpointFold,
+    _leases: ServingLeases,
 }
 
 /// All buffers for the current aggregate.
@@ -38,9 +42,32 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
     }
 
     pub(crate) fn output_bytes(&self, spec: &AggSpec) -> u128 {
-        self.current
-            .output_bytes()
+        self.index
+            .bytes()
+            .saturating_add(self.current.execute_bytes())
             .saturating_add(CheckpointFold::seed_bytes(self.bars, self.positions, spec))
+    }
+
+    pub(crate) fn admit_shared(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+        self.current.admit_shared(scope)
+    }
+
+    pub(crate) fn execute_parts_in(
+        self,
+        spec: &AggSpec,
+        index_name: Option<&str>,
+        tz: &Tz,
+        check_i64: Option<&mut CheckI64<'_>>,
+        share_from: Option<&[Column]>,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> std::result::Result<(AdmittedVec<String>, AdmittedVec<Column>, Index, CheckpointFold), FrameFoldError> {
+        if check_i64.is_none() {
+            self.current.check()?;
+        }
+        let index = self.index.execute_in(index_name, tz, sink)?;
+        let (names, columns) = self.current.execute_parts_in(sink, check_i64, share_from)?;
+        let checkpoint = CheckpointFold::seed_in(self.bars, self.positions, spec, sink)?;
+        Ok((names, columns, index, checkpoint))
     }
 
     pub(crate) fn execute(
@@ -50,24 +77,40 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         check_i64: Option<&mut CheckI64<'_>>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<RunningAggregate, FrameFoldError> {
+        if check_i64.is_none() {
+            self.current.check()?;
+        }
+        let _shared_leases = {
+            let mut lease_scope = budget.scope();
+            self.current.admit_shared(&mut lease_scope)?;
+            lease_scope.commit_leased()
+        };
         let mut scope = budget.scope();
-        let current_bytes = self.current.output_bytes();
-        let seed_bytes = CheckpointFold::seed_bytes(self.bars, self.positions, spec);
-        let mut prefund = scope
-            .workspace(crate::fold_plan::ROLE)
-            .admit_batch(self.bars.width(), current_bytes.saturating_add(seed_bytes))?;
-        let index = self.index.execute(self.bars.index().name(), tz, &mut scope)?;
-        prefund.release(current_bytes);
-        let current = self.current.execute(index, &mut scope, check_i64)?;
-        prefund.release(seed_bytes);
-        let checkpoint = CheckpointFold::seed(self.bars, self.positions, spec, &mut scope)?;
-        drop(prefund);
+        let total_bytes = self.output_bytes(spec);
+        let width = self.bars.width();
+        let index_name = self.bars.index().name();
+        let (names, columns, index, checkpoint) = {
+            let mut sink = scope.pre_reserve(crate::fold_plan::ROLE, width, total_bytes)?;
+            self.execute_parts_in(spec, index_name, tz, check_i64, None, &mut sink)?
+        };
+        let aggregate = RunningAggregate::from_parts(names, columns, index, checkpoint, &mut scope)?;
         scope.commit();
-        Ok(RunningAggregate { current, checkpoint })
+        Ok(aggregate)
     }
 }
 
 impl RunningAggregate {
+    pub(crate) fn from_parts(
+        names: AdmittedVec<String>,
+        columns: AdmittedVec<Column>,
+        index: Index,
+        checkpoint: CheckpointFold,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<Self> {
+        let current = DataFrame::from_admitted_parts(names, columns, index, scope)?;
+        Ok(Self { current, checkpoint, _leases: ServingLeases::default() })
+    }
+
     pub(crate) fn new_in_budget(
         bars: &DataFrame,
         spec: &AggSpec,
@@ -88,13 +131,10 @@ impl RunningAggregate {
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, FrameFoldError> {
         let key = [period_key(bars, tf, tz)?.0];
-        let mut scope = budget.scope();
-        let positions = row_positions(bars.height(), &mut scope)?;
-        let plan = RunningAggregatePlan::new(bars, positions.as_slice(), &key, spec, &mut scope)?;
-        let aggregate = plan.execute(spec, tz, check_i64, &mut scope)?;
+        let positions = row_positions(bars.height(), budget)?;
+        let plan = RunningAggregatePlan::new(bars, positions.as_slice(), &key, spec, budget)?;
+        let aggregate = plan.execute(spec, tz, check_i64, budget)?;
         drop(positions);
-        aggregate.current.admit_storage_in(&mut scope)?;
-        scope.commit();
         Ok(aggregate)
     }
 
@@ -127,14 +167,15 @@ impl RunningAggregate {
         spec: &AggSpec,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let mut scope = budget.scope();
         let end = display.height();
-        let current = display.slice_rows_in_budget(end - 1, end, volas_core::SliceMode::LiveAppend, &mut scope)?;
-        let positions = row_positions(bars.height(), &mut scope)?;
-        let checkpoint = CheckpointFold::seed(bars, positions.as_slice(), spec, &mut scope)?;
+        let current = display.slice_rows_in_budget(end - 1, end, volas_core::SliceMode::LiveAppend, budget)?;
+        let positions = row_positions(bars.height(), budget)?;
+        let checkpoint = CheckpointFold::seed(bars, positions.as_slice(), spec, budget)?;
+        drop(positions);
+        let mut scope = budget.scope();
         current.admit_storage_in(&mut scope)?;
-        scope.commit();
-        Ok(Self { current, checkpoint })
+        let leases = scope.commit_leased();
+        Ok(Self { current, checkpoint, _leases: leases })
     }
 
     pub(crate) fn current(&self) -> &DataFrame {
@@ -147,10 +188,12 @@ impl RunningAggregate {
     }
 
     pub(super) fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        Ok(Self {
-            current: self.current.try_clone_in_budget(budget)?,
-            checkpoint: self.checkpoint.clone(),
-        })
+        let current = self.current.try_clone_in_budget(budget)?;
+        let mut scope = budget.scope();
+        self.checkpoint.admit_in(&mut scope)?;
+        let checkpoint = self.checkpoint.clone();
+        let leases = scope.commit_leased();
+        Ok(Self { current, checkpoint, _leases: leases })
     }
 
     pub(super) fn advance(
@@ -161,7 +204,8 @@ impl RunningAggregate {
         check: &mut CheckI64<'_>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let (checkpoint, current) = self.checkpoint.advance(&self.current, fine, spec, replace, check, budget)?;
-        Ok(Self { current, checkpoint })
+        let (checkpoint, current, leases) =
+            self.checkpoint.advance(&self.current, fine, spec, replace, check, budget)?;
+        Ok(Self { current, checkpoint, _leases: leases })
     }
 }

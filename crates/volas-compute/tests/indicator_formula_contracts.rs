@@ -12,7 +12,7 @@ fn symmetric_mean_cancels_opposite_pairs_after_plain_rounding() {
     assert_eq!(plain(rows), -1.0 / 6.0);
 
     let close = Column::f64(rows.to_vec());
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let out = swma(&close, 0, IndicatorOptions::default(), &mut budget).expect("swma");
     assert_eq!(out.get_f64(3).to_bits(), 0);
 }
@@ -31,7 +31,7 @@ fn weighted_average_restores_a_subnormal_ratio_before_applying_its_factor() {
     let exact = ((100.0 * bp) * 2.0_f64.powi(-1022)) * 0.5;
     assert_ne!(naive.to_bits(), exact.to_bits());
 
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let out = ultosc(
         &high,
         &low,

@@ -55,8 +55,12 @@ def rewritten(source, planned, built):
     return f'ValueError: {source} values changed from {planned} to {built} bytes after admission'
 
 
+_BUFFER_OWNER_BYTES = 152  # Buffer::<T>::VEC_OWNER_BYTES
+
+
 def text_bytes(cell_bytes, rows=N):
-    return (rows + 1) * 8 + rows * cell_bytes
+    payload = rows * cell_bytes
+    return (rows + 1) * 8 + _BUFFER_OWNER_BYTES + payload + (_BUFFER_OWNER_BYTES if payload else 0)
 
 
 SUBCLASS = 'class Sub(np.ndarray):\n    pass\n'
@@ -359,24 +363,28 @@ print(measure(dense), measure(grown), measure(nullable), dense.to_numpy().dtype)
 '''
 
 BITMAP = ((PRECISION_ROWS + 63) // 64) * 8
+# Shared owner headers charged by volas-core: Buffer::<T>::VEC_OWNER_BYTES (152 B) and
+# Validity::OWNER_BYTES (Buffer::<u64>::VEC_OWNER_BYTES 152 B + Bitmap::SHARED_BYTES 144 B = 296 B).
+VEC_OWNER = 152
+VALIDITY = BITMAP + 296
 GATHER = PRECISION_ROWS * 2 * calcsize('P')  # Option<usize> for each output row
 F32 = 4 * PRECISION_ROWS
 I64 = 8 * PRECISION_ROWS
 
 
 @pytest.mark.parametrize(('values', 'peak', 'produced'), [
-    # Present sparse fills price the dense conversion and the nullable output.
-    ('pd.arrays.SparseArray(np.zeros(n, bool))', 2 * PRECISION_ROWS + BITMAP, 'bool'),
+    # Present sparse fills price the dense conversion and the nullable output (+ filler owner header).
+    ('pd.arrays.SparseArray(np.zeros(n, bool))', VEC_OWNER + PRECISION_ROWS + (PRECISION_ROWS + VEC_OWNER + VALIDITY), 'bool'),
     # A categorical keeps its three native category cells and gathers into a nullable column.
-    ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', GATHER + F32 + BITMAP + 3 * 4, 'float32'),
+    ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', VEC_OWNER + GATHER + (F32 + VEC_OWNER + VALIDITY) + (3 * 4 + VEC_OWNER), 'float32'),
     # A dense Arrow backing shares its input; its fixed descriptor size is internal,
     # so the contract pins payload lower bounds, null-only bitmap pricing, and per-row scaling.
     ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', None, 'float32'),
-    ('pd.arrays.SparseArray(np.zeros(n, np.int8))', 2 * I64 + BITMAP, 'int64'),
-    ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', GATHER + I64 + BITMAP + 3 * 8, 'int8'),
+    ('pd.arrays.SparseArray(np.zeros(n, np.int8))', VEC_OWNER + I64 + (I64 + VEC_OWNER + VALIDITY), 'int64'),
+    ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', VEC_OWNER + GATHER + (I64 + VEC_OWNER + VALIDITY) + (3 * 8 + VEC_OWNER), 'int8'),
     # With a missing fill, the packed sparse values, their i32 indices, and the result
     # are priced alongside the gather positions. Here all zeros are explicitly stored.
-    ('pd.arrays.SparseArray(np.zeros(n, np.float32))', GATHER + 2 * (F32 + BITMAP) + 4 * PRECISION_ROWS, 'float32'),
+    ('pd.arrays.SparseArray(np.zeros(n, np.float32))', VEC_OWNER + GATHER + 2 * (F32 + VEC_OWNER + VALIDITY) + 4 * PRECISION_ROWS, 'float32'),
 ], ids=['sparse-bool', 'categorical-float32', 'arrow-float32', 'sparse-int8', 'categorical-int8', 'sparse-float32'])
 def test_an_extension_column_is_priced_at_the_widest_layout_pandas_may_produce_for_its_dtype(values, peak, produced):
     if peak is None:

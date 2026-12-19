@@ -39,7 +39,7 @@ fn monotonic_is_typed() {
 
 #[test]
 fn from_scalars_takes_the_supertype_losslessly() {
-    let mut budget = crate::MemoryBudget::host_default();
+    let mut budget = crate::MemoryBudget::tracked();
     let ints = Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(B)), (DType::I64, Scalar::NA(DType::I64))], &mut budget).unwrap();
     assert_eq!(ints.as_i64().unwrap()[0], B);
     assert!(!ints.is_valid(1));
@@ -138,5 +138,5 @@ fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
         Keep::ValidOrBeyondLimit { limit: None },
         Replacement::Cell(&cell),
     )?
-    .execute(&mut crate::MemoryBudget::host_default())
+    .execute(&mut crate::MemoryBudget::tracked())
 }

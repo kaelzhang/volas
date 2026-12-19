@@ -1,6 +1,7 @@
 //! Decoder-boundary tests for `LiveFrame::restore` cached-column, checkpoint,
 //! endpoint-state, and lead-column invariants.
 
+mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 
@@ -34,13 +35,16 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let committed = budget.committed();
+    let handle = budget
+        .shared_handle()
+        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let committed = handle.committed();
     let err = match LiveFrame::restore(data.clone(), record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        budget.committed(),
+        handle.committed(),
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -60,9 +64,9 @@ fn windowed_ema5(budget: &mut MemoryBudget) -> LiveFrame {
 
 #[test]
 fn cached_column_dtype_disagreeing_with_directive_output_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let prices: Vec<f64> = (1..=10).map(|i| 95.0 + f64::from(i)).collect();
-    let mut live = LiveFrame::new_in(close_frame(0, &prices), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
         "ema:5",
         (*parse("ema:5").unwrap()).clone(),
@@ -111,7 +115,7 @@ fn cached_column_dtype_disagreeing_with_directive_output_is_refused() {
 
 #[test]
 fn stale_checkpoint_uses_original_dtype_key_and_refuses_foreign_directive_key() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let init: Vec<f64> = (0..64).map(f64::from).collect();
     let mut live =
         LiveFrame::bounded(close_frame(0, &init), 5, &["ema:3"], Default::default(), &mut budget)
@@ -165,7 +169,7 @@ fn stale_checkpoint_uses_original_dtype_key_and_refuses_foreign_directive_key() 
 
 #[test]
 fn state_state_before_last_and_checkpoint_state_are_validated_independently() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let live = windowed_ema5(&mut budget);
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
@@ -260,7 +264,7 @@ fn state_state_before_last_and_checkpoint_state_are_validated_independently() {
 
 #[test]
 fn checkpoint_and_lost_are_mutually_exclusive() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let live = windowed_ema5(&mut budget);
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
@@ -282,7 +286,7 @@ fn checkpoint_and_lost_are_mutually_exclusive() {
 
 #[test]
 fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread_missing_stateless_and_length() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let df = DataFrame::new(
         vec!["high".into(), "low".into(), "close".into(), "x".into()],
         vec![
@@ -301,7 +305,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
     let str3 = encode_column(&Column::str(vec!["1".into(), "2".into(), "3".into()]), &mut budget);
 
     // Build `ema:3` frame and craft raw checkpoints with covered = (0, 3).
-    let mut ema_live = LiveFrame::new_in(df.clone(), &mut budget).unwrap();
+    let mut ema_live = LiveFrame::new_in_budget(df.clone(), &mut budget).unwrap();
     ema_live
         .install_computed(
             "ema:3",
@@ -367,7 +371,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
     });
 
     // Missing required column `close` for `atr:3` (only `high` and `low` given).
-    let mut atr_live = LiveFrame::new_in(df.clone(), &mut budget).unwrap();
+    let mut atr_live = LiveFrame::new_in_budget(df.clone(), &mut budget).unwrap();
     atr_live
         .install_computed(
             "atr:3",
@@ -399,7 +403,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
     });
 
     // Raw checkpoint on a stateless directive (`close+1`) must be refused.
-    let mut plain_live = LiveFrame::new_in(df, &mut budget).unwrap();
+    let mut plain_live = LiveFrame::new_in_budget(df, &mut budget).unwrap();
     plain_live
         .install_computed(
             "close+1",
@@ -429,7 +433,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
 
 #[test]
 fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero_col() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let df = DataFrame::new(
         vec!["close".into(), "open".into()],
         vec![
@@ -439,7 +443,7 @@ fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero
         None,
     )
     .unwrap();
-    let mut live = LiveFrame::new_in(df, &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(df, &mut budget).unwrap();
     live.install_computed(
         "wma:5",
         (*parse("wma:5").unwrap()).clone(),
@@ -456,16 +460,59 @@ fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero
     assert_eq!(base.coords.lead_rows, 4);
     assert_eq!(base.lead.len(), 2);
 
-    // 1. Positive: zero-column lead with 0 < lead_rows <= origin is accepted.
-    let mut zero_col = base.clone();
-    zero_col.coords.lead_rows = 3;
-    zero_col.lead.clear();
-    zero_col.cover_source_history(1, 6);
-    zero_col.computed[0].since = 1;
-    zero_col.computed[0].state = None;
-    zero_col.computed[0].state_before_last = None;
-    zero_col.computed[0].checkpoint = None;
-    assert!(LiveFrame::restore(data.clone(), &zero_col.encode(), &mut budget).is_ok());
+    // 1. Positive: zero-column lead with 0 < lead_rows <= origin is accepted on a
+    // zero-data-column frame; when data columns exist, an empty lead with lead_rows > 0
+    // is refused as malformed (V-14: no phantom f64 charge on empty Lead).
+    let zero_df = DataFrame::new(
+        vec![],
+        vec![],
+        Some(Index::new(None, IndexKind::Range { start: 0, len: 6 }).unwrap()),
+    )
+    .unwrap();
+    let mut zero_live = LiveFrame::new_in_budget(zero_df, &mut budget).unwrap();
+    zero_live
+        .install_computed(
+            "wma:5@(1)",
+            (*parse("wma:5@(1)").unwrap()).clone(),
+            Default::default(),
+            &mut budget,
+        )
+        .unwrap();
+    let zero_sliced = zero_live
+        .select_rows(RowSelection::Contiguous(4..6), &mut budget)
+        .unwrap();
+    let zero_data = zero_sliced.frame().try_clone_in_budget(&mut budget).unwrap();
+    let mut zero_col_ok = Volasct1Record::decode(
+        zero_sliced.encode_continuation(&mut budget).unwrap().as_bytes(),
+    );
+    zero_col_ok.coords.lead_rows = 3;
+    zero_col_ok.lead.clear();
+    zero_col_ok.cover_source_history(1, 6);
+    zero_col_ok.computed[0].since = 1;
+    zero_col_ok.computed[0].state = None;
+    zero_col_ok.computed[0].state_before_last = None;
+    zero_col_ok.computed[0].checkpoint = None;
+    assert!(LiveFrame::restore(zero_data, &zero_col_ok.encode(), &mut budget).is_ok());
+
+    let mut zero_col_with_data = base.clone();
+    zero_col_with_data.coords.lead_rows = 3;
+    zero_col_with_data.lead.clear();
+    zero_col_with_data.cover_source_history(1, 6);
+    zero_col_with_data.computed[0].since = 1;
+    zero_col_with_data.computed[0].state = None;
+    zero_col_with_data.computed[0].state_before_last = None;
+    zero_col_with_data.computed[0].checkpoint = None;
+    assert_restore_refused_budget_neutral(
+        &data,
+        &zero_col_with_data.encode(),
+        &mut budget,
+        |err| {
+            assert!(
+                matches!(err, ServiceError::Continuation(_)),
+                "empty lead with lead_rows > 0 on frame with data columns must be refused, got {err:?}"
+            );
+        },
+    );
 
     // 2. Positive: lossless int64 lead for float64 `close` column is accepted.
     let mut int_lead = base.clone();
@@ -575,7 +622,7 @@ fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero
 
 #[test]
 fn lead_and_raw_checkpoint_inexact_int64_float_conflict_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let inexact: i64 = (1_i64 << 53) + 1;
     let cases: [(&str, Column, Column); 3] = [
         (
@@ -603,7 +650,7 @@ fn lead_and_raw_checkpoint_inexact_int64_float_conflict_is_refused() {
             _ => unreachable!(),
         };
         let df = DataFrame::new(vec!["close".into()], vec![base_col], None).unwrap();
-        let mut live = LiveFrame::new_in(df, &mut budget).unwrap();
+        let mut live = LiveFrame::new_in_budget(df, &mut budget).unwrap();
         let expr = "ema:3+wma:600+hhv:600@close";
         live.install_computed(expr, (*parse(expr).unwrap()).clone(), Default::default(), &mut budget)
             .unwrap();
@@ -644,12 +691,12 @@ fn lead_and_raw_checkpoint_inexact_int64_float_conflict_is_refused() {
 
 #[test]
 fn many_columns_unread_raw_checkpoint_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let d = 80;
     let names: Vec<String> = (0..d).map(|i| format!("c{i}")).collect();
     let cols: Vec<Column> = (0..d).map(|_| Column::f64(vec![1.0, 2.0, 3.0])).collect();
     let df = DataFrame::new(names.clone(), cols, None).unwrap();
-    let mut live = LiveFrame::new_in(df, &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(df, &mut budget).unwrap();
     for k in 2..22 {
         let expr = format!("ema:{k}@c0");
         live.install_computed(

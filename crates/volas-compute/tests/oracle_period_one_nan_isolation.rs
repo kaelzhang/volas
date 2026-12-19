@@ -6,10 +6,6 @@ use volas_compute::metadata::{
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_core::{Column, MemoryBudget, Reduction};
 
-fn workspace(bytes: u64) -> volas_core::materialization::AdmittedWorkspace {
-    MemoryBudget::with_cap(Some(bytes)).workspace("nan isolation workspace")
-}
-
 fn assert_row_eq(name: &str, mode: &str, row: usize, got: Option<f64>, want: Option<f64>) {
     match (got, want) {
         (None, None) => {}
@@ -29,7 +25,9 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
     let base_l = vec![8.0, 10.0, 9.0, 12.0, 11.0, 14.0, 13.0, 16.0];
     let base_v = vec![100.0, 200.0, 150.0, 300.0, 250.0, 400.0, 350.0, 500.0];
     let n = base_c.len();
-    let ws = workspace(8 << 20);
+    let mut ws_budget = MemoryBudget::with_cap(8 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut sink = ws_scope.sink("nan isolation workspace");
     let opt = IndicatorOptions::default();
 
     // Each entry: (name, kernel, input_selector, span_of_bad_step)
@@ -81,7 +79,7 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
             rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
             marks: &[],
             initial: None,
-        }).unwrap().capture(&ws).unwrap();
+        }).unwrap().capture(&mut sink).unwrap();
 
         for pos in [0, 3, n - 1] {
             for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -97,7 +95,7 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
                     rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
                     marks: &[],
                     initial: None,
-                }).unwrap().capture(&ws).unwrap();
+                }).unwrap().capture(&mut sink).unwrap();
 
                 // Every row strictly outside [pos, pos + span) must equal the clean finite value!
                 for row in 0..n {
@@ -117,14 +115,14 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
 
                 // Resume across the poisoned position must also recover identically!
                 for split in [0, pos, (pos + 1).min(n - 1)] {
-                    let before = codec.capture(&refs, 0, 0..split, &ws).unwrap();
+                    let before = codec.capture(&refs, 0, 0..split, &mut sink).unwrap();
                     let mut words = vec![0.0; before.word_len()];
                     codec.write_words(&before, &mut words).unwrap();
-                    let mut state = codec.restore(&words, &ws).unwrap();
+                    let mut state = codec.restore(&words, &mut sink).unwrap();
                     for row in split..n {
                         let row_in: Vec<Option<f64>> = inputs.iter().map(|v| Some(v[row])).collect();
                         let StepOutcome::Value(got) =
-                            codec.advance_row(&mut state, row, &row_in, Clock::Observations, &ws).unwrap()
+                            codec.advance_row(&mut state, row, &row_in, Clock::Observations, &mut sink).unwrap()
                         else {
                             panic!("{name} unexpected resume outcome");
                         };
@@ -141,9 +139,11 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
             }
         }
     }
+    drop(sink);
+    ws_scope.commit();
 
     // ewma_with_init(1) on both dense and non-dense inputs
-    let mut budget = MemoryBudget::with_cap(Some(16 << 20));
+    let mut budget = MemoryBudget::with_cap(16 << 20);
     for pos in [0, 3, n - 1] {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut c = base_c.clone();

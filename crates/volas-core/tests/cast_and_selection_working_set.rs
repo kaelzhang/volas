@@ -1,3 +1,6 @@
+mod support;
+
+use support::{assert_reclaimed, capped_budget, tracked_budget};
 use volas_core::index::SharedIndex;
 use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, vec_bytes};
 #[path = "support/allocation.rs"]
@@ -6,9 +9,9 @@ mod allocation;
 
 use allocation::{measure, measure_peak};
 use volas_core::{
-    datetime::NAT, BoolOp, CastTarget, Column,
+    datetime::NAT, BoolOp, Buffer, CastTarget, Column,
     ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, Operand, Series,
-    StrBuffer, Tz, VolasError,
+    StrBuffer, Tz, Validity, VolasError,
 };
 
 fn timestamps(epochs: Vec<i64>) -> Column {
@@ -22,21 +25,21 @@ fn datetime_to_integer_reuses_admitted_values_and_validity() {
     for epochs in [vec![], vec![-1, 0, 3], vec![-1, NAT, 3], vec![1_704_187_800_123_456_789, NAT]] {
         let input = timestamps(epochs);
         assert!(target.check(DType::Datetime).is_ok());
-        let mut budget = MemoryBudget::host_default();
+        let (budget_h, mut budget) = tracked_budget();
         let integers = input.astype_in_budget(target, &mut budget).unwrap();
-        let committed = budget.committed();
-        let peak_before = budget.report().peak_committed_bytes;
+        let committed = budget_h.committed();
+        let peak_before = budget_h.report().peak_committed_bytes;
         let second = input.astype_in_budget(target, &mut budget).unwrap();
-        assert_eq!(budget.committed(), committed);
-        assert_eq!(budget.report().peak_committed_bytes, peak_before);
-        let mut pre_admitted = MemoryBudget::host_default();
+        assert_eq!(budget_h.committed(), committed);
+        assert_eq!(budget_h.report().peak_committed_bytes, peak_before);
+        let (pre_h, mut pre_admitted) = tracked_budget();
         let mut scope = pre_admitted.scope();
         input.admit_storage_in(&mut scope).unwrap();
         scope.commit();
-        let before = pre_admitted.report().committed_bytes;
+        let before = pre_h.report().committed_bytes;
         let _reused = input.astype_in_budget(target, &mut pre_admitted).unwrap();
-        assert_eq!(pre_admitted.report().committed_bytes, before);
-        assert_eq!(pre_admitted.report().peak_committed_bytes, before);
+        assert_eq!(pre_h.report().committed_bytes, before);
+        assert_eq!(pre_h.report().peak_committed_bytes, before);
         assert_eq!(integers.as_i64().unwrap(), input.as_datetime().unwrap());
         assert_eq!(integers.validity_mask(true).unwrap(), input.validity_mask(true).unwrap());
         assert_eq!(integers, second);
@@ -49,13 +52,13 @@ fn epoch_cast_round_trips_values_and_validity_under_the_serving_budget() {
     let to_datetime = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Nanoseconds };
     for epochs in [vec![], vec![0, -7, 12], vec![0, NAT, 12]] {
         let stamps = timestamps(epochs);
-        let mut budget = MemoryBudget::host_default();
+        let (budget_h, mut budget) = tracked_budget();
         let ints = stamps.astype_in_budget(to_int, &mut budget).unwrap();
-        let baseline = budget.committed();
+        let baseline = budget_h.committed();
         let round_trip = ints.astype_in_budget(to_datetime, &mut budget).unwrap();
         assert!(round_trip.equals(&stamps));
         drop(round_trip);
-        assert_eq!(budget.committed(), baseline);
+        assert_eq!(budget_h.committed(), baseline);
     }
 }
 
@@ -63,15 +66,18 @@ fn epoch_cast_round_trips_values_and_validity_under_the_serving_budget() {
 fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     let invalid = Column::i64(vec![i64::MAX]);
     let target = CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Seconds };
-    let mut budget = MemoryBudget::with_cap(Some(8));
-    let scope = budget.scope();
-    let retained = scope.workspace("resident values").vec::<i64>(1).unwrap();
-    scope.commit();
+    let (budget_h, mut budget) = capped_budget(8);
+    let retained = {
+        let mut scope = budget.scope();
+        let v = scope.sink("resident values").vec::<i64>(1).unwrap();
+        scope.commit();
+        v
+    };
     assert!(matches!(invalid.astype_in_budget(target, &mut budget), Err(VolasError::Memory(_))));
-    assert_eq!(budget.committed(), 8);
+    assert_eq!(budget_h.committed(), 8);
     assert_eq!(invalid.as_i64().unwrap(), [i64::MAX]);
     drop(retained);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 
     let frame = DataFrame::new(
         vec!["dense".into(), "nullable".into()],
@@ -80,10 +86,10 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     ).unwrap();
     let integer = CastTarget::DType(DType::I64);
     let targets = [(0, integer), (1, integer)];
-    let mut zero = MemoryBudget::with_cap(Some(0));
+    let (zero_h, mut zero) = capped_budget(0);
     assert!(matches!(frame.cast_columns(&targets, &mut zero), Err(VolasError::Memory(_))));
-    assert_eq!(zero.committed(), 0);
-    let out = frame.cast_columns(&targets, &mut MemoryBudget::host_default()).unwrap();
+    assert_eq!(zero_h.committed(), 0);
+    let out = frame.cast_columns(&targets, &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(out.columns()[0].as_i64().unwrap(), &[1, 2]);
     assert_eq!(out.columns()[1].as_i64().unwrap()[0], 3);
     assert_eq!(out.columns()[1].validity_mask(true).unwrap(), [true, false]);
@@ -94,9 +100,9 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
         None,
     ).unwrap();
     let old = epochs.try_clone().unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let (budget_h, mut budget) = tracked_budget();
     assert!(matches!(epochs.cast_columns(&[(0, target), (1, target)], &mut budget), Err(VolasError::Overflow(_))));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
     assert!(epochs.equals(&old));
 }
 
@@ -112,13 +118,13 @@ fn float_bitwise_and_window_admission_have_named_failures() {
             Operand::Cell { cell: &scalar, reflected: true },
         ] {
             for op in [BoolOp::And, BoolOp::Or, BoolOp::Xor] {
-                let mut budget = MemoryBudget::with_cap(Some(0));
+                let (budget_h, mut budget) = capped_budget(0);
                 let err = input.logical_in_budget(rhs, op, &mut budget).unwrap_err();
                 assert!(matches!(
                     err,
                     VolasError::DType(ref message) if message == "bitwise operands require boolean or integer dtype"
                 ), "{err:?}");
-                assert_eq!(budget.committed(), 0);
+                assert_eq!(budget_h.committed(), 0);
             }
         }
     }
@@ -155,14 +161,18 @@ fn integer_and_boolean_text_prices_match_written_cells() {
     ] {
         let target = CastTarget::DType(DType::Utf8);
         let payload_len: usize = expected.iter().filter_map(|s| *s).map(str::len).sum();
-        let peak = utf8_buffer_bytes(col.len(), payload_len) as u64;
-        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let retained = utf8_buffer_bytes(col.len(), payload_len);
+        let peak = volas_core::column::CastPlan::for_column_target(&col, target)
+            .unwrap()
+            .peak_bytes() as u64;
+        assert_eq!(u128::from(peak), retained);
+        let (exact_h, mut exact) = capped_budget(peak);
         let out = col.astype_in_budget(target, &mut exact).unwrap();
-        assert_eq!(exact.report().committed_bytes, u128::from(peak));
-        assert_eq!(exact.report().peak_committed_bytes, u128::from(peak));
-        let mut short = MemoryBudget::with_cap(Some(peak - 1));
+        assert_eq!(exact_h.report().committed_bytes, retained);
+        assert_eq!(exact_h.report().peak_committed_bytes, u128::from(peak));
+        let (short_h, mut short) = capped_budget(peak - 1);
         assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))));
-        assert_eq!(short.report().committed_bytes, 0);
+        assert_eq!(short_h.report().committed_bytes, 0);
         assert_eq!(out.validity_mask(true).unwrap(), col.validity_mask(true).unwrap());
         for (row, want) in expected.into_iter().enumerate() {
             let actual = out.str_at(row).unwrap();
@@ -178,12 +188,12 @@ fn index_take_reuses_the_admitted_label_layout() {
     let labels = StrBuffer::from_vec((0..ROWS).map(|row| format!("label-{row:04}-{}", "日".repeat(12))).collect());
     let index = SharedIndex::try_new(Index::new(Some("labels".into()), IndexKind::Str(labels)).unwrap()).unwrap();
     let dense = Series::new(None, Column::i64(vec![7; ROWS]), index.clone()).unwrap();
-    let mut empty = MemoryBudget::with_cap(Some(0));
+    let (empty_h, mut empty) = capped_budget(0);
     let (unchanged, calls, _) = measure(|| dense.drop_missing(&mut empty).unwrap());
     assert_eq!(calls, 0);
     assert!(unchanged.index().ptr_eq(&index));
     assert_eq!(unchanged.data().storage_identity(), dense.data().storage_identity());
-    assert_eq!(empty.committed(), 0);
+    assert_eq!(empty_h.committed(), 0);
 
     let rows = (0..ROWS).step_by(2).collect::<Vec<_>>();
     let wanted = index.take(&rows).unwrap();
@@ -198,19 +208,24 @@ fn index_take_reuses_the_admitted_label_layout() {
         + SharedIndex::BYTES
         + "labels".len() as u128;
     let peak = persistent + vec_bytes::<usize>(rows.len());
-    let mut short = MemoryBudget::with_cap(Some(peak as u64 + 7));
-    { let mut scope = short.scope(); scope.charge_persistent(1, 8, "resident values").unwrap(); scope.commit(); }
+    let (short_h, mut short) = capped_budget(peak as u64 + 7);
+    let _resident = {
+        let mut scope = short.scope();
+        let v = scope.sink("resident values").vec::<i64>(1).unwrap();
+        scope.commit();
+        v
+    };
     let (err, _, bytes) = measure(|| nullable.drop_missing(&mut short));
     assert!(matches!(err, Err(VolasError::Memory(_))));
     assert!(bytes < 1024, "the refusal allocated {bytes} bytes");
-    assert_eq!(short.committed(), 8);
+    assert_eq!(short_h.committed(), 8);
     assert!(nullable.index().ptr_eq(&index));
     assert_eq!(nullable.len(), ROWS);
 
-    let mut exact = MemoryBudget::with_cap(Some(peak as u64));
+    let (exact_h, mut exact) = capped_budget(peak as u64);
     let (out, live) = measure_peak(|| nullable.drop_missing(&mut exact).unwrap());
     assert!(live <= peak as usize + 1024, "planned {peak}, live {live}");
-    assert_eq!(exact.committed(), persistent);
+    assert_eq!(exact_h.committed(), persistent);
     assert!(out.index().label_eq(&wanted));
     assert_eq!(out.index().name(), wanted.name());
     assert!(out.data().as_i64().unwrap().iter().copied().eq(rows.iter().map(|&row| row as i64)));
@@ -227,16 +242,55 @@ fn unbuilt_cast_entry_names_the_generic_contract() {
     let target = CastTarget::DType(DType::I64);
     assert!(target.check(input.dtype()).is_ok());
     let peak2 = buffer_bytes::<i64>(2);
-    let mut exact = MemoryBudget::with_cap(Some(peak2 as u64));
+    let (exact_h, mut exact) = capped_budget(peak2 as u64);
     let out = input.astype_in_budget(target, &mut exact).unwrap();
     assert!(matches!(out.view(), ColumnView::I64(values, _) if values.as_slice() == [1, 2]));
     assert_eq!(out.storage_bytes(), 16);
-    assert_eq!(exact.report().committed_bytes, peak2);
-    assert_eq!(exact.report().peak_committed_bytes, peak2);
-    let mut short = MemoryBudget::with_cap(Some(peak2 as u64 - 1));
+    assert_eq!(exact_h.report().committed_bytes, peak2);
+    assert_eq!(exact_h.report().peak_committed_bytes, peak2);
+    drop(out);
+    assert_reclaimed(&exact_h, peak2);
+    let (short_h, mut short) = capped_budget(peak2 as u64 - 1);
     assert!(matches!(input.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short.report().committed_bytes, 0);
+    assert_eq!(short_h.report().committed_bytes, 0);
 
     let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
     assert!(matches!(ingest.check(DType::Bool), Err(VolasError::DType(_))));
+}
+
+#[test]
+fn cast_plan_borrowed_datetime_to_i64_is_zero_bytes_and_utf8_skips_validity_over_reservation() {
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+    use volas_core::column::CastPlan;
+
+    // V-20: Borrowed Datetime -> I64 shares the borrowed buffer with 0 peak bytes.
+    let backing = Arc::new(vec![1_704_187_800_000_000_000i64; 16]);
+    let borrowed = unsafe {
+        Buffer::from_foreign(
+            NonNull::new(backing.as_ptr() as *mut i64).unwrap(),
+            backing.len(),
+            Arc::clone(&backing) as Arc<dyn std::any::Any + Send + Sync>,
+        )
+    };
+    let dt = Column::from_datetime_buffer(borrowed, Validity::dense()).unwrap();
+    let plan = CastPlan::for_column(&dt, DType::I64).unwrap();
+    assert_eq!(plan.peak_bytes(), 0);
+    let (zero_h, mut zero) = capped_budget(0);
+    let out = dt.astype_in_budget(CastTarget::DType(DType::I64), &mut zero).unwrap();
+    assert_eq!(out.as_i64().unwrap(), backing.as_slice());
+    assert_eq!(zero_h.committed(), 0);
+
+    // V-20: Nullable column -> Utf8 does not reserve extra validity bytes.
+    let nullable = Column::i64_from_options([Some(1), None, Some(22)]);
+    let utf8_plan = CastPlan::for_column(&nullable, DType::Utf8).unwrap();
+    let exact_bytes = utf8_buffer_bytes(3, 3);
+    assert_eq!(utf8_plan.peak_bytes(), exact_bytes);
+    let (exact_h, mut exact) = capped_budget(exact_bytes as u64);
+    let s = nullable.astype_in_budget(CastTarget::DType(DType::Utf8), &mut exact).unwrap();
+    assert_eq!(s.str_at(0), Some("1"));
+    assert!(!s.is_valid(1));
+    assert_eq!(s.str_at(2), Some("22"));
+    drop(s);
+    assert_reclaimed(&exact_h, exact_bytes);
 }

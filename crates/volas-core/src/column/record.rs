@@ -1,14 +1,14 @@
 //! Checked little-endian physical records shared by Column and Frame.
 
 use super::{Column, ColumnValues, DType};
-use crate::materialization::{AdmittedVec, AdmittedWorkspace, BudgetScope, MemoryBudget};
+use crate::materialization::{AdmittedVec, AllocSink, BudgetScope, MemoryBudget};
 use crate::{Buffer, Element, Result, StrBuffer, Validity, VolasError};
 
 impl Column {
     pub fn encode_record(
-        &self, out: &mut AdmittedVec<u8>, workspace: &AdmittedWorkspace,
+        &self, out: &mut AdmittedVec<u8>, sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
-        let mut record = RecordWriter::new(out, workspace)?;
+        let mut record = RecordWriter::new(out, sink)?;
         self.write_record(&mut record)?;
         record.finish()
     }
@@ -22,7 +22,7 @@ impl Column {
         Ok(column)
     }
 
-    pub(crate) fn write_record(&self, out: &mut RecordWriter<'_>) -> Result<()> {
+    pub(crate) fn write_record(&self, out: &mut RecordWriter<'_, '_, '_>) -> Result<()> {
         out.byte(match self.dtype() {
             DType::F64 => 0,
             DType::F32 => 1,
@@ -102,27 +102,28 @@ impl Column {
     }
 }
 
-pub(crate) struct RecordWriter<'a> {
+pub(crate) struct RecordWriter<'a, 's, 'b> {
     out: &'a mut AdmittedVec<u8>,
-    workspace: &'a AdmittedWorkspace,
+    sink: &'a mut AllocSink<'s, 'b>,
     record: AdmittedVec<u8>,
 }
 
-impl<'a> RecordWriter<'a> {
-    pub(crate) fn new(out: &'a mut AdmittedVec<u8>, workspace: &'a AdmittedWorkspace) -> Result<Self> {
-        Ok(Self { out, workspace, record: workspace.vec(0)? })
+impl<'a, 's, 'b> RecordWriter<'a, 's, 'b> {
+    pub(crate) fn new(out: &'a mut AdmittedVec<u8>, sink: &'a mut AllocSink<'s, 'b>) -> Result<Self> {
+        let record = sink.vec(0)?;
+        Ok(Self { out, sink, record })
     }
 
     pub(crate) fn finish(self) -> Result<()> {
-        self.out.try_extend_from_slice(self.record.as_slice(), self.workspace)
+        self.out.try_extend_from_slice(self.record.as_slice(), self.sink)
     }
 
     pub(crate) fn byte(&mut self, byte: u8) -> Result<()> {
-        self.record.try_push(byte, self.workspace)
+        self.record.try_push(byte, self.sink)
     }
 
     pub(crate) fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.record.try_extend_from_slice(bytes, self.workspace)
+        self.record.try_extend_from_slice(bytes, self.sink)
     }
 
     pub(crate) fn len(&mut self, len: usize) -> Result<()> {
@@ -203,12 +204,14 @@ impl<'a> RecordReader<'a> {
     ) -> Result<Buffer<T>> {
         self.require_items(rows, N)?;
         let bytes = self.take(rows * N)?;
-        let workspace = scope.workspace("record values");
-        let mut values = workspace.vec(rows)?;
+        let mut sink = scope.sink("record values");
+        let mut values = sink.vec(rows)?;
         for word in bytes.chunks_exact(N) {
-            values.try_push(decode(word.try_into().expect("checked word length"))?, &workspace)?;
+            values.try_push(decode(word.try_into().expect("checked word length"))?, &mut sink)?;
         }
-        Buffer::from_admitted(values, &workspace)
+        let buf = sink.buffer(values)?;
+        drop(sink);
+        Ok(buf)
     }
 
     pub(crate) fn strings(&mut self, rows: usize, scope: &mut BudgetScope<'_>) -> Result<StrBuffer> {
@@ -218,7 +221,10 @@ impl<'a> RecordReader<'a> {
         for _ in 0..rows {
             bytes += scan.text()?.len(); // Disjoint slices of the same record.
         }
-        StrBuffer::build_in_budget(rows, bytes, (0..rows).map(|_| self.text()), scope)
+        let mut sink = scope.sink("record strings");
+        let out = StrBuffer::build_in(rows, bytes, (0..rows).map(|_| self.text()), &mut sink)?;
+        drop(sink);
+        Ok(out)
     }
 }
 

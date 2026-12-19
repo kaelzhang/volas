@@ -1,9 +1,12 @@
 //! Allocation bounds and reservation-failure atomicity for `FormingBar` folds.
 
-#[allow(dead_code)]
-#[path = "../../volas-core/tests/support/allocation.rs"]
-mod allocation;
+mod support;
 
+#[global_allocator]
+static ALLOCATOR: volas_core::test_support::CountingAllocator =
+    volas_core::test_support::CountingAllocator;
+
+use volas_core::test_support::measure as measure_allocs;
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 
@@ -36,14 +39,14 @@ fn warm_float_resend_allocation_is_independent_of_the_retained_prefix() {
                 (0..rows as i64).map(|i| i * SEC).collect::<Vec<_>>().into(), Tz::Utc,
             )).unwrap()),
         ).unwrap();
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let mut forming = FormingBar::from_bars(
             seed, TimeFrame::Day1, AggSpec::new(CombineOp::Sum, []), &mut budget,
         ).unwrap();
         let ts = (rows as i64 - 1) * SEC;
         forming.fold_bar(&float_bar(ts, 2.0), 0, &mut budget).unwrap();
         let resend = float_bar(ts, 3.0);
-        let (last, _, bytes) = allocation::measure(|| {
+        let (last, _, bytes) = measure_allocs(|| {
             let mut out = forming.fold_bar(&resend, 0, &mut budget).unwrap();
             for _ in 1..10 {
                 out = forming.fold_bar(&resend, 0, &mut budget).unwrap();
@@ -65,7 +68,7 @@ fn warm_float_resend_allocation_is_independent_of_the_retained_prefix() {
 
 #[test]
 fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let spec = AggSpec::new(CombineOp::Replace, std::iter::empty::<(String, CombineOp)>());
     let mut fb = FormingBar::from_bars(
         str_bar(0, "checkpoints"),
@@ -77,7 +80,7 @@ fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication()
     let next_bar = str_bar(SEC, "bar");
 
     // Tight budget refuses the fold before publishing or mutating FormingBar state.
-    let mut tight = MemoryBudget::with_cap(Some(1));
+    let mut tight = MemoryBudget::with_cap(1);
     let err = fb.fold_bar(&next_bar, 0, &mut tight).unwrap_err();
     assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "got {err:?}");
     assert_eq!(fb.bars().unwrap().height(), 1);
@@ -102,7 +105,7 @@ fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication()
 
 #[test]
 fn admitted_append_and_forming_fold_preserve_state_on_budget_refusal() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let ts: Vec<i64> = (0..128i64).map(|i| i * SEC).collect();
     let xs = vec![1.0; 128];
     let seed = DataFrame::new(
@@ -122,7 +125,7 @@ fn admitted_append_and_forming_fold_preserve_state_on_budget_refusal() {
     .unwrap();
 
     // Refused budget leaves FormingBar completely unchanged.
-    let mut tight = MemoryBudget::with_cap(Some(8));
+    let mut tight = MemoryBudget::with_cap(8);
     let err = fb.fold_bar(&next, 0, &mut tight).unwrap_err();
     assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "got {err:?}");
     assert!(fb.bars().unwrap().equals(&before_bars));

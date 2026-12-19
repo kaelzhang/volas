@@ -24,5 +24,5 @@ pub(crate) fn append_replacement(target: &mut DataFrame, source: &DataFrame, row
         }
     }
     let rows = DataFrame::new(names, columns, Some(index))?;
-    target.append_in_window(&rows, 0, height, &mut MemoryBudget::host_default())
+    target.append_in_window(&rows, 0, height, &mut MemoryBudget::unbounded())
 }

@@ -16,10 +16,10 @@ fn group_records_budget_includes_the_live_table_and_both_record_allocations() {
     let peak = hashmap_table_bytes::<i32, usize>(initial)
         + vec_bytes::<(usize, usize, bool)>(initial)
         + vec_bytes::<(usize, usize, bool)>(rows);
-    let budget = MemoryBudget::with_cap(Some(peak as u64 - 1));
-    assert!(matches!(source.group_records_in_budget(&budget), Err(VolasError::Memory(_))));
-    let budget = MemoryBudget::with_cap(Some(peak as u64));
-    let records = source.group_records_in_budget(&budget).unwrap();
+    let mut budget = MemoryBudget::with_cap(peak as u64 - 1);
+    assert!(matches!(source.group_records_in_budget(&mut budget), Err(VolasError::Memory(_))));
+    let mut budget = MemoryBudget::with_cap(peak as u64);
+    let records = source.group_records_in_budget(&mut budget).unwrap();
     assert!(records.into_iter().eq((0..rows).map(|row| (row, 1, false))));
 }
 
@@ -46,7 +46,7 @@ fn same_float_select_allocates_only_its_output() {
         let b = Column::f64(vec![2.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         let cond = Column::bool(vec![true; a.len()]);
         let (out, calls, _) = measure(|| Selection::new(&a, Keep::Condition { values: &cond, keep_on_true: true }, Replacement::Aligned(&b))
-            .unwrap().execute(&mut volas_core::MemoryBudget::host_default()).unwrap());
+            .unwrap().execute(&mut volas_core::MemoryBudget::tracked()).unwrap());
         assert!(out.equals(&a));
         assert!(calls <= 2, "{dtype}: {calls} allocations");
     }
@@ -84,7 +84,7 @@ fn dense_fills_reuse_storage_and_leave_nan_fact_to_the_explicit_query() {
             let c = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             assert_eq!(c.known_has_nan(), None);
             let fill = Column::f64(vec![2.0]);
-            let mut budget = volas_core::MemoryBudget::host_default();
+            let mut budget = volas_core::MemoryBudget::tracked();
             let (out, calls, _) = measure(|| match forward {
                 None => {
                     use volas_core::column::selection::{Keep, Replacement, Selection};

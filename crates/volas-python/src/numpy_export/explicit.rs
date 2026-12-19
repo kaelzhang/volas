@@ -481,7 +481,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
     na_value: Option<&Bound<'py, PyAny>>,
     frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let budget = MemoryBudget::host_default();
+    let budget = MemoryBudget::tracked();
     ExplicitTarget::prepare(py, dtype, na_value, cols.iter().map(Column::dtype), &budget)?
         .plan(py, cols, names, height, frame, &budget)?
         .build_in(py, cols, names, &budget)

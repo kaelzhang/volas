@@ -1,6 +1,6 @@
 //! Money flow: unified single-step flow calculation, batch pass, and continuation state.
 use super::*;
-use volas_numeric::wide::{Wide, WideExpansion, WideSum};
+use volas_numeric::wide::{FixedWide, WideExpansion};
 use volas_numeric::window::SlidingWideSums;
 
 type WideFlows<'a> = SlidingWideSums<'a, 6>;
@@ -46,7 +46,7 @@ pub fn mfi_pass(
     volume: &[f64],
     period: usize,
     origin: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) {
         return Ok(Vec::new());
@@ -93,7 +93,7 @@ pub(crate) fn mfi_step_at(
     row: usize,
     state: &[f64],
     next: &mut [f64],
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     if row == 0 {
@@ -136,7 +136,7 @@ pub(crate) fn mfi_step_at(
             let Some(term) = term else {
                 return Ok(Some(f64::NAN));
             };
-            totals[channel].try_add_signed_sum(&term, 1.0).map_err(memory)?;
+            totals[channel].try_add_signed_sum(term.as_expansion(), 1.0).map_err(memory)?;
             for (target, flag) in specials[channel].iter_mut().zip(flags[channel]) {
                 *target |= flag;
             }
@@ -225,13 +225,13 @@ fn mfi_wide<'a>(
         let cur = [high[b], low[b], close[b]];
         let prev = [high[i], low[i], close[i]];
         let (terms, specials) = exact_mfi_terms(cur, prev, volume[b]);
-        let mut result = std::array::from_fn(|_| Some(WideSum::default()));
+        let mut result = std::array::from_fn(|_| Some(FixedWide::<6>::default()));
         for (target, term) in result[..2].iter_mut().zip(terms) {
             *target = term;
         }
         for (target, flag) in result[2..].iter_mut().zip(specials.into_iter().flatten()) {
             if flag {
-                *target = Some(WideSum::of(1.0));
+                *target = Some(FixedWide::<6>::of(1.0));
             }
         }
         result
@@ -255,28 +255,28 @@ fn exact_mfi_terms(
     current: [f64; 3],
     prior: [f64; 3],
     volume: f64,
-) -> ([Option<WideSum>; 2], [[bool; 2]; 2]) {
+) -> ([Option<FixedWide<6>>; 2], [[bool; 2]; 2]) {
     use std::cmp::Ordering;
 
-    let mut terms = std::array::from_fn(|_| Some(WideSum::default()));
+    let mut terms = std::array::from_fn(|_| Some(FixedWide::<6>::default()));
     let mut specials = [[false; 2]; 2];
     if let Some(direction) = volas_numeric::algebra::compare_sum3(current, prior)
         .filter(|_| volume.is_finite() && current.iter().all(|x| x.is_finite()))
     {
         if direction != Ordering::Equal {
-            let target = terms[usize::from(direction == Ordering::Less)]
-                .as_mut()
-                .expect("finite flow term");
-            for price in current {
-                target.add_float_product(Wide::of(price), Wide::of(volume));
-            }
+            let channel = usize::from(direction == Ordering::Less);
+            terms[channel] = Some(FixedWide::<6>::from_f64_products([
+                (current[0], volume),
+                (current[1], volume),
+                (current[2], volume),
+            ]));
         }
     } else {
         for (channel, flow) in mfi_flow_at(current, prior, volume).into_iter().enumerate() {
             if flow.is_infinite() {
                 specials[channel][usize::from(flow.is_sign_negative())] = true;
             } else {
-                terms[channel] = (!flow.is_nan()).then(|| WideSum::of(flow).scaled(3.0));
+                terms[channel] = (!flow.is_nan()).then(|| FixedWide::<1>::of(flow).scaled::<6>(3.0));
             }
         }
     }

@@ -1,9 +1,10 @@
 //! Shared warm-up activity for the MAVP stage bank.
 
+use volas_core::materialization::AllocSink;
 use volas_numeric::state_words::decode_unsigned;
 use super::{
     capacity_error, invalid_state, read_integer, wire, write_integer,
-    AdmittedWorkspace, Body, Clock, Column, IndicatorCursor, IndicatorOptions, MaStage, NanPolicy,
+    Body, Clock, Column, IndicatorCursor, IndicatorOptions, MaStage, NanPolicy,
     Result, Stage, StageSpecs, StageState, StepResult, Words, BINDING,
 };
 use crate::raw::smoothing::{ema_blend_plain, ema_k};
@@ -102,7 +103,7 @@ impl<'a> DenseEma<'a> {
         inputs: &[&'a Column],
         origin: usize,
         rows: Range<usize>,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<Option<Self>> {
         let (min, max, kind) = parameters(specs);
         if !kind.is_ema()
@@ -221,7 +222,7 @@ impl<'a> DenseEma<'a> {
         )
     }
 
-    pub(super) fn into_bank(self, workspace: &AdmittedWorkspace) -> Result<Body> {
+    pub(super) fn into_bank(self, workspace: &mut AllocSink<'_, '_>) -> Result<Body> {
         let _resident =
             (self.values.capacity() + self.factors.capacity() + self.seeds.capacity()) as u128 * 8;
         let mut bank = self
@@ -342,7 +343,7 @@ impl Warmup {
         specs: StageSpecs,
         options: IndicatorOptions,
         words: Words<'_>,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<(IndicatorCursor, Self)> {
         let (history_start, next_row, sparse, body, count) =
             Self::read_header(specs, options, words)?;
@@ -397,7 +398,7 @@ impl Warmup {
         observed: bool,
         clock: Clock,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> StepResult<(Option<Body>, Option<f64>)> {
         let row = next.next_row - 1;
         let position = needs_position(specs);
@@ -500,7 +501,7 @@ fn warm_bank(
     clock: Clock,
     options: IndicatorOptions,
     aligned: bool,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     let Body::Bank { stages, .. } = bank else {
         unreachable!("MAVP warm-up bank");
@@ -546,7 +547,7 @@ fn replay_gaps(
     gap_limit: usize,
     clock: Clock,
     options: IndicatorOptions,
-    workspace: &AdmittedWorkspace,
+    workspace: &mut AllocSink<'_, '_>,
 ) -> StepResult<()> {
     for row in prior.next_row.max(until.saturating_sub(gap_limit))..until {
         bank.advance_bank(
@@ -582,8 +583,9 @@ mod tests {
             options,
         )
         .unwrap();
-        let budget = MemoryBudget::host_default();
-        let workspace = budget.workspace("EMA bank comparison");
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut workspace = scope.sink("EMA bank comparison");
 
         let prices = [2.0, 2.5, 2.7, 4.5, 2.3, 3.8, 2.9, 4.9];
         let selectors = [3.0, 2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 3.0];
@@ -593,7 +595,7 @@ mod tests {
         let rows = 0..prices.len();
         let cols = [&data, &periods];
         let marks: Vec<_> = (1..=prices.len()).map(|m| volas_core::PhysicalRow(start + m)).collect();
-        let initial = codec.start(start, &workspace).unwrap();
+        let initial = codec.start(start, &mut workspace).unwrap();
         let captured_pass = codec
             .prepare_capture(crate::CaptureRequest {
                 input: crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(start) },
@@ -602,16 +604,16 @@ mod tests {
                 initial: Some(&initial),
             })
             .unwrap()
-            .capture(&workspace)
+            .capture(&mut workspace)
             .unwrap();
-        let mut owned = codec.start(start, &workspace).unwrap();
+        let mut owned = codec.start(start, &mut workspace).unwrap();
         for (row, (end, mark_state)) in rows.zip(captured_pass.marks.as_slice().iter()) {
             let step = codec
                 .step(
                     &mut owned,
                     crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(start) },
                     volas_core::PhysicalRow(start + row),
-                    &workspace,
+                    &mut workspace,
                 )
                 .unwrap();
             let _ = step;
@@ -625,22 +627,22 @@ mod tests {
         }
         let mut last_words = vec![0.0; captured_pass.end.word_len()];
         codec.write_words(&captured_pass.end, &mut last_words).unwrap();
-        let mut restored = codec.restore(&last_words, &workspace).unwrap();
+        let mut restored = codec.restore(&last_words, &mut workspace).unwrap();
         let mut captured = codec
-            .capture(&cols, start, 0..prices.len(), &workspace)
+            .capture(&cols, start, 0..prices.len(), &mut workspace)
             .unwrap();
         for (offset, price) in [5.1, -2.4, 10.1].into_iter().enumerate() {
             let ext_data = Column::f64(vec![price]);
             let ext_periods = Column::f64(vec![5.0]);
             let ext_cols = [&ext_data, &ext_periods];
-            let step = |state: &mut super::super::IndicatorState| {
+            let mut step = |state: &mut super::super::IndicatorState| {
                 let row = volas_core::PhysicalRow(start + prices.len() + offset);
                 match codec
                     .step(
                         state,
                         crate::IndicatorInput { columns: &ext_cols, origin: row },
                         row,
-                        &workspace,
+                        &mut workspace,
                     )
                     .unwrap()
                 {
@@ -672,11 +674,12 @@ mod tests {
             options,
         )
         .unwrap();
-        let budget = MemoryBudget::host_default();
-        let workspace = budget.workspace("MAVP decode validation");
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut workspace = scope.sink("MAVP decode validation");
 
         // Warmup record (fewer than max_period - 1 rows).
-        let mut state = codec.start(10, &workspace).unwrap();
+        let mut state = codec.start(10, &mut workspace).unwrap();
         for (i, price) in [10.0, 11.0, 12.0].into_iter().enumerate() {
             codec
                 .advance_row(
@@ -684,20 +687,19 @@ mod tests {
                     10 + i,
                     &[Some(price), Some(3.0)],
                     codec.clock(),
-                    &workspace,
+                    &mut workspace,
                 )
                 .unwrap();
         }
         let mut warmup_words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut warmup_words).unwrap();
-        let budget = MemoryBudget::host_default();
-        assert!(codec.restore(&warmup_words, &budget.workspace("indicator checkpoint")).is_ok());
+        assert!(codec.restore(&warmup_words, &mut workspace).is_ok());
 
         // Corrupt warmup record: NaN observation under Raise policy.
         let mut bad_warmup = warmup_words.clone();
         bad_warmup[HEADER] = f64::NAN;
         assert!(matches!(
-            codec.restore(&bad_warmup, &budget.workspace("indicator checkpoint")),
+            codec.restore(&bad_warmup, &mut workspace),
             Err(VolasError::Value(_))
         ));
 
@@ -705,14 +707,14 @@ mod tests {
         let prices = Column::f64(vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
         let selectors = Column::f64(vec![2.0, 2.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
         let source = MavpSource::new(&prices, &selectors, 0..7, 3).unwrap();
-        let pass = covered::extent_tests::capture_mavp_test(&codec, &source, 0..7, &[], &workspace).unwrap();
-        assert!(codec.restore_mavp(&pass.after, &source, &budget.workspace("indicator checkpoint")).is_ok());
+        let pass = covered::extent_tests::capture_mavp_test(&codec, &source, 0..7, &[], &mut workspace).unwrap();
+        assert!(codec.restore_mavp(&pass.after, &source, &mut workspace).is_ok());
 
         // Corrupt covered record: truncate trailing lane word.
         let mut bad_covered = pass.after.clone();
         bad_covered.pop();
         assert!(matches!(
-            codec.restore_mavp(&bad_covered, &source, &budget.workspace("indicator checkpoint")),
+            codec.restore_mavp(&bad_covered, &source, &mut workspace),
             Err(VolasError::Value(_))
         ));
     }

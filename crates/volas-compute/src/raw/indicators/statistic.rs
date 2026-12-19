@@ -11,7 +11,7 @@ pub(crate) use beta::{beta_checkpoint_matches, beta_checkpoint_peak, beta_step_a
 fn linreg_fit_pass<const BOUNDED: bool>(
     data: &[f64],
     period: usize,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
     line: LinregLine,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let mut output = crate::buf::alloc_filled(workspace, data.len(), f64::NAN)?;
@@ -91,7 +91,7 @@ pub(crate) fn linreg_admitted_with(
     period: usize,
     line: LinregLine,
     bounded: bool,
-    workspace: &volas_core::materialization::AdmittedWorkspace,
+    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
 ) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     if bounded {
         linreg_fit_pass::<true>(data, period, workspace, line)

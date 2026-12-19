@@ -62,11 +62,6 @@ impl AbsRow {
     pub const fn distance_from(self, earlier: AbsRow) -> Option<usize> {
         self.0.checked_sub(earlier.0)
     }
-
-    #[inline]
-    pub const fn to_core_physical(self) -> volas_core::PhysicalRow {
-        volas_core::PhysicalRow(self.0)
-    }
 }
 
 impl VisRow {

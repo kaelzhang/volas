@@ -1,6 +1,10 @@
 //! A cast priced before its input column is built uses the cast's own dtype rule and
 //! layout: one fallible owner decides which dtypes a datetime ingestion reads, and the
 //! text a cast to `str` writes is priced by the formatter that writes it.
+mod support;
+
+use support::{assert_reclaimed, capped_budget, tracked_budget, unbounded_budget};
+use volas_core::column::CastPlan;
 use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes};
 use volas_core::{
     datetime::NAT, Buffer, ColumnView, Validity, CastTarget, Column,
@@ -49,7 +53,7 @@ fn ingest_layout_has_one_fallible_owner() {
                     assert_eq!(planned, built, "{at}");
                     // A refused ingestion is refused before any budget is asked, never swallowed as ZeroCopy.
                     assert_eq!(
-                        col.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(0))),
+                        col.astype_in_budget(target, &mut MemoryBudget::with_cap(0)),
                         Err(VolasError::DType(built)),
                         "{at}"
                     );
@@ -59,24 +63,24 @@ fn ingest_layout_has_one_fallible_owner() {
                     assert!(!out.is_valid(1), "{at}: a missing cell is NaT");
                     if dtype == DType::Datetime {
                         assert_eq!(out.storage_identity(), col.storage_identity(), "{at}");
-                        let mut admitted = MemoryBudget::host_default();
+                        let (admitted_h, mut admitted) = tracked_budget();
                         let mut scope = admitted.scope();
                         col.admit_storage_in(&mut scope).unwrap();
                         scope.commit();
-                        let before = admitted.report().committed_bytes;
+                        let before = admitted_h.report().committed_bytes;
                         let reused = col.astype_in_budget(target, &mut admitted).unwrap();
                         assert_eq!(reused.storage_identity(), col.storage_identity(), "{at}");
-                        assert_eq!(admitted.report().committed_bytes, before, "{at}");
-                        assert_eq!(admitted.report().peak_committed_bytes, before, "{at}");
+                        assert_eq!(admitted_h.report().committed_bytes, before, "{at}");
+                        assert_eq!(admitted_h.report().peak_committed_bytes, before, "{at}");
                     } else {
                         let base_peak = buffer_bytes::<i64>(col.len()) as u64;
-                        let mut exact = MemoryBudget::with_cap(Some(base_peak + 1024));
+                        let (exact_h, mut exact) = capped_budget(base_peak + 1024);
                         let budgeted = col.astype_in_budget(target, &mut exact).unwrap();
                         assert!(budgeted.equals(&out), "{at}");
-                        assert_eq!(exact.report().committed_bytes, buffer_bytes::<i64>(col.len()), "{at}");
-                        let mut short = MemoryBudget::with_cap(Some(base_peak - 1));
+                        assert_eq!(exact_h.report().committed_bytes, buffer_bytes::<i64>(col.len()), "{at}");
+                        let (short_h, mut short) = capped_budget(base_peak - 1);
                         assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))), "{at}");
-                        assert_eq!(short.report().committed_bytes, 0, "{at}");
+                        assert_eq!(short_h.report().committed_bytes, 0, "{at}");
                     }
                     if dtype == DType::Utf8 && zoned {
                         // a zone-less wall clock read in New York: five hours past UTC
@@ -102,9 +106,9 @@ fn ingest_layout_has_one_fallible_owner() {
     let built_err = flags.astype(target).unwrap_err();
     assert!(matches!(&built_err, VolasError::DType(_)));
     assert_eq!(checked_err, built_err);
-    let mut budget = MemoryBudget::with_cap(Some(0));
+    let (budget_h, mut budget) = capped_budget(0);
     assert_eq!(flags.astype_in_budget(target, &mut budget).unwrap_err(), built_err);
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget_h.committed(), 0);
 }
 
 /// Columns holding text-width edge values: halves, negative zero, subnormals, extremes,
@@ -134,24 +138,83 @@ fn readable_text_matches_built_plan() {
         let target = CastTarget::DType(DType::Utf8);
         let out = col.astype(target).unwrap();
         let ColumnView::Str(buf, _) = out.view() else { panic!("{at}: expected utf8") };
-        let peak = utf8_buffer_bytes(col.len(), buf.buffers().1.len()) as u64;
+        let retained = utf8_buffer_bytes(col.len(), buf.buffers().1.len());
+        let peak = CastPlan::for_column_target(&col, target).unwrap().peak_bytes() as u64;
+        assert_eq!(u128::from(peak), retained, "{at}");
         assert_eq!(col.has_missing(), out.has_missing(), "{at}");
         // an exact peak admits the cast at its own bytes and refuses one byte less
-        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let (exact_h, mut exact) = capped_budget(peak);
         let admitted = col.astype_in_budget(target, &mut exact).unwrap();
         assert!(admitted.equals(&out), "{at}");
-        assert_eq!(exact.report().committed_bytes, u128::from(peak), "{at}");
-        assert_eq!(exact.report().peak_committed_bytes, u128::from(peak), "{at}");
+        assert_eq!(exact_h.report().committed_bytes, retained, "{at}");
+        assert_eq!(exact_h.report().peak_committed_bytes, u128::from(peak), "{at}");
         drop(admitted);
-        assert_eq!(exact.report().committed_bytes, 0, "{at}");
-        let mut short = MemoryBudget::with_cap(Some(peak - 1));
+        assert_reclaimed(&exact_h, u128::from(peak));
+        let (short_h, mut short) = capped_budget(peak - 1);
         assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))), "{at}");
-        assert_eq!(short.report().committed_bytes, 0, "{at}");
+        assert_eq!(short_h.report().committed_bytes, 0, "{at}");
     }
     // Identity: a text column cast to text plans nothing.
     let text = Column::str(vec!["a".into()]);
-    let mut zero = MemoryBudget::with_cap(Some(0));
+    let mut zero = MemoryBudget::with_cap(0);
     assert!(text.astype_in_budget(CastTarget::DType(DType::Utf8), &mut zero).unwrap().equals(&text));
+}
+
+#[test]
+fn cast_plan_preserves_epoch_and_ingest_options() {
+    use volas_core::datetime::EpochUnit;
+    use volas_core::{DatetimeParseErrors, FloatNaNMode};
+
+    // 1. Numeric epoch cast via CastPlan::for_column_target -> execute_in succeeds.
+    let epochs = Column::i64(vec![1_704_187_800, 1_704_187_860]);
+    let epoch_target = CastTarget::Datetime {
+        unit: EpochUnit::Seconds,
+    };
+    let plan = CastPlan::for_column_target(&epochs, epoch_target).unwrap();
+    let (h, mut budget) = capped_budget(plan.peak_bytes() as u64);
+    let out = {
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.pre_reserve("epoch cast", epochs.len(), plan.peak_bytes()).unwrap();
+            plan.execute_in(&mut sink).unwrap()
+        };
+        scope.commit();
+        out
+    };
+    assert_eq!(out.dtype(), DType::Datetime);
+    assert_eq!(
+        out.as_datetime().unwrap(),
+        &[1_704_187_800_000_000_000, 1_704_187_860_000_000_000]
+    );
+    drop(out);
+    assert_reclaimed(&h, buffer_bytes::<i64>(2));
+
+    // 2. UTF-8 ingest with custom format, timezone, and Coerce errors produces exact timestamps.
+    let ny = Tz::parse("America/New_York").unwrap();
+    let text = Column::str(vec!["02/01/2024 09:30".into(), "not-a-date".into()]);
+    let ingest_target = CastTarget::Ingest {
+        unit: EpochUnit::Nanoseconds,
+        format: Some("%d/%m/%Y %H:%M"),
+        tz: &ny,
+        errors: DatetimeParseErrors::Coerce,
+        nan_to_na: FloatNaNMode::Preserve,
+    };
+    let plan = CastPlan::for_column_target(&text, ingest_target).unwrap();
+    let mut ub = unbounded_budget();
+    let parsed = {
+        let mut scope = ub.scope();
+        let out = {
+            let mut sink = scope.pre_reserve("ingest", text.len(), plan.peak_bytes()).unwrap();
+            plan.execute_in(&mut sink).unwrap()
+        };
+        scope.commit();
+        out
+    };
+    assert_eq!(parsed.dtype(), DType::Datetime);
+    assert!(parsed.is_valid(0));
+    assert!(!parsed.is_valid(1), "Coerce must turn unparseable text into NaT");
+    // 2024-01-02 09:30 America/New_York == 2024-01-02 14:30 UTC
+    assert_eq!(parsed.as_datetime().unwrap()[0], 1_704_205_800_000_000_000);
 }
 
 #[test]

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
 use volas_core::materialization::BudgetScope;
-use volas_core::{DataFrame, MemoryBudget, PhysicalRow, Result, SeededHashMap, VolasError};
+use volas_core::{
+    DataFrame, MemoryBudget, PhysicalRow, Result, SeededHashMap, ServingLeases, VolasError,
+};
 
 use crate::types::Ast;
 
@@ -33,7 +35,7 @@ pub(crate) use self::history::{
     AnchorView, Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, History,
     Reach, ANCHOR_SPACING,
 };
-pub(crate) use self::lead::{join_segments_batch, join_segments_exact_bytes, lead_frame_in};
+pub(crate) use self::lead::lead_frame_in;
 pub use self::diagnostics::{
     BoundRejection, BoundRejectionKind, BoundedError, ContinuationError, DeclarableConflict,
     DeclarableConflictKind, DirectiveError, LiveConflict, ServiceError,
@@ -110,6 +112,8 @@ pub struct LiveFrame {
     lead: Option<lead::Lead>,
     source: generation::SourceDirectory,
     pub(super) window: Option<Box<WindowState>>,
+    pub(super) serving_leases: ServingLeases,
+    pub(super) column_leases: ServingLeases,
 }
 
 /// Bind a directive against a [`LiveFrame`] by data identity (data columns only,
@@ -128,22 +132,25 @@ pub(crate) fn bind_for_live<'a>(
 impl LiveFrame {
     /// Wrap a pure tabular [`DataFrame`] in a fresh [`LiveFrame`].
     pub fn new(frame: DataFrame) -> std::result::Result<Self, ServiceError> {
-        Self::new_in(frame, &mut MemoryBudget::ephemeral_host())
+        Self::new_in_budget(frame, &mut MemoryBudget::unbounded())
     }
 
-    pub fn new_in(
+    pub fn new_in_budget(
         frame: DataFrame,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
         let mut scope = budget.scope();
         frame.admit_storage_in(&mut scope)?;
-        let live = Self::new_untracked(frame)?;
-        scope.commit();
+        let mut live = Self::new_untracked_in(frame, &mut scope)?;
+        live.serving_leases = scope.commit_leased();
         Ok(live)
     }
 
-    fn new_untracked(frame: DataFrame) -> Result<Self> {
-        let source = generation::SourceDirectory::new(0..frame.height())?;
+    fn new_untracked_in(frame: DataFrame, scope: &mut BudgetScope<'_>) -> Result<Self> {
+        let source = {
+            let mut sink = scope.sink("source directory");
+            generation::SourceDirectory::new_in(0..frame.height(), &mut sink)?
+        };
         let live = Self {
             frame,
             forming: None,
@@ -154,6 +161,8 @@ impl LiveFrame {
             lead: None,
             source,
             window: None,
+            serving_leases: ServingLeases::default(),
+            column_leases: ServingLeases::default(),
         };
         namespace::validate_schema(&live)?;
         Ok(live)
@@ -161,8 +170,11 @@ impl LiveFrame {
 
     #[cfg(test)]
     pub(crate) fn with_window(frame: DataFrame, window: WindowState) -> Result<Self> {
-        let mut live = Self::new_untracked(frame)?;
+        let mut budget = MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut live = Self::new_untracked_in(frame, &mut scope)?;
         live.window = Some(Box::new(window));
+        scope.commit();
         Ok(live)
     }
 
@@ -284,7 +296,8 @@ impl LiveFrame {
     }
 
     /// Admit all storage owned by this live frame onto `scope`.
-    pub(crate) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+    #[doc(hidden)]
+    pub fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
         self.frame.admit_storage_in(scope)?;
         if let Some(lead) = &self.lead {
             lead.admit_storage_in(scope)?;
@@ -297,42 +310,100 @@ impl LiveFrame {
     }
 
     pub(super) fn clone_for_transaction(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let frame = self.frame.try_clone_in_budget(budget)?;
         let mut scope = budget.scope();
-        let workspace = scope.workspace("transaction candidate");
         let mut computed = SeededHashMap::default();
-        for (name, meta) in &self.computed {
-            computed.insert(Arc::clone(name), meta.fork_in(&workspace)?);
-        }
-        let next = Self {
-            frame: self.frame.try_clone_in_budget(&mut scope)?,
+        let source = {
+            let mut sink = scope.sink("transaction candidate");
+            for (name, meta) in &self.computed {
+                computed.insert(Arc::clone(name), meta.fork_in(&mut sink)?);
+            }
+            self.source.fork_in(&mut sink)?
+        };
+        let serving_leases = scope.commit_leased();
+        Ok(Self {
+            frame,
             forming: None,
             computed,
             first_computed: self.first_computed,
             origin: self.origin,
             stale_by: self.stale_by,
             lead: self.lead.clone(),
-            source: self.source.fork(),
+            source,
             window: self.window.clone(),
-        };
-        scope.commit();
-        Ok(next)
+            serving_leases,
+            column_leases: ServingLeases::default(),
+        })
     }
 
-    pub(super) fn clone_untracked_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+    pub(super) fn clone_untracked(&self, budget: &mut MemoryBudget) -> Result<Self> {
         self.clone_for_transaction(budget)
     }
 
     /// Fallible clone sharing copy-on-write column buffers and continuation state within `budget`.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut scope = budget.scope();
-        self.admit_storage_in(&mut scope)?;
-        let mut cloned = self.clone_for_transaction(&mut scope)?;
+        let leases = {
+            let mut scope = budget.scope();
+            self.admit_storage_in(&mut scope)?;
+            scope.commit_leased()
+        };
+        let mut cloned = self.clone_for_transaction(budget)?;
         cloned.forming = self
             .forming
             .as_ref()
-            .map(|forming| forming.try_clone(&mut scope).map(Box::new))
+            .map(|forming| forming.try_clone(budget).map(Box::new))
             .transpose()?;
-        scope.commit();
+        cloned.serving_leases = leases;
         Ok(cloned)
     }
+}
+
+/// Append a new column to `frame` via [`DataFrame::from_admitted_parts`] so shared
+/// columns and index storage are held by `frame`'s [`ServingLeases`] rather than
+/// permanently pinned onto `budget`.
+pub(super) fn append_frame_column_leased(
+    frame: &mut DataFrame,
+    name: &str,
+    col: volas_core::Column,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    col.check_layout().map_err(|e| e.with_column(name))?;
+    let first_rows = frame.columns().is_empty() && frame.height() == 0;
+    let height = if first_rows { col.len() } else { frame.height() };
+    if col.len() != height {
+        return Err(VolasError::Shape(format!(
+            "new column \"{}\" has length {} but frame height is {}",
+            name,
+            col.len(),
+            height
+        )));
+    }
+    let width = frame
+        .width()
+        .checked_add(1)
+        .ok_or_else(|| VolasError::Overflow("frame columns".into()))?;
+    let mut scope = budget.scope();
+    let (names, columns) = {
+        let mut sink = scope.sink("frame columns");
+        let mut names = sink.vec(width)?;
+        let mut columns = sink.vec(width)?;
+        for existing in frame.names() {
+            names.try_push(existing.clone(), &mut sink)?;
+        }
+        names.try_push(name.to_owned(), &mut sink)?;
+        for existing in frame.columns() {
+            columns.try_push(existing.clone(), &mut sink)?;
+        }
+        columns.try_push(col, &mut sink)?;
+        (names, columns)
+    };
+    let index = if first_rows && height > 0 {
+        volas_core::Index::positional(height)?
+    } else {
+        (**frame.index()).clone()
+    };
+    let next = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
+    scope.commit();
+    *frame = next;
+    Ok(())
 }

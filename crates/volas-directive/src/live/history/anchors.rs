@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use volas_core::materialization::{AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope};
+use volas_core::materialization::{AdmittedVec, AllocSink, AllocationOwner, BudgetScope};
 use volas_core::Result;
 
 use super::{Checkpoint, CheckpointRef};
@@ -67,13 +67,13 @@ impl Anchors {
         self.view().nearest(at)
     }
 
-    pub(crate) fn fork_in(&self, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(crate) fn fork_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
         if self.points.is_empty() {
             return Ok(Self::default());
         }
-        let mut vec: AdmittedVec<CheckpointRef> = workspace.vec(self.points.len())?;
+        let mut vec: AdmittedVec<CheckpointRef> = sink.vec(self.points.len())?;
         for point in &self.points {
-            vec.try_push(Arc::clone(point), workspace)?;
+            vec.try_push(Arc::clone(point), sink)?;
         }
         let (points, owner) = vec.into_parts();
         Ok(Self {
@@ -94,7 +94,7 @@ impl Anchors {
 
     pub(crate) fn from_checkpoints(
         incoming: Vec<Checkpoint>,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         if incoming.is_empty() {
             return Ok(Self::default());
@@ -102,9 +102,9 @@ impl Anchors {
         let mut sorted: Vec<Checkpoint> = incoming;
         sorted.sort_by_key(|p| p.at);
         sorted.dedup_by_key(|p| p.at);
-        let mut vec: AdmittedVec<CheckpointRef> = workspace.vec(sorted.len())?;
+        let mut vec: AdmittedVec<CheckpointRef> = sink.vec(sorted.len())?;
         for point in sorted {
-            vec.try_push(Arc::new(point), workspace)?;
+            vec.try_push(Arc::new(point), sink)?;
         }
         let (points, owner) = vec.into_parts();
         Ok(Self {
@@ -116,29 +116,31 @@ impl Anchors {
     pub(crate) fn merge_in(
         &mut self,
         incoming: Vec<Checkpoint>,
-        workspace: &AdmittedWorkspace,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
         if incoming.is_empty() {
             return Ok(());
         }
-        let mut combined: Vec<CheckpointRef> =
-            Vec::with_capacity(self.points.len() + incoming.len());
-        combined.extend(self.points.iter().cloned());
-        combined.extend(incoming.into_iter().map(Arc::new));
-        combined.sort_by_key(|p| p.at);
+        let mut combined: AdmittedVec<CheckpointRef> =
+            sink.vec(self.points.len() + incoming.len())?;
+        for point in &self.points {
+            combined.try_push(Arc::clone(point), sink)?;
+        }
+        for point in incoming {
+            combined.try_push(Arc::new(point), sink)?;
+        }
+        combined.as_mut_slice().sort_by_key(|p| p.at);
+        let (combined_vec, _combined_owner) = combined.into_parts();
         // Keep the latest entry for any duplicate coordinate.
-        let mut deduped: Vec<CheckpointRef> = Vec::with_capacity(combined.len());
-        for point in combined {
-            if deduped.last().is_some_and(|last| last.at == point.at) {
-                *deduped.last_mut().unwrap() = point;
+        let mut vec: AdmittedVec<CheckpointRef> = sink.vec(combined_vec.len())?;
+        for point in combined_vec {
+            if vec.as_slice().last().is_some_and(|last| last.at == point.at) {
+                *vec.as_mut_slice().last_mut().unwrap() = point;
             } else {
-                deduped.push(point);
+                vec.try_push(point, sink)?;
             }
         }
-        let mut vec: AdmittedVec<CheckpointRef> = workspace.vec(deduped.len())?;
-        for point in deduped {
-            vec.try_push(point, workspace)?;
-        }
+        drop(_combined_owner);
         let (points, owner) = vec.into_parts();
         self.points = points;
         self._owner = Some(owner);

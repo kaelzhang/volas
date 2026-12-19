@@ -6,7 +6,7 @@ use super::gain_loss::GainLossActivity;
 pub(crate) use super::row_input::{read_deferred, Deferred, RowInput};
 use super::{
     hilbert::HilbertActivity, volatility_channel::ChannelActivity, volume::CumulativeActivity,
-    AdmittedWorkspace, IndicatorCursor, IndicatorKernel, IndicatorOptions, Result, SmoothingCodec,
+    AllocSink, IndicatorCursor, IndicatorKernel, IndicatorOptions, Result, SmoothingCodec,
     Stage, Words,
 };
 use crate::raw::indicators::{Parabolic, ParabolicSpec};
@@ -32,7 +32,7 @@ trait ActivityState: Sized {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        _workspace: &AdmittedWorkspace,
+        _workspace: &mut AllocSink<'_, '_>,
     ) -> Result<(bool, Option<f64>)> {
         self.advance_stage(kernel, cursor, absolute, input, options)
     }
@@ -78,7 +78,7 @@ impl<T: ActivityState> ActivityState for Box<T> {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<(bool, Option<f64>)> {
         (**self).advance(kernel, cursor, absolute, input, options, workspace)
     }
@@ -266,7 +266,7 @@ impl ActivityState for CumulativeActivity {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &AdmittedWorkspace,
+        workspace: &mut AllocSink<'_, '_>,
     ) -> Result<(bool, Option<f64>)> {
         let IndicatorKernel::CumulativeVolume(kind) = *kernel else {
             unreachable!("activity matches its kernel");
@@ -714,7 +714,7 @@ macro_rules! dispatch_activity {
                 absolute: usize,
                 input: RowInput<'_>,
                 options: IndicatorOptions,
-                workspace: &AdmittedWorkspace,
+                workspace: &mut AllocSink<'_, '_>,
             ) -> Result<(bool, Option<f64>)> {
                 match self {
                     $( Self::$variant(s) => ActivityState::advance(s, kernel, cursor, absolute, input, options, workspace), )+

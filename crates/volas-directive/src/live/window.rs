@@ -372,7 +372,7 @@ impl LiveFrame {
         options: BoundedOptions,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        Self::new(frame)?.into_bounded(options, None, budget)
+        Self::new_in_budget(frame, budget)?.into_bounded(options, None, budget)
     }
 
     /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
@@ -389,7 +389,7 @@ impl LiveFrame {
         reservation: Option<volas_core::materialization::MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        drop(reservation);
+        let _reservation = reservation;
         self.install_window_structured(state, budget)?;
         let mut nodes = Vec::with_capacity(declared.len());
         for text in &declared {
@@ -416,7 +416,7 @@ impl LiveFrame {
             }
             self.declare_window_column(canonical.clone());
         }
-        self.maybe_compact_in(budget)?;
+        self.maybe_compact(budget)?;
         Ok(self)
     }
 
@@ -450,8 +450,7 @@ impl LiveFrame {
                 state.check_kept_structured(directive, name)?;
             }
         }
-        let mut scope = budget.scope();
-        let mut tx = super::transaction::FrameTransaction::begin(self, &mut scope)?;
+        let mut tx = super::transaction::FrameTransaction::begin(self, budget)?;
         let candidate = tx.candidate_mut();
         let retained_start = candidate.retained_start();
         for meta in candidate.computed.values_mut() {
@@ -472,7 +471,6 @@ impl LiveFrame {
         }
         candidate.set_window(state);
         let _ = tx.publish();
-        scope.commit();
         Ok(())
     }
 
@@ -533,7 +531,7 @@ impl LiveFrame {
     /// rows only: its hidden margin keeps the history it holds — an existing column's own
     /// values converted losslessly into `values.dtype()` (including exact numeric
     /// narrowing) — or, for a new column, missing values.
-    pub fn prepare_whole_column_in(
+    pub fn prepare_whole_column(
         &self,
         name: &str,
         values: Column,
@@ -557,8 +555,11 @@ impl LiveFrame {
                 values.len()
             )));
         }
-        let mut input = budget.scope();
-        values.admit_storage_in(&mut input)?;
+        let _leases = {
+            let mut input = budget.scope();
+            values.admit_storage_in(&mut input)?;
+            input.commit_leased()
+        };
         let dtype = values.dtype();
         let hidden_msg = || {
             format!(
@@ -568,9 +569,9 @@ impl LiveFrame {
         };
         let (col, protected_rows) = match self.frame.column(name) {
             Ok(old) => {
-                let hidden = crate::exec::slice_operand(old, 0, start, &mut input)?;
+                let hidden = crate::exec::slice_operand(old, 0, start, budget)?;
                 let mut kept = hidden
-                    .convert_lossless(dtype, &mut input)
+                    .convert_lossless(dtype, budget)
                     .map_err(|error| match error {
                         VolasError::Memory(_) => error,
                         _ => error.with_message(hidden_msg()),
@@ -588,21 +589,25 @@ impl LiveFrame {
                 } else {
                     !self.is_computed(name) && hidden.dtype() == kept.dtype()
                 };
-                kept.append_in_budget(&values, &mut input)?;
+                kept.append_in_budget(&values, budget)?;
                 (kept, if preserves_raw { start } else { 0 })
             }
             Err(_) => {
-                let joined = Column::join_segments_in(
-                    &[
-                        volas_core::column::ColumnSegment::Missing(start),
-                        volas_core::column::ColumnSegment::Slice(&values, 0..values.len()),
-                    ],
-                    &mut input,
-                )?;
+                let mut scope = budget.scope();
+                let joined = {
+                    let mut sink = scope.sink("windowed column padding");
+                    volas_core::column::join::join_segments_in(
+                        &[
+                            volas_core::column::ColumnSegment::Missing(start),
+                            volas_core::column::ColumnSegment::Slice(&values, 0..values.len()),
+                        ],
+                        &mut sink,
+                    )?
+                };
+                scope.commit();
                 (joined, 0)
             }
         };
-        input.commit();
         Ok((col, protected_rows))
     }
 }
@@ -680,7 +685,7 @@ mod tests {
     fn install_window_rejects_existing_cached_column_exceeding_margin() {
         let mut live = sample_live(10);
         let ast = bind_ast(&live, "ma:8");
-        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut budget = volas_core::MemoryBudget::unbounded();
         live.install_computed(
             "ma:8",
             ast,
@@ -719,16 +724,16 @@ mod tests {
         .unwrap();
         let live = LiveFrame::with_window(df, WindowState::new(2, 3).unwrap()).unwrap();
 
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::unbounded();
         let (col, protected) = live
-            .prepare_whole_column_in("exact", Column::f32(vec![10.0, 20.0]), &mut budget)
+            .prepare_whole_column("exact", Column::f32(vec![10.0, 20.0]), &mut budget)
             .unwrap();
         assert_eq!(col.dtype(), DType::F32);
         assert_eq!(col.len(), 5);
         assert_eq!(protected, 3);
 
         let err = live
-            .prepare_whole_column_in("lossy", Column::f32(vec![10.0, 20.0]), &mut budget)
+            .prepare_whole_column("lossy", Column::f32(vec![10.0, 20.0]), &mut budget)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -736,13 +741,13 @@ mod tests {
         ));
 
         let (nan_col, nan_protected) = live
-            .prepare_whole_column_in("with_nan", Column::f32(vec![10.0, 20.0]), &mut budget)
+            .prepare_whole_column("with_nan", Column::f32(vec![10.0, 20.0]), &mut budget)
             .unwrap();
         assert_eq!(nan_col.dtype(), DType::F32);
         assert_eq!(nan_protected, 3);
 
         let (new_col, new_protected) = live
-            .prepare_whole_column_in("brand_new", Column::i64(vec![7, 8]), &mut budget)
+            .prepare_whole_column("brand_new", Column::i64(vec![7, 8]), &mut budget)
             .unwrap();
         assert_eq!(new_col.len(), 5);
         assert_eq!(new_protected, 0);
@@ -751,7 +756,7 @@ mod tests {
         assert!(new_col.is_valid(3));
 
         let bad_len = live
-            .prepare_whole_column_in("exact", Column::f64(vec![1.0, 2.0, 3.0]), &mut budget)
+            .prepare_whole_column("exact", Column::f64(vec![1.0, 2.0, 3.0]), &mut budget)
             .unwrap_err();
         assert!(matches!(
             bad_len,

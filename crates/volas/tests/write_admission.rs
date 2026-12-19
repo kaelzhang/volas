@@ -33,7 +33,7 @@ fn open_period_rejects_unadmitted_schema_atomically() {
     let index = |t| Some(Index::new(None, IndexKind::Datetime(vec![t].into(), Tz::Utc)).unwrap());
     let seed = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], index(1)).unwrap();
     let bad = DataFrame::new(vec!["x".into()], vec![Column::str(vec!["bad".into()])], index(2)).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut forming = FormingBar::from_bars(seed, volas::TimeFrame::Min1, AggSpec::ohlcv(), &mut budget).unwrap();
     assert!(forming.fold_bar(&bad, 0, &mut budget).is_err());
     assert_eq!(forming.bars().unwrap().index().len(), forming.bars().unwrap().height());
@@ -46,7 +46,7 @@ fn invalid_column_write(action: usize) {
     let src = Column::i64(vec![9]);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
         0 => col.set_last_from(&src, 1),
-        _ => col.write_rows(3, &src, &MemoryBudget::host_default()),
+        _ => col.write_rows(3, &src, &mut MemoryBudget::unbounded()),
     }));
     assert!(result.is_ok(), "action {action} panicked");
     assert!(result.unwrap().is_err());
@@ -61,7 +61,7 @@ fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
     let make = |name: &str, value, time| DataFrame::new(vec![name.into()], vec![Column::i64(vec![value])],
         Some(Index::new(None, IndexKind::Datetime(vec![time].into(), Tz::Utc)).unwrap())).unwrap();
     let seed = make("close", 1, 1);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (_, forming) = Cumulator::from_frame(&seed, volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
     let mut forming = forming.unwrap();
     let before = forming.refold(&mut budget).unwrap();
@@ -73,7 +73,7 @@ fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
 fn aggregate_restart_cannot_publish_an_unchecked_shape() {
     let index = || Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap());
     let seed = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])], index()).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (_, forming) = Cumulator::from_frame(&seed, volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
     let mut forming = forming.unwrap();
     let before = forming.refold(&mut budget).unwrap();
@@ -93,7 +93,7 @@ fn make_close_bar(time: i64, value: i64) -> DataFrame {
 
 #[test]
 fn aggregate_push_rejects_a_different_period() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
     let mut forming = forming.unwrap();
     // Same-period bar is rejected by rollover; next-period bar produces RolledOver, not Updated.
@@ -106,7 +106,7 @@ fn aggregate_push_rejects_a_different_period() {
 
 #[test]
 fn aggregate_push_rejects_a_false_resend() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
     let mut forming = forming.unwrap();
     let FoldOutcome::Updated { replaced_last_fine, .. } = forming.fold_bar(&make_close_bar(2, 9), 0, &mut budget).unwrap() else {
@@ -117,7 +117,7 @@ fn aggregate_push_rejects_a_false_resend() {
 
 #[test]
 fn aggregate_push_rejects_an_older_bar() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
     let mut forming = forming.unwrap();
     let before = forming.refold(&mut budget).unwrap();
@@ -140,7 +140,7 @@ fn aggregate_admissions_preserve_schema_grid_and_latest_bar() {
     let make = |time, values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values.clone())],
         Some(Index::new(None, IndexKind::Datetime((0..values.len()).map(|i| time + i as i64).collect(), Tz::Utc)).unwrap())).unwrap();
     let spec = AggSpec::ohlcv();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let (_, forming) = Cumulator::from_frame(&make(1, vec![1]), volas::TimeFrame::Min1, spec.clone()).unwrap().into_parts(&mut budget).unwrap();
     let mut forming = forming.unwrap();
     assert!(forming.fold_bar(&make(2, vec![]), 0, &mut budget).is_err());

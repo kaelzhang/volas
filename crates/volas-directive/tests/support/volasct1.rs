@@ -224,10 +224,14 @@ impl Volasct1Record {
 }
 
 pub fn encode_column(col: &Column, budget: &mut MemoryBudget) -> Vec<u8> {
-    let scope = budget.scope();
-    let ws = scope.workspace("test column record");
-    let mut out: AdmittedVec<u8> = ws.vec(64).expect("admit vec");
-    col.encode_record(&mut out, &ws).expect("encode column");
+    let mut scope = budget.scope();
+    let out = {
+        let mut sink = scope.sink("test column record");
+        let mut out: AdmittedVec<u8> = sink.vec(64).expect("admit vec");
+        col.encode_record(&mut out, &mut sink).expect("encode column");
+        out
+    };
+    scope.commit();
     out.as_slice().to_vec()
 }
 

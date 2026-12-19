@@ -21,7 +21,7 @@ impl PyDataFrame {
     /// (`display.max_rows` / `min_rows`) with a `[N rows x M columns]` footer.
     /// `str` and `repr` are identical.
     pub(crate) fn __repr__(&self) -> PyResult<String> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let df = view.as_ref();
         let truncate = crate::format::repr_row_truncation(df.height());
@@ -33,9 +33,20 @@ impl PyDataFrame {
             dimensions: Dimensions::OnTruncate,
             truncate,
         };
-        let mut cols = display_columns(df.width(), &mut budget)?;
-        cols.extend(0..df.width());
-        render_frame_in(df, &cols, &opts, &budget)
+        let col_pos = {
+            let mut scope = budget.scope();
+            let cols = {
+                let mut sink = scope.sink("display columns");
+                let mut cols = sink.vec(df.width()).map_err(pyerr)?;
+                for pos in 0..df.width() {
+                    cols.try_push(pos, &mut sink).map_err(pyerr)?;
+                }
+                cols
+            };
+            scope.commit();
+            cols
+        };
+        render_frame_in(df, col_pos.as_slice(), &opts, &budget)
     }
 
     pub(crate) fn __str__(&self) -> PyResult<String> {
@@ -60,26 +71,34 @@ impl PyDataFrame {
         #[pyo3(from_py_with = crate::convert::extract_optional_count)] min_rows: Option<crate::convert::PyCount>,
         show_dimensions: bool,
     ) -> PyResult<String> {
-        let mut budget = MemoryBudget::host_default();
-        let mut selectors = budget.scope();
+        let mut budget = MemoryBudget::tracked();
         let columns = columns.map(|columns| {
-            crate::sequence::argument_strings_in(columns, "columns", "column labels", &mut selectors)
+            crate::sequence::argument_strings_held(columns, "columns", "column labels", &mut budget)
         }).transpose()?;
         let max_rows = max_rows.map(|n| n.into_non_negative("max_rows")).transpose()?;
         let min_rows = min_rows.map(|n| n.into_non_negative("min_rows")).transpose()?;
-        selectors.mark_transient();
-        let view = self.data_view(&mut selectors)?;
+        let view = self.data_view(&mut budget)?;
         let df = view.as_ref();
         let ff = parse_ff(float_format)?;
-        let mut col_pos = display_columns(columns.as_ref().map_or(df.width(), Vec::len), &mut selectors)?;
-        if let Some(columns) = columns {
-            for name in columns {
-                col_pos.push(Self::column_position(df, &name)?);
-            }
-        } else {
-            col_pos.extend(0..df.width());
-        }
-        selectors.commit();
+        let col_pos = {
+            let mut selectors = budget.scope();
+            let col_pos = {
+                let mut sink = selectors.sink("display columns");
+                let mut col_pos = sink.vec(columns.as_ref().map_or(df.width(), |(cols, _)| cols.len())).map_err(pyerr)?;
+                if let Some((columns, _guard)) = columns {
+                    for name in columns {
+                        col_pos.try_push(Self::column_position(df, &name)?, &mut sink).map_err(pyerr)?;
+                    }
+                } else {
+                    for pos in 0..df.width() {
+                        col_pos.try_push(pos, &mut sink).map_err(pyerr)?;
+                    }
+                }
+                col_pos
+            };
+            selectors.commit();
+            col_pos
+        };
         let truncate = crate::format::row_truncation(df.height(), max_rows, min_rows);
         let opts = DisplayOpts {
             header,
@@ -93,23 +112,17 @@ impl PyDataFrame {
             },
             truncate,
         };
-        render_frame_in(df, &col_pos, &opts, &budget)
+        render_frame_in(df, col_pos.as_slice(), &opts, &budget)
     }
 
     /// Rich HTML table for Jupyter (`_repr_html_`). pandas defines this only on
     /// DataFrame — a Series falls back to its text repr — so volas matches and
     /// exposes it on DataFrame alone.
     pub(crate) fn _repr_html_(&self) -> PyResult<String> {
-        let mut budget = MemoryBudget::host_default();
+        let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         render_frame_html(&view, &budget)
     }
-}
-
-fn display_columns(count: usize, budget: &mut MemoryBudget) -> PyResult<Vec<usize>> {
-    let ws = budget.workspace("display columns");
-    let positions = ws.vec(count).map_err(pyerr)?;
-    Ok(positions.into_parts().0)
 }
 
 /// The empty-frame placeholder (pandas's `Empty DataFrame\nColumns: [...]\n
@@ -129,7 +142,7 @@ pub(crate) fn empty_frame(
     let bytes = prefix.len() + middle.len() + 1 + footer.len() + 2 * col_pos.len().saturating_sub(1)
         + 2 * shown.saturating_sub(1) + if opts.truncate.is_some() { 3 } else { 0 };
     let floor = bytes as u128 + names.clone().map(|name| name.len() as u128).sum::<u128>();
-    let _floor_guard = budget.workspace("rendered text bytes").reserve(shown, floor).map_err(pyerr)?;
+    let _floor_guard = crate::frame_budget::reserve_shared(budget, shown, floor, "rendered text bytes")?;
     let bytes = floor + head.clone().chain(tail.clone())
         .map(|i| volas_io::index_label_csv(df.index(), i).len() as u128).sum::<u128>();
     drop(_floor_guard);
@@ -175,13 +188,14 @@ mod tests {
         };
         let cap = expected.len() as u64;
         Python::attach(|py| {
-            let budget = MemoryBudget::with_cap(Some(cap));
+            let budget = MemoryBudget::with_cap(cap);
             assert_eq!(render_frame_in(&frame, &[1, 0], &opts, &budget).unwrap(), expected);
-            let budget = MemoryBudget::with_cap(Some(cap - 1));
-            let before = budget.committed();
+            let handle = volas_core::BudgetLedgerHandle::with_cap(cap - 1);
+            let budget = handle.open_budget();
+            let before = handle.committed();
             let error = render_frame_in(&frame, &[1, 0], &opts, &budget).unwrap_err();
             assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            assert_eq!(budget.committed(), before);
+            assert_eq!(handle.committed(), before);
         });
     }
 }

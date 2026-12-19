@@ -48,7 +48,7 @@ pub(crate) fn column_to_numpy<'py>(
     col: &Column,
     fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    column_to_numpy_in(py, col, fill, &volas_core::MemoryBudget::host_default())
+    column_to_numpy_in(py, col, fill, &volas_core::MemoryBudget::tracked())
 }
 
 pub(crate) fn column_to_numpy_in<'py>(
@@ -564,160 +564,8 @@ pub(crate) fn matrix_to_numpy<'py>(
     Ok(out)
 }
 
-pub(crate) fn masked_plan(
-    py: Python<'_>,
-    cols: &[Column],
-    height: usize,
-    frame: bool,
-) -> PyResult<ExportPlan> {
-    if frame {
-        return Ok(MatrixPlan::new(py, cols, height, None, true)?.buffers);
-    }
-    let col = &cols[0];
-    let mut plan = ExportPlan::new(height);
-    if col.dtype() == DType::Utf8 {
-        plan.object_array(height, crate::pyheap::cell_objects(py, col)?);
-    } else {
-        plan.hold(Buffer::Values {
-            cells: height,
-            itemsize: source_dtype_size(col.dtype()),
-        });
-    }
-    plan.hold(Buffer::Mask(height));
-    Ok(plan)
-}
-
-pub(crate) fn to_masked<'py>(
-    py: Python<'py>,
-    cols: &[Column],
-    height: usize,
-    frame: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    to_masked_in(py, cols, height, frame, &volas_core::MemoryBudget::host_default())
-}
-
-pub(crate) fn to_masked_in<'py>(
-    py: Python<'py>,
-    cols: &[Column],
-    height: usize,
-    frame: bool,
-    budget: &volas_core::MemoryBudget,
-) -> PyResult<Bound<'py, PyAny>> {
-    let (data, mask) = if frame {
-        let MatrixPlan { target, cells, buffers } = MatrixPlan::new(py, cols, height, None, true)?;
-        let mut build = buffers.admit_in("masked array cells", budget)?;
-        let data = target.build_matrix(py, &mut build, cols, height, cells)?;
-        let mask = build.values_matrix(
-            py,
-            || matrix_cells(cols, height, cells, |col, row| !col.is_valid(row)),
-            height,
-            cols.len(),
-        )?;
-        build.finish()?;
-        (data, mask)
-    } else {
-        let col = &cols[0];
-        let plan = masked_plan(py, cols, height, false)?;
-        let mut build = plan.admit_in("masked array cells", budget)?;
-        let data = build_default(py, &mut build, col, None)?;
-        let mask = build.mask(py, col)?;
-        build.finish()?;
-        (data, mask)
-    };
-    let kwargs = pyo3::types::PyDict::new(py);
-    kwargs.set_item("mask", mask)?;
-    kwargs.set_item("copy", false)?;
-    kwargs.set_item("shrink", false)?;
-    py.import("numpy.ma")?
-        .getattr("MaskedArray")?
-        .call((data,), Some(&kwargs))
-}
-
-pub(super) fn object_export_plan(
-    py: Python<'_>,
-    cols: &[Column],
-    height: usize,
-) -> PyResult<ExportPlan> {
-    let cells = admit_shape(&[height, cols.len()], size_of::<usize>())?;
-    let mut plan = ExportPlan::new(cells);
-    list_objects(py, &mut plan, cols, cells)?;
-    Ok(plan)
-}
-
-fn list_objects(
-    py: Python<'_>,
-    plan: &mut ExportPlan,
-    cols: &[Column],
-    cells: usize,
-) -> PyResult<()> {
-    let objects = cols
-        .iter()
-        .map(|col| crate::pyheap::cell_objects(py, col))
-        .sum::<PyResult<u128>>()?;
-    plan.object_array(cells, objects);
-    Ok(())
-}
-
-pub(super) fn object_array<'py>(
-    py: Python<'py>,
-    build: &mut Build,
-    cols: &[Column],
-    height: usize,
-    frame: bool,
-    fill: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let width = cols.len();
-    let array = build.object_array(py, height * width, |i| {
-        let (col, row) = (&cols[i % width], i / width);
-        if let Some(fill) = fill.filter(|_| !col.is_valid(row)) {
-            return Ok(fill.clone().unbind());
-        }
-        scalar_to_py(py, col, row)
-    })?;
-    if frame {
-        array.call_method1("reshape", ((height, width),))
-    } else {
-        Ok(array)
-    }
-}
-
-/// Fill NumPy holes, preserving a Timestamp's UTC nanoseconds for datetime64.
-pub(crate) fn set_numpy_missing<'py>(
-    destination: &Bound<'py, PyAny>,
-    mask: &Bound<'py, PyAny>,
-    value: &Bound<'py, PyAny>,
-) -> PyResult<()> {
-    if let Some(stamp) = crate::convert::borrowed::<crate::scalar::PyTimestamp>(value)? {
-        if crate::array_like::dtype_kind(destination)?
-            == Some(crate::array_like::NumpyKind::Instant)
-        {
-            let py = destination.py();
-            let scalar = crate::scalar::numpy_module(py)?
-                .call_method1("datetime64", (stamp.ns, "ns"))?;
-            return destination.set_item(mask, scalar);
-        }
-    }
-    destination.set_item(mask, value)
-}
-
-pub(crate) fn requested_descr<'py>(
-    py: Python<'py>,
-    spec: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyArrayDescr>> {
-    use pyo3::exceptions::{PyTypeError, PyValueError};
-    let supplied = explicit::dtype_attribute(spec)?;
-    let dtype = supplied.as_ref().unwrap_or(spec);
-    let parsed = crate::scalar::numpy_module(py)?.call_method1("dtype", (dtype,)).or_else(|err| {
-        if err.traceback(py).is_none() && (err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyValueError>(py)) {
-            let repr = spec.repr()?;
-            return Err(pyerr(volas_core::VolasError::UnsupportedDType(format!("unknown dtype {repr}"))));
-        }
-        Err(err)
-    })?;
-    let descr = parsed.cast_into::<PyArrayDescr>()?;
-    crate::export_target::reject_void_dtype(&descr)?;
-    Ok(descr)
-}
+mod masked;
+pub(crate) use masked::*;
 
 struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build, &'a volas_core::MemoryBudget);
 
@@ -758,11 +606,9 @@ impl<'py> NumpyExport<'py, '_> {
         self.1.values(
             self.0,
             || {
-                let mut values = v
-                    .into_admitted_vec(&self.2.workspace("NumPy array cells"))
-                    .map_err(pyerr)?
-                    .into_parts()
-                    .0;
+                let mut values = crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
+                    Ok(v.into_admitted_vec(sink).map_err(pyerr)?.into_parts().0)
+                })?;
                 valid.fill_missing(&mut values, nan);
                 Ok(values)
             },
@@ -778,10 +624,9 @@ impl<'py> NumpyExport<'py, '_> {
         self.1.values(
             self.0,
             || {
-                Ok(v.into_admitted_vec(&self.2.workspace("NumPy array cells"))
-                    .map_err(pyerr)?
-                    .into_parts()
-                    .0)
+                crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
+                    Ok(v.into_admitted_vec(sink).map_err(pyerr)?.into_parts().0)
+                })
             },
             n,
         )
@@ -805,151 +650,4 @@ fn string_array<'py>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pyo3::exceptions::PyMemoryError;
-    use pyo3::types::PyString;
-    use volas_core::{Index, IndexKind, Tz};
-
-    #[test]
-    fn matrix_export_uses_one_row_major_destination() {
-        use numpy::{PyArrayMethods, PyUntypedArrayMethods};
-
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let n = 30_000;
-            let cols = vec![Column::f64(vec![1.0; n]), Column::f64(vec![-0.0; n])];
-            let source = volas_core::DataFrame::new(vec!["high".into(), "low".into()], cols, None).unwrap();
-            let frame = crate::frame::PyDataFrame::plain(source).unwrap();
-            let export = || frame.to_numpy(py, None, None).unwrap();
-            let _ = export();
-            let (array, calls, bytes) = crate::entry_budget::measure_layout(
-                n * 2 * size_of::<f64>(), align_of::<f64>(),
-                export,
-            );
-            assert_eq!((calls, bytes), (1, 480_000));
-            let array = array.cast::<numpy::PyArray2<f64>>().unwrap();
-            assert_eq!(array.shape(), &[n, 2]);
-            assert!(array.is_c_contiguous());
-            let handle = array.readonly();
-            let values = handle.as_slice().unwrap();
-            assert_eq!(values[1].to_bits(), (-0.0f64).to_bits());
-            assert_eq!(size_of_val(values), 480_000);
-            assert!(values.chunks_exact(2).all(|row| row[0] == 1.0 && row[1].to_bits() == (-0.0f64).to_bits()));
-
-            let (_, (_, allocated_bytes)) = crate::entry_budget::measure_native_matrix(export);
-            assert!((480_000..484_096).contains(&allocated_bytes), "{allocated_bytes}");
-        });
-    }
-
-    #[test]
-    fn mixed_row_major_export_preserves_float_words_and_ignores_missing_integer_payload() {
-        use numpy::{PyArrayMethods, PyUntypedArrayMethods};
-
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let dtype = PyString::new(py, "float64").into_any();
-            let valid = Validity::from_valid_iter(2, [false, true]).unwrap();
-            let integers = Column::from_i64_buffer(vec![i64::MAX, 1 << 53].into(), valid).unwrap();
-            let columns = [integers, Column::f64(vec![-0.0, 1.5])];
-            let matrix = columns_to_numpy_with(
-                py, &columns, ColumnNames::Single(None), 2, &dtype, None, true,
-            ).unwrap();
-            let matrix = matrix.cast::<numpy::PyArray2<f64>>().unwrap();
-            assert_eq!(matrix.shape(), &[2, 2]);
-            let matrix = matrix.readonly();
-            let values = matrix.as_slice().unwrap();
-            assert!(values[0].is_nan());
-            assert_eq!(values[1].to_bits(), (-0.0f64).to_bits());
-            assert_eq!(values[2], (1_u64 << 53) as f64);
-            assert_eq!(values[3], 1.5);
-
-            let nan = f64::from_bits(0xfff8_0000_0000_0024);
-            let columns = [
-                Column::f64(vec![-0.0, nan, 1.0]),
-                Column::f32(vec![-0.0, f32::NAN, f32::from_bits(1)]),
-                Column::i64_from_options([Some(1 << 53), None, Some(-2)]),
-                Column::bool_from_options([None, Some(false), Some(true)]),
-            ];
-            let matrix = columns_to_numpy_with(
-                py, &columns, ColumnNames::Single(None), 3, &dtype, None, true,
-            ).unwrap();
-            let matrix = matrix.cast::<numpy::PyArray2<f64>>().unwrap();
-            assert_eq!(matrix.shape(), &[3, 4]);
-            let expected = [
-                -0.0, -0.0, (1_u64 << 53) as f64, f64::NAN,
-                nan, f64::NAN, f64::NAN, 0.0,
-                1.0, 2.0f64.powi(-149), -2.0, 1.0,
-            ];
-            assert!(matrix.readonly().as_slice().unwrap().iter().map(|value| value.to_bits())
-                .eq(expected.map(f64::to_bits)));
-        });
-    }
-
-    #[test]
-    fn export_allocations_return_memory_error_when_allocator_refuses() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let n = 1024;
-            let cols = [Column::f64(vec![1.0; n]), Column::f64(vec![2.0; n])];
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                2 * n * size_of::<f64>(),
-                align_of::<f64>(),
-                || matrix_to_numpy(py, &cols, n, None, &volas_core::MemoryBudget::host_default()),
-            );
-            assert!(fired, "expected matrix_cells allocation to hit refusal");
-            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
-
-            let col = Column::f64(vec![1.0; n]);
-            let mut build = masked_plan(py, std::slice::from_ref(&col), n, false)
-                .unwrap()
-                .admit("test masked")
-                .unwrap();
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                n * size_of::<f64>(),
-                align_of::<f64>(),
-                || build_default(py, &mut build, &col, None),
-            );
-            assert!(fired, "expected encoded allocation to hit refusal");
-            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
-
-            let dt_index = Index::new(
-                None,
-                IndexKind::Datetime((0..n as i64).collect::<Vec<_>>().into(), Tz::Naive),
-            )
-            .unwrap();
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                n * size_of::<i64>(),
-                align_of::<i64>(),
-                || crate::convert::index_values(py, &dt_index),
-            );
-            assert!(fired, "expected datetime index copy to hit refusal");
-            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
-
-            let i32_col = Column::i32(vec![1; n]);
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                n * size_of::<f64>(),
-                align_of::<f64>(),
-                || encoded_f64(&i32_col, f64::NAN),
-            );
-            assert!(fired, "expected encoded_f64 allocation to hit refusal");
-            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
-
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                n * size_of::<i64>(),
-                align_of::<i64>(),
-                || encoded_i64(&i32_col, 0),
-            );
-            assert!(fired, "expected encoded_i64 allocation to hit refusal");
-            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
-
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                n * size_of::<bool>(),
-                align_of::<bool>(),
-                || i32_col.validity_mask(false).map_err(pyerr),
-            );
-            assert!(fired, "expected validity_mask(false) allocation to hit refusal");
-            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
-        });
-    }
-}
+mod tests;

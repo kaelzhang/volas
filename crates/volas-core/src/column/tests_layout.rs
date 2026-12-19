@@ -154,7 +154,7 @@ fn row_order_is_exact_and_missing_aware() {
 
 #[test]
 fn reduction_scalars_keep_bool_and_missing() {
-    let mut budget = crate::MemoryBudget::host_default();
+    let mut budget = crate::MemoryBudget::tracked();
     let bools = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))], &mut budget).unwrap();
     assert_eq!((bools.dtype(), bools.truth_at(0), bools.is_valid(1)), (DType::Bool, Some(true), false));
     let mixed = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))], &mut budget).unwrap();
@@ -165,18 +165,22 @@ fn reduction_scalars_keep_bool_and_missing() {
 
 #[test]
 fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
-    let workspace = crate::MemoryBudget::host_default().workspace("test joined column bytes");
+    let mut budget = crate::MemoryBudget::unbounded();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("test joined column bytes");
     let bools = Column::bool(vec![true])
-        .join_lossless_in(&Column::bool_from_options([None, Some(false)]), &workspace, 0).unwrap();
+        .join_lossless_in(&Column::bool_from_options([None, Some(false)]), &mut sink, 0).unwrap();
     assert_eq!((bools.dtype(), bools.len(), bools.is_valid(1)), (DType::Bool, 3, false));
-    let mixed = Column::i64(vec![1 << 53]).join_lossless_in(&Column::bool(vec![true]), &workspace, 0).unwrap();
+    let mixed = Column::i64(vec![1 << 53]).join_lossless_in(&Column::bool(vec![true]), &mut sink, 0).unwrap();
     assert_eq!(mixed, Column::i64(vec![1 << 53, 1]));
-    let floats = Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![2]), &workspace, 0).unwrap();
+    let floats = Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![2]), &mut sink, 0).unwrap();
     assert_eq!(floats, Column::f64(vec![0.5, 2.0]));
-    assert!(Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![(1 << 53) + 1]), &workspace, 0).is_err());
+    assert!(Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![(1 << 53) + 1]), &mut sink, 0).is_err());
+    drop(sink);
+    scope.commit();
     let segments = [];
-    let mut join_budget = MemoryBudget::host_default();
-    let none = Column::join_segments_in(&segments, &mut join_budget).unwrap();
+    let mut join_budget = MemoryBudget::unbounded();
+    let none = Column::join_segments_in_budget(&segments, &mut join_budget).unwrap();
     assert_eq!((none.dtype(), none.len()), (DType::F64, 0));
 }
 
@@ -321,7 +325,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
         assert!(matches!(f64_col.rank(RankMethod::Average, true, false), Err(VolasError::Memory(_))), "stats rank");
     }
     assert!(matches!(
-        f64_col.unary_in_budget(UnaryOp::CumMax, &mut MemoryBudget::with_cap(Some(8))),
+        f64_col.unary_in_budget(UnaryOp::CumMax, &mut MemoryBudget::with_cap(8)),
         Err(VolasError::Memory(_))
     ));
 
@@ -343,7 +347,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     }
     {
         let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap().unwrap();
-        assert!(matches!(plan.run_in_budget(&mut MemoryBudget::with_cap(Some(8))), Err(VolasError::Memory(_))));
+        assert!(matches!(plan.run_in_budget(&mut MemoryBudget::with_cap(8)), Err(VolasError::Memory(_))));
     }
 
     // 4. column/kernels.rs: bool_running, shift_fill, clip_vec
@@ -371,7 +375,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
             f64_col.arith_in_budget(
                 Operand::Cell { cell: &cell, reflected: false },
                 ArithOp::Bin(BinOp::Add),
-                &mut MemoryBudget::host_default(),
+                &mut MemoryBudget::tracked(),
             ),
             Err(VolasError::Memory(_))
         ), "pair map_rows");
@@ -387,7 +391,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
         assert!(matches!(str_col.cast(DType::F64), Err(VolasError::Memory(_))), "cast str->f64");
     }
     assert!(matches!(
-        str_col.astype_in_budget(CastTarget::DType(DType::F64), &mut MemoryBudget::with_cap(Some(8))),
+        str_col.astype_in_budget(CastTarget::DType(DType::F64), &mut MemoryBudget::with_cap(8)),
         Err(VolasError::Memory(_))
     ));
 
@@ -410,7 +414,11 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     }
     {
         let _g = fail_next_alloc_vec(0);
-        assert!(matches!(i64_col.clone().join_lossless_in(&i64_col, &crate::MemoryBudget::host_default().workspace("joined column bytes"), 0), Err(VolasError::Memory(_))), "lossless join");
+        let mut budget = crate::MemoryBudget::unbounded();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("joined column bytes");
+        assert!(matches!(i64_col.clone().join_lossless_in(&i64_col, &mut sink, 0), Err(VolasError::Memory(_))), "lossless join");
+        drop(sink);
     }
 
     // 8. column/transform.rs: neg, diff, fillna, ffill
@@ -431,7 +439,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
         assert!(matches!(null_f64.unary(UnaryOp::FillDir { forward: true }), Err(VolasError::Memory(_))), "transform ffill");
     }
     assert!(matches!(
-        null_f64.unary_in_budget(UnaryOp::FillDir { forward: true }, &mut MemoryBudget::with_cap(Some(8))),
+        null_f64.unary_in_budget(UnaryOp::FillDir { forward: true }, &mut MemoryBudget::with_cap(8)),
         Err(VolasError::Memory(_))
     ));
 }
@@ -440,7 +448,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
 fn isnan_isfinite_and_na_mask_use_fallible_alloc() {
     use crate::materialization::{fail_next_alloc_vec, MemoryBudget};
     let col = Column::f64(vec![1.0, f64::NAN, f64::INFINITY]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     {
         let _g = fail_next_alloc_vec(0);
         assert!(matches!(col.isnan_in_budget(&mut budget), Err(VolasError::Memory(_))), "isnan");
@@ -466,5 +474,5 @@ fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
         Keep::ValidOrBeyondLimit { limit: None },
         Replacement::Cell(&cell),
     )?
-    .execute(&mut crate::MemoryBudget::host_default())
+    .execute(&mut crate::MemoryBudget::tracked())
 }

@@ -1,10 +1,8 @@
 //! Whole pandas frame construction, including its separately labelled row axis.
 
-use std::collections::HashMap;
-
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
-use volas_core::{BudgetScope, DType, DataFrame, FloatNaNMode, Index, IndexKind, MemoryBudget, MemoryReservation, Tz};
+use volas_core::{AdmittedHashMap, AdmittedVec, DType, DataFrame, FloatNaNMode, Index, IndexKind, MemoryBudget, Tz};
 
 use super::dtype::{declared_dtype, PandasInspectCtx};
 use super::PandasColumnPlan;
@@ -28,50 +26,71 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
     }
 
     let columns = pdf.getattr_opt("columns")?.ok_or_else(type_error)?;
-    let mut budget = MemoryBudget::host_default();
-    let (mut labels, names, labels_debit) = frame_columns(py, &columns, &mut budget)?;
+    let mut budget = MemoryBudget::tracked();
+    let (mut labels, names) = frame_columns(py, &columns, &mut budget)?;
     let is_frame = pdf.is_instance(&pd.getattr("DataFrame")?)?;
     if is_frame {
         for (pos, dtype) in crate::sequence::sequence_iter(&pdf.getattr("dtypes")?)?.enumerate() {
             dtype.and_then(|dtype| declared_dtype(&ctx, &dtype))
                 .and_then(|materializes| check_column_dtype(materializes, None))
                 .inspect_err(|error| {
-                    note_column_declaration_error(py, error, names.get(pos).map(String::as_str));
+                    note_column_declaration_error(py, error, names.as_slice().get(pos).map(String::as_str));
                 })?;
         }
     }
-    for label in &mut labels {
+    for label in labels.as_mut_slice() {
         *label = pdf.get_item(&*label)?;
     }
     if !is_frame {
-        for (series, name) in labels.iter().zip(&names) {
+        for (series, name) in labels.as_slice().iter().zip(names.as_slice()) {
             input_declared(series).and_then(|materializes| check_column_dtype(materializes, None))
                 .inspect_err(|error| note_column_declaration_error(py, error, Some(name)))?;
         }
     }
-    let metadata = budget.scope();
-    let plan_ws = metadata.workspace("pandas column plans");
-    let mut col_plans = plan_ws.vec(names.len()).map_err(pyerr)?;
+    let mut col_plans = {
+        let mut metadata = budget.scope();
+        let plans = {
+            let mut sink = metadata.sink("pandas column plans");
+            sink.vec(names.len()).map_err(pyerr)?
+        };
+        metadata.commit();
+        plans
+    };
     let mut inspected = 0u128;
-    for series in labels {
-        let _pending = metadata.workspace("pandas columns").reserve(0, inspected).map_err(pyerr)?;
-        let plan = PandasColumnPlan::inspect(&ctx, &series, false, mode, &metadata)?;
-        let price = plan.budget();
-        inspected = inspected.saturating_add(price.retained).saturating_add(price.held);
-        col_plans.try_push(plan, &plan_ws).map_err(pyerr)?;
+    {
+        let (labels_vec, _labels_owner) = labels.into_parts();
+        for series in labels_vec {
+            let _pending = crate::frame_budget::reserve_in_budget(
+                &mut budget,
+                0,
+                inspected,
+                "pandas columns",
+            )?;
+            let plan = PandasColumnPlan::inspect(&ctx, &series, false, mode, &budget)?;
+            let price = plan.budget();
+            inspected = inspected.saturating_add(price.retained).saturating_add(price.held);
+            let mut metadata = budget.scope();
+            let mut sink = metadata.sink("pandas column plans");
+            col_plans.try_push(plan, &mut sink).map_err(pyerr)?;
+            drop(sink);
+            metadata.commit();
+        }
     }
     let (col_plans, _col_plans_owner) = col_plans.into_parts();
-    drop(labels_debit);
     let index_plan = if is_range {
         None
     } else {
-        let _pending = metadata.workspace("pandas index").reserve(0, inspected).map_err(pyerr)?;
-        Some(PandasColumnPlan::inspect(&ctx, &idx, true, None, &metadata)?)
+        let _pending = crate::frame_budget::reserve_in_budget(
+            &mut budget,
+            0,
+            inspected,
+            "pandas index",
+        )?;
+        Some(PandasColumnPlan::inspect(&ctx, &idx, true, None, &budget)?)
     };
-    metadata.commit();
     let typed_datetime = index_plan.as_ref().is_some_and(|plan| plan.budget().dtype() == Some(DType::Datetime));
     let (cols, labels, credits) = materialize_plans_in(
-        col_plans, index_plan, None, &names, &mut budget,
+        col_plans, index_plan, None, names.as_slice(), &mut budget,
     )?;
 
     // The index is built as an index directly — never routed through the column
@@ -84,7 +103,7 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
         } else {
             let text = n.str()?;
             let bytes = crate::sequence::Utf8Counter::default().count(&text)?;
-            let _guard = budget.workspace("pandas index name").reserve(1, bytes as u128).map_err(pyerr)?;
+            let _guard = crate::frame_budget::reserve_in_budget(&mut budget, 1, bytes as u128, "pandas index name")?;
             Some(crate::sequence::code_point_copy(&text, "pandas index name")?)
         }
     };
@@ -92,14 +111,16 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
         None => pandas_range_index(&idx, idx_name, &mut budget)?,
         Some(col) => {
             let zone = if typed_datetime { crate::convert::labels_zone(&idx)? } else { None };
-            Index::from_column_tz_in_budget(&col, zone.unwrap_or(Tz::Naive), &budget)
+            Index::from_column_tz_in_budget(&col, zone.unwrap_or(Tz::Naive), &mut budget)
                 .map_err(pyerr)?.with_name(idx_name)
         }
     };
     // Index construction validates labels; keep the named default RangeIndex too.
     drop(credits);
-    let frame = DataFrame::new_in_budget(names, cols, index, &mut budget).map_err(pyerr)?;
-    let live = volas_directive::live::LiveFrame::new_in(frame, &mut budget).map_err(service_pyerr)?;
+    let (names_vec, _names_owner) = names.into_parts();
+    drop(_names_owner);
+    let frame = DataFrame::new_in_budget(names_vec, cols, index, &mut budget).map_err(pyerr)?;
+    let live = volas_directive::live::LiveFrame::new_in_budget(frame, &mut budget).map_err(service_pyerr)?;
     Ok(PyDataFrame::from_live(live))
 }
 
@@ -107,73 +128,34 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, mode: Op
 /// move into the ordered frame-name vector.
 fn frame_columns<'py>(
     py: Python<'py>, columns: &Bound<'py, PyAny>, budget: &mut MemoryBudget,
-) -> PyResult<(Vec<Bound<'py, PyAny>>, Vec<String>, MemoryReservation)> {
+) -> PyResult<(AdmittedVec<Bound<'py, PyAny>>, AdmittedVec<String>)> {
     const ROLE: &str = "pandas column metadata";
     let mut scope = budget.scope();
-    let mut labels = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
-    let mut key_bytes = 0u128;
-    for label in crate::sequence::sequence_iter(columns)? {
-        let label = label?;
-        let text = label.str()?;
-        let len = crate::sequence::Utf8Counter::default().count(&text)?;
-        scope.charge_persistent(1, len as u128, ROLE).map_err(pyerr)?;
-        key_bytes += len as u128;
-        let name = crate::sequence::code_point_copy(&text, ROLE)?;
-        if positions.contains_key(name.as_str()) {
-            let error = crate::errors::val_err(format!("duplicate column name {name:?} after stringification"));
-            note_column_declaration_error(py, &error, Some(&name));
-            return Err(error);
+    let (labels, names) = {
+        let mut sink = scope.sink(ROLE);
+        let mut labels = sink.vec(0).map_err(pyerr)?;
+        let mut positions: AdmittedHashMap<String, usize> = sink.hash_map(0).map_err(pyerr)?;
+        let mut names = sink.vec(0).map_err(pyerr)?;
+        for label in crate::sequence::sequence_iter(columns)? {
+            let label = label?;
+            let text = label.str()?;
+            let len = crate::sequence::Utf8Counter::default().count(&text)?;
+            let _text_res = sink.reserve(1, len as u128).map_err(pyerr)?;
+            let name = crate::sequence::code_point_copy(&text, ROLE)?;
+            if positions.contains_key(name.as_str()) {
+                let error = crate::errors::val_err(format!("duplicate column name {name:?} after stringification"));
+                note_column_declaration_error(py, &error, Some(&name));
+                return Err(error);
+            }
+            positions.try_insert(name.clone(), labels.len(), &mut sink).map_err(pyerr)?;
+            names.try_push(name, &mut sink).map_err(pyerr)?;
+            labels.try_push(label, &mut sink).map_err(pyerr)?;
         }
-        reserve_pandas_metadata(&mut labels, &mut positions, &mut scope)?;
-        positions.insert(name, labels.len());
-        labels.push(label);
-    }
-    let count = labels.len();
-    let names_bytes = count as u128 * size_of::<String>() as u128;
-    let _names_guard = scope.workspace(ROLE).reserve(count, names_bytes).map_err(pyerr)?;
-    let mut names = Vec::new();
-    crate::errors::reserve_exact_vec(&mut names, count, ROLE)?;
-    names.resize_with(count, String::new);
-    for (name, at) in positions {
-        names[at] = name;
-    }
-    drop(scope);
-    let labels_debit = budget.workspace(ROLE).reserve(
-        count, labels.capacity() as u128 * size_of::<Bound<'py, PyAny>>() as u128,
-    ).map_err(pyerr)?;
-    let mut scope = budget.scope();
-    scope.charge_persistent(count, key_bytes + names_bytes, ROLE).map_err(pyerr)?;
+        drop(positions);
+        (labels, names)
+    };
     scope.commit();
-    Ok((labels, names, labels_debit))
-}
-
-fn reserve_pandas_metadata(
-    labels: &mut Vec<Bound<'_, PyAny>>, positions: &mut HashMap<String, usize>, budget: &mut BudgetScope<'_>,
-) -> PyResult<()> {
-    const ROLE: &str = "pandas column metadata";
-    let count = labels.len() + 1;
-    if labels.len() == labels.capacity() {
-        let old = labels.capacity();
-        let capacity = volas_core::materialization::growth_capacity(old, count);
-        let slot = size_of::<Bound<'_, PyAny>>() as u128;
-        let _guard = budget.workspace(ROLE).reserve(count, capacity as u128 * slot).map_err(pyerr)?;
-        let additional = capacity - labels.len();
-        crate::errors::reserve_exact_vec(labels, additional, ROLE)?;
-        drop(_guard);
-        budget.charge_persistent(count, (labels.capacity() - old) as u128 * slot, ROLE).map_err(pyerr)?;
-    }
-    if positions.len() == positions.capacity() {
-        let bytes = volas_core::materialization::hashmap_table_bytes::<String, usize>;
-        let old = bytes(positions.capacity());
-        let _guard = budget.workspace(ROLE).reserve(count, bytes(count)).map_err(pyerr)?;
-        positions
-            .try_reserve(1)
-            .map_err(|_| pyerr(volas_core::materialization::reservation_error(count, ROLE)))?;
-        drop(_guard);
-        budget.charge_persistent(count, bytes(positions.capacity()) - old, ROLE).map_err(pyerr)?;
-    }
-    Ok(())
+    Ok((labels, names))
 }
 
 fn pandas_range_index(idx: &Bound<'_, PyAny>, name: Option<String>, budget: &mut MemoryBudget) -> PyResult<Index> {

@@ -4,6 +4,7 @@
 //! Every negative test builds a `VOLASCT1` record with a valid envelope and
 //! checksum that violates exactly one coordinate or bound invariant.
 
+mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 
@@ -37,13 +38,16 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let committed = budget.committed();
+    let handle = budget
+        .shared_handle()
+        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let committed = handle.committed();
     let err = match LiveFrame::restore(data.clone(), record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        budget.committed(),
+        handle.committed(),
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -52,9 +56,9 @@ fn assert_restore_refused_budget_neutral(
 
 #[test]
 fn origin_overflow_and_float_limit_for_cached_directives_are_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let prices: Vec<f64> = (1..=10).map(f64::from).collect();
-    let mut live = LiveFrame::new_in(close_frame(0, &prices), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
         "ema:20",
         (*parse("ema:20").unwrap()).clone(),
@@ -90,7 +94,7 @@ fn origin_overflow_and_float_limit_for_cached_directives_are_refused() {
     }
 
     // Data-only frame with origin = usize::MAX and 2 rows has unrepresentable end.
-    let data_only_live = LiveFrame::new_in(close_frame(0, &[1.0, 2.0]), &mut budget).unwrap();
+    let data_only_live = LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0]), &mut budget).unwrap();
     let data_only = data_only_live.frame().try_clone_in_budget(&mut budget).unwrap();
     let enc_plain = data_only_live.encode_continuation(&mut budget).unwrap();
     let mut plain_rec = Volasct1Record::decode(enc_plain.as_bytes());
@@ -105,9 +109,9 @@ fn origin_overflow_and_float_limit_for_cached_directives_are_refused() {
 
 #[test]
 fn data_only_origin_past_float_limit_roundtrips_exactly() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let start: u64 = (1_u64 << 53) + 1;
-    let live = LiveFrame::new_in(close_frame(start as i64, &[10.0, 20.0]), &mut budget).unwrap();
+    let live = LiveFrame::new_in_budget(close_frame(start as i64, &[10.0, 20.0]), &mut budget).unwrap();
     let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let mut rec = Volasct1Record::decode(enc.as_bytes());
@@ -124,9 +128,9 @@ fn data_only_origin_past_float_limit_roundtrips_exactly() {
 
 #[test]
 fn origin_zero_with_lead_before_source_history_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let prices: Vec<f64> = (1..=10).map(f64::from).collect();
-    let mut live = LiveFrame::new_in(close_frame(0, &prices), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
         "wma:5",
         (*parse("wma:5").unwrap()).clone(),
@@ -152,9 +156,9 @@ fn origin_zero_with_lead_before_source_history_is_refused() {
 
 #[test]
 fn valid_rows_exceeding_height_or_usize_max_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let prices = vec![3.0_f64; 2_000];
-    let mut live = LiveFrame::new_in(close_frame(0, &prices), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
         "ema:2",
         (*parse("ema:2").unwrap()).clone(),
@@ -186,9 +190,9 @@ fn valid_rows_exceeding_height_or_usize_max_is_refused() {
 
 #[test]
 fn checkpoint_covered_bounds_overflow_empty_and_exact_boundaries() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let series: Vec<f64> = (1..=60).map(f64::from).collect();
-    let mut whole = LiveFrame::new_in(close_frame(0, &series), &mut budget).unwrap();
+    let mut whole = LiveFrame::new_in_budget(close_frame(0, &series), &mut budget).unwrap();
     whole
         .install_computed(
             "ema:5",
@@ -275,9 +279,9 @@ fn checkpoint_covered_bounds_overflow_empty_and_exact_boundaries() {
 
 #[test]
 fn first_present_outside_history_and_rows_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let prices: Vec<f64> = (1..=30).map(f64::from).collect();
-    let mut live = LiveFrame::new_in(close_frame(0, &prices), &mut budget).unwrap();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
         "ema:5",
         (*parse("ema:5").unwrap()).clone(),
@@ -330,7 +334,7 @@ fn first_present_outside_history_and_rows_is_refused() {
 
 #[test]
 fn packed_observation_coordinate_outside_checkpoint_span_is_refused() {
-    let mut budget = MemoryBudget::host_default();
+    let (_budget_handle, mut budget) = support::tracked_budget();
     let name = "ma:4";
     let init = DataFrame::new(
         vec!["close".into()],
@@ -412,8 +416,8 @@ fn unheld_huge_lead_rows_under_tight_budget_is_refused() {
     // From test_pickle_lead_budget.py: unheld lead_rows = (1 << 53) - 10 with empty lead
     // on a 1-row frame under a tight 1 MiB budget cap must be refused (memory or malformed)
     // rather than accepted with an unbounded virtual lead.
-    let mut setup_budget = MemoryBudget::host_default();
-    let mut live = LiveFrame::new_in(close_frame(0, &[1.0]), &mut setup_budget).unwrap();
+    let mut setup_budget = MemoryBudget::unbounded();
+    let mut live = LiveFrame::new_in_budget(close_frame(0, &[1.0]), &mut setup_budget).unwrap();
     live.install_computed(
         "ema:5",
         (*parse("ema:5").unwrap()).clone(),
@@ -437,13 +441,14 @@ fn unheld_huge_lead_rows_under_tight_budget_is_refused() {
     rec.computed[0].checkpoint = None;
     rec.computed[0].lost = None;
 
-    let mut tight = MemoryBudget::with_cap(Some(1 << 20));
-    let committed = tight.committed();
+    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(1 << 20);
+    let mut tight = tight_handle.open_budget();
+    let committed = tight_handle.committed();
     let res = LiveFrame::restore(data, &rec.encode(), &mut tight);
     match res {
         Err(ServiceError::Core(VolasError::Memory(_)) | ServiceError::Continuation(_)) => {}
         Err(other) => panic!("expected MemoryError or Continuation refusal, got {other:?}"),
         Ok(_) => panic!("expected MemoryError or Continuation refusal for huge unheld lead_rows, got Ok"),
     }
-    assert_eq!(tight.committed(), committed);
+    assert_eq!(tight_handle.committed(), committed);
 }

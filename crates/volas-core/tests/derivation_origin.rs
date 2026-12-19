@@ -33,7 +33,7 @@ fn sliced_frame() -> DataFrame {
         ),
     )
     .unwrap();
-    df.slice_rows_in_budget(2, 6, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::host_default()).unwrap()
+    df.slice_rows_in_budget(2, 6, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap()
 }
 
 #[test]
@@ -70,10 +70,10 @@ fn public_tabular_derivations_preserve_heights_and_reject_duplicate_projections(
     assert_eq!(tail.height(), 4);
 
     assert!(matches!(
-        tail.project_in_budget(&["close".into(), "close".into()], 0, 4, &mut volas_core::MemoryBudget::host_default()),
+        tail.project_in_budget(&["close".into(), "close".into()], 0, 4, &mut volas_core::MemoryBudget::unbounded()),
         Err(VolasError::Value(_))
     ));
-    assert_eq!(tail.project_in_budget(&["close".into()], 1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap().height(), 2);
+    assert_eq!(tail.project_in_budget(&["close".into()], 1, 3, &mut volas_core::MemoryBudget::unbounded()).unwrap().height(), 2);
     assert_eq!(tail.select(&["close".into()]).unwrap().height(), 4);
 
     let dropped = tail.drop_columns(&["aux".into()]).unwrap();
@@ -84,16 +84,16 @@ fn public_tabular_derivations_preserve_heights_and_reject_duplicate_projections(
     rename_map.insert("aux".into(), "k".into());
 
     for (derived, expected_height) in [
-        (tail.rename_in_budget(&rename_map, &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
+        (tail.rename_in_budget(&rename_map, &mut volas_core::MemoryBudget::unbounded()).unwrap(), 4),
         (tail.cast_columns(
             &[(tail.require_column_pos("close").unwrap(), CastTarget::DType(DType::F32))],
-            &mut volas_core::MemoryBudget::host_default(),
+            &mut volas_core::MemoryBudget::unbounded(),
         ).unwrap(), 4),
-        (tail.set_index_in_budget("aux", &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
-        (tail.reset_index_in_budget(Some("t"), &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
-        (tail.tz_localize(Some(Tz::Utc), &mut volas_core::MemoryBudget::host_default()).unwrap(), 4),
+        (tail.set_index_in_budget("aux", &mut volas_core::MemoryBudget::unbounded()).unwrap(), 4),
+        (tail.reset_index_in_budget(Some("t"), &mut volas_core::MemoryBudget::unbounded()).unwrap(), 4),
+        (tail.tz_localize(Some(Tz::Utc), &mut volas_core::MemoryBudget::unbounded()).unwrap(), 4),
         (tail.set_index_tz(Tz::Utc).unwrap(), 4),
-        (tail.take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::host_default()).unwrap(), 2),
+        (tail.take_in_budget(&[0, 2], &mut volas_core::MemoryBudget::unbounded()).unwrap(), 2),
     ] {
         assert_eq!(derived.height(), expected_height);
     }

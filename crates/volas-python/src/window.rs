@@ -159,7 +159,7 @@ fn apply(
         Ok::<_, PyErr>(other.inner.data())
     }).transpose()?;
     let data = py.detach(|| {
-        request.run(series.data(), other, &mut MemoryBudget::host_default())
+        request.run(series.data(), other, &mut MemoryBudget::tracked())
     }).map_err(pyerr)?;
     col_to_series(series, data)
 }

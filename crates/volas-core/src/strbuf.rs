@@ -36,49 +36,43 @@ impl StrBuffer {
         data.admit_storage_in(scope)
     }
 
-    pub(crate) fn build_in_budget<'a>(
-        rows: usize, bytes: usize, cells: impl Iterator<Item = Result<&'a str>>,
-        scope: &mut crate::BudgetScope<'_>,
+    pub(crate) fn build_in<'a>(
+        rows: usize,
+        bytes: usize,
+        cells: impl Iterator<Item = Result<&'a str>>,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Self> {
-        let workspace = scope.workspace("string record offsets");
-        let count = rows.checked_add(1)
+        let count = rows
+            .checked_add(1)
             .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-        let mut offsets = workspace.vec(count)?;
-        offsets.try_push(0, &workspace)?;
-        let data_workspace = workspace.with_role("string bytes");
-        let mut data = data_workspace.vec(bytes)?;
+        let mut off_sink = sink.with_role("string record offsets");
+        let mut offsets = off_sink.vec(count)?;
+        offsets.try_push(0, &mut off_sink)?;
+        drop(off_sink);
+        let mut data_sink = sink.with_role("string bytes");
+        let mut data = data_sink.vec(bytes)?;
         for cell in cells {
-            data.try_extend_from_slice(cell?.as_bytes(), &data_workspace)?;
+            data.try_extend_from_slice(cell?.as_bytes(), &mut data_sink)?;
             let offset = i64::try_from(data.len())
                 .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-            offsets.try_push(offset, &workspace)?;
+            let mut off_sink = data_sink.with_role("string record offsets");
+            offsets.try_push(offset, &mut off_sink)?;
+            drop(off_sink);
         }
-        Ok(Self {
-            offsets: Buffer::from_admitted(offsets, &workspace)?,
-            data: Buffer::from_admitted(data, &data_workspace)?,
-        })
+        drop(data_sink);
+        Self::from_admitted_parts_in(offsets, data, sink)
     }
 
-    pub(crate) fn from_admitted_parts(
+    pub(crate) fn from_admitted_parts_in(
         offsets: crate::materialization::AdmittedVec<i64>,
         data: crate::materialization::AdmittedVec<u8>,
-        workspace: &crate::materialization::AdmittedWorkspace,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Self> {
-        let header_bytes = (if offsets.capacity() > 0 { Buffer::<i64>::VEC_OWNER_BYTES as u128 } else { 0 })
-            + (if data.capacity() > 0 { Buffer::<u8>::VEC_OWNER_BYTES as u128 } else { 0 });
-        let mut batch = workspace.with_role("buffer owner").admit_batch(1, header_bytes)?;
-        Self::from_admitted_parts_in_batch(offsets, data, &mut batch)
-    }
-
-    pub(crate) fn from_admitted_parts_in_batch(
-        offsets: crate::materialization::AdmittedVec<i64>,
-        data: crate::materialization::AdmittedVec<u8>,
-        batch: &mut crate::materialization::AdmittedBatch,
-    ) -> Result<Self> {
-        Ok(Self {
-            offsets: batch.take_buffer(offsets)?,
-            data: batch.take_buffer(data)?,
-        })
+        let mut hdr_sink = sink.with_role("buffer owner");
+        let offsets = hdr_sink.buffer(offsets)?;
+        let data = hdr_sink.buffer(data)?;
+        drop(hdr_sink);
+        Ok(Self { offsets, data })
     }
 
     pub(crate) fn repeat(cell: &str, count: usize) -> Result<Self> {
@@ -104,22 +98,24 @@ impl StrBuffer {
     }
 
     /// `count` empty string cells with zero payload bytes (used for all-NA columns),
-    /// funded on `scope`.
+    /// funded on `sink`.
     #[cfg(test)]
     pub(crate) fn empty_cells_in(
         count: usize,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Self> {
         let offsets_len = count
             .checked_add(1)
             .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-        let workspace = scope.workspace("string offsets");
-        let mut offsets = workspace.vec(offsets_len)?;
+        let mut off_sink = sink.with_role("string offsets");
+        let mut offsets = off_sink.vec(offsets_len)?;
         for _ in 0..offsets_len {
-            offsets.try_push(0i64, &workspace)?;
+            offsets.try_push(0i64, &mut off_sink)?;
         }
+        let offsets = off_sink.buffer(offsets)?;
+        drop(off_sink);
         Ok(StrBuffer {
-            offsets: Buffer::from_admitted(offsets, &workspace)?,
+            offsets,
             data: Buffer::empty(),
         })
     }
@@ -344,12 +340,12 @@ impl StrBuffer {
         })
     }
 
-    /// A contiguous sub-range `[start, end)` funded on `scope`.
+    /// A contiguous sub-range `[start, end)` funded on `sink`.
     pub(crate) fn slice_in(
         &self,
         start: usize,
         end: usize,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<StrBuffer> {
         let off = self.offsets.as_slice();
         let count = end - start;
@@ -357,21 +353,18 @@ impl StrBuffer {
         let byte_start = base as usize;
         let byte_end = off[end] as usize;
         let byte_len = byte_end - byte_start;
-        let workspace = scope.workspace("string bytes");
-        let peak = ((count + 1) as u128)
-            .saturating_mul(8)
-            .saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128)
-            .saturating_add(byte_len as u128)
-            .saturating_add(if byte_len > 0 { Buffer::<u8>::VEC_OWNER_BYTES as u128 } else { 0 });
-        drop(workspace.reserve(count + 1, peak)?);
-        let mut offsets = workspace.with_role("string offsets").vec(count + 1)?;
-        offsets.try_push(0, &workspace)?;
+        let mut off_sink = sink.with_role("string offsets");
+        let mut offsets = off_sink.vec(count + 1)?;
+        offsets.try_push(0, &mut off_sink)?;
         for &o in &off[start + 1..=end] {
-            offsets.try_push(o - base, &workspace)?;
+            offsets.try_push(o - base, &mut off_sink)?;
         }
-        let mut data = workspace.vec(byte_len)?;
-        data.try_extend_from_slice(&self.data.as_slice()[byte_start..byte_end], &workspace)?;
-        Self::from_admitted_parts(offsets, data, &workspace)
+        drop(off_sink);
+        let mut data_sink = sink.with_role("string bytes");
+        let mut data = data_sink.vec(byte_len)?;
+        data.try_extend_from_slice(&self.data.as_slice()[byte_start..byte_end], &mut data_sink)?;
+        drop(data_sink);
+        Self::from_admitted_parts_in(offsets, data, sink)
     }
 
     /// Whether [`prepare_growth`](Self::prepare_growth) has nothing to reserve.
@@ -391,25 +384,34 @@ impl StrBuffer {
 
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
-        let mut budget = crate::MemoryBudget::host_default();
+        let mut budget = crate::MemoryBudget::unbounded();
         let mut scope = budget.scope();
         self.prepare_growth_funded(rows, bytes, replaces, &mut scope)?;
         scope.commit();
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_growth_funded(
         &mut self, rows: usize, bytes: usize, replaces: bool, scope: &mut crate::BudgetScope<'_>,
     ) -> Result<()> {
+        let mut sink = scope.sink("string growth");
+        self.prepare_growth_in(rows, bytes, replaces, &mut sink)?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_growth_in(
+        &mut self, rows: usize, bytes: usize, replaces: bool, sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<()> {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
-        self.offsets.try_reserve_from_funded(last + 1, rows, scope)?;
+        crate::column::capacity::reserve_buffer_in(&mut self.offsets, last + 1, rows, sink)?;
         if self.releases_empty_payload(rows, bytes, replaces) {
             self.data = Buffer::empty();
             return Ok(());
         }
         let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
-        self.data.try_reserve_from_funded(start, bytes, scope)
+        crate::column::capacity::reserve_buffer_in(&mut self.data, start, bytes, sink)
     }
 
     /// Append the cells of `items` **in place** — the offset and data buffers grow past
@@ -644,7 +646,7 @@ impl StrBufferBuilder {
     pub fn try_push_in_budget(
         &mut self,
         s: &str,
-        budget: &crate::MemoryBudget,
+        budget: &mut crate::MemoryBudget,
         live_bytes: u128,
     ) -> Result<()> {
         let before = self.capacity_bytes();
@@ -698,7 +700,7 @@ fn reserve_streaming_host<T>(
 fn reserve_streaming<T>(
     values: &mut Vec<T>,
     additional: usize,
-    budget: &crate::MemoryBudget,
+    budget: &mut crate::MemoryBudget,
     live_bytes: u128,
     role: &'static str,
 ) -> Result<()> {
@@ -710,10 +712,15 @@ fn reserve_streaming<T>(
         let target = crate::materialization::growth_capacity(values.capacity(), required);
         let peak = live_bytes
             .saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128));
-        let _guard = budget.workspace(role).reserve(target, peak)?;
+        let mut scope = budget.scope();
+        let mut sink = scope.sink(role);
+        let _guard = sink.reserve(target, peak)?;
         values
             .try_reserve_exact(target - len)
             .map_err(|_| crate::materialization::reservation_error(target - len, role))?;
+        drop(_guard);
+        drop(sink);
+        scope.commit();
     }
     Ok(())
 }
@@ -844,9 +851,11 @@ mod tests {
     #[test]
     fn empty_cells_past_host_memory_and_usize_max_are_refused() {
         let empty_cells = |count: usize| -> Result<StrBuffer> {
-            let mut budget = crate::MemoryBudget::host_default();
+            let mut budget = crate::MemoryBudget::unbounded();
             let mut scope = budget.scope();
-            let out = StrBuffer::empty_cells_in(count, &mut scope)?;
+            let mut sink = scope.sink("string offsets");
+            let out = StrBuffer::empty_cells_in(count, &mut sink)?;
+            drop(sink);
             scope.commit();
             Ok(out)
         };

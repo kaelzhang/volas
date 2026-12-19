@@ -175,7 +175,7 @@ fn slice_index_and_column_alloc_failures_return_memory_error_atomically() {
         let (res, fired) = fail_alloc(1024, 0, || idx.try_slice(128, 256));
         assert!(fired && matches!(res, Err(VolasError::Memory(_))));
         let df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0; 256])], Some(idx)).unwrap();
-        let (res, fired) = fail_alloc(1024, 0, || df.slice_rows_in_budget(128, 256, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::host_default()));
+        let (res, fired) = fail_alloc(1024, 0, || df.slice_rows_in_budget(128, 256, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::unbounded()));
         assert!(fired && matches!(res, Err(VolasError::Memory(_))));
         assert_eq!(df.height(), 256);
     }

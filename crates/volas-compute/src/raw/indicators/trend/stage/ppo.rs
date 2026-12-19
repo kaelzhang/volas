@@ -8,7 +8,7 @@ use super::{MaKind, MaStage, RecursiveKind};
 use crate::raw::indicators::hilbert::{
     mama_decay_scale, mama_seed_scaled, mama_step_one_scaled, MAMA_LOOKBACK, MAMA_STATE_LEN,
 };
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::AllocSink;
 use volas_core::Result as VolasResult;
 use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::ieee::near_decay;
@@ -51,8 +51,7 @@ impl RecursivePpo {
         self,
         data: &[f64],
         origin: usize,
-        bounded: bool,
-        workspace: &AdmittedWorkspace,
+        bounded: bool, workspace: &mut AllocSink<'_, '_>,
     ) -> VolasResult<Vec<f64>> {
         if self.slow.kind().is_kama() && data.iter().copied().any(near_decay) {
             return self.wide_pass(data, origin, workspace);
@@ -92,8 +91,7 @@ impl RecursivePpo {
     fn wide_pass(
         self,
         data: &[f64],
-        origin: usize,
-        workspace: &AdmittedWorkspace,
+        origin: usize, workspace: &mut AllocSink<'_, '_>,
     ) -> VolasResult<Vec<f64>> {
         let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
         if origin.checked_add(data.len()).is_none()
@@ -227,7 +225,7 @@ struct PpoLeg {
 }
 
 impl PpoLeg {
-    fn new(stage: MaStage, workspace: &AdmittedWorkspace) -> VolasResult<Self> {
+    fn new(stage: MaStage, workspace: &mut AllocSink<'_, '_>) -> VolasResult<Self> {
         let MaKind::Recursive(kind) = stage.kind else { unreachable!("recursive PPO stage"); };
         let (prices, _prices_owner) = if stage.period == 1 {
             (Vec::new(), None)
@@ -498,9 +496,10 @@ mod tests {
 
         let ppo = RecursivePpo::new(4, 6, 1).unwrap();
         let data: Vec<f64> = (0..1024).map(|i| 100.0 + i as f64).collect();
-        let budget = MemoryBudget::with_cap(Some(4_000));
-        let workspace = budget.workspace("ppo oom test");
-        let out = ppo.pass(&data, 0, false, &workspace);
+        let mut budget = MemoryBudget::with_cap(4_000);
+        let mut _workspace_scope = budget.scope();
+        let mut workspace = _workspace_scope.sink("ppo oom test");
+        let out = ppo.pass(&data, 0, false, &mut workspace);
         assert!(matches!(out, Err(VolasError::Memory(_))));
     }
 }

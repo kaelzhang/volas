@@ -1,10 +1,13 @@
 //! Boundary contract tests for `IoError` classification (OS I/O vs core data/budget
 //! errors) and zero-leak memory-budget accounting in `volas-io`.
 
+mod support;
+
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use support::{capped_budget, tracked_budget};
+use volas_core::{Column, DataFrame, VolasError};
 use volas_io::{
     read_csv, read_csv_reader_in, write_csv_in, write_csv_path, CsvReadSelection, IoError,
     ReadCsvOptions, WriteCsvOptions,
@@ -41,7 +44,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
     }
 
     // Failing stream reader -> IoError::Io with path == None.
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let selection = CsvReadSelection {
         dates: &[],
         index: None,
@@ -60,7 +63,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
         }
         other => panic!("expected IoError::Io for failing reader, got {other:?}"),
     }
-    assert_eq!(budget.report().committed_bytes, 0);
+    assert_eq!(handle.report().committed_bytes, 0);
 
     // Invalid delimiter -> IoError::Core(VolasError::Value(_)).
     let bad_opts = ReadCsvOptions {
@@ -97,7 +100,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
         matches!(err, IoError::Core(VolasError::Value(_))),
         "expected IoError::Core(Value) for malformed CSV, got {err:?}"
     );
-    assert_eq!(budget.report().committed_bytes, 0);
+    assert_eq!(handle.report().committed_bytes, 0);
 
     // Failing stream writer -> IoError::Io with path == None.
     let df = DataFrame::new(vec!["a".into()], vec![Column::i64(vec![1, 2])], None).unwrap();
@@ -110,7 +113,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
         }
         other => panic!("expected IoError::Io for failing writer, got {other:?}"),
     }
-    assert_eq!(budget.report().committed_bytes, 0);
+    assert_eq!(handle.report().committed_bytes, 0);
 
     // Unwritable file path -> IoError::Io with Some(path).
     let bad_path = Path::new("/no/such/directory/volas_io_contract_out.csv");
@@ -130,7 +133,7 @@ fn csv_read_enforces_tight_budget_and_refunds_to_zero() {
     };
 
     // Tight cap: refuses with IoError::Core(VolasError::Memory(_)) and returns committed_bytes to 0.
-    let mut tight = MemoryBudget::with_cap(Some(256));
+    let (tight_handle, mut tight) = capped_budget(256);
     let err = read_csv_reader_in(
         &csv[..],
         &ReadCsvOptions::default(),
@@ -143,13 +146,13 @@ fn csv_read_enforces_tight_budget_and_refunds_to_zero() {
         "expected memory refusal under tight cap, got {err:?}"
     );
     assert_eq!(
-        tight.report().committed_bytes,
+        tight_handle.report().committed_bytes,
         0,
         "refused CSV read must leave committed_bytes at zero"
     );
 
     // Sufficient cap: succeeds and returns committed_bytes to 0 once the DataFrame is dropped.
-    let mut ample = MemoryBudget::with_cap(Some(256 * 1024));
+    let (ample_handle, mut ample) = capped_budget(256 * 1024);
     let df = read_csv_reader_in(
         &csv[..],
         &ReadCsvOptions::default(),
@@ -161,10 +164,10 @@ fn csv_read_enforces_tight_budget_and_refunds_to_zero() {
     )
     .expect("sufficient budget succeeds");
     assert_eq!((df.height(), df.width()), (3, 3));
-    assert!(ample.report().committed_bytes > 0);
+    assert!(ample_handle.report().committed_bytes > 0);
     drop(df);
     assert_eq!(
-        ample.report().committed_bytes,
+        ample_handle.report().committed_bytes,
         0,
         "dropping CSV DataFrame must refund committed_bytes to zero"
     );

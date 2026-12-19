@@ -71,7 +71,7 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 use volas::{Column, DataFrame, IndicatorOptions, LiveFrame, MemoryBudget};
 use volas::directive::parse;
 
-let mut budget = MemoryBudget::host_default();
+let mut budget = MemoryBudget::unbounded();
 let initial = DataFrame::new(
     vec!["close".into()],
     vec![Column::f64(vec![1.0, 2.0, 3.0])],
@@ -222,7 +222,7 @@ use volas::compute::window::{self, ObsCount, RowSpan, WindowMetric, WindowReques
 use volas::{Column, MemoryBudget, ReductionOptions, VolasError};
 
 let values = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
-let mut budget = MemoryBudget::host_default();
+let mut budget = MemoryBudget::unbounded();
 
 // 便捷函数：2 行向后滚动均值。
 let avg = window::mean(&values, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
@@ -250,23 +250,30 @@ assert!(matches!(err, VolasError::Value(_)));
 
 接受 `&mut volas::MemoryBudget` 的接口（如 `volas::compute::window` 函数、`volas::LiveFrame`、`volas::time::FormingBar` 与 `volas::time::Cumulator` 流式入口）会检查预算覆盖的分配，超出上限前返回 `VolasError::Memory`。
 
-- `MemoryBudget::host_default()`——以宿主机物理内存为上限；
-- `MemoryBudget::with_cap(Option<u64>)`——将上限设为 `min(cap, host_memory)`（不会超过宿主机物理内存）；
-- `budget.limit()`、`budget.committed()` 与 `budget.remaining()`——查看生效上限、当前已提交字节数与剩余容量。
+- `MemoryBudget::unbounded()`——零分配的宿主机物理内存上限（不创建账本）；
+- `MemoryBudget::tracked()`——以宿主机物理内存为上限并启用实时记账（通过对应的 `BudgetLedgerHandle` 查看已提交与峰值字节）；
+- `MemoryBudget::with_cap(max_bytes: u64)`——将上限设为 `min(max_bytes, host_memory)`（不会超过宿主机物理内存）；
+- `BudgetLedgerHandle`——`MemoryBudget` 不实现 `Clone`；可通过 `BudgetLedgerHandle::with_cap(max_bytes)`、`BudgetLedgerHandle::tracked()` 或 `budget.shared_handle()` 构造并在跨线程或并发事务间共享账本，再调用 `handle.open_budget()`；
+- `handle.limit()`、`handle.committed()`、`handle.report()` 与 `handle.reset_peak()`——通过 `BudgetLedgerHandle` 查看生效上限、当前已提交字节数与峰值/拒绝统计（`MemoryReport`），或重置记录的峰值。
 
-在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，驻留字节按数据和状态缓冲区的已分配容量计量，包括列、索引和续算缓冲区的备用容量。`committed()` 记录绑定到该预算的存活对象所持有的缓冲区容量。每个对象有自己的预留额度，包括由 `try_clone`、`slice_rows`、`bounded` 和 `Cumulator::into_parts` 派生的对象。写时复制共享缓冲区按每个持有者的完整容量保守计费。头部压缩或周期切换释放的容量会退回 `remaining()`，对象析构时会退回其全部预留额度。
+在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，驻留字节按数据和状态缓冲区的已分配容量计量，包括列、索引和续算缓冲区的备用容量。`handle.committed()` 记录绑定到该账本的存活对象所持有的缓冲区容量。每个对象有自己的预留额度，包括由 `try_clone`、`slice_rows`、`bounded` 和 `Cumulator::into_parts` 派生的对象。写时复制共享缓冲区按每个持有者的完整容量保守计费。头部压缩或周期切换释放的容量会降低 `handle.committed()` 并重新在上限内可用，对象析构时会退回其全部预留额度。
 
 每个对象的固定元数据，例如指令语法树、名称表和缓存列描述，均在预留范围之外。总堆占用包含这部分分配，因此可能超过预算上限。
 
-返回给调用方的快照（`Cumulator::frame`、`Cumulator::last`、`Cumulator::into_frame` 与产出的 `FormingBar` 行）在所传入的预算上保留其驻留额度，直至该存储的最后一个视图被释放；同一账本上的共享容量只计一次。预留额度在发布状态变更前完成准入，因此包括 `LiveFrame::refresh_cached(None, budget)` 在内的任何操作失败时，对象与 `committed()` 均保持不变。
+返回给调用方的快照（`Cumulator::frame`、`Cumulator::last`、`Cumulator::into_frame` 与产出的 `FormingBar` 行）在所传入的预算上保留其驻留额度，直至该存储的最后一个视图被释放；同一账本上的共享容量只计一次。预留额度在发布状态变更前完成准入，因此包括 `LiveFrame::refresh_cached(None, budget)` 在内的任何操作失败时，对象与 `handle.committed()` 均保持不变。
 
 ```rust
-use volas::MemoryBudget;
+use volas::BudgetLedgerHandle;
 
-let budget = MemoryBudget::with_cap(Some(64 * 1024 * 1024));
-assert!(budget.limit() <= 64 * 1024 * 1024);
-assert_eq!(budget.committed(), 0);
-assert_eq!(budget.remaining(), budget.limit());
+let handle = BudgetLedgerHandle::with_cap(64 * 1024 * 1024);
+let _budget = handle.open_budget();
+assert!(handle.limit() <= 64 * 1024 * 1024);
+assert_eq!(handle.committed(), 0);
+let report = handle.report();
+assert_eq!(report.limit_bytes, handle.limit());
+assert_eq!(report.committed_bytes, 0);
+assert_eq!(report.peak_committed_bytes, 0);
+assert_eq!(report.refusal_count, 0);
 ```
 
 一次性构造与编辑方法（例如 `DataFrame::append`、`Column::append`、`Index::new` 和 `scatter`）按宿主机物理内存上限检查预算覆盖的分配。接收调用方预算的流式方法使用该预算的上限。
@@ -335,7 +342,7 @@ let fine = DataFrame::new(
 
 let spec = AggSpec::ohlcv();
 let batch = cumulate(&fine, TimeFrame::Min5, &spec).unwrap();
-let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+let mut budget = MemoryBudget::with_cap(1 << 20);
 let live = Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, spec, &mut budget).unwrap();
 let streamed = live.into_frame(&mut budget).unwrap();
 
@@ -376,7 +383,7 @@ assert!(matches!(parse("ma:)"), Err(DirectiveError::Parse(_))));
 
 ## crate 结构
 
-- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`RangeLabels`、`DType`、`Element`、`Scalar`、`Tz`、`ZoneRules`、`Validity`、`RowGroups`、`CombineOp`、`MemoryBudget`、`IndicatorOptions`、`Clock`、`NanPolicy`、`ReductionOptions`、`LiveFrame`、`Result`、`VolasError`、`IoFailure`）、CSV 读写（`read_csv`、`ReadCsvOptions`、`write_csv`、`write_csv_path`、`WriteCsvOptions`、`FloatFormat`）以及 `TimeFrame`；
+- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`RangeLabels`、`DType`、`Element`、`Scalar`、`Tz`、`ZoneRules`、`Validity`、`RowGroups`、`CombineOp`、`MemoryBudget`、`BudgetLedgerHandle`、`MemoryReport`、`IndicatorOptions`、`Clock`、`NanPolicy`、`ReductionOptions`、`LiveFrame`、`Result`、`VolasError`、`IoFailure`）、CSV 读写（`read_csv`、`ReadCsvOptions`、`write_csv`、`write_csv_path`、`WriteCsvOptions`、`FloatFormat`）以及 `TimeFrame`；
 - `directive`——`parse` / `execute` / `stringify` / `lookback`、`Ast`、`Render`、`LiveFrame` 与 `ServiceError`；
 - `compute::window`——基于行位置的滚动、扩展与 EWM 窗口统计（`WindowRequest`、`WindowMetric`、`EwmMetric`、窗口函数与参数校验器）；
 - `time`——时间框架累积（`cumulate`、`aggregate_period`、`Cumulator`、`FormingBar`、`CombineOp`、`AggSpec`、`TimeFrame`、`Span`、`FoldOutcome`、`TimeError`）。

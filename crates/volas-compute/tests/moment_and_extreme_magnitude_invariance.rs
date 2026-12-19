@@ -7,8 +7,14 @@ use volas_compute::window::{WindowMetric as M, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions, VolasError};
 
-fn ws() -> volas_core::materialization::AdmittedWorkspace {
-    MemoryBudget::with_cap(Some(64 << 20)).workspace("moment-invariance")
+fn with_sink<R>(f: impl FnOnce(&mut volas_core::materialization::AllocSink<'_, '_>) -> R) -> R {
+    let mut budget = MemoryBudget::with_cap(64 << 20);
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("moment-invariance");
+    let out = f(&mut sink);
+    drop(sink);
+    scope.commit();
+    out
 }
 
 fn col_values(col: &Column) -> Vec<Option<f64>> {
@@ -68,8 +74,10 @@ fn assert_codec_paths_agree(
     let n = inputs[0].len();
     let cols: Vec<Column> = inputs.iter().map(|v| Column::f64(v.clone())).collect();
     let refs: Vec<&Column> = cols.iter().collect();
-    let mut budget = MemoryBudget::with_cap(None);
-    let w = ws();
+    let mut budget = MemoryBudget::tracked();
+    let mut ws_budget = MemoryBudget::with_cap(64 << 20);
+    let mut ws_scope = ws_budget.scope();
+    let mut w = ws_scope.sink("moment-invariance");
 
     let batch = col_values(&codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap());
     let pass = col_values(&codec.prepare_capture(volas_compute::CaptureRequest {
@@ -77,7 +85,7 @@ fn assert_codec_paths_agree(
         rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(n),
         marks: &[],
         initial: None,
-    }).unwrap().capture(&w).unwrap().values);
+    }).unwrap().capture(&mut w).unwrap().values);
     for r in 0..n {
         assert!(
             same_bits(batch[r], pass[r]),
@@ -88,14 +96,14 @@ fn assert_codec_paths_agree(
     }
 
     for split in 0..n {
-        let before = codec.capture(&refs, 0, 0..split, &w).unwrap();
+        let before = codec.capture(&refs, 0, 0..split, &mut w).unwrap();
         let mut words = vec![0.0; before.word_len()];
         codec.write_words(&before, &mut words).unwrap();
-        let mut state = codec.restore(&words, &w).unwrap();
+        let mut state = codec.restore(&words, &mut w).unwrap();
         for row in split..n {
             let rin: Vec<Option<f64>> = inputs.iter().map(|v| Some(v[row])).collect();
             let StepOutcome::Value(got) = codec
-                .advance_row(&mut state, row, &rin, Clock::Observations, &w)
+                .advance_row(&mut state, row, &rin, Clock::Observations, &mut w)
                 .unwrap()
             else {
                 panic!("{tag} split {split} row {row}: unexpected non-value outcome");
@@ -107,6 +115,8 @@ fn assert_codec_paths_agree(
             );
         }
     }
+    drop(w);
+    ws_scope.commit();
 
     if check_slices {
         let lookback = (0..n).find(|&r| batch[r].is_some()).unwrap_or(n);
@@ -152,7 +162,7 @@ fn ring_second_moments_are_bit_identical_after_checkpoint_restore_with_noise() {
     )
     .unwrap();
     let col = Column::f64(series.clone());
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let batch = col_values(&codec.column(&[&col], volas_core::PhysicalRow(0), &mut budget).unwrap());
     assert_eq!(batch[4].unwrap().to_bits(), EXACT_VAR0_ROW4_BITS);
     assert_codec_paths_agree("var0_1e17_fixture", &codec, &[series], true);
@@ -188,7 +198,7 @@ fn window_request_second_moments_are_history_independent_across_regimes() {
         0.5269109999999999,
         0.0,
     ];
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let req = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
         min_periods: volas_compute::ObsCount(3),
@@ -249,7 +259,7 @@ fn bollinger_dense_batch_matches_step_resume_and_slice_across_mixed_magnitudes()
         IndicatorOptions::default(),
     )
     .unwrap();
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let batch = col_values(&codec.column(&[&Column::f64(fixture.clone())], volas_core::PhysicalRow(0), &mut budget).unwrap());
     assert_eq!(batch[4].unwrap().to_bits(), EXACT_BOLL_ROW4_BITS);
     assert_codec_paths_agree("boll_1e150_fixture", &codec, &[fixture], true);
@@ -292,7 +302,7 @@ fn extreme_magnitude_batch_matches_step_resume_and_slice_for_linreg_cci_kama_t3(
         IndicatorOptions::default(),
     )
     .unwrap();
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let lr_batch = col_values(&lr_codec.column(&[&Column::f64(lr_series.clone())], volas_core::PhysicalRow(0), &mut budget).unwrap());
     assert_eq!(lr_batch[8].unwrap().to_bits(), EXACT_LINREG_BITS);
     assert_codec_paths_agree("linreg_extreme", &lr_codec, &[lr_series], true);
@@ -340,7 +350,7 @@ fn linear_regression_rounds_the_exact_rational_window_across_batch_slice_and_res
         IndicatorOptions::default(),
     ).unwrap();
     let assert_series = |series: Vec<f64>, expected: &[u64]| {
-        let mut budget = MemoryBudget::with_cap(None);
+        let mut budget = MemoryBudget::tracked();
         let col = Column::f64(series.clone());
         let batch = codec.column(&[&col], volas_core::PhysicalRow(0), &mut budget).unwrap();
         assert_eq!(expected.len(), series.len() - 2);
@@ -424,14 +434,16 @@ fn subnormal_t3_and_adaptive_period_banks_agree_with_capture() {
         ];
         for (case, (kernel, inputs, row)) in cases.into_iter().enumerate() {
             let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
-            let mut budget = MemoryBudget::with_cap(None);
+            let mut budget = MemoryBudget::tracked();
             let batch = col_values(&codec.column(inputs, volas_core::PhysicalRow(0), &mut budget).unwrap());
-            let capture = col_values(&codec.prepare_capture(volas_compute::CaptureRequest {
-                input: volas_compute::IndicatorInput { columns: inputs, origin: volas_core::PhysicalRow(0) },
-                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(40),
-                marks: &[],
-                initial: None,
-            }).unwrap().capture(&ws()).unwrap().values);
+            let capture = col_values(&with_sink(|ws| {
+                codec.prepare_capture(volas_compute::CaptureRequest {
+                    input: volas_compute::IndicatorInput { columns: inputs, origin: volas_core::PhysicalRow(0) },
+                    rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(40),
+                    marks: &[],
+                    initial: None,
+                }).unwrap().capture(ws).unwrap().values
+            }));
             assert_eq!(
                 batch.iter().map(|x| x.map(f64::to_bits)).collect::<Vec<_>>(),
                 capture.iter().map(|x| x.map(f64::to_bits)).collect::<Vec<_>>(),
@@ -472,7 +484,7 @@ fn bollinger_overflowing_squares_do_not_rescan_each_window() {
         K::Bollinger { period: W, times: 2.0, line: BollLine::Upper },
         IndicatorOptions::default(),
     ).unwrap();
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget).unwrap();
     for row in W - 1..N {
         let high_count = if row % 2 == 0 { W.div_ceil(2) } else { W / 2 };
@@ -492,7 +504,7 @@ fn indicator_extrema_share_window_reduction_integer_admission() {
     let opts = IndicatorOptions::default();
     let rounded = Column::i64(vec![0, (1_i64 << 53) + 1]);
     let exact = Column::i64(vec![0, 1_i64 << 53]);
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     for (reduction, indicator, from, expected) in [
         (
             Reduction::Max,
@@ -533,7 +545,7 @@ fn squeeze_channel_is_off_at_an_exact_tie_on_dense_and_selected_rows() {
             let high = Column::f64_with(vec![scale; n], mask.clone()).unwrap();
             let low = Column::f64_with(vec![-scale; n], mask.clone()).unwrap();
             let close = Column::f64_with(prices.iter().map(|price| price * scale).collect(), mask).unwrap();
-            let mut budget = MemoryBudget::with_cap(None);
+            let mut budget = MemoryBudget::tracked();
             let touching = ttm_squeeze_on(&high, &low, &close, 2, 1.0, width, 0, options, &mut budget).unwrap();
             let inside = ttm_squeeze_on(&high, &low, &close, 2, 1.0, width.next_up(), 0, options, &mut budget).unwrap();
             assert!(touching.is_valid(n - 1) && inside.is_valid(n - 1));
@@ -556,7 +568,7 @@ fn squeeze_channel_uses_exact_true_range_when_rounded_widths_tie() {
         let high = Column::f64(vec![high * scale; 3]);
         let low = Column::f64(vec![low * scale; 3]);
         let close = Column::f64(vec![0.25 * scale, 0.0, 0.5 * scale]);
-        let mut budget = MemoryBudget::with_cap(None);
+        let mut budget = MemoryBudget::tracked();
         let flag = ttm_squeeze_on(&high, &low, &close, 2, 1.0, 0.125, 0, Default::default(), &mut budget).unwrap();
         assert!(flag.is_valid(2));
         assert_eq!(flag.get_f64(2), 1.0, "scale {scale:e}");
@@ -568,7 +580,7 @@ fn commodity_channel_reads_the_same_mean_deviation_in_dense_and_borrowed_windows
     let codec = IndicatorCodec::new(K::CommodityChannel { period: 3 }, IndicatorOptions::default()).unwrap();
     let series = vec![0.0, 0.0, 3.0, 0.0, 3.0];
     let col = Column::f64(series.clone());
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let actual = codec.column(&[&col, &col, &col], volas_core::PhysicalRow(0), &mut budget).unwrap();
     // For [0, 0, 3], the mean is 1, the deviation is 4/3 and
     // the numerator is 2. CCI reads 2 / (0.015 · 4/3).
@@ -585,7 +597,7 @@ fn sample_variance_deviation_and_error_agree_with_hand_computed_moments() {
     let valid = Validity::from_valid_iter(4, [true, false, true, true]).unwrap();
     let masked = Column::f64_with(vec![0.0, 99.0, 0.0, 3.0], valid).unwrap();
     let dense = Column::f64(vec![0.0, 0.0, 3.0]);
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     for (metric, reduction, expected) in [
         (M::Var(1), Reduction::Var { ddof: 1 }, 3.0),
         (M::Std(1), Reduction::Std { ddof: 1 }, 3.0_f64.sqrt()),
@@ -606,12 +618,14 @@ fn sample_variance_deviation_and_error_agree_with_hand_computed_moments() {
             K::WindowReduction { period: 3, reduction },
             IndicatorOptions::default(),
         ).unwrap();
-        let pass = codec.prepare_capture(volas_compute::CaptureRequest {
-            input: volas_compute::IndicatorInput { columns: &[&dense], origin: volas_core::PhysicalRow(0) },
-            rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(3),
-            marks: &[],
-            initial: None,
-        }).unwrap().capture(&ws()).unwrap();
+        let pass = with_sink(|ws| {
+            codec.prepare_capture(volas_compute::CaptureRequest {
+                input: volas_compute::IndicatorInput { columns: &[&dense], origin: volas_core::PhysicalRow(0) },
+                rows: volas_core::PhysicalRow(0)..volas_core::PhysicalRow(3),
+                marks: &[],
+                initial: None,
+            }).unwrap().capture(ws).unwrap()
+        });
         assert!(pass.values.is_valid(2));
         assert_eq!(pass.values.get_f64(2).to_bits(), expected.to_bits());
     }
@@ -626,7 +640,7 @@ fn long_linear_ramp_has_exact_unit_slope() {
         K::LinearRegression { period: PERIOD, line: LinregLine::Slope },
         IndicatorOptions::default(),
     ).unwrap();
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let out = codec.column(&[&close], volas_core::PhysicalRow(0), &mut budget).unwrap();
     assert!(out.is_valid(PERIOD - 1));
     assert_eq!(out.get_f64(PERIOD - 1).to_bits(), 1.0_f64.to_bits());
@@ -643,7 +657,7 @@ fn long_regression_divides_by_the_exact_integer_denominator() {
         K::LinearRegression { period: PERIOD, line: LinregLine::Value },
         IndicatorOptions::default(),
     ).unwrap();
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let out = codec.column(&[&close], volas_core::PhysicalRow(0), &mut budget).unwrap();
     // Sum prices as exact integers in 2^-46 units and evaluate the endpoint
     // weights with integer numerator and n*(n-1)*(n+1) before rounding once.
@@ -659,7 +673,7 @@ fn standard_deviation_scales_before_rounding_a_subnormal() {
         K::StandardDeviation { period: 2, multiplier: 1e308 },
         IndicatorOptions::default(),
     ).unwrap();
-    let mut budget = MemoryBudget::with_cap(None);
+    let mut budget = MemoryBudget::tracked();
     let output = codec.column(&[&close], volas_core::PhysicalRow(0), &mut budget).unwrap();
     // Population deviation is 3/2 in subnormal units. This is the
     // binary64 rounding of the rational (3 / 2^1075) * Fraction(1e308).
@@ -680,7 +694,7 @@ fn covariance_minimum_is_shared_by_missing_windows_and_continuations() {
             center: false, metric: M::Cov(ddof),
             options: ReductionOptions { min_count: 0, ..ReductionOptions::default() },
         };
-        let mut budget = MemoryBudget::with_cap(None);
+        let mut budget = MemoryBudget::tracked();
         let output = request.run(&left, Some(&right), &mut budget).unwrap();
         assert!(!output.is_valid(0));
         if ddof > 1 { assert!(!output.is_valid(1)); }
@@ -690,12 +704,13 @@ fn covariance_minimum_is_shared_by_missing_windows_and_continuations() {
             K::WindowReduction { period: 3, reduction: Reduction::Cov { ddof } },
             IndicatorOptions::default(),
         ).unwrap();
-        let workspace = ws();
-        let mut state = codec.capture(&[&left, &right], 0, 0..2, &workspace).unwrap();
-        assert_eq!(
-            codec.advance_row(&mut state, 2, &[Some(8.0), Some(9.0)], Clock::Observations, &workspace).unwrap(),
-            StepOutcome::Value(expected),
-        );
+        with_sink(|workspace| {
+            let mut state = codec.capture(&[&left, &right], 0, 0..2, workspace).unwrap();
+            assert_eq!(
+                codec.advance_row(&mut state, 2, &[Some(8.0), Some(9.0)], Clock::Observations, workspace).unwrap(),
+                StepOutcome::Value(expected),
+            );
+        });
 
         let sparse = Column::f64_with(vec![2.0, 5.0, 8.0],
             volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap(),
@@ -718,7 +733,7 @@ fn signed_squeeze_compares_exact_widths_at_rounded_ties() {
         let close = Column::f64(vec![0.25 * scale, 0.0, 0.5 * scale]);
         for (delta, expected) in [(0.0, 0.0), (2.0_f64.powi(-52), 1.0)] {
             let low = Column::f64(vec![-0.5 * scale, -0.5 * scale, (-0.5 + delta) * scale]);
-            let mut budget = MemoryBudget::with_cap(None);
+            let mut budget = MemoryBudget::tracked();
             let flag = ttm_squeeze_on(&high, &low, &close, 2, -1.0, -0.125, 0, Default::default(), &mut budget)
                 .unwrap();
             assert_eq!(col_values(&flag), [None, None, Some(expected)], "scale {scale:e}");
@@ -731,7 +746,7 @@ fn squeeze_column_prices_only_its_serving_buffers_and_requires_a_regression_peri
     use volas_compute::indicators::{ttm_squeeze_momentum, ttm_squeeze_on};
 
     let [high, low, close] = [2.0, 0.0, 1.0].map(|value| Column::f64(vec![value; 1024]));
-    let mut budget = MemoryBudget::with_cap(Some(40_000));
+    let (budget_h, mut budget) = volas_core::test_support::capped_budget(40_000);
     let on = ttm_squeeze_on(&high, &low, &close, 2, 1.0, 1.0, 0, Default::default(), &mut budget)
         .unwrap();
     assert!(col_values(&on)[2..].iter().all(|&value| value == Some(1.0)));
@@ -740,12 +755,12 @@ fn squeeze_column_prices_only_its_serving_buffers_and_requires_a_regression_peri
         .unwrap();
     assert!(col_values(&momentum)[2..].iter().all(|&value| value == Some(0.0)));
 
-    let committed = budget.committed();
+    let committed = budget_h.committed();
     assert!(matches!(
         ttm_squeeze_momentum(&high, &low, &close, 1, 0, Default::default(), &mut budget),
         Err(VolasError::Value(_))
     ));
-    assert_eq!(budget.committed(), committed);
+    assert_eq!(budget_h.committed(), committed);
 }
 
 #[test]
@@ -756,7 +771,7 @@ fn standard_deviation_rounds_a_subnormal_product_once() {
     // units of the smallest subnormal and rounds to the next unit.
     let codec = IndicatorCodec::new(K::StandardDeviation { period: 2, multiplier }, Default::default()).unwrap();
     let input = Column::f64(vec![0.0, second]);
-    let batch = codec.column(&[&input], volas_core::PhysicalRow(0), &mut MemoryBudget::with_cap(None)).unwrap();
+    let batch = codec.column(&[&input], volas_core::PhysicalRow(0), &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(col_values(&batch), [None, Some(f64::from_bits(0x000a_0000_0000_0001))]);
     assert_codec_paths_agree("subnormal deviation product", &codec, &[vec![0.0, second]], true);
 }

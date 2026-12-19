@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use volas_core::materialization::{AdmittedArc, AllocationOwner, BudgetScope};
 use volas_core::{
-    Column, CombineOp, DType, DataFrame, ReductionOptions, Result, VolasError,
+    Column, CombineOp, DType, DataFrame, MemoryBudget, ReductionOptions, Result, VolasError,
 };
 
 use crate::error::TimeError;
@@ -35,16 +35,16 @@ impl AdmittedOverrides {
         pairs: impl ExactSizeIterator<Item = (&'a str, CombineOp)>,
         scope: &mut BudgetScope<'_>,
     ) -> Result<AdmittedArc<Self>> {
-        let workspace = scope.workspace("aggregation overrides");
-        let mut entries = workspace.vec::<(String, CombineOp, AllocationOwner)>(pairs.len())?;
+        let mut sink = scope.sink("aggregation overrides");
+        let mut entries = sink.vec::<(String, CombineOp, AllocationOwner)>(pairs.len())?;
         for (name, op) in pairs {
-            let mut owned = workspace.string(name.len())?;
-            owned.try_push_str(name, &workspace)?;
+            let mut owned = sink.string(name.len())?;
+            owned.try_push_str(name, &mut sink)?;
             let (key, key_owner) = owned.into_parts();
-            entries.try_push((key, op, key_owner), &workspace)?;
+            entries.try_push((key, op, key_owner), &mut sink)?;
         }
         let (entries, vec_owner) = entries.into_parts();
-        workspace.arc(Self { entries, vec_owner })
+        sink.arc(Self { entries, vec_owner })
     }
 
     fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
@@ -266,9 +266,9 @@ impl AggSpec {
     pub(crate) fn empty_aggregate_frame(
         &self,
         source: &DataFrame,
-        scope: &mut BudgetScope<'_>,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        self.retype_empty_frame(source, source, scope)
+        self.retype_empty_frame(source, source, budget)
     }
 
     /// Retype a 0-row `target` frame using the raw input column dtypes from `raw_schema`.
@@ -276,16 +276,18 @@ impl AggSpec {
         &self,
         raw_schema: &DataFrame,
         target: &DataFrame,
-        scope: &mut BudgetScope<'_>,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let mut output = target.try_clone_in_budget(scope)?;
+        let mut output = target.try_clone_in_budget(budget)?;
         for (name, column) in raw_schema.names().iter().zip(raw_schema.columns()) {
             let dtype = self.result_dtype(name, column.dtype());
             if dtype != column.dtype() {
-                output.set_column_in_budget(name, Column::na_of(dtype, 0)?, scope)?;
+                output.set_column_in_budget(name, Column::na_of(dtype, 0)?, budget)?;
             }
         }
-        output.admit_storage_in(scope)?;
+        let mut scope = budget.scope();
+        output.admit_storage_in(&mut scope)?;
+        scope.commit();
         Ok(output)
     }
 
@@ -572,7 +574,7 @@ mod tests {
         for (source, (col, count)) in cols.iter().zip([4, 4, 4, 3, 4, 3]).enumerate() {
             for (operation, agg) in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum, CombineOp::Count].into_iter().enumerate() {
                 let batch = col.reduce_selection(agg, &[0, 1, 2, 3], ReductionOptions::default());
-                let mut budget = volas_core::MemoryBudget::host_default();
+                let mut budget = volas_core::MemoryBudget::unbounded();
                 let folded = (0..4).try_fold(
                     Cumulator::new(TimeFrame::Sec1, AggSpec::new(agg, [])),
                     |mut cum, r| {

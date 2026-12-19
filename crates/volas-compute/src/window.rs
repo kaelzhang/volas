@@ -10,13 +10,13 @@ mod params;
 mod range;
 mod sliding_reduction;
 pub use ewm::EwmMetric;
-pub use operation::{WindowMetric, WindowRequest};
+pub use operation::{WindowMetric, WindowPlan, WindowRequest};
 use params::validate_pair;
 pub(crate) use params::WindowError;
 pub use params::{
     resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window,
 };
-use volas_core::materialization::{AdmittedDeque, AdmittedVec, AdmittedWorkspace};
+use volas_core::materialization::{AdmittedDeque, AdmittedVec, AllocSink};
 use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions};
 use volas_numeric::QuantileMethod;
 use crate::{Clock, ObsCount, RowSpan, WindowSpan};
@@ -160,7 +160,7 @@ fn extremum(
     is_min: bool,
     out: &mut [f64],
     deque: &mut AdmittedDeque<usize>,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<()> {
     let n = data.len();
     out.fill(f64::NAN);
@@ -184,7 +184,7 @@ fn extremum(
                     break;
                 }
             }
-            deque.try_push_back(i, workspace)?;
+            deque.try_push_back(i, sink)?;
         }
         if nobs >= min_periods.max(1) {
             if let Some(&front) = deque.front() {
@@ -296,16 +296,20 @@ struct DistinctCounts {
 }
 
 impl DistinctCounts {
-    fn new(buckets: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Self> {
-        let mut slots = workspace.vec::<(u64, usize)>(buckets)?;
+    fn new(buckets: usize, sink: &mut AllocSink<'_, '_>) -> volas_core::Result<Self> {
+        let mut slots = sink.vec::<(u64, usize)>(buckets)?;
         for _ in 0..buckets {
-            slots.try_push((0, 0), workspace)?;
+            slots.try_push((0, 0), sink)?;
         }
         Ok(Self {
             slots,
             mask: buckets.saturating_sub(1),
             len: 0,
         })
+    }
+
+    fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> volas_core::Result<()> {
+        sink.reclaim_scratch(self.slots)
     }
 
     #[inline]
@@ -375,7 +379,7 @@ fn nunique_into(
     get: impl Fn(usize) -> Option<f64>,
     out: &mut AdmittedVec<i64>,
     counts: &mut DistinctCounts,
-    workspace: &AdmittedWorkspace,
+    sink: &mut AllocSink<'_, '_>,
 ) -> volas_core::Result<()> {
     for i in 0..rows {
         if let Some(leaving) = i.checked_sub(window).and_then(&get) {
@@ -385,7 +389,7 @@ fn nunique_into(
             counts.increment(volas_core::missing::float_key(value));
         }
         if i >= forward {
-            out.try_push(counts.len as i64, workspace)?;
+            out.try_push(counts.len as i64, sink)?;
         }
     }
     Ok(())

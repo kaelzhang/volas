@@ -151,7 +151,7 @@ def test_an_admitted_series_operation_plans_its_peak(kind, operation):
     assert within_plan(peak, plan), (operation, plan, peak, peak / plan)
 
 
-def test_datetime_cast_to_i64_checks_width_before_sharing_arrow_storage(host_cap_library):
+def test_a_borrowed_datetime_cast_to_i64_shares_storage_past_the_host_without_reading(host_cap_library):
     from test.host_cap import run_capped
 
     code, stdout, stderr, peak, killed = run_capped("""
@@ -162,17 +162,8 @@ def test_datetime_cast_to_i64_checks_width_before_sharing_arrow_storage(host_cap
         mapping = mmap.mmap(-1, oversized_rows * 8, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
         buffer = pa.py_buffer(mapping)
         dates = pa.Array.from_buffers(pa.timestamp('ns'), oversized_rows, [None, buffer])
-        try:
-            volas.Series.from_arrow(dates, copy=False).astype('int64')
-        except MemoryError as exc:
-            assert 'physical memory' in str(exc), str(exc)
-        else:
-            raise AssertionError('expected an over-budget I64 cast to be refused')
-
-        rows = cap // 8
-        dates = dates.slice(0, rows)
         cast = volas.Series.from_arrow(dates, copy=False).astype('int64').to_arrow()
-        assert len(cast) == rows and cast.type == pa.int64()
+        assert len(cast) == oversized_rows and cast.type == pa.int64()
         assert cast.buffers()[1].address == buffer.address
     """, host_cap_library, pages=8192)
     assert code == 0 and not killed, (code, stdout, stderr, peak)

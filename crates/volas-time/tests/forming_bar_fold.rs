@@ -1,7 +1,6 @@
-#[path = "support/forming_bar.rs"]
-mod forming_bar;
-
-use forming_bar::{capture_checked, restore_raw_period};
+mod support;
+use support::forming_bar::{capture_checked, restore_raw_period};
+use support::tracked_budget;
 
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, FoldOutcome, FormingBar, TimeFrame};
@@ -30,7 +29,7 @@ fn bar_i64(ts: i64, names: &[&str], vals: &[i64]) -> DataFrame {
 
 #[test]
 fn fold_forming_row_combines_in_place() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let seed = bar_f64(0, &["high", "vol"], &[2.0, 20.0]);
     let spec = AggSpec::new(
         CombineOp::Replace,
@@ -59,7 +58,7 @@ fn fold_forming_row_combines_in_place() {
 
 #[test]
 fn a_fold_that_overflows_changes_nothing() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let spec = AggSpec::new(
         CombineOp::Replace,
         [("high".into(), CombineOp::Max), ("volume".into(), CombineOp::Sum)],
@@ -128,7 +127,7 @@ fn a_fold_that_overflows_changes_nothing() {
 
 #[test]
 fn fold_forming_row_over_the_only_nan() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let spec = AggSpec::new(CombineOp::Replace, Vec::new());
     let seed = bar_f64(0, &["x"], &[f64::NAN]);
     assert!(seed.column("x").unwrap().has_nan());
@@ -166,7 +165,7 @@ fn fold_forming_row_over_the_only_nan() {
 
 #[test]
 fn fold_forming_row_writing_a_nan() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for agg in [CombineOp::Replace, CombineOp::Sum] {
         let spec = AggSpec::new(agg, Vec::new());
         let seed = bar_f64(0, &["x"], &[1.0]);
@@ -186,7 +185,7 @@ fn fold_forming_row_writing_a_nan() {
 fn history_and_reduction_errors_leave_the_period_unchanged() {
     for names in [["close", "volume"], ["volume", "close"]] {
         for replace in [false, true] {
-            let mut budget = MemoryBudget::host_default();
+            let (handle, mut budget) = tracked_budget();
             let make = |ts: i64, close: i64, volume: i64| {
                 let vals = names.map(|n| if n == "close" { close } else { volume });
                 bar_i64(ts, &names, &vals)
@@ -205,10 +204,10 @@ fn history_and_reduction_errors_leave_the_period_unchanged() {
             // Both history precision loss and reduction overflow must leave the snapshots intact.
             for _ in 0..2 {
                 let incoming = make(ts, 1, 1);
-                let committed = budget.committed();
-                let mut probe_budget = MemoryBudget::host_default();
+                let committed = handle.committed();
+                let (probe_handle, mut probe_budget) = tracked_budget();
                 let mut probe = fb.try_clone(&mut probe_budget).unwrap();
-                let probe_committed = probe_budget.committed();
+                let probe_committed = probe_handle.committed();
                 let err = capture_checked(&mut probe, &incoming, &Tz::Utc, None, &mut budget, |name, val| {
                         if name == "close" && val.unsigned_abs() > (1u64 << 53) {
                             Err(VolasError::PrecisionLoss(format!(
@@ -230,10 +229,10 @@ fn history_and_reduction_errors_leave_the_period_unchanged() {
                 assert!(probe.bars().unwrap().equals(&snapshot_bars));
                 assert_eq!(probe.last_ts(), Some(if replace { 1 } else { 0 }));
                 assert!(fb.bars().unwrap().equals(&snapshot_bars));
-                assert_eq!(budget.committed(), committed);
-                assert_eq!(probe_budget.committed(), probe_committed);
+                assert_eq!(handle.committed(), committed);
+                assert_eq!(probe_handle.committed(), probe_committed);
                 drop(probe);
-                assert!(probe_budget.committed() < probe_committed);
+                assert!(probe_handle.committed() < probe_committed);
             }
 
             // A legal incoming bar succeeds cleanly.
@@ -263,7 +262,7 @@ fn history_and_reduction_errors_leave_the_period_unchanged() {
 
 #[test]
 fn defer_non_memory_propagates_memory_and_defers_other_errors() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let spec = AggSpec::new(CombineOp::Replace, Vec::new());
     let seed = bar_i64(0, &["x"], &[1]);
     let before = seed.try_clone().unwrap();
@@ -272,7 +271,7 @@ fn defer_non_memory_propagates_memory_and_defers_other_errors() {
     let mut fb_mem =
         FormingBar::from_bars(seed.clone(), TimeFrame::Hour1, spec.clone(), &mut budget).unwrap();
     let after_f64 = bar_f64(0, &["x"], &[1.0]);
-    let mut zero_budget = MemoryBudget::with_cap(Some(0));
+    let mut zero_budget = MemoryBudget::with_cap(0);
     let mem_err = fb_mem.follow(Some(&before), Some(&after_f64), None, &mut zero_budget);
     assert!(matches!(mem_err, Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{mem_err:?}");
 
@@ -308,7 +307,7 @@ fn defer_non_memory_propagates_memory_and_defers_other_errors() {
 #[test]
 fn wrong_index_kind_is_rejected_before_row_bounds_or_publication() {
     let seed = bar_i64(0, &["x"], &[4]);
-    let mut budget = MemoryBudget::host_default();
+    let (handle, mut budget) = tracked_budget();
     let mut forming = FormingBar::from_bars(
         seed.try_clone().unwrap(), TimeFrame::Min5, AggSpec::new(CombineOp::Replace, []), &mut budget,
     ).unwrap();
@@ -316,20 +315,20 @@ fn wrong_index_kind_is_rejected_before_row_bounds_or_publication() {
         let non_datetime = DataFrame::new(
             vec!["x".into()], vec![Column::i64(raw)], None,
         ).unwrap();
-        let committed = budget.committed();
+        let committed = handle.committed();
         for row in [0, usize::MAX] {
             assert!(matches!(forming.fold_bar(&non_datetime, row, &mut budget), Err(volas_time::TimeError::Core(VolasError::DType(_)))));
             assert!(matches!(forming.rollover(&non_datetime, row, &mut budget), Err(volas_time::TimeError::Core(VolasError::DType(_)))));
         }
-        let result = {
-            let mut scope = budget.scope();
-            forming.prepare(
+        let result = forming
+            .prepare(
                 volas_time::FormingEdit::Append { fine: &non_datetime, tz: &Tz::Utc, index_name: None },
-                |_, _| Ok(()), &mut scope,
-            ).err()
-        };
+                |_, _| Ok(()),
+                &mut budget,
+            )
+            .err();
         assert!(matches!(result, Some(volas_time::TimeError::Core(VolasError::DType(_)))));
-        assert_eq!(budget.committed(), committed);
+        assert_eq!(handle.committed(), committed);
         assert_eq!(forming.last_ts(), Some(0));
         assert!(forming.bars().unwrap().equals(&seed));
     }

@@ -24,7 +24,7 @@ fn trailing(
         metric,
         options: ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() },
     };
-    Ok(unpack(request.run(&data, other.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
+    Ok(unpack(request.run(&data, other.as_ref(), &mut MemoryBudget::unbounded()).unwrap()))
 }
 
 macro_rules! trailing_fixture {
@@ -68,7 +68,7 @@ fn weighted(
         metric,
         nan_policy: NanPolicy::Omit,
     };
-    Ok(unpack(request.run(&x, y.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
+    Ok(unpack(request.run(&x, y.as_ref(), &mut MemoryBudget::unbounded()).unwrap()))
 }
 
 fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore: bool, min: usize) -> Values {
@@ -566,9 +566,10 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
     ] {
         let xs = build(levels, -200);
         let ys = build(levels, -180);
-        let mut p1 = volas_numeric::wide::WideSum::default();
+        let spill = volas_numeric::SpillBudget::new(1 << 20);
+        let mut p1 = volas_numeric::wide::WideExpansion::with_budget(&spill);
         for &v in &xs {
-            p1.add(volas_numeric::wide::Wide::of(v));
+            p1.try_add(volas_numeric::wide::Wide::of(v)).unwrap();
         }
         assert_eq!(p1.word_count() <= 3, expect_slide_moments, "{label}: p1={}", p1.word_count());
         assert_eq!(p1.word_count() <= 4, expect_slide_pairs, "{label}: x={}", p1.word_count());
@@ -620,7 +621,7 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
         p1.try_add(w).unwrap();
         p2.try_add_float_product(w, w).unwrap();
     }
-    assert!(p1.word_count() <= 3 && p2.word_count() > volas_numeric::wide::WideSum::INLINE_WORDS);
+    assert!(p1.word_count() <= 3 && p2.word_count() > volas_numeric::wide::WideExpansion::INLINE_WORDS);
     let ref_kurt = direct_moment(&symmetric, W, W, true)[W - 1];
     assert!((kurt(&symmetric, W, W).unwrap()[W - 1] - ref_kurt).abs() <= 1e-11 * ref_kurt.abs().max(1.0));
     let ref_skew = direct_moment(&symmetric, W, W, false)[W - 1];
@@ -734,14 +735,14 @@ fn window_admission_precedes_operand_read_and_allocation() {
         data[0] = f64::NAN;
         let col = Column::f64(data);
         let other = matches!(request, WindowRequest::Trailing { metric: WindowMetric::Cov(_), .. }).then_some(&col);
-        let mut budget = MemoryBudget::with_cap(Some(64));
+        let mut budget = MemoryBudget::with_cap(64);
         let err = request.run(&col, other, &mut budget).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "{request:?}: expected Memory, got {err:?}");
         assert!(col.known_input_fact().is_none(), "{request:?}: scanned column before admission");
 
         if other.is_none() {
             let df = DataFrame::new(vec!["x".into()], vec![col.clone()], None).unwrap();
-            let mut frame_budget = MemoryBudget::with_cap(Some(64));
+            let mut frame_budget = MemoryBudget::with_cap(64);
             let err = request.run_frame(&df, &mut frame_budget).unwrap_err();
             assert!(matches!(err, VolasError::Memory(_)), "run_frame {request:?}: expected Memory, got {err:?}");
             assert!(col.known_input_fact().is_none(), "run_frame {request:?}: scanned column before admission");
@@ -764,7 +765,7 @@ fn window_admission_precedes_operand_read_and_allocation() {
         nan_policy: NanPolicy::Raise,
         ..crate::IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::with_cap(Some(64));
+    let mut budget = MemoryBudget::with_cap(64);
     let err = obs_req.run_with_options(&col, None, 0, obs_opts, &mut budget).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "obs: expected Memory, got {err:?}");
     assert!(col.known_input_fact().is_none(), "obs: scanned column before admission");

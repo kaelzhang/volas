@@ -112,11 +112,11 @@ fn schema_classification_maps_supported_types_and_rejects_decimal32_and_decimal6
 fn import_chunks(
     arrays: &[ArrayRef], options: BudgetImportOptions, budget: &mut MemoryBudget,
 ) -> volas_core::Result<volas_core::Column> {
-    let mut scope = budget.scope();
-    let mut import = ArrowColumnImport::new(options, &scope);
+    let mut import = ArrowColumnImport::new_in(options, budget);
     for array in arrays {
         import.push(make_arrow_input(array))?;
     }
+    let mut scope = budget.scope();
     let column = import.finish(&mut scope)?;
     scope.commit();
     Ok(column)
@@ -129,7 +129,7 @@ fn chunk_import_expands_text_and_checks_decimal_schema() {
         Arc::new(StringArray::from(vec!["ab"])),
         Arc::new(StringArray::from(vec!["cde", ""])),
     ];
-    let column = import_chunks(&strings, owned, &mut MemoryBudget::host_default()).unwrap();
+    let column = import_chunks(&strings, owned, &mut MemoryBudget::unbounded()).unwrap();
     assert_eq!(column.dtype(), DType::Utf8);
     assert_eq!((column.str_at(0), column.str_at(1), column.str_at(2)), (Some("ab"), Some("cde"), Some("")));
 
@@ -139,7 +139,7 @@ fn chunk_import_expands_text_and_checks_decimal_schema() {
         .with_precision_and_scale(40, 2).unwrap());
     for array in [dec128, dec256] {
         assert_eq!(make_arrow_input(&array).schema().dtype(), DType::F64);
-        let column = import_chunks(&[array], owned, &mut MemoryBudget::host_default()).unwrap();
+        let column = import_chunks(&[array], owned, &mut MemoryBudget::unbounded()).unwrap();
         assert_eq!(column.as_f64().unwrap(), &[1.0]);
     }
 }
@@ -173,14 +173,18 @@ fn capsule_arrow_input_import_charges_and_reports_parent_budget() {
     // Parent budget has cap = 1024 with 960 bytes already committed (remaining = 64).
     // Materializing 16 i64s needs 128 bytes > 64 remaining, so it must fail with
     // VolasError::Memory citing the parent's real cap (1024), never a forged max_bytes=64.
-    let mut budget = MemoryBudget::with_cap(Some(1024));
-    {
+    let handle = volas_core::BudgetLedgerHandle::with_cap(1024);
+    let mut budget = handle.open_budget();
+    let _held = {
         let mut scope = budget.scope();
-        scope.charge_persistent(120, 960, "prior column").unwrap();
+        let mut sink = scope.sink("prior column");
+        let res = sink.reserve(120, 960).unwrap();
+        drop(sink);
         scope.commit();
-    }
-    assert_eq!(budget.committed(), 960);
-    assert_eq!(budget.remaining(), 64);
+        res
+    };
+    assert_eq!(handle.committed(), 960);
+    assert_eq!(handle.limit() - handle.committed(), 64);
 
     let err = import_chunks(std::slice::from_ref(&arr), options, &mut budget)
         .unwrap_err();
@@ -193,14 +197,15 @@ fn capsule_arrow_input_import_charges_and_reports_parent_budget() {
         }
         other => panic!("expected VolasError::Memory, got {other:?}"),
     }
-    assert_eq!(budget.committed(), 960);
+    assert_eq!(handle.committed(), 960);
 
     // Importing within budget charges the 128 materialized bytes directly to the caller budget.
-    let mut ok_budget = MemoryBudget::with_cap(Some(8192));
+    let ok_handle = volas_core::BudgetLedgerHandle::with_cap(8192);
+    let mut ok_budget = ok_handle.open_budget();
     let col = import_chunks(std::slice::from_ref(&arr), options, &mut ok_budget)
         .unwrap();
     assert_eq!(col.as_i64().unwrap(), values.as_slice());
-    assert!(ok_budget.committed() >= 128);
+    assert!(ok_handle.committed() >= 128);
 }
 
 #[test]
@@ -222,12 +227,16 @@ fn import_column_stream_in_reports_parent_real_cap_and_charges_budget() {
     };
     let options = BudgetImportOptions { copy: true, nan_to_na: FloatNaNMode::Preserve };
 
-    let mut budget = MemoryBudget::with_cap(Some(1024));
-    {
+    let handle = volas_core::BudgetLedgerHandle::with_cap(1024);
+    let mut budget = handle.open_budget();
+    let _held = {
         let mut scope = budget.scope();
-        scope.charge_persistent(120, 960, "prior column").unwrap();
+        let mut sink = scope.sink("prior column");
+        let res = sink.reserve(120, 960).unwrap();
+        drop(sink);
         scope.commit();
-    }
+        res
+    };
     // SAFETY: fresh valid stream owned by this test.
     let err = unsafe { import_column_stream_in(make_stream(), options, &mut budget) }
         .unwrap_err();
@@ -240,15 +249,16 @@ fn import_column_stream_in_reports_parent_real_cap_and_charges_budget() {
         }
         other => panic!("expected VolasError::Memory, got {other:?}"),
     }
-    assert_eq!(budget.committed(), 960);
+    assert_eq!(handle.committed(), 960);
 
-    let mut ok_budget = MemoryBudget::with_cap(Some(8192));
+    let ok_handle = volas_core::BudgetLedgerHandle::with_cap(8192);
+    let mut ok_budget = ok_handle.open_budget();
     // SAFETY: fresh valid stream owned by this test.
     let col = unsafe { import_column_stream_in(make_stream(), options, &mut ok_budget) }
         .unwrap();
     let expected: Vec<i64> = (0..16).collect();
     assert_eq!(col.as_i64().unwrap(), expected.as_slice());
-    assert!(ok_budget.committed() >= 128);
+    assert!(ok_handle.committed() >= 128);
 }
 
 #[test]
@@ -289,12 +299,16 @@ fn standalone_imports_enforce_max_bytes_and_caller_import_uses_parent_budget() {
     // Caller-budgeted ArrowColumnImport charges the parent budget
     // directly and reports its real cap as VolasError::Memory.
     let options = BudgetImportOptions { copy: true, nan_to_na: FloatNaNMode::Preserve };
-    let mut budget = MemoryBudget::with_cap(Some(1024));
-    {
+    let handle = volas_core::BudgetLedgerHandle::with_cap(1024);
+    let mut budget = handle.open_budget();
+    let _held = {
         let mut scope = budget.scope();
-        scope.charge_persistent(120, 960, "prior column").unwrap();
+        let mut sink = scope.sink("prior column");
+        let res = sink.reserve(120, 960).unwrap();
+        drop(sink);
         scope.commit();
-    }
+        res
+    };
     let budgeted_err = import_chunks(std::slice::from_ref(&arr), options, &mut budget)
         .unwrap_err();
     match &budgeted_err {
@@ -306,13 +320,14 @@ fn standalone_imports_enforce_max_bytes_and_caller_import_uses_parent_budget() {
         }
         other => panic!("expected VolasError::Memory, got {other:?}"),
     }
-    assert_eq!(budget.committed(), 960);
+    assert_eq!(handle.committed(), 960);
 
-    let mut ok_budget = MemoryBudget::with_cap(Some(8192));
+    let ok_handle = volas_core::BudgetLedgerHandle::with_cap(8192);
+    let mut ok_budget = ok_handle.open_budget();
     let budgeted_col = import_chunks(std::slice::from_ref(&arr), options, &mut ok_budget)
         .unwrap();
     assert_eq!(budgeted_col.as_i64().unwrap(), values.as_slice());
-    assert!(ok_budget.committed() >= 128);
+    assert!(ok_handle.committed() >= 128);
 }
 
 #[test]
@@ -327,9 +342,9 @@ fn budgeted_column_and_stream_preserve_float_bits_under_either_nan_policy() {
 
     for nan_to_na in [false, true] {
         let options = BudgetImportOptions { copy: false, nan_to_na: if nan_to_na { FloatNaNMode::AsNA } else { FloatNaNMode::Preserve } };
-        let mut column_budget = MemoryBudget::host_default();
+        let mut column_budget = MemoryBudget::unbounded();
         let column = import_chunks(std::slice::from_ref(&array), options, &mut column_budget).unwrap();
-        let mut stream_budget = MemoryBudget::host_default();
+        let mut stream_budget = MemoryBudget::unbounded();
         // SAFETY: a fresh, valid stream backed by immutable Arrow storage.
         let stream_column = unsafe {
             import_column_stream_in(make_stream(), options, &mut stream_budget)
@@ -361,16 +376,22 @@ fn single_column_stream_refuses_two_columns_before_requesting_batches() {
     let bytes = 2 * 2 * size_of::<i64>() as u64;
     assert_eq!(bytes, 32);
     for cap in [bytes, bytes * 2] {
-        let mut budget = MemoryBudget::with_cap(Some(cap));
-        let mut scope = budget.scope();
-        scope.charge_persistent(1, 8, "prior column").unwrap();
-        scope.commit();
+        let handle = volas_core::BudgetLedgerHandle::with_cap(cap);
+        let mut budget = handle.open_budget();
+        let _held = {
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("prior column");
+            let res = sink.reserve(1, 8).unwrap();
+            drop(sink);
+            scope.commit();
+            res
+        };
 
         // SAFETY: a fresh stream backed by a live record-batch iterator.
         let error = unsafe { import_column_stream_in(stream(), options, &mut budget) }.unwrap_err();
         assert!(matches!(error, VolasError::Value(message)
             if message == "expected a single-column Arrow stream, got 2 columns"));
-        assert_eq!(budget.committed(), 8);
+        assert_eq!(handle.committed(), 8);
     }
 
     // SAFETY: a fresh stream backed by a live record-batch iterator.
@@ -398,12 +419,13 @@ fn array_and_stream_operations_decode_nullable_chunks_and_dictionaries() {
                 .map(|array| RecordBatch::try_new(schema.clone(), vec![array.clone()])).collect();
             FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema.clone())))
         };
-        let mut tight = MemoryBudget::with_cap(Some(0));
+        let tight_handle = volas_core::BudgetLedgerHandle::with_cap(0);
+        let mut tight = tight_handle.open_budget();
         assert!(matches!(import_chunks(&arrays, options, &mut tight), Err(VolasError::Memory(_))));
         assert!(matches!(unsafe { import_column_stream_in(stream(), options, &mut tight) }, Err(VolasError::Memory(_))));
-        assert_eq!(tight.committed(), 0);
-        let array_column = import_chunks(&arrays, options, &mut MemoryBudget::host_default()).unwrap();
-        let stream_column = unsafe { import_column_stream_in(stream(), options, &mut MemoryBudget::host_default()) }.unwrap();
+        assert_eq!(tight_handle.committed(), 0);
+        let array_column = import_chunks(&arrays, options, &mut MemoryBudget::unbounded()).unwrap();
+        let stream_column = unsafe { import_column_stream_in(stream(), options, &mut MemoryBudget::unbounded()) }.unwrap();
         assert!(array_column.equals_exact(&stream_column));
         assert!(!array_column.is_valid(1));
         if let Some(values) = array_column.as_i64() {
@@ -421,12 +443,13 @@ fn capsule_budget_errors_report_combined_rows_and_preserve_the_ledger() {
         let arrays: Vec<ArrayRef> = (0..chunks).map(|chunk| {
             Arc::new(Int64Array::from(vec![chunk as i64; 4096])) as ArrayRef
         }).collect();
-        let mut tight = MemoryBudget::with_cap(Some(8192));
+        let tight_handle = volas_core::BudgetLedgerHandle::with_cap(8192);
+        let mut tight = tight_handle.open_budget();
         let rows = chunks * 4096;
         let error = import_chunks(&arrays, options, &mut tight).unwrap_err();
         assert!(matches!(error, VolasError::Memory(message) if message.message.contains(&format!("cannot reserve {rows} "))));
-        assert_eq!(tight.committed(), 0);
-        let column = import_chunks(&arrays, options, &mut MemoryBudget::host_default()).unwrap();
+        assert_eq!(tight_handle.committed(), 0);
+        let column = import_chunks(&arrays, options, &mut MemoryBudget::unbounded()).unwrap();
         for (chunk, values) in column.as_i64().unwrap().chunks_exact(4096).enumerate() {
             assert!(values.iter().all(|&value| value == chunk as i64));
         }
@@ -469,12 +492,13 @@ fn arrow_export_funds_its_identity_map_and_reuses_aliased_bitmaps() {
     let separate = Column::bool(vec![false, true, false]);
     let names = ["a".into(), "b".into(), "c".into()];
     let cols = [aliased.clone(), aliased, separate];
-    let mut tight = MemoryBudget::with_cap(Some(0));
+    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(0);
+    let mut tight = tight_handle.open_budget();
     let denied = volas_arrow::frame_to_c_stream_in_budget(&names, &cols, 3, &mut tight);
     assert!(matches!(denied, Err(VolasError::Memory(message)) if message.message.contains("Arrow export identities")));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_handle.committed(), 0);
 
-    let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &cols, 3, &mut MemoryBudget::host_default())
+    let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &cols, 3, &mut MemoryBudget::unbounded())
         .unwrap();
     let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
     let a = batch.column(0).to_data();
@@ -490,13 +514,14 @@ fn arrow_export_field_name_refusal_preserves_the_ledger_and_reports_the_reservat
 
     let names = ["x".repeat(NAME_BYTES)];
     let columns = [volas_core::Column::i64(vec![42])];
-    let mut budget = MemoryBudget::host_default();
+    let handle = volas_core::BudgetLedgerHandle::tracked();
+    let mut budget = handle.open_budget();
     REFUSE_NAME.with(|armed| armed.set(true));
     let result = volas_arrow::frame_to_c_stream_in_budget(&names, &columns, 1, &mut budget);
     assert!(!REFUSE_NAME.with(std::cell::Cell::get), "the field-name refusal did not fire");
     assert!(matches!(result, Err(VolasError::Memory(message))
         if message.message == "cannot reserve 4093 Arrow field name bytes"));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(handle.committed(), 0);
 
     let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &columns, 1, &mut budget).unwrap();
     let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();

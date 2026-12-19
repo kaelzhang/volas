@@ -97,7 +97,7 @@ pub fn read_csv(
     date_unit: Option<&str>,
     nan_to_na: Option<bool>,
 ) -> PyResult<PyDataFrame> {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let as_date = |name| (name, DateParse::Text(Tz::Naive));
     // Every option string is counted from its code points, admitted against the reader's
     // budget beside the slots it reserves, and copied once — the one string intake.
@@ -136,11 +136,9 @@ pub fn read_csv(
     };
     // The path stays live with the reader. Each argument sequence is refused
     // before by its own items, as every argument sequence is.
-    let mut scope = budget.scope();
-    scope
-        .charge_persistent(1, path.capacity() as u128, "CSV path")
-        .map_err(pyerr)?;
-    scope.commit();
+    let _path_guard = crate::frame_budget::reserve_in_budget(
+        &mut budget, 1, path.capacity() as u128, "CSV path",
+    )?;
 
     // Validate static options before reading the file from disk.
     // A bool is not a position (Python's `bool` is an `int`): `False` asks for no
@@ -190,7 +188,7 @@ pub fn read_csv(
     };
     let index = index_col.as_ref().map(|col| {
         let selector = match col {
-            IndexColArg::Name(name) => CsvIndexSelector::Name(name),
+            IndexColArg::Name(name, _) => CsvIndexSelector::Name(name),
             IndexColArg::Position(pos) => CsvIndexSelector::Position(*pos),
         };
         let parse = match epoch_unit {
@@ -206,21 +204,18 @@ pub fn read_csv(
 }
 
 enum IndexColArg {
-    Name(String),
+    Name(String, #[allow(dead_code)] volas_core::MemoryReservation),
     Position(isize),
 }
 
 fn parse_index_col_option(obj: &Bound<'_, PyAny>, budget: &mut MemoryBudget) -> PyResult<IndexColArg> {
     if obj.is_instance_of::<PyString>() {
-        let mut names = {
-            let mut scope = budget.scope();
-            crate::sequence::string_items_in_budget(obj, &mut scope, 0, "CSV index label", |s| s)?
-        };
+        let mut names = crate::sequence::string_items_in_budget(obj, budget, 0, "CSV index label", |s| s)?;
         let name = names.pop().expect("one CSV index name");
-        let mut scope = budget.scope();
-        scope.charge_persistent(1, name.capacity() as u128, "CSV index label").map_err(pyerr)?;
-        scope.commit();
-        return Ok(IndexColArg::Name(name));
+        let guard = crate::frame_budget::reserve_in_budget(
+            budget, 1, name.capacity() as u128, "CSV index label",
+        )?;
+        return Ok(IndexColArg::Name(name, guard));
     }
     if let Some(i) = crate::convert::position_key(obj)? {
         return Ok(IndexColArg::Position(i));

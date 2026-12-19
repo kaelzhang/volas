@@ -13,7 +13,7 @@ use volas_core::{Column, MemoryBudget, PhysicalRow, ReductionOptions, VolasError
 #[test]
 fn window_span_fixed_and_expanding_with_obs_count_semantics() {
     let data = Column::f64(vec![10.0, 20.0, 30.0, 40.0, 50.0]);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
 
     // Fixed window of 3 rows requiring at least 2 observations.
     let fixed = WindowRequest::Trailing {
@@ -68,7 +68,7 @@ fn presence_nunique_refuses_under_tiny_budget_with_zero_committed_bytes() {
     };
 
     // Tiny budget cannot fund the HashMap + output buffer; must fail cleanly with zero leak.
-    let mut tiny = MemoryBudget::with_cap(Some(64));
+    let (tiny_h, mut tiny) = volas_core::test_support::capped_budget(64);
     let err = request
         .run(&data, None, &mut tiny)
         .expect_err("presence nunique must refuse under a 64-byte cap");
@@ -76,16 +76,16 @@ fn presence_nunique_refuses_under_tiny_budget_with_zero_committed_bytes() {
         matches!(err, VolasError::Memory(_)),
         "expected Memory error, got {err:?}"
     );
-    assert_eq!(tiny.report().committed_bytes, 0);
+    assert_eq!(tiny_h.report().committed_bytes, 0);
 
     // Sufficient budget succeeds and releases all committed bytes once the output drops.
-    let mut ample = MemoryBudget::with_cap(Some(1 << 20));
+    let (ample_h, mut ample) = volas_core::test_support::capped_budget(1 << 20);
     {
         let out = request.run(&data, None, &mut ample).unwrap();
         assert_eq!(out.len(), 256);
         assert_eq!(out.get_f64(31), 32.0);
     }
-    assert_eq!(ample.report().committed_bytes, 0);
+    assert_eq!(ample_h.report().committed_bytes, 0);
 }
 
 #[test]
@@ -105,18 +105,19 @@ fn mfi_batch_and_incremental_step_are_bit_identical() {
     )
     .unwrap();
 
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let batch = codec.column(&cols, origin, &mut budget).unwrap();
 
-    let ws = budget.workspace("mfi incremental contract");
-    let mut state = codec.start(origin.0, &ws).unwrap();
+    let mut scope = budget.scope();
+    let mut ws = scope.sink("mfi incremental contract");
+    let mut state = codec.start(origin.0, &mut ws).unwrap();
     let input = IndicatorInput {
         columns: &cols,
         origin,
     };
     for row in 0..n {
         let step = codec
-            .step(&mut state, input, PhysicalRow(origin.0 + row), &ws)
+            .step(&mut state, input, PhysicalRow(origin.0 + row), &mut ws)
             .unwrap();
         match (batch.is_valid(row), step) {
             (false, volas_compute::IndicatorStep::Value(volas_core::Scalar::NA(_))) => {}
@@ -132,4 +133,6 @@ fn mfi_batch_and_incremental_step_are_bit_identical() {
             }
         }
     }
+    drop(ws);
+    scope.commit();
 }

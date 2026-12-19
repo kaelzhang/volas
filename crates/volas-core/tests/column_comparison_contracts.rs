@@ -19,7 +19,7 @@ fn check_comparable_dtypes_full_matrix_matches_compare_and_isin() {
     let is_numeric_or_bool = |dt: DType| {
         matches!(dt, DType::F64 | DType::F32 | DType::I64 | DType::I32 | DType::Bool)
     };
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     for left in DType::ALL {
         let lcol = sample(left);
         for right in DType::ALL {

@@ -46,7 +46,7 @@ pub(crate) fn smooth<const N: usize>(
         Average::Ema => Stage::periodic(SmoothingCodec::ema(length)),
         Average::Initialized(init) => Stage::initialized(length, init),
     };
-    run(&[data], 0, KernelClock::Recursive, options, budget, |rows, workspace, _| {
+    run(&[data], 0, KernelClock::Recursive, options, budget, |rows, workspace| {
         let mut stages = [initial; N];
         output(workspace, len, (0..len).map(|row| {
             if rows.row(row) == KernelRow::Gap {

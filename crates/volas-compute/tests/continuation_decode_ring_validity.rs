@@ -157,7 +157,7 @@ fn ring_validity_words_and_nan_payload_round_trip_bit_exactly_and_continue() {
     let codec = ma40_codec();
     let full_close = build_close_column(TOTAL_LEN);
     let prefix_close = build_close_column(PREFIX_LEN);
-    let mut reference_budget = MemoryBudget::with_cap(None);
+    let mut reference_budget = MemoryBudget::tracked();
     let reference = codec
         .column(&[&full_close], volas_core::PhysicalRow(0), &mut reference_budget)
         .expect("reference full ma:40 column");

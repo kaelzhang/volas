@@ -19,10 +19,8 @@ impl FormingBar {
         empty_next: Option<&DataFrame>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<(), TimeError> {
-        let mut scope = budget.scope();
-        self.prepare(FormingEdit::Follow { before, after, empty_next }, |_, _| Ok(()), &mut scope)?
+        self.prepare(FormingEdit::Follow { before, after, empty_next }, |_, _| Ok(()), budget)?
             .land();
-        scope.commit();
         Ok(())
     }
 
@@ -67,9 +65,7 @@ impl FormingBar {
             if last_timestamp(after)? != key.0 {
                 return Err(VolasError::Value("forming display row must be on the time-frame grid".into()).into());
             }
-            let mut scope = budget.scope();
-            let cloned = after.try_clone_in_budget(&mut scope)?;
-            scope.commit();
+            let cloned = after.try_clone_in_budget(budget)?;
             return Ok(Some(FormingState::open(cloned, key, None)));
         };
         let open_key = *open_key;
@@ -85,9 +81,14 @@ impl FormingBar {
             let op = self.spec.op_for(name);
             check_display_dtype(op, name, dtype, dtype)?;
         }
-        let mut scope = budget.scope();
-        let workspace = scope.workspace("open period columns");
-        let mut columns = workspace.vec(after.width())?;
+        let mut columns = {
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("open period columns");
+            let cols = sink.vec(after.width())?;
+            drop(sink);
+            scope.commit();
+            cols
+        };
         for (name, cell) in after.names().iter().zip(after.columns()) {
             let dtype = cell.dtype();
             let op = self.spec.op_for(name);
@@ -99,10 +100,8 @@ impl FormingBar {
                 {
                     let was = before.column(name)?;
                     if was.equals_exact(cell) {
-                        bars.admit_storage_in(&mut scope)?;
                         bars.clone()
                     } else if n == 1 && op != volas_core::CombineOp::Count {
-                        cell.admit_storage_in(&mut scope)?;
                         cell.clone()
                     } else {
                         return Err(forming_row_overwrite_error(name, n).into());
@@ -110,10 +109,10 @@ impl FormingBar {
                 }
                 Ok(bars) => {
                     let kept = if let Some(cast_bars) =
-                        defer_non_memory(bars.convert_lossless(dtype, &mut scope))?
+                        defer_non_memory(bars.convert_lossless(dtype, budget))?
                     {
                         let was = before.column(name)?;
-                        defer_non_memory(was.convert_lossless(dtype, &mut scope))?
+                        defer_non_memory(was.convert_lossless(dtype, budget))?
                             .filter(|was| was.equals_exact(cell))
                             .map(|_| cast_bars)
                     } else {
@@ -121,23 +120,28 @@ impl FormingBar {
                     };
                     match kept {
                         Some(cast_bars) => cast_bars,
-                        None if n == 1 => {
-                            cell.admit_storage_in(&mut scope)?;
-                            cell.clone()
-                        }
+                        None if n == 1 => cell.clone(),
                         None => return Err(forming_row_overwrite_error(name, n).into()),
                     }
                 }
                 Err(_) => {
                     let segs = [ColumnSegment::Slice(cell, 0..0), ColumnSegment::Missing(n)];
-                    Column::join_segments_in(&segs, &mut scope)?
+                    let mut scope = budget.scope();
+                    let mut sink = scope.sink("open period columns");
+                    let col = volas_core::column::join::join_segments_in(&segs, &mut sink)?;
+                    drop(sink);
+                    scope.commit();
+                    col
                 }
             };
-            columns.try_push(next, &workspace)?;
+            let mut scope = budget.scope();
+            let mut sink = scope.sink("open period columns");
+            columns.try_push(next, &mut sink)?;
+            drop(sink);
+            scope.commit();
         }
-        let (columns, directory) = columns.into_parts();
-        let bars = after.same_schema(columns, held.index().clone())?;
-        drop(directory);
+        let mut scope = budget.scope();
+        let bars = after.same_schema_admitted(columns, held.index().clone())?;
         bars.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(Some(FormingState::open(bars, open_key, None)))
@@ -146,8 +150,8 @@ impl FormingBar {
     pub(super) fn empty_seed_for(&self, frame: &DataFrame, budget: &mut MemoryBudget) -> Result<DataFrame> {
         let held = self.raw_bars_or_seed();
         let mut scope = budget.scope();
-        let workspace = scope.workspace("empty period columns");
-        let mut columns = workspace.vec(frame.width())?;
+        let mut sink = scope.sink("empty period columns");
+        let mut columns = sink.vec(frame.width())?;
         for (name, display) in frame.names().iter().zip(frame.columns()) {
             let op = self.spec.op_for(name);
             let dtype = held
@@ -161,11 +165,10 @@ impl FormingBar {
             } else {
                 Column::na_of(dtype, 0)?
             };
-            columns.try_push(column, &workspace)?;
+            columns.try_push(column, &mut sink)?;
         }
-        let (columns, directory) = columns.into_parts();
-        let seed = frame.same_schema(columns, frame.index().clone())?;
-        drop(directory);
+        drop(sink);
+        let seed = frame.same_schema_admitted(columns, frame.index().clone())?;
         seed.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(seed)

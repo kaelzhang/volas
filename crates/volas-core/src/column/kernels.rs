@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::materialization::{AdmittedVec, BudgetScope};
+use crate::materialization::{AdmittedVec, AllocSink};
 use crate::numeric::{cmp_i64_f64, Numeric};
 #[cfg(test)]
 use crate::numeric::overflow;
@@ -57,13 +57,13 @@ pub(super) fn ifloordiv(a: i64, b: i64) -> Option<i64> {
 /// Admits hash table and group vector growth progressively against `budget`.
 pub(super) fn group_by<K: Eq + std::hash::Hash>(
     len: usize,
-    budget: &crate::MemoryBudget,
+    budget: &mut crate::MemoryBudget,
     key: impl Fn(usize) -> Option<K>,
 ) -> Result<Vec<(usize, usize, bool)>> {
-    let order_ws = budget.workspace("distinct group records");
-    let seen_ws = budget.workspace("distinct value table");
-    let mut order = order_ws.vec::<(usize, usize, bool)>(0)?;
-    let mut seen = seen_ws.hash_map::<K, usize>(0)?;
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("distinct group records");
+    let mut order = sink.vec::<(usize, usize, bool)>(0)?;
+    let mut seen = sink.with_role("distinct value table").hash_map::<K, usize, crate::SeededHashBuilder>(0)?;
     let mut na: Option<usize> = None;
     for i in 0..len {
         match key(i) {
@@ -71,19 +71,25 @@ pub(super) fn group_by<K: Eq + std::hash::Hash>(
                 Some(g) => order.as_mut_slice()[g].1 += 1,
                 None => {
                     na = Some(order.len());
-                    order.try_push((i, 1, true), &order_ws)?;
+                    order.try_push((i, 1, true), &mut sink)?;
                 }
             },
             Some(k) => match seen.get(&k) {
                 Some(&g) => order.as_mut_slice()[g].1 += 1,
                 None => {
                     let idx = order.len();
-                    seen.try_insert(k, idx, &seen_ws)?;
-                    order.try_push((i, 1, false), &order_ws)?;
+                    {
+                        let mut seen_sink = sink.with_role("distinct value table");
+                        seen.try_insert(k, idx, &mut seen_sink)?;
+                        drop(seen_sink);
+                    }
+                    order.try_push((i, 1, false), &mut sink)?;
                 }
             },
         }
     }
+    drop(sink);
+    scope.commit();
     Ok(order.into_parts().0)
 }
 
@@ -91,7 +97,7 @@ pub(super) fn group_by<K: Eq + std::hash::Hash>(
 pub(super) fn bool_running(
     v: &[bool],
     or: bool,
-    scope: &mut BudgetScope<'_>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<bool>> {
     let mut acc = !or; // OR seeds false; AND seeds true
     stats::collect_rows(
@@ -99,7 +105,7 @@ pub(super) fn bool_running(
             acc = if or { acc || b } else { acc && b };
             acc
         }),
-        scope,
+        sink,
     )
 }
 
@@ -113,7 +119,7 @@ pub(super) fn binary_kernel<T: Numeric>(
     pair_at: impl Fn(usize) -> (T, T),
     op: BinOp,
     valid: &Validity,
-    scope: &mut BudgetScope<'_>,
+    sink: &mut AllocSink<'_, '_>,
 ) -> Result<AdmittedVec<T>> {
     type Op<T> = fn(T, T) -> Option<T>;
     let (f, name): (Op<T>, &str) = match op {
@@ -132,7 +138,7 @@ pub(super) fn binary_kernel<T: Numeric>(
                 Ok(T::ZERO)
             }
         }),
-        scope,
+        sink,
     )
 }
 

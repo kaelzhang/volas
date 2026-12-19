@@ -36,7 +36,7 @@ impl PySeries {
         crate::series_support::select_series_in(
             &self.inner,
             crate::frame_derive::RowSel::range(start, end),
-            &mut volas_core::MemoryBudget::host_default(),
+            &mut volas_core::MemoryBudget::tracked(),
         )
     }
 

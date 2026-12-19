@@ -107,10 +107,10 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
         options: volas_core::ReductionOptions::default(),
     };
     let run = |cap| {
-        let mut budget = MemoryBudget::with_cap(Some(cap));
+        let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
         let result = request.run_frame(&frame, &mut budget);
         if result.is_err() {
-            assert_eq!(budget.committed(), 0);
+            assert_eq!(budget_h.committed(), 0);
         }
         result
     };
@@ -129,7 +129,7 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
     let output = output.unwrap();
     assert!(measured <= u128::from(high) + 512, "measured {measured} > high {high} + 512");
     for (original, column) in frame.columns().iter().zip(output.columns()) {
-        let standalone = request.run(original, None, &mut MemoryBudget::host_default()).unwrap();
+        let standalone = request.run(original, None, &mut MemoryBudget::unbounded()).unwrap();
         assert!((0..frame.height()).all(|i| column.is_valid(i) == standalone.is_valid(i)));
         let expected = (0..frame.height()).map(|i| {
             if standalone.is_valid(i) { standalone.get_f64(i) } else { f64::NAN }
@@ -142,9 +142,16 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
         vec![Column::i32(vec![2]), Column::i64(vec![1 << 54])],
         None,
     ).unwrap();
-    let mut budget = MemoryBudget::host_default();
-    { let mut scope = budget.scope(); scope.charge_persistent(1, 8, "resident data").unwrap(); scope.commit(); }
+    let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+    let _resident = {
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("resident data");
+        let reservation = sink.reserve(1, 8).unwrap();
+        drop(sink);
+        scope.commit();
+        reservation
+    };
     assert!(matches!(request.run_frame(&invalid, &mut budget), Err(VolasError::PrecisionLoss(_))));
-    assert_eq!(budget.committed(), 8);
+    assert_eq!(budget_h.committed(), 8);
     assert_eq!(invalid.columns()[1].as_i64().unwrap(), &[1 << 54]);
 }

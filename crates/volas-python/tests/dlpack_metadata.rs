@@ -1,12 +1,14 @@
 //! Exercise the Python exporter’s actual native metadata owner without Python allocations.
 #[path = "../src/dlpack_tensor.rs"]
 mod dlpack_tensor;
-#[path = "../../volas-core/tests/support/allocation.rs"]
-mod allocation;
 use dlpack_tensor::*;
 use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
+
+#[global_allocator]
+static ALLOCATOR: volas_core::test_support::CountingAllocator =
+    volas_core::test_support::CountingAllocator;
 
 #[test]
 fn dlpack_metadata_budget_excludes_input_preparation_and_explicit_copies() {
@@ -19,7 +21,7 @@ fn dlpack_metadata_budget_excludes_input_preparation_and_explicit_copies() {
             let data = if len == 0 { std::ptr::null_mut() } else { prepared.as_ptr() as *mut c_void };
             let keepalive: Arc<dyn Any + Send + Sync> = prepared;
             let dtype = DLDataType { code: 2, bits: 64, lanes: 1 };
-            let (pointer, calls, _) = allocation::measure(|| managed_tensor(data, dtype, len, keepalive, versioned, copied));
+            let (pointer, calls, _) = volas_core::test_support::measure(|| managed_tensor(data, dtype, len, keepalive, versioned, copied));
             assert_eq!(calls, 1, "versioned={versioned}, copied={copied}, len={len}");
             drop(source);
             assert!(weak.upgrade().is_some());

@@ -15,10 +15,12 @@ pub use coords::{ColPos, InstantNs, PhysicalRow};
 extern crate self as volas_core;
 
 pub mod materialization;
+#[cfg(feature = "test-support")]
+pub use materialization::test_support;
 pub use materialization::{
-    AdmittedArc, AdmittedBatch, AdmittedDeque, AdmittedHashMap, AdmittedHashSet, AdmittedString,
-    AdmittedVec, AdmittedWorkspace, AllocationOwner, BudgetScope, MemoryBudget, MemoryReport,
-    MemoryReservation,
+    AdmittedArc, AdmittedDeque, AdmittedHashMap, AdmittedHashSet, AdmittedString, AdmittedVec,
+    AllocSink, AllocationOwner, BudgetLedgerHandle, BudgetScope, MemoryBudget, MemoryReport,
+    MemoryReservation, ServingLeases,
 };
 pub mod column;
 pub mod dataframe;

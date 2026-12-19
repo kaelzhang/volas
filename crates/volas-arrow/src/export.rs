@@ -14,7 +14,9 @@ use arrow_array::{Array, BooleanArray, LargeStringArray, PrimitiveArray};
 use arrow_buffer::{BooleanBuffer, Buffer as ArrowBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, TimeUnit};
-use volas_core::materialization::{AdmittedWorkspace, AllocationOwner, BudgetScope};
+use volas_core::materialization::{
+    AdmittedHashMap, AllocationOwner, BudgetLedgerHandle, BudgetScope,
+};
 use volas_core::{
     Buffer, Column, ColumnIdentity, ColumnView, DType, MemoryBudget, Result, StrBuffer, Tz,
     Validity, VolasError,
@@ -34,7 +36,9 @@ pub(crate) fn export_column(
     budget: &mut MemoryBudget,
 ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
     let mut scope = budget.scope();
-    let scratch = scope.workspace("Arrow column export").reserve(1, COLUMN_DATA_BYTES)?;
+    let scratch = scope
+        .sink("Arrow column export")
+        .reserve(1, COLUMN_DATA_BYTES)?;
     let field = Field::new("", arrow_type(column.dtype()), true);
     let schema = funded_schema(&field, &mut scope)?;
     let data = ColumnExport::new(column, &mut scope).into_data(column)?;
@@ -47,7 +51,7 @@ pub(crate) fn export_column(
 
 #[cfg(test)]
 pub(crate) fn column_to_arrow(column: &Column) -> Result<arrow_array::ArrayRef> {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::unbounded();
     let mut scope = budget.scope();
     let data = ColumnExport::new(column, &mut scope).into_data(column)?;
     scope.commit();
@@ -67,33 +71,46 @@ pub(crate) fn export_stream(
             column.len()
         )));
     }
+    let ledger = budget.shared_handle();
     let mut scope = budget.scope();
-    let workspace = scope.workspace("Arrow stream export");
-    let id_ws = workspace.with_role("Arrow export identities");
-    let mut seen = id_ws.hash_map::<ColumnIdentity, usize>(columns.len())?;
+    let mut seen: AdmittedHashMap<ColumnIdentity, usize> = scope
+        .sink("Arrow export identities")
+        .hash_map(columns.len())?;
     let (name_bytes, width) = (
         names.iter().map(|name| name.len() as u128).sum::<u128>(),
         names.len(),
     );
     // Field Arcs, the Fields slice, and per-field Rust Arrow descriptors.
-    let scratch = workspace.reserve(width, width as u128 * COLUMN_DATA_BYTES)?;
-    let mut fields = workspace.vec::<Field>(width)?;
-    let mut data = workspace.vec::<ArrayData>(width)?;
-    let name_ws = workspace.with_role("Arrow field name bytes");
+    let scratch = scope
+        .sink("Arrow stream export")
+        .reserve(width, width as u128 * COLUMN_DATA_BYTES)?;
+    let mut fields = scope.sink("Arrow stream export").vec::<Field>(width)?;
+    let mut data = scope.sink("Arrow stream export").vec::<ArrayData>(width)?;
     for (i, (name, column)) in names.iter().zip(columns).enumerate() {
         let array = match seen.get(&column.storage_identity()) {
             Some(&first) => data.as_slice()[first].clone(),
             None => {
                 let array = ColumnExport::new(column, &mut scope).into_data(column)?;
-                seen.try_insert(column.storage_identity(), i, &id_ws)?;
+                seen.try_insert(
+                    column.storage_identity(),
+                    i,
+                    &mut scope.sink("Arrow export identities"),
+                )?;
                 array
             }
         };
-        let mut field_name = name_ws.string(name.len())?;
-        field_name.try_push_str(name, &name_ws)?;
-        let (field_name, _name_owner) = field_name.into_parts();
-        fields.try_push(Field::new(field_name, array.data_type().clone(), true), &workspace)?;
-        data.try_push(array, &workspace)?;
+        let field_name = {
+            let mut name_sink = scope.sink("Arrow field name bytes");
+            let mut field_name = name_sink.string(name.len())?;
+            field_name.try_push_str(name, &mut name_sink)?;
+            drop(name_sink);
+            field_name.into_parts().0
+        };
+        fields.try_push(
+            Field::new(field_name, array.data_type().clone(), true),
+            &mut scope.sink("Arrow stream export"),
+        )?;
+        data.try_push(array, &mut scope.sink("Arrow stream export"))?;
     }
     drop(seen);
     let (fields, field_directory) = fields.into_parts();
@@ -108,7 +125,7 @@ pub(crate) fn export_stream(
     drop(batch);
     drop(data_directory);
     drop(field_directory);
-    let stream = funded_stream(dtype, array, name_bytes, width, &mut scope)?;
+    let stream = funded_stream(dtype, array, name_bytes, width, ledger, &mut scope)?;
     drop(scratch);
     scope.commit();
     Ok(stream)
@@ -177,17 +194,21 @@ impl<'a, 'b> ColumnExport<'a, 'b> {
     fn bitmap(&mut self, mut bit: impl FnMut(usize) -> bool) -> Result<BooleanBuffer> {
         let len = self.len;
         let count = len.div_ceil(64);
-        let workspace = self.scope.workspace("Arrow export bitmap");
         let descriptor_bytes = size_of::<BitmapBytes>() as u128 + 2 * size_of::<usize>() as u128;
-        let descriptor = workspace.reserve(count, descriptor_bytes)?;
-        let mut words = workspace.vec(count)?;
-        for start in (0..len).step_by(64) {
-            let mut packed = 0u64;
-            for offset in 0..(len - start).min(64) {
-                packed |= u64::from(bit(start + offset)) << offset;
+        let (descriptor, words) = {
+            let mut sink = self.scope.sink("Arrow export bitmap");
+            let descriptor = sink.reserve(count, descriptor_bytes)?;
+            let mut words = sink.vec(count)?;
+            for start in (0..len).step_by(64) {
+                let mut packed = 0u64;
+                for offset in 0..(len - start).min(64) {
+                    packed |= u64::from(bit(start + offset)) << offset;
+                }
+                words.try_push(packed.to_le(), &mut sink)?;
             }
-            words.try_push(packed.to_le(), &workspace)?;
-        }
+            drop(sink);
+            (descriptor, words)
+        };
         let (words, allocation) = words.into_parts();
         let owner = BitmapBytes {
             _words: words,
@@ -245,10 +266,11 @@ fn scalar<T: arrow_buffer::ArrowNativeType + volas_core::Element>(
 pub(crate) fn funded_array(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result<FFI_ArrowArray> {
     let nodes = 1 + data.child_data().len();
     let bytes = nodes as u128 * ARRAY_NODE_BYTES + size_of::<ArrayRelease>() as u128;
-    let owner = scope
-        .workspace("Arrow C array")
-        .reserve(nodes, bytes)?
-        .publish_from_scope(scope, bytes)?;
+    let charge = {
+        let mut sink = scope.sink("Arrow C array");
+        sink.reserve(nodes, bytes)?
+    };
+    let owner = charge.publish_from_scope(scope, bytes)?;
     let mut array = FFI_ArrowArray::new(data);
     // SAFETY: RawArray is the same repr(C) struct. Save the original callback
     // and its context before installing the callback that also drops the debit.
@@ -294,7 +316,7 @@ struct SchemaRelease {
 
 pub(crate) fn funded_schema(field: &Field, scope: &mut BudgetScope<'_>) -> Result<FFI_ArrowSchema> {
     let bytes = SCHEMA_NODE_BYTES + field.name().len() as u128 + size_of::<SchemaRelease>() as u128;
-    let reservation = scope.workspace("Arrow C schema").reserve(1, bytes)?;
+    let reservation = scope.sink("Arrow C schema").reserve(1, bytes)?;
     let schema = FFI_ArrowSchema::try_from(field).map_err(arrow_error)?;
     let owner = reservation.publish_from_scope(scope, bytes)?;
     Ok(attach_schema(schema, owner))
@@ -334,7 +356,7 @@ unsafe extern "C" fn release_schema(raw: *mut RawSchema) {
 struct StreamExport {
     dtype: DataType,
     array: Option<FFI_ArrowArray>,
-    workspace: AdmittedWorkspace,
+    ledger: Option<BudgetLedgerHandle>,
     schema_bytes: u128,
     schema_nodes: usize,
     error: Option<&'static std::ffi::CStr>,
@@ -346,25 +368,28 @@ pub(crate) fn funded_stream(
     array: FFI_ArrowArray,
     name_bytes: u128,
     width: usize,
+    ledger: Option<BudgetLedgerHandle>,
     scope: &mut BudgetScope<'_>,
 ) -> Result<FFI_ArrowArrayStream> {
     let bytes = size_of::<StreamExport>() as u128 + name_bytes + width as u128 * 256;
-    let workspace = scope.workspace("Arrow stream export");
-    let owner = workspace
-        .reserve(width, bytes)?
-        .publish_from_scope(scope, bytes)?;
+    let charge = {
+        let mut sink = scope.sink("Arrow stream export");
+        sink.reserve(width, bytes)?
+    };
+    let owner = charge.publish_from_scope(scope, bytes)?;
     let schema_nodes = width + 1;
     let schema_bytes = schema_nodes as u128 * SCHEMA_NODE_BYTES
         + name_bytes
         + size_of::<SchemaRelease>() as u128;
     // Ensure at least one schema fits while the array and stream are live.
     // Each callback funds its own returned schema, which the consumer can retain.
-    let workspace = workspace.with_role("Arrow stream schema");
-    let _first_schema = workspace.reserve(schema_nodes, schema_bytes)?;
+    let _first_schema = scope
+        .sink("Arrow stream schema")
+        .reserve(schema_nodes, schema_bytes)?;
     let state = StreamExport {
         dtype,
         array: Some(array),
-        workspace,
+        ledger,
         schema_bytes,
         schema_nodes,
         error: None,
@@ -388,7 +413,13 @@ unsafe extern "C" fn get_schema(
         return 22; // EINVAL
     }
     let state = unsafe { &mut *stream.private_data.cast::<StreamExport>() };
-    let Ok(reservation) = state.workspace.reserve(state.schema_nodes, state.schema_bytes) else {
+    let mut budget = match &state.ledger {
+        Some(handle) => handle.open_budget(),
+        None => MemoryBudget::unbounded(),
+    };
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("Arrow stream schema");
+    let Ok(reservation) = sink.reserve(state.schema_nodes, state.schema_bytes) else {
         state.error = Some(c"Arrow stream schema exceeds the export budget");
         return 12; // ENOMEM
     };
@@ -400,6 +431,8 @@ unsafe extern "C" fn get_schema(
         state.error = Some(c"Arrow stream schema exceeds the export budget");
         return 12; // ENOMEM
     };
+    drop(sink);
+    scope.commit();
     unsafe { out.write(attach_schema(schema, owner)) };
     state.error = None;
     0

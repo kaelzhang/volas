@@ -15,7 +15,7 @@ impl Column {
     /// Returns an error if `other` cannot be losslessly converted to `self`'s dtype, or if
     /// growing the column exceeds host physical memory.
     pub fn append(&mut self, other: &Column) -> Result<()> {
-        self.append_in_budget(other, &mut MemoryBudget::ephemeral_host())
+        self.append_in_budget(other, &mut MemoryBudget::unbounded())
     }
 
     #[doc(hidden)]
@@ -23,10 +23,9 @@ impl Column {
         if self.dtype() != other.dtype() {
             let mut scope = budget.scope();
             let converted = other
-                .convert_lossless(self.dtype(), &mut scope)
+                .convert_lossless(self.dtype(), scope.budget_mut())
                 .map_err(|e| self.append_error(other, e))?;
-            scope.mark_transient();
-            self.append_same_dtype_in_budget(&converted, &mut scope)?;
+            self.append_same_dtype_in_budget(&converted, scope.budget_mut())?;
             drop(converted);
             scope.commit();
             return Ok(());
@@ -105,7 +104,7 @@ impl Column {
         if self.dtype() != src.dtype() {
             let cell = src.slice(src_row, src_row + 1)?;
             let converted = cell
-                .convert_lossless(self.dtype(), &mut MemoryBudget::ephemeral_host())
+                .convert_lossless(self.dtype(), &mut MemoryBudget::unbounded())
                 .map_err(|e| self.append_error(src, e))?;
             self.prepare_growth(0, Some(&converted), Some(0), true)?;
             self.set_last_from_admitted(last, &converted, 0);
@@ -201,7 +200,7 @@ impl Column {
     /// dtype (else a [`VolasError::DType`] error). Backs a cached directive's tail
     /// write after a refresh. A `str` tail is rewritten by rebuilding from `from`.
     #[doc(hidden)]
-    pub fn write_rows(&mut self, from: usize, src: &Column, budget: &crate::MemoryBudget) -> Result<()> {
+    pub fn write_rows(&mut self, from: usize, src: &Column, budget: &mut crate::MemoryBudget) -> Result<()> {
         self.write_tail_in_budget(from, src, budget)
     }
 
@@ -267,7 +266,7 @@ impl Column {
     /// if `values.len() != 1 && values.len() != positions.len()`, or an error if `values`
     /// cannot be converted to `self`'s dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
-        self.scatter_in_budget(positions, values, &mut MemoryBudget::ephemeral_host())
+        self.scatter_in_budget(positions, values, &mut MemoryBudget::unbounded())
     }
 
     #[doc(hidden)]
@@ -281,8 +280,12 @@ impl Column {
             return Err(VolasError::Shape("Series assignment values length != selected rows".into()));
         }
         let mut scope = budget.scope();
-        let source = self.assignable(values, &mut scope)?;
-        self.scatter_assignable(positions, &source, &mut scope)
+        let source = self.assignable(values, scope.budget_mut())?;
+        let res = self.scatter_assignable(positions, &source, scope.budget_mut());
+        if res.is_ok() {
+            scope.commit();
+        }
+        res
     }
 
     /// [`scatter`](Self::scatter) on a copy, returned (tests compare whole columns).
@@ -304,14 +307,26 @@ impl Column {
                 return Ok(());
             }
             let mut scope = budget.scope();
-            let rebuilt = self.stage_text_cells_in(std::iter::once((positions, src)), &mut scope)?;
+            let writes = std::iter::once((positions, src));
+            let (out_bytes, scratch_bytes) = self.text_staging_bytes_and_scratch(writes.clone());
+            let rebuilt = {
+                let mut sink = scope.pre_reserve(
+                    "text cell write views",
+                    self.len(),
+                    out_bytes.saturating_add(scratch_bytes),
+                )?;
+                self.stage_text_cells_in(writes, out_bytes, &mut sink)?
+            };
             scope.commit();
             *self = rebuilt;
             return Ok(());
         }
         if let Some(from) = positions.iter().copied().min() {
             let mut scope = budget.scope();
-            let staged = self.stage_cell_scatter_in(from, src.has_missing(), &mut scope)?;
+            let staged = {
+                let mut sink = scope.sink("staged cell values");
+                self.stage_cell_scatter_in(from, src.has_missing(), &mut sink)?
+            };
             scope.commit();
             self.install_fixed_scatter(staged);
             self.scatter_fixed(positions, src);
@@ -392,28 +407,20 @@ impl Column {
 
     pub(crate) fn stage_text_cells_in<'a>(
         &'a self,
-        writes: impl Iterator<Item = (&'a [usize], &'a Column)> + Clone,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Column> {
-        let (out_bytes, scratch_bytes) = self.text_staging_bytes_and_scratch(writes.clone());
-        let mut batch = scope
-            .workspace("text cell write views")
-            .admit_batch(self.len(), out_bytes.saturating_add(scratch_bytes))?;
-        self.stage_text_cells_in_batch(writes, out_bytes, &mut batch)
-    }
-
-    pub(crate) fn stage_text_cells_in_batch<'a>(
-        &'a self,
         writes: impl Iterator<Item = (&'a [usize], &'a Column)>,
         pre_reserved_out: u128,
-        batch: &mut crate::materialization::AdmittedBatch,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Column> {
         let ColumnValues::Str(values) = &self.data else { unreachable!("text scatter") };
-        let mut cells = batch.take_vec::<(&str, bool)>(self.len(), "text cell write views")?;
-        for row in 0..self.len() {
-            let valid = self.is_valid_in_bounds(row);
-            cells.push_reserved((if valid { values.get(row) } else { "" }, valid));
-        }
+        let mut cells = {
+            let mut view_sink = sink.with_role("text cell write views");
+            let mut v = view_sink.vec::<(&str, bool)>(self.len())?;
+            for row in 0..self.len() {
+                let valid = self.is_valid_in_bounds(row);
+                v.push_reserved((if valid { values.get(row) } else { "" }, valid));
+            }
+            v
+        };
         for (rows, source) in writes {
             let ColumnValues::Str(values) = &source.data else { unreachable!("checked text source") };
             for (i, &row) in rows.iter().enumerate() {
@@ -444,16 +451,24 @@ impl Column {
                 0
             },
         );
-        if exact_out > pre_reserved_out {
-            batch.reserve_more(self.len(), exact_out - pre_reserved_out, "string bytes")?;
+        if exact_out > pre_reserved_out && sink.remaining_credit().is_some() {
+            let mut ext_sink = sink.with_role("string bytes");
+            ext_sink.extend_credit(self.len(), exact_out - pre_reserved_out)?;
         }
         let off_cap = self
             .len()
             .checked_add(1)
             .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-        let mut offsets = batch.take_vec::<i64>(off_cap, "string offsets")?;
-        offsets.push_reserved(0);
-        let mut data = batch.take_vec::<u8>(bytes, "string bytes")?;
+        let mut offsets = {
+            let mut off_sink = sink.with_role("string offsets");
+            let mut v = off_sink.vec::<i64>(off_cap)?;
+            v.push_reserved(0);
+            v
+        };
+        let mut data = {
+            let mut data_sink = sink.with_role("string bytes");
+            data_sink.vec::<u8>(bytes)?
+        };
         for &(text, _) in cells.as_slice() {
             let start = data.len();
             data.resize_within_capacity(start + text.len(), 0);
@@ -462,42 +477,40 @@ impl Column {
                 .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
             offsets.push_reserved(end);
         }
-        let strings = StrBuffer::from_admitted_parts_in_batch(offsets, data, batch)?;
-        let mut vb = batch.take_validity(self.len())?;
+        let strings = StrBuffer::from_admitted_parts_in(offsets, data, sink)?;
+        let mut vb = sink.validity(self.len())?;
         vb.extend(cells.as_slice().iter().map(|&(_, valid)| valid))?;
         let validity = vb.finish()?;
-        batch.reclaim_scratch(cells);
+        sink.reclaim_scratch(cells)?;
         Ok(Column { data: ColumnValues::Str(strings), validity })
     }
 
-    pub(crate) fn stage_cell_scatter_in_batch(
+    pub(crate) fn stage_cell_scatter_in(
         &self,
         from: usize,
         missing: bool,
-        batch: &mut crate::materialization::AdmittedBatch,
-        scope: &mut crate::BudgetScope<'_>,
+        sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<(Option<Column>, Option<Validity>)> {
-        fn copy_in_batch<T: crate::Element>(
+        fn copy_in<T: crate::Element>(
             values: &Buffer<T>,
-            batch: &mut crate::materialization::AdmittedBatch,
+            sink: &mut crate::AllocSink<'_, '_>,
         ) -> Result<Buffer<T>> {
-            let mut output = batch.take_vec::<T>(values.len(), "staged cell values")?;
-            for &v in values.as_slice() {
-                output.push_reserved(v);
-            }
-            batch.take_buffer(output)
+            let mut cell_sink = sink.with_role("staged cell values");
+            let mut output = cell_sink.vec::<T>(values.len())?;
+            output.try_extend_from_slice(values.as_slice(), &mut cell_sink)?;
+            cell_sink.buffer(output)
         }
         let (values, validity) = self.scatter_staging_bytes(from, missing)?;
         let data = if values == 0 {
             None
         } else {
             let data = match &self.data {
-                ColumnValues::F64(v) => ColumnValues::F64(copy_in_batch(v, batch)?),
-                ColumnValues::F32(v) => ColumnValues::F32(copy_in_batch(v, batch)?),
-                ColumnValues::I64(v) => ColumnValues::I64(copy_in_batch(v, batch)?),
-                ColumnValues::I32(v) => ColumnValues::I32(copy_in_batch(v, batch)?),
-                ColumnValues::Bool(v) => ColumnValues::Bool(copy_in_batch(v, batch)?),
-                ColumnValues::Datetime(v) => ColumnValues::Datetime(copy_in_batch(v, batch)?),
+                ColumnValues::F64(v) => ColumnValues::F64(copy_in(v, sink)?),
+                ColumnValues::F32(v) => ColumnValues::F32(copy_in(v, sink)?),
+                ColumnValues::I64(v) => ColumnValues::I64(copy_in(v, sink)?),
+                ColumnValues::I32(v) => ColumnValues::I32(copy_in(v, sink)?),
+                ColumnValues::Bool(v) => ColumnValues::Bool(copy_in(v, sink)?),
+                ColumnValues::Datetime(v) => ColumnValues::Datetime(copy_in(v, sink)?),
                 ColumnValues::Str(_) => unreachable!("fixed-width scatter"),
             };
             Some(Column { data, validity: Validity::dense() })
@@ -505,11 +518,11 @@ impl Column {
         let validity = if validity == 0 {
             None
         } else {
-            batch.release(crate::materialization::validity_bytes(self.len()));
-            Some(Validity::from_flags_workspace_with(
+            let mut val_sink = sink.with_role("staged cell values");
+            Some(Validity::from_flags_in(
                 (0..self.len()).map(|row| self.is_valid_in_bounds(row)),
                 true,
-                &scope.workspace("staged cell values"),
+                &mut val_sink,
             )?)
         };
         Ok((data, validity))

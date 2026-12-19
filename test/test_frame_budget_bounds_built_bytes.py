@@ -98,10 +98,20 @@ def outcome(setup, build='volas.DataFrame({"a": col}, index=Later(n))', after=''
     return run_probe(PROBE.format(n=N, setup=setup, build=build, after=after)).strip()
 
 
-def text_bytes(cell_bytes, nulls=False, rows=N):
-    """The bytes of a `rows`-row string column of `cell_bytes` UTF-8 bytes a cell:
-    offsets, text and (with missing cells) the validity bitmap."""
-    return (rows + 1) * 8 + rows * cell_bytes + (-(-rows // 64) * 8 if nulls else 0)
+# Buffer::<T>::VEC_OWNER_BYTES (152) and Validity::OWNER_BYTES (152 + 144 = 296).
+_BUFFER_OWNER_BYTES = 152
+_VALIDITY_OWNER_BYTES = 296
+
+
+def text_bytes(cell_bytes, nulls=False, rows=N, extra_data=0):
+    """The bytes of a `rows`-row string column of `cell_bytes` UTF-8 bytes a cell
+    (plus `extra_data` payload bytes): offsets buffer, payload buffer, and (with
+    missing cells) the validity bitmap, each including its volas owner header."""
+    payload = rows * cell_bytes + extra_data
+    offsets = (rows + 1) * 8 + _BUFFER_OWNER_BYTES
+    data = payload + (_BUFFER_OWNER_BYTES if payload else 0)
+    validity = (-(-rows // 64) * 8 + _VALIDITY_OWNER_BYTES) if (nulls and rows) else 0
+    return offsets + data + validity
 
 
 def changed(source, planned, built):
@@ -116,9 +126,9 @@ def test_a_list_given_longer_strings_after_admission_is_refused():
 
 
 def test_a_list_of_numbers_given_strings_after_admission_is_refused():
-    # six integers are priced at their eight bytes a cell
+    # six integers are priced at their Buffer<i64> footprint (8 bytes/cell + owner header)
     setup = 'col = [1] * n\ndef change(): col[:] = ["b"] * n'
-    assert outcome(setup) == changed('Python list', 8 * N, text_bytes(1))
+    assert outcome(setup) == changed('Python list', 8 * N + _BUFFER_OWNER_BYTES, text_bytes(1))
 
 
 TRIGGER = '''
@@ -156,9 +166,10 @@ def test_a_zero_stride_object_array_given_a_longer_string_after_admission_is_ref
 
 
 def test_a_masked_object_array_given_longer_strings_after_admission_is_refused():
-    # a masked cell is built missing: the price holds a validity bitmap
-    setup = 'col = np.ma.array(np.array(["a"] * n, dtype=object))\ndef change(): col.data[:] = "bbb"'
-    assert outcome(setup) == changed('NumPy masked array', text_bytes(1, nulls=True), text_bytes(3))
+    # a masked cell is built missing: the price holds a validity bitmap (8 + 296 = 304 bytes),
+    # so 52 bytes/cell is the smallest width whose unmasked build exceeds the admitted price
+    setup = 'col = np.ma.array(np.array(["a"] * n, dtype=object))\ndef change(): col.data[:] = "b" * 52'
+    assert outcome(setup) == changed('NumPy masked array', text_bytes(1, nulls=True), text_bytes(52))
 
 
 def test_a_pandas_object_series_given_longer_strings_after_admission_is_refused():
@@ -261,7 +272,12 @@ def test_unchanged_pandas_string_columns_are_built_from_pandas():
 # A float64 filler declaring all but `SPARE` bytes of the host's memory is admitted (no
 # memory backs it, and no read of it succeeds) and leaves the string column before it
 # that much room; it is never built: the string column is refused first.
-SPARE = 1000
+# Pre-read minimum for a 2-column frame with a 6-row `string[python]` column beside the
+# filler: 152 (filler Buffer::VEC_OWNER_BYTES) + 320 (2-slot frame directory) + 208
+# (6-row string offsets: 7 * 8 + 152) + 304 (6-row Validity: 8 + 296) + 48 (6 DirectText
+# LIST_SLOT pointers) = 1032 bytes; 2048 covers this while staying well below the 6000-byte
+# text payload each test refuses.
+SPARE = 2048
 
 BUDGET = UNREADABLE + '''
 filler = Unreadable({filler_rows})

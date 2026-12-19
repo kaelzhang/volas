@@ -13,19 +13,20 @@ fn follow_respects_passed_budget_for_column_plans() {
     )
     .unwrap();
     let spec = AggSpec::new(crate::CombineOp::Replace, []);
-    let mut init_budget = MemoryBudget::host_default();
+    let mut init_budget = MemoryBudget::tracked();
     let mut forming =
         FormingBar::from_bars(bar.clone(), TimeFrame::Min5, spec, &mut init_budget).unwrap();
 
     // Output Vec<Column> alone costs ncols * size_of::<Column>().
     // The transient column-plans Vec must also fit in the passed budget.
     let output_bytes = (ncols * std::mem::size_of::<Column>()) as u64;
-    let mut tight = MemoryBudget::with_cap(Some(output_bytes));
+    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(output_bytes);
+    let mut tight = tight_handle.open_budget();
     let err = forming
         .follow(Some(&bar), Some(&bar), None, &mut tight)
         .unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "{err}");
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight_handle.committed(), 0);
 }
 
 #[test]
@@ -38,7 +39,7 @@ fn follow_preserves_raw_dtype_for_count_and_rejects_count_overwrite() {
         CombineOp::Sum,
         [("s".into(), CombineOp::Count), ("f".into(), CombineOp::Count)],
     );
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
 
     // Case 1: n == 2 with Utf8 + F64 Count columns; unchanged follow must succeed and preserve raw dtypes.
     let idx2 = Index::new(
@@ -135,7 +136,7 @@ fn fold_bar_streaming_with_resends_keeps_the_last_fine_row() {
     let tf = TimeFrame::from_label("1D").unwrap();
     let spec = AggSpec::new(CombineOp::Sum, []);
     let mut fb = FormingBar::from_admitted(tf, spec, FormingState::Unseeded);
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
 
     for i in 0..128_i64 {
         let ts = i * 1_000_000_000;
@@ -178,7 +179,8 @@ fn fold_bar_and_follow_are_atomic_on_error() {
 
     // Case 1a: fold_bar_checked failure in check_i64 must leave empty FormingBar unchanged.
     let mut fb = FormingBar::from_admitted(tf, spec.clone(), FormingState::Unseeded);
-    let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+    let budget_handle = volas_core::BudgetLedgerHandle::with_cap(1024 * 1024);
+    let mut budget = budget_handle.open_budget();
     let err = fb
         .fold_bar_checked(&bar, 0, &mut budget, &mut |_, _| {
             Err(VolasError::PrecisionLoss("too wide".into()))
@@ -194,27 +196,28 @@ fn fold_bar_and_follow_are_atomic_on_error() {
         "fold_bar_checked mutated open_key before check_i64"
     );
     assert_eq!(
-        budget.committed(),
+        budget_handle.committed(),
         0,
         "fold_bar_checked leaked budget on check_i64 error"
     );
 
     // Refusing the history check also cancels a staged batch.
     let mut fb_batch = FormingBar::from_admitted(tf, spec.clone(), FormingState::Unseeded);
-    let err = {
-        let mut scope = budget.scope();
-        fb_batch.prepare(
+    let err = fb_batch
+        .prepare(
             FormingEdit::Append { fine: &bar, tz: &Tz::Utc, index_name: None },
-            |_, _| Err(VolasError::PrecisionLoss("too wide".into())), &mut scope,
-        ).err().expect("history check must refuse the row")
-    };
+            |_, _| Err(VolasError::PrecisionLoss("too wide".into())),
+            &mut budget,
+        )
+        .err()
+        .expect("history check must refuse the row");
     assert!(matches!(err, crate::TimeError::Core(VolasError::PrecisionLoss(_))));
     assert!(
         fb_batch.bars().is_none(),
         "prepare published open bars before the history check"
     );
     assert_eq!(
-        budget.committed(),
+        budget_handle.committed(),
         0,
         "prepare leaked budget on a history-check error"
     );
@@ -257,41 +260,46 @@ fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
     let wide_i64 = |ts: i64| DataFrame::new(names.clone(), (0..width).map(|_| Column::i64(vec![2])).collect(), dt(vec![ts])).unwrap();
     let open_df = DataFrame::new(names.clone(), (0..width).map(|_| Column::f64(vec![1.0])).collect(), dt(vec![0])).unwrap();
     let spec = AggSpec::new(CombineOp::Sum, []);
-    let mut fb = FormingBar::from_bars(open_df, TimeFrame::Min1, spec.clone(), &mut MemoryBudget::host_default()).unwrap();
+    let mut fb = FormingBar::from_bars(open_df, TimeFrame::Min1, spec.clone(), &mut MemoryBudget::tracked()).unwrap();
 
     // Earlier-period timestamp: bypassing budget in admit_cached would return Value instead of Memory.
-    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(512);
+    let mut tiny = tiny_handle.open_budget();
     let err = fb.fold_bar(&wide_i64(-SEC), 0, &mut tiny).unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "fold_bar must enforce budget on admit_cached, got {err}");
-    assert_eq!(tiny.committed(), 0);
+    assert_eq!(tiny_handle.committed(), 0);
 
     // Same-period timestamp on rollover: bypassing budget in admit_cached would return Value.
     let wide_same = wide_i64(0);
-    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(512);
+    let mut tiny = tiny_handle.open_budget();
     let err = fb.rollover(&wide_same, 0, &mut tiny).unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "rollover must enforce budget on admit_cached, got {err}");
-    assert_eq!(tiny.committed(), 0);
+    assert_eq!(tiny_handle.committed(), 0);
 
     // EmptySeed start_first_bar path must also enforce budget on admit_cached.
     let empty_seed = DataFrame::new(names.clone(), (0..width).map(|_| Column::f64(vec![])).collect(), dt(vec![])).unwrap();
-    let mut seeded = FormingBar::seeded(TimeFrame::Min1, spec, &empty_seed, &mut MemoryBudget::host_default()).unwrap();
-    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let mut seeded = FormingBar::seeded(TimeFrame::Min1, spec, &empty_seed, &mut MemoryBudget::tracked()).unwrap();
+    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(512);
+    let mut tiny = tiny_handle.open_budget();
     let err = seeded.fold_bar(&wide_same, 0, &mut tiny).unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "start_first_bar must enforce budget on admit_cached, got {err}");
-    assert_eq!(tiny.committed(), 0);
+    assert_eq!(tiny_handle.committed(), 0);
 
     // Multi-row slice with large string cell & earlier period timestamp:
     // bypassing budget in single_row_slice would return Value instead of Memory.
     let str_open = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".into()])], dt(vec![0])).unwrap();
-    let mut str_fb = FormingBar::from_bars(str_open, TimeFrame::Min1, AggSpec::new(CombineOp::Replace, []), &mut MemoryBudget::host_default()).unwrap();
+    let mut str_fb = FormingBar::from_bars(str_open, TimeFrame::Min1, AggSpec::new(CombineOp::Replace, []), &mut MemoryBudget::tracked()).unwrap();
     let multi = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".into(), "x".repeat(4096)])], dt(vec![-2 * SEC, -SEC])).unwrap();
-    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(512);
+    let mut tiny = tiny_handle.open_budget();
     let err = str_fb.fold_bar(&multi, 1, &mut tiny).unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "fold_bar must enforce budget on single_row_slice, got {err}");
-    assert_eq!(tiny.committed(), 0);
+    assert_eq!(tiny_handle.committed(), 0);
 
-    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(512);
+    let mut tiny = tiny_handle.open_budget();
     let err = str_fb.projected(&multi, &mut tiny).err().expect("projected must enforce budget on slice_rows");
     assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "projected must enforce budget on slice_rows, got {err}");
-    assert_eq!(tiny.committed(), 0);
+    assert_eq!(tiny_handle.committed(), 0);
 }

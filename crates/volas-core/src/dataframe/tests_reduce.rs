@@ -40,10 +40,10 @@ fn reduce_all_skips_non_numeric_and_releases_transient_budget() {
         None,
     )
     .unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let sum = df.reduce_all(Reduction::Sum, ReductionOptions::default(), &mut budget).unwrap();
     assert_eq!(sum, Scalar::F64(11.0));
-    assert_eq!(budget.committed(), 0);
+    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
 
     let all_nan = DataFrame::new(vec!["a".into()], vec![Column::f64(vec![f64::NAN, f64::NAN])], None).unwrap();
     let prop = all_nan.reduce_all(Reduction::Sum, ReductionOptions::default(), &mut budget).unwrap();
@@ -67,17 +67,17 @@ fn reduce_all_skips_non_numeric_and_releases_transient_budget() {
         .unwrap();
     assert_eq!(empty_sum, Scalar::F64(0.0));
 
-    let mut tight = MemoryBudget::with_cap(Some(8));
+    let mut tight = MemoryBudget::with_cap(8);
     assert!(matches!(
         df.reduce_all(Reduction::Sum, ReductionOptions::default(), &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
 fn idx_extreme_preserves_index_dtype_handles_ties_na_and_empty() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     // Ties return the FIRST occurrence's label; all-NA returns NA; str columns participate.
     let df_int = DataFrame::new(
         vec!["tie".into(), "all_na".into(), "all_nan".into(), "text".into()],
@@ -134,17 +134,17 @@ fn idx_extreme_preserves_index_dtype_handles_ties_na_and_empty() {
     assert_eq!(i64_at(empty_max.data(), 0), None);
 
     // Tight budget rolls back.
-    let mut tight = MemoryBudget::with_cap(Some(8));
+    let mut tight = MemoryBudget::with_cap(8);
     assert!(matches!(
         df_int.idx_extreme(true, ReductionOptions::default(), &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
 fn pairwise_computes_corr_cov_skips_non_numeric_and_handles_edges() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let df = DataFrame::new(
         vec!["a".into(), "b".into(), "s".into(), "c".into()],
         vec![
@@ -182,17 +182,17 @@ fn pairwise_computes_corr_cov_skips_non_numeric_and_handles_edges() {
     ));
 
     // Tight budget rolls back.
-    let mut tight = MemoryBudget::with_cap(Some(8));
+    let mut tight = MemoryBudget::with_cap(8);
     assert!(matches!(
         df.pairwise(Reduction::Corr, ReductionOptions::default(), &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
 fn nunique_handles_mixed_dtypes_zeros_nan_empty_shared_and_budget() {
-    let mut budget = MemoryBudget::host_default();
+    let mut budget = MemoryBudget::tracked();
     let shared = nullable_f64(&[Some(0.0), Some(-0.0), None, Some(f64::NAN), Some(f64::NAN), Some(1.0)]);
     let df = DataFrame::new(
         vec!["f1".into(), "f2".into(), "s".into(), "all_na".into()],
@@ -215,9 +215,9 @@ fn nunique_handles_mixed_dtypes_zeros_nan_empty_shared_and_budget() {
     let empty = DataFrame::new(vec!["a".into()], vec![Column::i64(vec![])], None).unwrap();
     assert_eq!(empty.nunique(&mut budget).unwrap().data().as_i64(), Some(&[0][..]));
 
-    let mut tight = MemoryBudget::with_cap(Some(8));
+    let mut tight = MemoryBudget::with_cap(8);
     assert!(matches!(df.nunique(&mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
@@ -230,32 +230,32 @@ fn nunique_and_pairwise_admit_cache_and_column_vec_within_budget() {
     let cols: Vec<Column> = (0..width).map(|_| Column::i64(vec![])).collect();
     let df = DataFrame::new(names, cols, None).unwrap();
 
-    let mut measure = MemoryBudget::host_default();
+    let mut measure = MemoryBudget::tracked();
     let _ = df.nunique(&mut measure).unwrap();
-    let persistent = u64::try_from(measure.committed()).unwrap();
-    let mut exact = MemoryBudget::with_cap(Some(persistent));
+    let persistent = u64::try_from(measure.shared_handle().unwrap().committed()).unwrap();
+    let mut exact = MemoryBudget::with_cap(persistent);
     assert!(
         matches!(df.nunique(&mut exact), Err(VolasError::Memory(_))),
         "nunique must reject when budget has no room for the identity cache (persistent={persistent})"
     );
-    assert_eq!(exact.committed(), 0);
+    assert_eq!(exact.shared_handle().unwrap().committed(), 0);
 
     // Pairwise on a 16-column numeric frame must also account for the outer Vec<Column>
-    // inside the caller's MemoryBudget and avoid host_default() fallback.
+    // inside the caller's MemoryBudget and avoid unbounded() fallback.
     let pwidth = 16usize;
     let pnames: Vec<String> = (0..pwidth).map(|i| format!("p{i:02}")).collect();
     let pcols: Vec<Column> = (0..pwidth).map(|i| Column::f64(vec![1.0 + i as f64, 2.0 + i as f64])).collect();
     let pdf = DataFrame::new(pnames, pcols, None).unwrap();
-    let mut pmeasure = MemoryBudget::host_default();
+    let mut pmeasure = MemoryBudget::tracked();
     let _ = pdf.pairwise(Reduction::Corr, ReductionOptions::default(), &mut pmeasure).unwrap();
-    let ppersistent = u64::try_from(pmeasure.committed()).unwrap();
+    let ppersistent = u64::try_from(pmeasure.shared_handle().unwrap().committed()).unwrap();
     // Cap 1 byte below committed: must fail cleanly and roll back.
-    let mut ptight = MemoryBudget::with_cap(Some(ppersistent.saturating_sub(1)));
+    let mut ptight = MemoryBudget::with_cap(ppersistent.saturating_sub(1));
     assert!(matches!(
         pdf.pairwise(Reduction::Corr, ReductionOptions::default(), &mut ptight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(ptight.committed(), 0);
+    assert_eq!(ptight.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn row_duplicated_admits_column_dedup_set_and_key_cols() {
     let cols: Vec<Column> = (0..width).map(|_| Column::i64(vec![1])).collect();
     let df = DataFrame::new(names, cols, None).unwrap();
 
-    let mut tight = MemoryBudget::with_cap(Some(1024));
+    let mut tight = MemoryBudget::with_cap(1024);
     assert!(
         matches!(
             df.row_duplicated(None, crate::DuplicateKeep::First, &mut tight),
@@ -273,7 +273,7 @@ fn row_duplicated_admits_column_dedup_set_and_key_cols() {
         ),
         "row_duplicated must reject when budget cannot fit seen set and key_cols"
     );
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
@@ -283,10 +283,10 @@ fn idx_extreme_accounts_for_live_positions_during_label_materialization() {
     let cols: Vec<Column> = (0..width).map(|_| Column::i64(vec![1])).collect();
     let df = DataFrame::new(names, cols, None).unwrap();
 
-    let mut measure = MemoryBudget::host_default();
+    let mut measure = MemoryBudget::tracked();
     let _ = df.idx_extreme(true, ReductionOptions::default(), &mut measure).unwrap();
-    let persistent = u64::try_from(measure.committed()).unwrap();
-    let mut exact = MemoryBudget::with_cap(Some(persistent));
+    let persistent = u64::try_from(measure.shared_handle().unwrap().committed()).unwrap();
+    let mut exact = MemoryBudget::with_cap(persistent);
     assert!(
         matches!(
             df.idx_extreme(true, ReductionOptions::default(), &mut exact),
@@ -294,7 +294,7 @@ fn idx_extreme_accounts_for_live_positions_during_label_materialization() {
         ),
         "idx_extreme must reject when budget fits persistent output ({persistent}) but not positions + labels peak"
     );
-    assert_eq!(exact.committed(), 0);
+    assert_eq!(exact.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
@@ -304,10 +304,10 @@ fn pairwise_accounts_for_live_scratch_and_names_peak() {
     let cols: Vec<Column> = (0..width).map(|i| Column::f64(vec![1.0 + i as f64, 2.0 + i as f64])).collect();
     let df = DataFrame::new(names, cols, None).unwrap();
 
-    let mut measure = MemoryBudget::host_default();
+    let mut measure = MemoryBudget::tracked();
     let _ = df.pairwise(Reduction::Corr, ReductionOptions::default(), &mut measure).unwrap();
-    let persistent = u64::try_from(measure.committed()).unwrap();
-    let mut exact = MemoryBudget::with_cap(Some(persistent));
+    let persistent = u64::try_from(measure.shared_handle().unwrap().committed()).unwrap();
+    let mut exact = MemoryBudget::with_cap(persistent);
     assert!(
         matches!(
             df.pairwise(Reduction::Corr, ReductionOptions::default(), &mut exact),
@@ -315,7 +315,7 @@ fn pairwise_accounts_for_live_scratch_and_names_peak() {
         ),
         "pairwise must reject when budget fits persistent output ({persistent}) but not live scratch peak"
     );
-    assert_eq!(exact.committed(), 0);
+    assert_eq!(exact.shared_handle().unwrap().committed(), 0);
 }
 
 #[test]
@@ -335,10 +335,10 @@ fn nunique_accounts_for_live_cache_during_column_nunique() {
         crate::materialization::hashmap_table_bytes::<crate::ColumnIdentity, i64>(width)
     ).unwrap();
     let cap = counts_bytes + cache_bytes + 64;
-    let mut tight = MemoryBudget::with_cap(Some(cap));
+    let mut tight = MemoryBudget::with_cap(cap);
     assert!(
         matches!(df.nunique(&mut tight), Err(VolasError::Memory(_))),
         "nunique must reject when resident cache + column nunique table exceeds budget ({cap})"
     );
-    assert_eq!(tight.committed(), 0);
+    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
 }
