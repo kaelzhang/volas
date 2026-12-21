@@ -789,6 +789,7 @@ pub use compact::CompactReplacements;
 mod derive;
 mod funded;
 mod funded_ops;
+mod funded_preflight;
 mod record;
 mod schema;
 pub use derive::{ColumnMapPlan, FrameSlicePlan};

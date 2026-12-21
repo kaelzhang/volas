@@ -146,7 +146,6 @@ impl Column {
         ledger_id: usize,
         replacement: LeaseBag,
     ) -> Result<()> {
-        let len = self.len();
         match &mut self.data {
             ColumnValues::F64(b) => b.replace_leases_for_ledger(ledger_id, replacement.clone())?,
             ColumnValues::F32(b) => b.replace_leases_for_ledger(ledger_id, replacement.clone())?,
@@ -156,42 +155,11 @@ impl Column {
             }
             ColumnValues::I32(b) => b.replace_leases_for_ledger(ledger_id, replacement.clone())?,
             ColumnValues::Str(sb) => {
-                let (offsets, data) = sb.buffers();
-                let has_target = offsets
-                    .leases()
-                    .as_slice()
-                    .iter()
-                    .chain(data.leases().as_slice().iter())
-                    .any(|h| h.ledger_id() == ledger_id);
-                if has_target {
-                    let mut off = offsets.clone();
-                    let mut dat = data.clone();
-                    off.replace_leases_for_ledger(ledger_id, replacement.clone())?;
-                    dat.replace_leases_for_ledger(ledger_id, replacement.clone())?;
-                    *sb = StrBuffer::try_from_buffers(off, dat, &self.validity)?;
-                } else if !replacement.is_empty() {
-                    sb.attach_leases(&replacement)?;
-                }
+                sb.replace_leases_for_ledger(ledger_id, replacement.clone())?;
             }
         }
-        if let Some(words) = self.validity.contiguous_words() {
-            let has_target = words
-                .leases()
-                .as_slice()
-                .iter()
-                .any(|h| h.ledger_id() == ledger_id);
-            if has_target {
-                let mut cloned = words.clone();
-                cloned.replace_leases_for_ledger(ledger_id, replacement)?;
-                let nulls = self.validity.null_count();
-                self.validity = Validity::from_funded_buffer(cloned, len, nulls, false)?;
-                return Ok(());
-            }
-        }
-        if !replacement.is_empty() {
-            self.validity.attach_leases(&replacement)?;
-        }
-        Ok(())
+        self.validity
+            .replace_leases_for_ledger(ledger_id, replacement)
     }
 
     #[doc(hidden)]
@@ -221,6 +189,55 @@ impl Column {
 
     // ── Slicing, gathering, joining, construction ────────────────────────────
 
+    /// Exact O(1) data-buffer floor bytes for slicing `[start, end)` with `spare`
+    /// float capacity (excludes optional packed validity so it never over-refuses).
+    pub(crate) fn slice_data_floor_bytes(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+    ) -> Result<u128> {
+        let count = end.saturating_sub(start);
+        match &self.data {
+            ColumnValues::F64(_) => {
+                let cap = count
+                    .checked_add(spare)
+                    .ok_or_else(|| capacity_overflow("column slice"))?;
+                Ok((cap as u128).saturating_mul(8))
+            }
+            ColumnValues::F32(_) => {
+                let cap = count
+                    .checked_add(spare)
+                    .ok_or_else(|| capacity_overflow("column slice"))?;
+                Ok((cap as u128).saturating_mul(4))
+            }
+            ColumnValues::I64(_) | ColumnValues::Datetime(_) => {
+                Ok((count as u128).saturating_mul(8))
+            }
+            ColumnValues::I32(_) => Ok((count as u128).saturating_mul(4)),
+            ColumnValues::Bool(_) => Ok(count as u128),
+            ColumnValues::Str(sb) => Ok(sb.slice_bytes(start, end)),
+        }
+    }
+
+    /// Exact UTF-8 payload bytes needed to gather `positions` from a `Str` column
+    /// (returns `Ok(0)` for non-`Str` columns). Caller must validate `positions`.
+    pub(crate) fn gather_str_payload_bytes(&self, positions: &[usize]) -> Result<usize> {
+        let ColumnValues::Str(v) = &self.data else {
+            return Ok(0);
+        };
+        let val = &self.validity;
+        let mut payload = 0usize;
+        for &i in positions {
+            if val.is_valid_in_bounds(i) {
+                payload = payload
+                    .checked_add(v.get(i).len())
+                    .ok_or_else(|| capacity_overflow("string bytes"))?;
+            }
+        }
+        Ok(payload)
+    }
+
     #[doc(hidden)]
     pub fn slice_funded(
         &self,
@@ -229,28 +246,44 @@ impl Column {
         spare: usize,
         res: &mut MemoryReservation,
     ) -> Result<Column> {
+        self.slice_on_res(start, end, spare, res, "column slice")
+    }
+
+    pub(crate) fn slice_on_res(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Column> {
         let count = crate::bounds::check_range(start, end, self.len(), "column slice")?;
         let data = match &self.data {
             ColumnValues::F64(v) => {
-                ColumnValues::F64(v.try_copy_range_funded(start, count, spare, res, "column slice")?)
+                ColumnValues::F64(v.try_copy_range_funded(start, count, spare, res, role)?)
             }
             ColumnValues::F32(v) => {
-                ColumnValues::F32(v.try_copy_range_funded(start, count, spare, res, "column slice")?)
+                ColumnValues::F32(v.try_copy_range_funded(start, count, spare, res, role)?)
             }
             ColumnValues::Bool(v) => {
-                ColumnValues::Bool(v.try_copy_range_funded(start, count, 0, res, "column slice")?)
+                ColumnValues::Bool(v.try_copy_range_funded(start, count, 0, res, role)?)
             }
             ColumnValues::I64(v) => {
-                ColumnValues::I64(v.try_copy_range_funded(start, count, 0, res, "column slice")?)
+                ColumnValues::I64(v.try_copy_range_funded(start, count, 0, res, role)?)
             }
             ColumnValues::I32(v) => {
-                ColumnValues::I32(v.try_copy_range_funded(start, count, 0, res, "column slice")?)
+                ColumnValues::I32(v.try_copy_range_funded(start, count, 0, res, role)?)
             }
-            ColumnValues::Datetime(v) => ColumnValues::Datetime(
-                v.try_copy_range_funded(start, count, 0, res, "column slice")?,
-            ),
+            ColumnValues::Datetime(v) => {
+                ColumnValues::Datetime(v.try_copy_range_funded(start, count, 0, res, role)?)
+            }
             ColumnValues::Str(v) => {
-                ColumnValues::Str(v.try_slice_funded(start, end, 0, 0, res)?)
+                let sb = if role == "column slice" {
+                    v.try_slice_funded(start, end, 0, 0, res)?
+                } else {
+                    v.try_slice_funded_with_roles(start, end, 0, 0, res, role, role)?
+                };
+                ColumnValues::Str(sb)
             }
         };
         let validity = self.validity.try_slice_funded(start, end, res)?;
@@ -274,6 +307,15 @@ impl Column {
         positions: &[usize],
         res: &mut MemoryReservation,
     ) -> Result<Column> {
+        self.gather_funded_with_str_payload(positions, None, res)
+    }
+
+    pub(crate) fn gather_funded_with_str_payload(
+        &self,
+        positions: &[usize],
+        precomputed_payload: Option<usize>,
+        res: &mut MemoryReservation,
+    ) -> Result<Column> {
         crate::bounds::check_positions(positions.iter().copied(), self.len(), "column gather position")?;
         let count = positions.len();
         let val = &self.validity;
@@ -294,14 +336,10 @@ impl Column {
             ColumnValues::I32(v) => gather_fixed!(v, i32, I32),
             ColumnValues::Datetime(v) => gather_fixed!(v, i64, Datetime),
             ColumnValues::Str(v) => {
-                let mut payload = 0usize;
-                for &i in positions {
-                    if val.is_valid_in_bounds(i) {
-                        payload = payload
-                            .checked_add(v.get(i).len())
-                            .ok_or_else(|| capacity_overflow("string bytes"))?;
-                    }
-                }
+                let payload = match precomputed_payload {
+                    Some(p) => p,
+                    None => self.gather_str_payload_bytes(positions)?,
+                };
                 let mut builder = FundedStrBuilder::try_with_capacity(count, payload, res)?;
                 for &i in positions {
                     builder.try_push(if val.is_valid_in_bounds(i) { v.get(i) } else { "" })?;

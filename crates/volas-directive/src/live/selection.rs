@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use volas_core::budget::{
-    try_alloc_exact_string, try_alloc_exact_vec, BudgetArg, MemoryBudget, ReservationHashSet,
+    try_alloc_exact_string, try_alloc_exact_vec, BudgetArg, MemoryBudget,
 };
 use volas_core::index::{RowSelection as CoreSelection, RowStride};
-use volas_core::{CastTarget, Column, DataFrame, Tz, VolasError};
+use volas_core::{CastTarget, DataFrame, Tz, VolasError};
 use volas_time::{AggSpec, Cumulator, TimeFrame};
 
 use super::coords::VisRow;
@@ -36,33 +36,7 @@ fn cast_columns_funded(
     role: &'static str,
     budget: &MemoryBudget,
 ) -> volas_core::Result<DataFrame> {
-    let mut seen =
-        ReservationHashSet::<usize>::try_with_capacity(selected.len(), budget, "cast positions")?;
-    for &(pos, target) in selected {
-        volas_core::bounds::check_pos(pos, base.width(), "column position")?;
-        if !seen.try_insert(pos)? {
-            return Err(VolasError::Value(format!(
-                "duplicate column position {pos}"
-            )));
-        }
-        target.check(base.columns()[pos].dtype())?;
-    }
-    drop(seen);
-
-    let mut res = budget.try_reserve(0, role)?;
-    let mut columns = try_alloc_exact_vec::<Column>(base.width(), &mut res, role)?;
-    for col in base.columns() {
-        columns.push(col.clone());
-    }
-    for &(pos, target) in selected {
-        columns[pos] = base.columns()[pos].astype_funded(target, budget)?;
-    }
-    let cols_bytes = (columns.capacity() as u128)
-        .saturating_mul(std::mem::size_of::<Column>() as u128)
-        .min(u64::MAX as u128) as u64;
-    let cols_hold = res.carve_retained(cols_bytes, role)?.into_hold()?;
-    drop(res);
-    base.same_schema_funded(columns, cols_hold, base.index().clone(), budget)
+    base.cast_columns_with_role_funded(selected, role, budget)
 }
 
 impl LiveFrame {

@@ -167,9 +167,8 @@ fn stream_copy_and_borrow_scale_according_to_ownership_contract() {
     let floats_copy = exact_stream_cap(100_000, true);
     // M10: borrowed payload does not scale the stream cap regardless of row count.
     assert_eq!(floats_borrow, base_borrow);
-    // Owned copy scales with the exact quantized payload delta and exceeds borrow cap.
-    let q = volas_core::budget::DEFAULT_QUANTUM_BYTES;
-    let expected_delta = (100_000u64 * 8).div_ceil(q) * q - (2u64 * 8).div_ceil(q) * q;
+    // Owned copy shares one reservation whose cap-clamped quantization scales with the exact payload delta.
+    let expected_delta = (100_000u64 - 2u64) * 8;
     assert_eq!(floats_copy - base_copy, expected_delta);
     assert!(floats_copy > floats_borrow);
 }

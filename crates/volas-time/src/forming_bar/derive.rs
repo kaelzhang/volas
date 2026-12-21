@@ -7,6 +7,7 @@ use volas_core::{DataFrame, IndexKind, InstantNs, Result, SliceMode};
 
 use crate::agg::AggSpec;
 use crate::error::TimeError;
+use crate::fold_plan::slice_rows_admitted_funded;
 use crate::time_frame::{period_key, TimeFrame};
 
 use super::validate::{check_labels, validate_open_bars_input, validate_seeded_grid_input};
@@ -88,7 +89,14 @@ impl FormingBar {
             None => FormingState::EmptySeed(empty_seed(data, budget)?),
             Some(key) => {
                 let end = data.height();
-                let bars = data.slice_rows_funded(end - 1, end, SliceMode::LiveAppend, budget)?;
+                let bars = slice_rows_admitted_funded(
+                    data,
+                    end - 1,
+                    end,
+                    SliceMode::LiveAppend,
+                    budget,
+                    "forming bar state",
+                )?;
                 FormingState::open(bars, key, None)
             }
         };
@@ -138,7 +146,16 @@ impl FormingBar {
         let row = data
             .height()
             .checked_sub(1)
-            .map(|last| data.slice_rows_funded(last, last + 1, SliceMode::ReadOnly, &budget))
+            .map(|last| {
+                slice_rows_admitted_funded(
+                    data,
+                    last,
+                    last + 1,
+                    SliceMode::ReadOnly,
+                    &budget,
+                    "forming bar state",
+                )
+            })
             .transpose()?;
         let empty_next = (data.height() == 0).then_some(data);
         let mut projected = self.try_clone_funded(&budget)?;

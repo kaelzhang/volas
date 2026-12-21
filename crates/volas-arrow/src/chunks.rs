@@ -7,8 +7,7 @@ use arrow_buffer::i256;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, TimeUnit};
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec,
-    MemoryReservation,
+    capacity_overflow, try_extend_exact_vec, try_push_exact_vec, MemoryReservation,
 };
 use volas_core::{
     datetime, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer, Validity, VolasError,
@@ -493,22 +492,6 @@ impl OwnedValidity {
         Ok(Self { words, res, len: rows, written: 0 })
     }
 
-    fn alloc_growing(rows: usize, parent: &mut MemoryReservation) -> Result<Self> {
-        let count = rows.div_ceil(64);
-        let mut words = try_alloc_exact_vec::<u64>(count, parent, "validity words")?;
-        words.resize(count, 0);
-        let bytes = cap_bytes(&words);
-        let res = match parent.carve_retained(bytes, "validity words") {
-            Ok(r) => r,
-            Err(err) => {
-                drop(words);
-                parent.shrink(bytes);
-                return Err(err);
-            }
-        };
-        Ok(Self { words, res, len: rows, written: 0 })
-    }
-
     #[inline]
     pub(crate) fn push(&mut self, valid: bool) {
         if self.written < self.len {
@@ -524,14 +507,14 @@ impl OwnedValidity {
     }
 }
 
-/// Metadata-only floor bytes in `u128` for a fixed-layout column (`None` for text).
+/// Metadata-only `(floor_bytes, known_mask)` in `u128` for a fixed-layout column (`None` for text).
 /// Covers the value buffer and any metadata-known null mask so standalone/batch
 /// import refuses insufficient caps before scanning float values for `AsNA` (`M16(a)`).
 pub(crate) fn fixed_floor_bytes(
     dtype: &DataType,
     rows: usize,
     null_count: usize,
-) -> Result<Option<u128>> {
+) -> Result<Option<(u128, bool)>> {
     let source = Source::of(dtype)?;
     let Source::Value(cell) = source else {
         return Ok(None);
@@ -550,28 +533,24 @@ pub(crate) fn fixed_floor_bytes(
             .checked_add(mask)
             .ok_or_else(|| capacity_overflow("Arrow import"))?;
     }
-    Ok(Some(total))
+    Ok(Some((total, known_mask)))
 }
 
-/// Allocate a fixed-layout [`Writer`] whose metadata floor (`fixed_floor_bytes`)
-/// has already been admitted on `res`, scanning for `AsNA` masks only afterward.
-pub(crate) fn allocate_fixed_floor(
+/// Allocate a fixed-layout [`Writer`] whose value buffer and optional validity
+/// mask have already been admitted on `res`.
+pub(crate) fn allocate_fixed_pre_funded(
     dtype: &DataType,
     rows: usize,
-    null_count: usize,
+    has_mask: bool,
     mode: FloatNaNMode,
-    column: &Imported,
     res: &mut MemoryReservation,
 ) -> Result<Writer> {
     let Source::Value(cell) = Source::of(dtype)? else {
         unreachable!("fixed_floor_bytes returned Some only for Source::Value")
     };
     let values = alloc_cell_values(cell, rows, res)?;
-    let known_mask = null_count != 0 || (rows != 0 && matches!(cell, CellSource::Null));
-    let validity = if known_mask {
+    let validity = if has_mask {
         Some(OwnedValidity::alloc_pre_funded(rows, res)?)
-    } else if needs_validity(column, mode)? {
-        Some(OwnedValidity::alloc_growing(rows, res)?)
     } else {
         None
     };

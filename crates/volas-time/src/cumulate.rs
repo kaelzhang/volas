@@ -9,15 +9,15 @@ use volas_core::budget::{
 };
 use volas_core::index::SharedIndex;
 use volas_core::{
-    Buffer, Column, DType, DataFrame, Index, IndexKind, InstantNs, Result, RowGroups, Tz,
+    Buffer, Column, ColumnView, DataFrame, Index, IndexKind, InstantNs, Result, RowGroups, Tz,
     VolasError,
 };
 
 use crate::agg::AggSpec;
 use crate::error::TimeError;
 use crate::fold_plan::{
-    checked_add_bytes, checked_array_bytes, defer_overflow, held_name_funded, own_slice,
-    own_slice_bytes, row_positions, FrameFold, GridLabels, OpenSpare, RowPositions, ROLE,
+    checked_add_bytes, checked_array_bytes, defer_overflow, held_name_funded, own_slice_bytes,
+    own_slice_funded, row_positions, FrameFold, GridLabels, OpenSpare, RowPositions, ROLE,
 };
 use crate::forming_bar::{
     validate_empty_append_funded, FormingBar, FormingEdit, FormingState, RunningAggregate,
@@ -312,39 +312,73 @@ fn cumulation_index(frame: &DataFrame) -> Result<(&[i64], &Tz)> {
     )
 }
 
+fn concat_snapshot_col_bytes(c_col: &Column, o_col: &Column, total_rows: usize) -> Result<u128> {
+    let payload = match (c_col.view(), o_col.view()) {
+        (ColumnView::Str(c_sb, c_val), ColumnView::Str(o_sb, o_val))
+            if !c_val.has_nulls() && !o_val.has_nulls() =>
+        {
+            let off = checked_array_bytes::<i64>(
+                total_rows
+                    .checked_add(1)
+                    .ok_or_else(|| capacity_overflow(ROLE))?,
+                ROLE,
+            )?;
+            let c_off = checked_array_bytes::<i64>(
+                c_col.len().checked_add(1).ok_or_else(|| capacity_overflow(ROLE))?,
+                ROLE,
+            )?;
+            let o_off = checked_array_bytes::<i64>(
+                o_col.len().checked_add(1).ok_or_else(|| capacity_overflow(ROLE))?,
+                ROLE,
+            )?;
+            let c_data = c_sb.storage_bytes().saturating_sub(c_off);
+            let o_data = o_sb.storage_bytes().saturating_sub(o_off);
+            checked_add_bytes(off, checked_add_bytes(c_data, o_data, ROLE)?, ROLE)?
+        }
+        (ColumnView::Str(_, _), _) => {
+            let off = checked_array_bytes::<i64>(
+                total_rows
+                    .checked_add(1)
+                    .ok_or_else(|| capacity_overflow(ROLE))?,
+                ROLE,
+            )?;
+            let mut data = 0u128;
+            for col in [c_col, o_col] {
+                for row in 0..col.len() {
+                    if let Some(s) = col.str_at(row) {
+                        data = checked_add_bytes(data, s.len() as u128, ROLE)?;
+                    }
+                }
+            }
+            checked_add_bytes(off, data, ROLE)?
+        }
+        (ColumnView::F64(_, _), _) => checked_array_bytes::<f64>(total_rows, ROLE)?,
+        (ColumnView::F32(_, _), _) => checked_array_bytes::<f32>(total_rows, ROLE)?,
+        (ColumnView::I64(_, _) | ColumnView::Datetime(_, _), _) => {
+            checked_array_bytes::<i64>(total_rows, ROLE)?
+        }
+        (ColumnView::I32(_, _), _) => checked_array_bytes::<i32>(total_rows, ROLE)?,
+        (ColumnView::Bool(_, _), _) => checked_array_bytes::<bool>(total_rows, ROLE)?,
+    };
+    if total_rows > 0 && (c_col.has_missing() || o_col.has_missing()) {
+        let words = total_rows.div_ceil(64);
+        checked_add_bytes(payload, checked_array_bytes::<u64>(words, ROLE)?, ROLE)
+    } else {
+        Ok(payload)
+    }
+}
+
 fn concat_snapshot_bytes(closed: &DataFrame, open: &DataFrame, total_rows: usize) -> Result<u128> {
     let width = closed.width();
     let mut total = checked_array_bytes::<i64>(total_rows, ROLE)?;
     total = checked_add_bytes(total, checked_array_bytes::<Column>(width, ROLE)?, ROLE)?;
     total = checked_add_bytes(total, checked_array_bytes::<String>(width, ROLE)?, ROLE)?;
     for (c_col, o_col) in closed.columns().iter().zip(open.columns()) {
-        let payload = match c_col.dtype() {
-            DType::Utf8 => {
-                let off = checked_array_bytes::<i64>(
-                    total_rows.checked_add(1).ok_or_else(|| capacity_overflow(ROLE))?,
-                    ROLE,
-                )?;
-                let mut data = 0u128;
-                for col in [c_col, o_col] {
-                    for row in 0..col.len() {
-                        if let Some(s) = col.str_at(row) {
-                            data = checked_add_bytes(data, s.len() as u128, ROLE)?;
-                        }
-                    }
-                }
-                checked_add_bytes(off, data, ROLE)?
-            }
-            DType::F64 => checked_array_bytes::<f64>(total_rows, ROLE)?,
-            DType::F32 => checked_array_bytes::<f32>(total_rows, ROLE)?,
-            DType::I64 | DType::Datetime => checked_array_bytes::<i64>(total_rows, ROLE)?,
-            DType::I32 => checked_array_bytes::<i32>(total_rows, ROLE)?,
-            DType::Bool => checked_array_bytes::<bool>(total_rows, ROLE)?,
-        };
-        total = checked_add_bytes(total, payload, ROLE)?;
-        if total_rows > 0 && (c_col.has_missing() || o_col.has_missing()) {
-            let words = total_rows.div_ceil(64);
-            total = checked_add_bytes(total, checked_array_bytes::<u64>(words, ROLE)?, ROLE)?;
-        }
+        total = checked_add_bytes(
+            total,
+            concat_snapshot_col_bytes(c_col, o_col, total_rows)?,
+            ROLE,
+        )?;
     }
     Ok(total)
 }
@@ -363,10 +397,13 @@ fn concat_snapshot(
     let (closed_ts, tz) = cumulation_index(closed)?;
     let (open_ts, _) = cumulation_index(open)?;
     let est = concat_snapshot_bytes(closed, open, total_rows)?;
-    let preflight = budget.try_reserve(est, ROLE)?;
-    drop(preflight);
+    let mut preflight = budget.try_reserve(est, ROLE)?;
 
     let width = closed.width();
+    let ts_est = checked_array_bytes::<i64>(total_rows, ROLE)?;
+    let col_vec_est = checked_array_bytes::<Column>(width, ROLE)?;
+    let name_vec_est = checked_array_bytes::<String>(width, ROLE)?;
+    preflight.shrink(ts_est.min(u64::MAX as u128) as u64);
     let mut res = budget.try_reserve(0, ROLE)?;
     let mut ts = try_alloc_exact_vec::<i64>(total_rows, &mut res, ROLE)?;
     ts.extend_from_slice(closed_ts);
@@ -379,8 +416,11 @@ fn concat_snapshot(
     let held_name = held_name_funded(closed.index().name(), &mut res, ROLE)?;
     let index = Index::new_funded(None, IndexKind::Datetime(ts_buf, tz.clone()), budget)?
         .with_held_name(held_name)?;
+    preflight.shrink(col_vec_est.min(u64::MAX as u128) as u64);
     let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, ROLE)?;
     for (c_col, o_col) in closed.columns().iter().zip(open.columns()) {
+        let col_est = concat_snapshot_col_bytes(c_col, o_col, total_rows)?;
+        preflight.shrink(col_est.min(u64::MAX as u128) as u64);
         let joined = Column::join_segments_funded(
             &[(c_col, 0, c_col.len()), (o_col, 0, o_col.len())],
             0,
@@ -394,6 +434,7 @@ fn concat_snapshot(
     let cols_hold = res.carve_retained(col_bytes, ROLE)?.into_hold()?;
     drop(res);
 
+    preflight.shrink(name_vec_est.min(u64::MAX as u128) as u64);
     let mut name_res = budget.try_reserve(0, ROLE)?;
     let mut names = try_alloc_exact_vec::<String>(width, &mut name_res, ROLE)?;
     for name in closed.names() {
@@ -401,6 +442,7 @@ fn concat_snapshot(
         s.push_str(name);
         names.push(s);
     }
+    drop(preflight);
     let shared = SharedIndex::try_new_funded(index)?;
     let mut schema_res = budget.try_reserve(0, ROLE)?;
     let frame = DataFrame::try_from_funded_parts(
@@ -570,13 +612,13 @@ impl<'g, 's> CumulatePlan<'g, 's> {
             None => None,
         };
 
-        frame_pf.shrink(open_bytes.min(u64::MAX as u128) as u64);
-        let open = own_slice(
+        let open = own_slice_funded(
             self.source,
             self.open_start..self.source.height(),
             self.open_ts,
             name,
             tz,
+            Some(&mut frame_pf),
             budget,
         )?;
 

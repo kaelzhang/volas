@@ -217,6 +217,20 @@ impl Column {
         target: CastTarget<'_>,
         res: &mut MemoryReservation,
     ) -> Result<Column> {
+        self.astype_on_reservation_with_utf8_payload(target, None, res)
+    }
+
+    #[doc(hidden)]
+    pub fn utf8_cast_payload_bytes(&self) -> usize {
+        utf8_cast_payload_bytes(self)
+    }
+
+    pub(crate) fn astype_on_reservation_with_utf8_payload(
+        &self,
+        target: CastTarget<'_>,
+        precomputed_utf8_payload: Option<usize>,
+        res: &mut MemoryReservation,
+    ) -> Result<Column> {
         let dtype = self.dtype();
         target.check(dtype)?;
         if dtype == target.dtype() {
@@ -235,7 +249,9 @@ impl Column {
             (CastTarget::DType(to), ColumnValues::Str(values)) if to.is_numeric() => {
                 cast_str_to_numeric_on_res(values, self.validity(), to, res)
             }
-            (CastTarget::DType(DType::Utf8), _) => self.cast_utf8_on_res(res),
+            (CastTarget::DType(DType::Utf8), _) => {
+                self.cast_utf8_on_res(precomputed_utf8_payload, res)
+            }
             (target, _) => self.cast_to_datetime_on_res(target, res),
         }
     }
@@ -252,6 +268,23 @@ impl Column {
             return Ok(self.clone());
         }
         self.astype_funded(CastTarget::DType(target), budget)
+    }
+
+    pub(crate) fn convert_lossless_on_res(
+        &self,
+        target: DType,
+        res: &mut MemoryReservation,
+    ) -> Result<Column> {
+        if !target.accepts_write_from(self.dtype()) {
+            return Err(VolasError::DType(format!(
+                "cannot store {} values in a {target} column",
+                self.dtype()
+            )));
+        }
+        if self.dtype() == target {
+            return Ok(self.clone());
+        }
+        self.astype_on_reservation(CastTarget::DType(target), res)
     }
 
     fn cast_fixed_numeric_on_res(
@@ -313,7 +346,11 @@ impl Column {
         Ok(col)
     }
 
-    fn cast_utf8_on_res(&self, res: &mut MemoryReservation) -> Result<Column> {
+    fn cast_utf8_on_res(
+        &self,
+        precomputed_payload: Option<usize>,
+        res: &mut MemoryReservation,
+    ) -> Result<Column> {
         // M16(b): reserve metadata floor `(rows + 1) * 8` BEFORE scanning column values.
         let off_count = self
             .len()
@@ -321,7 +358,7 @@ impl Column {
             .ok_or_else(|| capacity_overflow("cast string offsets"))?;
         let mut offsets = try_alloc_exact_vec::<i64>(off_count, res, "cast string offsets")?;
         offsets.push(0);
-        let payload_len = utf8_cast_payload_bytes(self);
+        let payload_len = precomputed_payload.unwrap_or_else(|| utf8_cast_payload_bytes(self));
         let mut data = match try_alloc_exact_vec::<u8>(payload_len, res, "cast string bytes") {
             Ok(v) => v,
             Err(err) => {
@@ -373,7 +410,25 @@ impl Column {
     ) -> Result<Column> {
         let n = self.len();
         let role = target.role();
-        let mut values = try_alloc_exact_vec::<i64>(n, res, role)?;
+        let pre_reserved = n > 0
+            && res.logical_bytes() == 0
+            && res.held_bytes() == 0
+            && target.metadata_may_introduce_missing(self.dtype(), n);
+        if pre_reserved {
+            let val_bytes = (n as u128).saturating_mul(8);
+            let mask_bytes = (crate::validity::words_for(n) as u128).saturating_mul(8);
+            res.try_grow(val_bytes.saturating_add(mask_bytes), role)?;
+            res.clear_logical_for_prepaid();
+        }
+        let mut values = match try_alloc_exact_vec::<i64>(n, res, role) {
+            Ok(v) => v,
+            Err(err) => {
+                if pre_reserved {
+                    res.trim_to_logical();
+                }
+                return Err(err);
+            }
+        };
         let mut introduced_missing = false;
         let fill_res: Result<()> = (|| {
             match (target, &self.data) {
@@ -436,6 +491,9 @@ impl Column {
         })();
         if let Err(err) = fill_res {
             drop_and_shrink_vec(values, res);
+            if pre_reserved {
+                res.trim_to_logical();
+            }
             return Err(err);
         }
         let validity = if introduced_missing {
@@ -443,6 +501,9 @@ impl Column {
                 Ok(v) => v,
                 Err(err) => {
                     drop_and_shrink_vec(values, res);
+                    if pre_reserved {
+                        res.trim_to_logical();
+                    }
                     return Err(err);
                 }
             }
@@ -451,11 +512,17 @@ impl Column {
             if let Some(budget) = res.budget() {
                 if let Err(err) = v.admit_on(&budget, role) {
                     drop_and_shrink_vec(values, res);
+                    if pre_reserved {
+                        res.trim_to_logical();
+                    }
                     return Err(err);
                 }
             }
             v
         };
+        if pre_reserved {
+            res.trim_to_logical();
+        }
         for value in &mut values {
             if *value == datetime::NAT {
                 *value = 0;

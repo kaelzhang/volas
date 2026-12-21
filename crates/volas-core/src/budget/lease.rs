@@ -349,6 +349,7 @@ impl LeaseBag {
                 handles.push(handle);
             }
         }
+        handles.sort_unstable_by_key(|h| (h.owner_id(), h.ledger_id()));
         Self::from_handles(handles)
     }
 
@@ -366,13 +367,11 @@ impl LeaseBag {
             return Ok(());
         };
         let mut next = self.live_handles_vec()?;
-        if !next
-            .iter()
-            .any(|h| h.ledger_id() == handle.ledger_id() && h.owner_id() == handle.owner_id())
-        {
+        let key = (handle.owner_id(), handle.ledger_id());
+        if let Err(idx) = next.binary_search_by_key(&key, |h| (h.owner_id(), h.ledger_id())) {
             next.try_reserve(1)
                 .map_err(|_| VolasError::allocator_failure(1, "serving leases"))?;
-            next.push(handle);
+            next.insert(idx, handle);
         }
         *self = Self::from_handles(next)?;
         Ok(())
@@ -385,24 +384,50 @@ impl LeaseBag {
             return Ok(());
         }
         if self.is_empty() {
-            let live = other.live_handles_vec()?;
-            *self = Self::from_handles(live)?;
+            if other.as_slice().iter().all(ServingLeaseHandle::is_ledger_live) {
+                *self = other.clone();
+            } else {
+                let live = other.live_handles_vec()?;
+                *self = Self::from_handles(live)?;
+            }
             return Ok(());
         }
-        let mut next = self.live_handles_vec()?;
-        for h in other.as_slice() {
-            if !h.is_ledger_live() {
-                continue;
-            }
-            if !next
-                .iter()
-                .any(|e| e.ledger_id() == h.ledger_id() && e.owner_id() == h.owner_id())
-            {
-                next.try_reserve(1)
-                    .map_err(|_| VolasError::allocator_failure(1, "serving leases"))?;
-                next.push(h.clone());
-            }
+        if self
+            .0
+            .as_ref()
+            .zip(other.0.as_ref())
+            .is_some_and(|(a, b)| a.identity() == b.identity())
+        {
+            self.prune_dead()?;
+            return Ok(());
         }
+        let next = merge_sorted_slices(self.as_slice(), other.as_slice(), None)?;
+        *self = Self::from_handles(next)?;
+        Ok(())
+    }
+
+    /// Returns `true` if `self` contains at least one live lease for `owner_id`.
+    #[inline]
+    pub fn has_live_owner(&self, owner_id: usize) -> bool {
+        owner_slice(self.as_slice(), owner_id)
+            .iter()
+            .any(ServingLeaseHandle::is_ledger_live)
+    }
+
+    /// Attach only live leases in `source` belonging to `owner_id` in O(log N).
+    pub fn attach_for_owner(&mut self, owner_id: usize, source: &Self) -> Result<()> {
+        let matching = owner_slice(source.as_slice(), owner_id);
+        if !matching.iter().any(ServingLeaseHandle::is_ledger_live) {
+            return Ok(());
+        }
+        if self.is_empty()
+            && matching.len() == source.len()
+            && matching.iter().all(ServingLeaseHandle::is_ledger_live)
+        {
+            *self = source.clone();
+            return Ok(());
+        }
+        let next = merge_sorted_slices(self.as_slice(), matching, None)?;
         *self = Self::from_handles(next)?;
         Ok(())
     }
@@ -410,21 +435,56 @@ impl LeaseBag {
     /// Replace all leases for `ledger_id` with `replacement`, preserving live
     /// leases belonging to other ledgers (AR7 §6.3).
     pub fn replace_for_ledger(&mut self, ledger_id: usize, replacement: Self) -> Result<()> {
-        let mut next = Vec::new();
-        for h in self.as_slice() {
-            if h.ledger_id() != ledger_id && h.is_ledger_live() {
-                next.try_reserve(1)
-                    .map_err(|_| VolasError::allocator_failure(1, "serving leases"))?;
-                next.push(h.clone());
-            }
+        if replacement.is_empty()
+            && self
+                .as_slice()
+                .iter()
+                .all(|h| h.ledger_id() != ledger_id && h.is_ledger_live())
+        {
+            return Ok(());
         }
-        for h in replacement.as_slice() {
-            if h.is_ledger_live() {
-                next.try_reserve(1)
-                    .map_err(|_| VolasError::allocator_failure(1, "serving leases"))?;
-                next.push(h.clone());
-            }
+        if self.is_empty()
+            && replacement
+                .as_slice()
+                .iter()
+                .all(ServingLeaseHandle::is_ledger_live)
+        {
+            *self = replacement;
+            return Ok(());
         }
+        let next = merge_sorted_slices(self.as_slice(), replacement.as_slice(), Some(ledger_id))?;
+        *self = Self::from_handles(next)?;
+        Ok(())
+    }
+
+    /// Replace leases for `ledger_id` in `self` with only the live leases in
+    /// `replacement` matching `owner_id` in O(log N), preserving live leases
+    /// for other ledgers and maintaining `(owner_id, ledger_id)` sort order.
+    pub fn replace_for_ledger_owner(
+        &mut self,
+        ledger_id: usize,
+        owner_id: usize,
+        replacement: &Self,
+    ) -> Result<()> {
+        let matching = owner_slice(replacement.as_slice(), owner_id);
+        let has_live_replacement = matching.iter().any(ServingLeaseHandle::is_ledger_live);
+        if !has_live_replacement
+            && self
+                .as_slice()
+                .iter()
+                .all(|h| h.ledger_id() != ledger_id && h.is_ledger_live())
+        {
+            return Ok(());
+        }
+        if self.is_empty()
+            && has_live_replacement
+            && matching.len() == replacement.len()
+            && matching.iter().all(ServingLeaseHandle::is_ledger_live)
+        {
+            *self = replacement.clone();
+            return Ok(());
+        }
+        let next = merge_sorted_slices(self.as_slice(), matching, Some(ledger_id))?;
         *self = Self::from_handles(next)?;
         Ok(())
     }
@@ -465,12 +525,79 @@ impl LeaseBag {
     }
 
     fn from_handles(handles: Vec<ServingLeaseHandle>) -> Result<Self> {
+        #[cfg(debug_assertions)]
+        debug_assert!(handles
+            .windows(2)
+            .all(|w| (w[0].owner_id(), w[0].ledger_id()) < (w[1].owner_id(), w[1].ledger_id())));
         if handles.is_empty() {
             Ok(Self::empty())
         } else {
             Ok(Self(Some(StateShare::try_new(handles, "serving leases")?)))
         }
     }
+}
+
+#[inline]
+fn owner_slice(slice: &[ServingLeaseHandle], owner_id: usize) -> &[ServingLeaseHandle] {
+    let start = slice.partition_point(|h| h.owner_id() < owner_id);
+    let mut end = start;
+    while end < slice.len() && slice[end].owner_id() == owner_id {
+        end += 1;
+    }
+    &slice[start..end]
+}
+
+fn merge_sorted_slices(
+    left: &[ServingLeaseHandle],
+    right: &[ServingLeaseHandle],
+    exclude_left_ledger: Option<usize>,
+) -> Result<Vec<ServingLeaseHandle>> {
+    let mut next = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() || j < right.len() {
+        while i < left.len()
+            && (!left[i].is_ledger_live() || exclude_left_ledger == Some(left[i].ledger_id()))
+        {
+            i += 1;
+        }
+        while j < right.len() && !right[j].is_ledger_live() {
+            j += 1;
+        }
+        let pick = match (left.get(i), right.get(j)) {
+            (Some(ha), Some(hb)) => {
+                let ka = (ha.owner_id(), ha.ledger_id());
+                let kb = (hb.owner_id(), hb.ledger_id());
+                match ka.cmp(&kb) {
+                    std::cmp::Ordering::Less => {
+                        i += 1;
+                        ha
+                    }
+                    std::cmp::Ordering::Greater => {
+                        j += 1;
+                        hb
+                    }
+                    std::cmp::Ordering::Equal => {
+                        i += 1;
+                        j += 1;
+                        ha
+                    }
+                }
+            }
+            (Some(ha), None) => {
+                i += 1;
+                ha
+            }
+            (None, Some(hb)) => {
+                j += 1;
+                hb
+            }
+            (None, None) => break,
+        };
+        next.try_reserve(1)
+            .map_err(|_| VolasError::allocator_failure(1, "serving leases"))?;
+        next.push(pick.clone());
+    }
+    Ok(next)
 }
 
 /// Fallibly allocated, reference-counted owner wrapper for crate-owned shared

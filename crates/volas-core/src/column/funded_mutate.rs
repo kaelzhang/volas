@@ -339,23 +339,32 @@ impl Column {
         limit: Option<usize>,
         budget: &Ar7Budget,
     ) -> Result<Column> {
+        let mut res = budget.try_reserve(0, "interpolated column bytes")?;
+        self.interpolate_on_res(limit, &mut res, budget)
+    }
+
+    pub(crate) fn interpolate_on_res(
+        &self,
+        limit: Option<usize>,
+        res: &mut MemoryReservation,
+        budget: &Ar7Budget,
+    ) -> Result<Column> {
         const ROLE: &str = "interpolated column bytes";
         self.require_numeric()?;
         self.check_f64_domain("interpolate")?;
         let len = self.len();
-        let mut res = budget.try_reserve(0, ROLE)?;
-        let mut out = try_alloc_exact_vec::<f64>(len, &mut res, ROLE)?;
+        let mut out = try_alloc_exact_vec::<f64>(len, res, ROLE)?;
         for i in 0..len {
             out.push(if self.is_valid_in_bounds(i) { self.get_f64(i) } else { 0.0 });
         }
         let mut words = if self.has_missing() {
-            match try_alloc_exact_vec::<u64>(words_for(len), &mut res, "validity words") {
+            match try_alloc_exact_vec::<u64>(words_for(len), res, "validity words") {
                 Ok(mut w) => {
                     w.resize(words_for(len), 0);
                     Some(w)
                 }
                 Err(err) => {
-                    drop_and_shrink_vec(out, &mut res);
+                    drop_and_shrink_vec(out, res);
                     return Err(err);
                 }
             }
@@ -381,9 +390,9 @@ impl Column {
                                 Ok(created) => spill.insert(created),
                                 Err(err) => {
                                     if let Some(w) = words {
-                                        drop_and_shrink_vec(w, &mut res);
+                                        drop_and_shrink_vec(w, res);
                                     }
-                                    drop_and_shrink_vec(out, &mut res);
+                                    drop_and_shrink_vec(out, res);
                                     return Err(err);
                                 }
                             },
@@ -399,9 +408,9 @@ impl Column {
                         {
                             drop(spill);
                             if let Some(w) = words {
-                                drop_and_shrink_vec(w, &mut res);
+                                drop_and_shrink_vec(w, res);
                             }
-                            drop_and_shrink_vec(out, &mut res);
+                            drop_and_shrink_vec(out, res);
                             return Err(
                                 budget.spill_refusal_error("linear interpolation recovery"),
                             );
@@ -422,16 +431,16 @@ impl Column {
         drop(spill);
 
         let validity = match words {
-            Some(w) => match finish_words_validity(w, len, &mut res) {
+            Some(w) => match finish_words_validity(w, len, res) {
                 Ok(v) => v,
                 Err(err) => {
-                    drop_and_shrink_vec(out, &mut res);
+                    drop_and_shrink_vec(out, res);
                     return Err(err);
                 }
             },
             None => Validity::dense(),
         };
-        Column::from_f64_buffer(finish_vec_buffer(out, &mut res, ROLE)?, validity)
+        Column::from_f64_buffer(finish_vec_buffer(out, res, ROLE)?, validity)
     }
 
     // ── Membership probing ───────────────────────────────────────────────────

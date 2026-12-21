@@ -233,7 +233,10 @@ impl Column {
         budget: &Ar7Budget,
     ) -> Result<Column> {
         let n = self.len();
-        let mut res = budget.try_reserve(0, "rank values")?;
+        let idx_bytes = (n as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
+        let out_bytes = (n as u128).saturating_mul(std::mem::size_of::<f64>() as u128);
+        let mut res = budget.try_reserve(idx_bytes.saturating_add(out_bytes), "rank values")?;
+        res.clear_logical_for_prepaid();
         let mut idx = try_alloc_exact_vec::<usize>(n, &mut res, "rank index")?;
         for i in 0..n {
             if self.is_valid_in_bounds(i) && !self.valid_float_at(i).is_some_and(f64::is_nan) {
@@ -289,6 +292,7 @@ impl Column {
             }
         }
         drop_and_shrink_vec(idx, &mut res);
+        res.trim_to_logical();
         let mut col = Column::from_f64_buffer(
             finish_vec_buffer(out, &mut res, "rank values")?,
             self.validity.clone(),

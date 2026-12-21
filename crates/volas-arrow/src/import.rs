@@ -389,8 +389,8 @@ impl ArrowColumnImport {
         let Self {
             options,
             budget: _,
-            inputs,
             mut dir_res,
+            inputs,
             rows,
         } = self;
         if inputs.is_empty() {
@@ -439,12 +439,11 @@ impl ArrowColumnImport {
             use_input(&[MembershipInput::Values(&missing)], budget)
         } else if is_uint64 {
             let Self {
-                inputs,
                 mut dir_res,
+                inputs,
                 rows,
                 ..
             } = self;
-            let dir_bytes = vec_cap_bytes(&inputs);
             let mut values = try_alloc_exact_vec::<u64>(rows, &mut dir_res, "isin values")?;
             let mut has_na = false;
             for input in &inputs {
@@ -455,8 +454,17 @@ impl ArrowColumnImport {
                     }
                 }
             }
+            let values_bytes = vec_cap_bytes(&values);
+            // Carve exact `values_bytes` while `inputs`' directory is still on `dir_res`
+            // (zero quantum slack on `values_hold`), then drop `inputs` and `dir_res`
+            // strictly before `use_input` allocates the membership result.
+            let values_hold = dir_res
+                .carve_retained(values_bytes, "isin values")?
+                .into_hold()?;
+            // Rebind `values` after `values_hold` so even on unwind `values` drops first.
+            let values = values;
             drop(inputs);
-            dir_res.shrink(dir_bytes);
+            drop(dir_res);
             let result = use_input(
                 &[MembershipInput::U64s {
                     values: values.as_slice(),
@@ -465,7 +473,7 @@ impl ArrowColumnImport {
                 budget,
             );
             drop(values);
-            drop(dir_res);
+            drop(values_hold);
             result
         } else {
             let column = self.finish_with_role(false, "isin values")?;
@@ -511,24 +519,55 @@ pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Re
     }
 
     // M16(a): for fixed-layout columns, admit the metadata-decidable floor
-    // BEFORE scanning values (e.g. Float AsNA) for nulls/NaNs.
-    let (mut res, mut writer) =
-        if let Some(floor_bytes) =
+    // BEFORE scanning values (e.g. Float AsNA) for nulls/NaNs, then fund any
+    // extra AsNA mask and alignment copy on ONE reservation before carving.
+    let (res, readable, mut writer) =
+        if let Some((floor_bytes, known_mask)) =
             chunks::fixed_floor_bytes(column.data_type(), rows, column.null_count())?
         {
-            let mut res = budget
+            let floor_check = budget
                 .try_reserve(floor_bytes, "Arrow import")
                 .map_err(|err| map_standalone_cap(true, err))?;
-            let writer = chunks::allocate_fixed_floor(
+            let extra_mask =
+                !known_mask && chunks::needs_validity(&column, data_options.nan_to_na)?;
+            let mask_bytes = if extra_mask {
+                chunks::validity_bytes(rows)
+            } else {
+                0
+            };
+            let align_bytes = column.alignment_bytes()?;
+            let storage_bytes = floor_bytes
+                .checked_add(mask_bytes)
+                .ok_or_else(|| capacity_overflow("Arrow import"))?;
+            let total_bytes = storage_bytes
+                .checked_add(align_bytes)
+                .ok_or_else(|| capacity_overflow("Arrow import"))?;
+            let mut res = if total_bytes > floor_bytes {
+                drop(floor_check);
+                budget
+                    .try_reserve(total_bytes, "Arrow import")
+                    .map_err(|err| map_standalone_cap(true, err))?
+            } else {
+                floor_check
+            };
+            if align_bytes > 0 {
+                // `align_bytes` was pre-checked in `total_bytes` so over-cap refusals report
+                // the combined total; shrink it before `column.readable(&mut res)` reserves
+                // the actual aligned copy and directory on the same `res`.
+                res.shrink(align_bytes.min(u64::MAX as u128) as u64);
+            }
+            let readable = column
+                .readable(&mut res)
+                .map_err(|err| map_standalone_cap(true, err))?;
+            let writer = chunks::allocate_fixed_pre_funded(
                 column.data_type(),
                 rows,
-                column.null_count(),
+                known_mask || extra_mask,
                 data_options.nan_to_na,
-                &column,
                 &mut res,
             )
             .map_err(|err| map_standalone_cap(true, err))?;
-            (res, writer)
+            (res, readable, writer)
         } else {
             // M16(b): admit UTF-8 offsets floor from metadata before scanning string offsets/views.
             let offsets_floor = chunks::utf8_offsets_floor_bytes(rows)?;
@@ -550,14 +589,17 @@ pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Re
             let mut res = budget
                 .try_reserve(total_bytes, "Arrow import")
                 .map_err(|err| map_standalone_cap(true, err))?;
+            if align_bytes > 0 {
+                res.shrink(align_bytes.min(u64::MAX as u128) as u64);
+            }
+            let readable = column
+                .readable(&mut res)
+                .map_err(|err| map_standalone_cap(true, err))?;
             let writer = owned
                 .allocate_pre_funded(&mut res)
                 .map_err(|err| map_standalone_cap(true, err))?;
-            (res, writer)
+            (res, readable, writer)
         };
-    let readable = column
-        .readable(&mut res)
-        .map_err(|err| map_standalone_cap(true, err))?;
     writer
         .copy(&readable)
         .map_err(|err| map_standalone_cap(true, err))?;

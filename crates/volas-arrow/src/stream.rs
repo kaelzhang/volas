@@ -10,8 +10,8 @@ use arrow_array::new_empty_array;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_push_exact_vec, BudgetArg,
-    MemoryBudget, MemoryReservation,
+    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_grow_exact_vec, BudgetArg,
+    MemoryBudget, MemoryHold, MemoryReservation,
 };
 use volas_core::index::SharedIndex;
 use volas_core::{Column, DataFrame, Index, Result, VolasError};
@@ -121,7 +121,7 @@ pub fn import_frame_stream_bytes(schema: &ArrowSchema, chunk_rows: &[usize]) -> 
     let batch_cap = if batch_slots == 0 {
         0
     } else {
-        batch_slots.next_power_of_two().max(4)
+        batch_slots.next_power_of_two()
     };
     let batches_growth = if batch_cap == 0 {
         0
@@ -208,14 +208,21 @@ unsafe fn consume_frame(
     let (names, columns, height) =
         unsafe { consume_batches(stream, options, &mut res, standalone, false)? };
     let index = Index::positional(height)?;
-    if columns.is_empty() {
-        drop(names);
-        drop(columns);
-        drop(res);
-        return DataFrame::try_new_funded(Vec::new(), Vec::new(), Some(index), Some(height), budget)
-            .map_err(|err| map_standalone_cap(standalone, err));
-    }
     let shared_index = SharedIndex::try_new_funded(index)?;
+    if columns.is_empty() {
+        let frame = DataFrame::try_from_funded_parts(
+            names,
+            columns,
+            MemoryHold::empty(),
+            shared_index,
+            Some(height),
+            &mut res,
+            budget,
+        )
+        .map_err(|err| map_standalone_cap(standalone, err))?;
+        drop(res);
+        return Ok(frame);
+    }
     let cols_bytes = (columns.capacity() as u128)
         .saturating_mul(size_of::<Column>() as u128)
         .min(u64::MAX as u128) as u64;
@@ -223,7 +230,7 @@ unsafe fn consume_frame(
         .carve_retained(cols_bytes, "frame columns")
         .map_err(|err| map_standalone_cap(standalone, err))?
         .into_hold()?;
-    let frame = DataFrame::try_from_funded_parts(
+    let frame = DataFrame::try_from_funded_parts_with_funded_names(
         names,
         columns,
         cols_hold,
@@ -383,8 +390,7 @@ unsafe fn consume_batches(
             }
             let columns = batch_columns(&data, res, standalone)?;
             inner_batch_bytes = inner_batch_bytes.saturating_add(vec_cap_bytes(&columns));
-            try_push_exact_vec(&mut batches, Batch(columns), res, "Arrow stream batches")
-                .map_err(|err| map_standalone_cap(standalone, err))?;
+            push_batch(&mut batches, Batch(columns), res, standalone)?;
         }
     }
     if fields.is_empty() {
@@ -400,8 +406,7 @@ unsafe fn consume_batches(
             columns.push(Imported::from_readable(new_empty_array(field.data_type())));
         }
         inner_batch_bytes = inner_batch_bytes.saturating_add(vec_cap_bytes(&columns));
-        try_push_exact_vec(&mut batches, Batch(columns), res, "Arrow stream batches")
-            .map_err(|err| map_standalone_cap(standalone, err))?;
+        push_batch(&mut batches, Batch(columns), res, standalone)?;
     }
     drop(row_type);
     drop(fields);
@@ -426,6 +431,28 @@ impl AsRef<[Imported]> for Batch {
 }
 
 struct Batch(Vec<Imported>);
+
+fn push_batch(
+    batches: &mut Vec<Batch>,
+    batch: Batch,
+    res: &mut MemoryReservation,
+    standalone: bool,
+) -> Result<()> {
+    if batches.len() == batches.capacity() {
+        let next_cap = if batches.capacity() == 0 {
+            1
+        } else {
+            batches
+                .capacity()
+                .checked_mul(2)
+                .ok_or_else(|| capacity_overflow("Arrow stream batches"))?
+        };
+        try_grow_exact_vec(batches, next_cap, res, "Arrow stream batches")
+            .map_err(|err| map_standalone_cap(standalone, err))?;
+    }
+    batches.push(batch);
+    Ok(())
+}
 
 fn batch_columns(
     batch: &ArrayData,

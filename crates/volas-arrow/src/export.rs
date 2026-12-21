@@ -69,7 +69,7 @@ pub(crate) fn export_stream(
     }
     let width = names.len();
     let name_bytes: u128 = names.iter().map(|name| name.len() as u128).sum();
-    let mut seen = if width > 0 {
+    let mut seen = if width > 1 {
         Some(ReservationHashMap::<ColumnIdentity, usize>::try_with_capacity(
             width,
             budget,
@@ -79,7 +79,7 @@ pub(crate) fn export_stream(
         None
     };
     let mut res = budget.try_reserve(
-        (width as u128).saturating_mul(COLUMN_DATA_BYTES),
+        (width as u128).max(1).saturating_mul(COLUMN_DATA_BYTES),
         "Arrow stream export",
     )?;
     let mut fields = try_alloc_exact_vec::<Field>(width, &mut res, "Arrow stream export")?;

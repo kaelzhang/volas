@@ -73,10 +73,16 @@ impl SharedIndex {
         self.cell.index.collect_owners(out)
     }
 
-    /// Attach cross-ledger serving leases onto this shared index handle.
+    /// Attach cross-ledger serving leases belonging to this shared index's
+    /// backing owners (label buffers, held name, named TZ rules).
     #[doc(hidden)]
     pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
-        self.leases.merge_from(leases)
+        if leases.is_empty() {
+            return Ok(());
+        }
+        self.cell
+            .index
+            .for_each_owner_id(|id| self.leases.attach_for_owner(id, leases))
     }
 
     /// Admit this shared index's backing owners onto `serving`.
@@ -88,14 +94,20 @@ impl SharedIndex {
         self.leases.merge_from(&bag)
     }
 
-    /// Replace serving leases on `ledger_id` with `replacement`.
+    /// Replace serving leases on `ledger_id` for this shared index's backing owners.
     #[doc(hidden)]
     pub fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,
     ) -> Result<()> {
-        self.leases.replace_for_ledger(ledger_id, replacement)
+        let mut filtered = LeaseBag::empty();
+        if !replacement.is_empty() {
+            self.cell
+                .index
+                .for_each_owner_id(|id| filtered.attach_for_owner(id, &replacement))?;
+        }
+        self.leases.replace_for_ledger(ledger_id, filtered)
     }
 
     #[doc(hidden)]

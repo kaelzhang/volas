@@ -146,30 +146,52 @@ impl StrBuffer {
         spare_bytes: usize,
         res: &mut MemoryReservation,
     ) -> Result<Self> {
+        self.try_slice_funded_with_roles(
+            start,
+            end,
+            spare_rows,
+            spare_bytes,
+            res,
+            "string offsets",
+            "string bytes",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_slice_funded_with_roles(
+        &self,
+        start: usize,
+        end: usize,
+        spare_rows: usize,
+        spare_bytes: usize,
+        res: &mut MemoryReservation,
+        off_role: &'static str,
+        data_role: &'static str,
+    ) -> Result<Self> {
         let rows = end.saturating_sub(start);
         let base = self.offsets[start];
         let tail = self.offsets[end];
         let payload = usize::try_from(tail - base)
-            .map_err(|_| capacity_overflow("string bytes"))?;
+            .map_err(|_| capacity_overflow(data_role))?;
         let off_cap = rows
             .checked_add(1)
             .and_then(|n| n.checked_add(spare_rows))
-            .ok_or_else(|| capacity_overflow("string offsets"))?;
+            .ok_or_else(|| capacity_overflow(off_role))?;
         let data_cap = payload
             .checked_add(spare_bytes)
-            .ok_or_else(|| capacity_overflow("string bytes"))?;
-        let mut offsets = try_alloc_exact_vec::<i64>(off_cap, res, "string offsets")?;
-        let mut data = try_alloc_exact_vec::<u8>(data_cap, res, "string bytes")?;
-        let start_u = usize::try_from(base).map_err(|_| capacity_overflow("string bytes"))?;
-        let end_u = usize::try_from(tail).map_err(|_| capacity_overflow("string bytes"))?;
+            .ok_or_else(|| capacity_overflow(data_role))?;
+        let mut offsets = try_alloc_exact_vec::<i64>(off_cap, res, off_role)?;
+        let mut data = try_alloc_exact_vec::<u8>(data_cap, res, data_role)?;
+        let start_u = usize::try_from(base).map_err(|_| capacity_overflow(data_role))?;
+        let end_u = usize::try_from(tail).map_err(|_| capacity_overflow(data_role))?;
         data.extend_from_slice(&self.data.as_slice()[start_u..end_u]);
         for &off in &self.offsets.as_slice()[start..=end] {
             offsets.push(off - base);
         }
         let off_bytes = (offsets.capacity() as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
         let data_bytes = data.capacity() as u128;
-        let off_res = res.carve_retained(off_bytes.min(u64::MAX as u128) as u64, "string offsets")?;
-        let data_res = res.carve_retained(data_bytes.min(u64::MAX as u128) as u64, "string bytes")?;
+        let off_res = res.carve_retained(off_bytes.min(u64::MAX as u128) as u64, off_role)?;
+        let data_res = res.carve_retained(data_bytes.min(u64::MAX as u128) as u64, data_role)?;
         Self::try_from_vecs_with_reservations(offsets, off_res, data, data_res)
     }
 
@@ -210,11 +232,23 @@ impl StrBuffer {
         Ok(())
     }
 
-    /// Attach serving leases onto both `offsets` and `data` buffers.
+    /// Attach serving leases onto both `offsets` and `data` buffers (per-owner).
     #[doc(hidden)]
     pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         self.offsets.attach_leases(leases)?;
         self.data.attach_leases(leases)
+    }
+
+    /// Replace serving leases on `ledger_id` for both `offsets` and `data` buffers (per-owner).
+    #[doc(hidden)]
+    pub fn replace_leases_for_ledger(
+        &mut self,
+        ledger_id: usize,
+        replacement: LeaseBag,
+    ) -> Result<()> {
+        self.offsets
+            .replace_leases_for_ledger(ledger_id, replacement.clone())?;
+        self.data.replace_leases_for_ledger(ledger_id, replacement)
     }
 
     /// Admit both backing buffers onto `serving`.

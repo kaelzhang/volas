@@ -662,6 +662,33 @@ impl MemoryReservation {
         super::spill::try_lent_spill(self, bytes, role)
     }
 
+    /// Reset logical demand to `0` while keeping prepaid `held` headroom intact.
+    ///
+    /// Call ONLY on a fresh reservation holding no live unowned allocations yet
+    /// (e.g., right after pre-reserving an aggregate multi-column floor or
+    /// carving from an envelope). Subsequent `try_grow` calls consume the
+    /// prepaid headroom lock-free, and `Drop` still refunds `held` on unwind.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_logical_for_prepaid(&mut self) {
+        self.logical = 0;
+    }
+
+    /// Refund any unspent prepaid headroom above `Q(self.logical)` back to the ledger.
+    #[doc(hidden)]
+    pub fn trim_to_logical(&mut self) {
+        let Some(share) = &self.ledger else {
+            return;
+        };
+        let inner = share.get();
+        let target = self
+            .held
+            .min(quantize(u128::from(self.logical), inner.quantum(), inner.limit()));
+        let refund = self.held - target;
+        self.held = target;
+        inner.refund(refund);
+    }
+
     #[inline]
     pub(crate) fn into_hold_infallible(mut self) -> MemoryHold {
         let held = std::mem::replace(&mut self.held, 0);

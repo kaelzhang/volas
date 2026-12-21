@@ -302,18 +302,71 @@ impl Validity {
         Ok(())
     }
 
-    /// Attach serving leases onto packed validity storage.
+    /// Attach serving leases belonging to packed validity storage's backing owner.
     #[doc(hidden)]
     pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
         if let ValidityStorage::Packed(bitmap) = &mut self.0 {
+            let Some(desc) = bitmap.full.owner_descriptor() else {
+                return Ok(());
+            };
+            if desc.excluded
+                || desc.chargeable_bytes == 0
+                || !leases.has_live_owner(desc.owner_id)
+            {
+                return Ok(());
+            }
             if let Some(bm) = AdmittedArc::get_mut(bitmap) {
                 bm.full.attach_leases(leases)?;
             } else {
                 let mut cloned = (**bitmap).clone();
                 cloned.full.attach_leases(leases)?;
+                let slot = RefSlot::try_alloc(
+                    AllocationOwner::untracked_with_bytes(
+                        Bitmap::SHARED_BYTES as u128,
+                        "validity owner",
+                    ),
+                    "validity owner",
+                )
+                .map_err(|_| VolasError::allocator_failure(1, "validity owner"))?;
+                *bitmap = AdmittedArc::from_ref_handle(slot.init(cloned));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace serving leases on `ledger_id` for packed validity storage's backing owner.
+    #[doc(hidden)]
+    pub fn replace_leases_for_ledger(
+        &mut self,
+        ledger_id: usize,
+        replacement: LeaseBag,
+    ) -> Result<()> {
+        if let ValidityStorage::Packed(bitmap) = &mut self.0 {
+            let has_old = bitmap
+                .full
+                .leases()
+                .as_slice()
+                .iter()
+                .any(|h| h.ledger_id() == ledger_id || !h.is_ledger_live());
+            let has_new = bitmap
+                .full
+                .owner_descriptor()
+                .is_some_and(|d| {
+                    !d.excluded && d.chargeable_bytes > 0 && replacement.has_live_owner(d.owner_id)
+                });
+            if !has_old && !has_new {
+                return Ok(());
+            }
+            if let Some(bm) = AdmittedArc::get_mut(bitmap) {
+                bm.full.replace_leases_for_ledger(ledger_id, replacement)?;
+            } else {
+                let mut cloned = (**bitmap).clone();
+                cloned
+                    .full
+                    .replace_leases_for_ledger(ledger_id, replacement)?;
                 let slot = RefSlot::try_alloc(
                     AllocationOwner::untracked_with_bytes(
                         Bitmap::SHARED_BYTES as u128,

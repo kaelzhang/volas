@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use volas_core::budget::MemoryBudget;
 use volas_core::{DataFrame, Result, SliceMode};
 
+use crate::fold_plan::{slice_rows_admitted_funded, ROLE};
+
 pub(crate) fn single_row_slice<'a>(
     frame: &'a DataFrame,
     row: usize,
@@ -14,11 +16,13 @@ pub(crate) fn single_row_slice<'a>(
     if frame.height() == 1 {
         Ok(Cow::Borrowed(frame))
     } else {
-        Ok(Cow::Owned(frame.slice_rows_funded(
+        Ok(Cow::Owned(slice_rows_admitted_funded(
+            frame,
             row,
             row + 1,
             SliceMode::ReadOnly,
             budget,
+            ROLE,
         )?))
     }
 }

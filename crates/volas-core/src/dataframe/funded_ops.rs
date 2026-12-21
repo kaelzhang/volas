@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use crate::budget::{
     capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_push_exact_vec,
     FundedStrBuilder, FundedValidityBuilder, MemoryBudget as Ar7Budget, MemoryReservation,
-    ReservationHashMap, ReservationHashSet,
+    ReservationHashMap,
 };
 use crate::buffer::Buffer;
 use crate::column::reduce::{reduction_special, BoolReduction, Reduction, ReductionOptions};
 use crate::column::{Column, ColumnIdentity, ColumnView, DuplicateKeep, MembershipInput, Scalar};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::index::{Index, IndexKind, RowStride, SharedIndex};
+use crate::index::{Index, IndexKind, SharedIndex};
 use crate::missing::{joint_cell_fact, CellFact, JointCellFact, NanPolicy};
 use crate::numeric::{
     binary_supertype, cmp_i64_f64, exact_into, i64_to_f64_exact, in_f64_domain, outside_f64_domain,
@@ -25,10 +25,13 @@ use crate::validity::Validity;
 
 use super::funded::{
     carve_buffer, carve_vec_cols_hold, clone_columns_funded, clone_names_funded,
-    held_string_funded, validate_schema_names_funded,
+    held_string_funded,
+};
+use super::funded_preflight::{
+    col_vec_bytes, schema_map_table_bytes, slice_columns_floor, validate_schema_names_funded,
 };
 use super::reduce::DESCRIBE_LABELS;
-use super::{admit_layout, CellWrite, DataFrame, SliceMode};
+use super::{admit_layout, CellWrite, DataFrame};
 
 fn str_index_funded<'a>(
     names: impl ExactSizeIterator<Item = &'a str> + Clone, budget: &Ar7Budget,
@@ -41,34 +44,6 @@ fn str_index_funded<'a>(
     let strbuf = builder.finish()?;
     drop(res);
     Index::new_funded(None, IndexKind::Str(strbuf), budget)
-}
-
-fn validate_take_funded(index: &Index, rows: &[usize], budget: &Ar7Budget) -> Result<()> {
-    crate::bounds::check_positions(rows.iter().copied(), index.len(), "index selection position")?;
-    let dup_err = |kind: &str| VolasError::Value(format!(
-        "cannot use a {kind} column with duplicate labels as an index (label access assumes unique labels)"
-    ));
-    let has_dups = |budget: &Ar7Budget| -> Result<bool> {
-        if rows.len() <= 1 { return Ok(false); }
-        if rows.len() > index.len() { return Ok(true); }
-        if rows.windows(2).all(|w| w[0] < w[1]) || rows.windows(2).all(|w| w[0] > w[1]) {
-            return Ok(false);
-        }
-        let mut seen = ReservationHashSet::<usize>::try_with_capacity(0, budget, "index selection positions")?;
-        for &pos in rows { if !seen.try_insert(pos)? { return Ok(true); } }
-        Ok(false)
-    };
-    match index.kind() {
-        IndexKind::Datetime(_, _) if !rows.windows(2).all(|w| w[0] < w[1]) => {
-            if has_dups(budget)? { return Err(dup_err("datetime")); }
-            Err(VolasError::Value("a DatetimeIndex must be strictly increasing (monotonic, time-sorted); sort the rows by time first".into()))
-        }
-        IndexKind::Datetime(_, _) => Ok(()),
-        IndexKind::Str(_) => if has_dups(budget)? { Err(dup_err("str")) } else { Ok(()) },
-        IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-            if has_dups(budget)? { Err(dup_err("int64")) } else { Ok(()) }
-        }
-    }
 }
 
 fn copy_membership_input<'a>(input: &MembershipInput<'a>) -> MembershipInput<'a> {
@@ -262,114 +237,6 @@ impl DataFrame {
         Ok(Ok(self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)?))
     }
 
-    /// Materialize rows `[start, end)` with [`SliceMode::ReadOnly`] (contiguous f64 slab
-    /// packing) or [`SliceMode::LiveAppend`] (1x trailing spare) on an AR7 `budget`.
-    #[doc(hidden)]
-    pub fn slice_rows_funded(&self, start: usize, end: usize, mode: SliceMode, budget: &Ar7Budget) -> Result<DataFrame> {
-        let kept = crate::bounds::check_range(start, end, self.height, "frame row range")?;
-        if mode == SliceMode::ReadOnly && start == 0 && end == self.height {
-            return self.try_clone_funded(budget);
-        }
-        let spare = if mode == SliceMode::LiveAppend { kept } else { 0 };
-        let use_slab = mode == SliceMode::ReadOnly && kept > 0 && self.width() > 1
-            && self.columns.iter().all(|c| c.dtype() == DType::F64 && !c.has_missing());
-        let mut res = budget.try_reserve(0, "frame slice bytes")?;
-        let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "frame columns")?;
-        if use_slab {
-            let total = kept.checked_mul(self.width()).ok_or_else(|| capacity_overflow("float slab values"))?;
-            let mut slab_res = budget.try_reserve(0, "float slab values")?;
-            let mut values = try_alloc_exact_vec::<f64>(total, &mut slab_res, "float slab values")?;
-            for col in &self.columns { values.extend_from_slice(&col.as_f64().expect("floats")[start..end]); }
-            let view = Buffer::try_slab_with_reservation(values, slab_res)?;
-            for (i, col) in self.columns.iter().enumerate() {
-                let buf = view(i * kept..(i + 1) * kept, col.known_has_nan() == Some(false), col.known_input_fact())
-                    .expect("complete slab range");
-                columns.push(Column::from_f64_buffer(buf, Validity::dense())?);
-            }
-        } else {
-            for col in &self.columns { columns.push(col.slice_funded(start, end, spare, &mut res)?); }
-        }
-        let shared_index = SharedIndex::try_new_funded(self.index.slice_funded(start, end, budget)?)?;
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
-        self.same_schema_funded(columns, cols_hold, shared_index, budget)
-    }
-
-    /// Atomically compact this frame to `[start, end)` with `index` funded on `budget`.
-    #[doc(hidden)]
-    pub fn compact_tail_funded(&mut self, start: usize, end: usize, mut index: Index, budget: &Ar7Budget) -> Result<()> {
-        let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
-        index.validate()?;
-        if index.len() != kept {
-            return Err(VolasError::Shape(format!("index length {} != compacted height {kept}", index.len())));
-        }
-        index.admit_on(budget, "compact slice")?;
-        let mut res = budget.try_reserve(0, "compact slice")?;
-        let mut replacements: Vec<(usize, Column)> = Vec::new();
-        for (pos, col) in self.columns.iter().enumerate() {
-            if !col.can_compact_in_place(start, end, 0) {
-                let rep = col.slice_funded(start, end, 0, &mut res)?;
-                try_push_exact_vec(&mut replacements, (pos, rep), &mut res, "compact slice")?;
-            }
-        }
-        self.index.replace_funded(index)?;
-        let mut iter = replacements.into_iter().peekable();
-        for (pos, col) in self.columns.iter_mut().enumerate() {
-            if let Some((_, rep)) = iter.next_if(|&(idx, _)| idx == pos) { *col = rep; }
-            else { col.compact_in_place(start, end); }
-        }
-        drop(iter); drop(res);
-        self.height = kept;
-        #[cfg(debug_assertions)]
-        self.debug_check();
-        Ok(())
-    }
-
-    /// Gather rows at `rows` funded on an AR7 `budget`.
-    #[doc(hidden)]
-    pub fn take_funded(&self, rows: &[usize], budget: &Ar7Budget) -> Result<Self> {
-        validate_take_funded(&self.index, rows, budget)?;
-        let shared_index = SharedIndex::try_new_funded(self.index.take_funded(rows, budget)?)?;
-        let mut res = budget.try_reserve(0, "selected frame columns")?;
-        let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "frame columns")?;
-        for col in &self.columns { columns.push(col.gather_funded(rows, &mut res)?); }
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
-        self.same_schema_funded(columns, cols_hold, shared_index, budget)
-    }
-
-    /// Gather a positional stride funded on an AR7 `budget`.
-    #[doc(hidden)]
-    pub fn take_data_stride_funded(&self, rows: RowStride, budget: &Ar7Budget) -> Result<Self> {
-        rows.check(self.height)?;
-        let (first, len, step) = rows.parts();
-        if let Some(mut index) = self.strided_index_without_label_storage(rows)? {
-            let mut res = budget.try_reserve(0, "selected frame columns")?;
-            if let Some(name) = index.name() {
-                let held = held_string_funded(name, &mut res, "index name")?;
-                index = index.with_held_name(Some(held))?;
-            }
-            let shared_index = SharedIndex::try_new_funded(index)?;
-            let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "frame columns")?;
-            if step == 1 || len <= 1 {
-                let end = first.saturating_add(len);
-                for col in &self.columns { columns.push(col.slice_funded(first, end, 0, &mut res)?); }
-            } else {
-                let mut pos_res = budget.try_reserve(0, "gather positions")?;
-                let mut positions = try_alloc_exact_vec::<usize>(len, &mut pos_res, "gather positions")?;
-                positions.extend(rows.iter());
-                for col in &self.columns { columns.push(col.gather_funded(&positions, &mut res)?); }
-                drop(positions); drop(pos_res);
-            }
-            let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
-            return self.same_schema_funded(columns, cols_hold, shared_index, budget);
-        }
-        let mut pos_res = budget.try_reserve(0, "gather positions")?;
-        let mut positions = try_alloc_exact_vec::<usize>(len, &mut pos_res, "gather positions")?;
-        positions.extend(rows.iter());
-        let out = self.take_funded(&positions, budget)?;
-        drop(positions); drop(pos_res);
-        Ok(out)
-    }
-
     /// Project columns `names` over rows `[start, end)` funded on an AR7 `budget`.
     #[doc(hidden)]
     pub fn project_funded(&self, names: &[String], start: usize, end: usize, budget: &Ar7Budget) -> Result<Self> {
@@ -378,25 +245,46 @@ impl DataFrame {
         let whole = start == 0 && end == self.height;
         if names == self.names() {
             if whole { return self.try_clone_funded(budget); }
-            let shared_index = SharedIndex::try_new_funded(self.index.slice_funded(start, end, budget)?)?;
-            let mut res = budget.try_reserve(0, "projected frame columns")?;
+            let floor = col_vec_bytes(self.width())
+                .saturating_add(slice_columns_floor(&self.columns, start, end, 0)?)
+                .saturating_add(self.index.slice_data_floor_bytes(start, end));
+            let mut res = budget.try_reserve(floor, "projected frame columns")?;
+            res.clear_logical_for_prepaid();
             let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "projected frame columns")?;
             for col in &self.columns { columns.push(col.slice_funded(start, end, 0, &mut res)?); }
+            let shared_index = SharedIndex::try_new_funded(self.index.slice_on_res(start, end, &mut res)?)?;
+            res.trim_to_logical();
             let cols_hold = carve_vec_cols_hold(&columns, &mut res, "projected frame columns")?;
+            drop(res);
             return self.same_schema_funded(columns, cols_hold, shared_index, budget);
         }
         validate_schema_names_funded(names.iter().map(String::as_str), |n| self.require_column_pos(n).map(drop), budget)?;
-        let mut res = budget.try_reserve(0, "projected frame columns")?;
+        let names_text: u128 = names.iter().map(|s| s.len() as u128).sum();
+        let schema_est = if names.is_empty() { 0 } else {
+            (names.len() as u128).saturating_mul(std::mem::size_of::<String>() as u128)
+                .saturating_add(schema_map_table_bytes(names.len()))
+                .saturating_add(names_text.saturating_mul(2))
+        };
+        let (data_floor, index_floor) = if whole { (0, 0) } else {
+            (
+                slice_columns_floor(names.iter().map(|n| &self.columns[self.name_to_idx[n]]), start, end, 0)?,
+                self.index.slice_data_floor_bytes(start, end),
+            )
+        };
+        let floor = col_vec_bytes(names.len())
+            .saturating_add(data_floor).saturating_add(index_floor).saturating_add(schema_est);
+        let mut res = budget.try_reserve(floor, "projected frame columns")?;
+        res.clear_logical_for_prepaid();
         let mut columns = try_alloc_exact_vec::<Column>(names.len(), &mut res, "projected frame columns")?;
         let index = if whole {
             for name in names { columns.push(self.columns[self.name_to_idx[name]].clone()); }
             self.index.clone()
         } else {
             for name in names { columns.push(self.columns[self.name_to_idx[name]].slice_funded(start, end, 0, &mut res)?); }
-            SharedIndex::try_new_funded(self.index.slice_funded(start, end, budget)?)?
+            SharedIndex::try_new_funded(self.index.slice_on_res(start, end, &mut res)?)?
         };
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "projected frame columns")?;
         let out_names = clone_names_funded(names.len(), names.iter().map(String::as_str), &mut res)?;
+        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "projected frame columns")?;
         Self::assemble_schema_funded(out_names, columns, cols_hold, index, end - start, Some(&mut res), budget)
     }
 
@@ -431,9 +319,9 @@ impl DataFrame {
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "frame columns")?;
         for existing in &self.columns { columns.push(existing.clone()); }
         columns.push(col);
+        let out_names = clone_names_funded(width, self.names.iter().map(String::as_str).chain(std::iter::once(name)), &mut res)?;
         let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
         let index = if height == self.height { self.index.clone() } else { SharedIndex::try_new_funded(Index::positional(height)?)? };
-        let out_names = clone_names_funded(width, self.names.iter().map(String::as_str).chain(std::iter::once(name)), &mut res)?;
         *self = Self::assemble_schema_funded(out_names, columns, cols_hold, index, height, Some(&mut res), budget)?;
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -837,10 +725,15 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn interpolate_funded(&self, budget: &Ar7Budget) -> Result<DataFrame> {
         for col in &self.columns { col.require_numeric()?; }
-        let mut res = budget.try_reserve(0, "interpolated frame bytes")?;
+        let floor = col_vec_bytes(self.width())
+            .saturating_add((self.width() as u128).saturating_mul((self.height as u128).saturating_mul(8)));
+        let mut res = budget.try_reserve(floor, "interpolated frame bytes")?;
+        res.clear_logical_for_prepaid();
         let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "interpolated frame bytes")?;
-        for col in &self.columns { columns.push(col.interpolate_funded_ar7(None, budget)?); }
+        for col in &self.columns { columns.push(col.interpolate_on_res(None, &mut res, budget)?); }
+        res.trim_to_logical();
         let cols_hold = carve_vec_cols_hold(&columns, &mut res, "interpolated frame bytes")?;
+        drop(res);
         self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)
     }
 

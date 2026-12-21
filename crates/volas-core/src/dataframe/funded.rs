@@ -18,6 +18,10 @@ use crate::index::{AppendMode, Index, IndexKind, RangeLabels, RowPlan, SharedInd
 use crate::tz::Tz;
 use crate::{SeededHashMap, Validity};
 
+use super::funded_preflight::{
+    check_small_duplicate_names, col_vec_bytes, compute_schema_bytes, estimate_owned_schema_bytes,
+    na_column_floor_bytes,
+};
 use super::{admit_layout, schema, DataFrame, SliceMode};
 
 pub(super) fn carve_vec_cols_hold(
@@ -56,39 +60,6 @@ pub(super) fn held_string_funded(
 fn push_owner(out: &mut Vec<OwnerDescriptor>, desc: OwnerDescriptor) -> Result<()> {
     out.try_reserve(1).map_err(|_| VolasError::allocator_failure(1, "frame owner descriptors"))?;
     out.push(desc);
-    Ok(())
-}
-
-fn schema_map_table_bytes(cap: usize) -> u128 {
-    if cap == 0 { return 0; }
-    let buckets = if cap < 8 {
-        ((cap + 1) as u128).next_power_of_two().max(4)
-    } else {
-        ((cap as u128).saturating_mul(8) / 7 + 1).next_power_of_two()
-    };
-    buckets.saturating_mul((std::mem::size_of::<(String, usize)>() + 1) as u128)
-}
-
-fn compute_schema_bytes(names: &Vec<String>, directory: &SeededHashMap<String, usize>) -> u64 {
-    if names.is_empty() { return 0; }
-    let names_vec = (names.capacity() as u128).saturating_mul(std::mem::size_of::<String>() as u128);
-    let names_text: u128 = names.iter().map(|s| s.capacity() as u128).sum();
-    let map_table = schema_map_table_bytes(directory.capacity());
-    let map_keys: u128 = directory.keys().map(|s| s.capacity() as u128).sum();
-    names_vec.saturating_add(names_text).saturating_add(map_table).saturating_add(map_keys)
-        .min(u64::MAX as u128) as u64
-}
-
-pub(super) fn validate_schema_names_funded<'a>(
-    names: impl Iterator<Item = &'a str>, mut check: impl FnMut(&str) -> Result<()>, budget: &Ar7Budget,
-) -> Result<()> {
-    let mut seen = ReservationHashSet::<&str>::try_with_capacity(0, budget, "frame schema names")?;
-    for name in names {
-        check(name)?;
-        if !seen.try_insert(name)? {
-            return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
-        }
-    }
     Ok(())
 }
 
@@ -149,10 +120,13 @@ impl DataFrame {
             None => extent.map_or_else(|| Index::positional(height), |e| Ok(Index::for_extent(e)))?,
         };
         let shared_index = SharedIndex::try_new_funded(index)?;
+        check_small_duplicate_names(&names)?;
         let cols_bytes = (columns.capacity() as u128).saturating_mul(std::mem::size_of::<Column>() as u128);
-        let cols_hold = budget.try_reserve(cols_bytes, "frame columns")?.into_hold()?;
-        let mut res = budget.try_reserve(0, "frame schema")?;
-        Self::try_from_funded_parts(names, columns, cols_hold, shared_index, Some(height), &mut res, budget)
+        let (_, _, schema_est) = estimate_owned_schema_bytes(&names);
+        let mut res = budget.try_reserve(cols_bytes.saturating_add(schema_est), "frame columns")?;
+        let cols_hold = res.carve_retained(cols_bytes.min(u64::MAX as u128) as u64, "frame columns")?.into_hold()?;
+        res.clear_logical_for_prepaid();
+        Self::assemble_schema_funded_with_res(names, columns, cols_hold, shared_index, height, &mut res, false, budget)
     }
 
     /// Assemble a `DataFrame` from already-funded `columns` + `columns_hold` and `index`.
@@ -171,6 +145,24 @@ impl DataFrame {
             return Err(VolasError::Shape(format!("index length {} != frame height {height}", index.len())));
         }
         Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, res, false, budget)
+    }
+
+    /// Assemble a `DataFrame` from already-funded `names` (on `res`), `columns` + `columns_hold`, and `index`.
+    #[doc(hidden)]
+    pub fn try_from_funded_parts_with_funded_names(
+        names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
+        nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &Ar7Budget,
+    ) -> Result<Self> {
+        if names.len() != columns.len() {
+            return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
+        }
+        let height = nominal_height.or_else(|| columns.first().map(Column::len)).unwrap_or_else(|| index.len());
+        validate_columns_layout(&names, &columns, height)?;
+        index.validate()?;
+        if index.len() != height {
+            return Err(VolasError::Shape(format!("index length {} != frame height {height}", index.len())));
+        }
+        Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, res, true, budget)
     }
 
     pub(crate) fn assemble_schema_funded(
@@ -204,13 +196,8 @@ impl DataFrame {
             frame.debug_check();
             return Ok(frame);
         }
-        validate_schema_names_funded(names.iter().map(String::as_str), |_| Ok(()), budget)?;
-        let names_bytes = (names.capacity() as u128)
-            .saturating_mul(std::mem::size_of::<String>() as u128)
-            .saturating_add(names.iter().map(|s| s.capacity() as u128).sum::<u128>());
-        let map_est = schema_map_table_bytes(names.len())
-            .saturating_add(names.iter().map(|s| s.len() as u128).sum::<u128>());
-        let total_est = names_bytes.saturating_add(map_est);
+        check_small_duplicate_names(&names)?;
+        let (_, map_est, total_est) = estimate_owned_schema_bytes(&names);
         let mut schema_res = if res.ledger_id() == Some(budget.ledger_id()) {
             res.try_grow(if names_already_charged { map_est } else { total_est }, "frame schema")?;
             res.carve_retained(total_est.min(u64::MAX as u128) as u64, "frame schema")?
@@ -220,6 +207,9 @@ impl DataFrame {
         let mut directory = SeededHashMap::default();
         directory.try_reserve(names.len()).map_err(|_| reservation_error(names.len(), "frame schema directory"))?;
         for (i, name) in names.iter().enumerate() {
+            if directory.contains_key(name.as_str()) {
+                return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
+            }
             let mut key = String::new();
             key.try_reserve_exact(name.len()).map_err(|_| reservation_error(name.len(), "frame schema key bytes"))?;
             key.push_str(name);
@@ -483,7 +473,7 @@ impl DataFrame {
             s.push_str(text);
             names.push(s);
         }
-        validate_schema_names_funded(names.iter().map(String::as_str), |_| Ok(()), budget)?;
+        super::funded_preflight::validate_schema_names_funded(names.iter().map(String::as_str), |_| Ok(()), budget)?;
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "record frame columns")?;
         for _ in 0..width {
             let col = Column::decode_record_funded(reader.take_column_slice()?, budget)?;
@@ -507,7 +497,14 @@ impl DataFrame {
         let admitted = self.admit_rows_funded(rows, budget)?;
         if admitted.leads && admitted.rows.width() == self.width() { return Ok(admitted.rows); }
         let rows = admitted.rows.as_ref();
-        let mut res = budget.try_reserve(0, "padded frame bytes")?;
+        let mut floor = col_vec_bytes(self.width());
+        for (name, target) in self.names.iter().zip(&self.columns) {
+            if rows.column_pos(name).is_none() {
+                floor = floor.saturating_add(na_column_floor_bytes(target.dtype(), rows.height));
+            }
+        }
+        let mut res = budget.try_reserve(floor, "padded frame bytes")?;
+        res.clear_logical_for_prepaid();
         let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "padded frame columns")?;
         for (name, target) in self.names.iter().zip(&self.columns) {
             columns.push(match rows.column_pos(name) {
@@ -515,7 +512,9 @@ impl DataFrame {
                 None => Column::na_of_funded(target.dtype(), rows.height, &mut res)?,
             });
         }
+        res.trim_to_logical();
         let cols_hold = carve_vec_cols_hold(&columns, &mut res, "padded frame columns")?;
+        drop(res);
         Ok(Cow::Owned(self.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)?))
     }
 
@@ -536,17 +535,34 @@ impl DataFrame {
         }
         let index = self.index.admit_input(&rows.index)?;
         if !convert { return Ok(AdmittedFunded { rows: Cow::Borrowed(rows), leads: prefix, index }); }
-        let mut res = budget.try_reserve(0, "converted row columns")?;
+        let mut floor = col_vec_bytes(rows.width());
+        for (name, col) in rows.names.iter().zip(&rows.columns) {
+            let target_dtype = self.columns[self.name_to_idx[name]].dtype();
+            if col.dtype() != target_dtype {
+                if !target_dtype.accepts_write_from(col.dtype()) {
+                    return Err(VolasError::DType(format!(
+                        "cannot store {} values in a {target_dtype} column", col.dtype()
+                    )).with_column(name));
+                }
+                floor = floor.saturating_add(
+                    (col.len() as u128).saturating_mul(crate::column::capacity::fixed_elem_bytes(target_dtype) as u128),
+                );
+            }
+        }
+        let mut res = budget.try_reserve(floor, "converted row columns")?;
+        res.clear_logical_for_prepaid();
         let mut columns = try_alloc_exact_vec::<Column>(rows.width(), &mut res, "converted row columns")?;
         for (name, col) in rows.names.iter().zip(&rows.columns) {
             let target_dtype = self.columns[self.name_to_idx[name]].dtype();
             columns.push(if col.dtype() == target_dtype {
                 col.clone()
             } else {
-                col.convert_lossless_funded(target_dtype, budget).map_err(|e| e.with_column(name))?
+                col.convert_lossless_on_res(target_dtype, &mut res).map_err(|e| e.with_column(name))?
             });
         }
+        res.trim_to_logical();
         let cols_hold = carve_vec_cols_hold(&columns, &mut res, "converted row columns")?;
+        drop(res);
         let converted = rows.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)?;
         Ok(AdmittedFunded { rows: Cow::Owned(converted), leads: prefix, index })
     }

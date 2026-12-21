@@ -350,10 +350,19 @@ impl<T: Element> Buffer<T> {
         &self.leases
     }
 
-    /// Merge live cross-ledger serving leases onto this buffer view.
+    /// Attach live cross-ledger serving leases belonging to this buffer's backing owner.
     #[doc(hidden)]
     pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
-        self.leases.merge_from(leases)
+        if leases.is_empty() {
+            return Ok(());
+        }
+        let Some(desc) = self.owner_descriptor() else {
+            return Ok(());
+        };
+        if desc.excluded || desc.chargeable_bytes == 0 {
+            return Ok(());
+        }
+        self.leases.attach_for_owner(desc.owner_id, leases)
     }
 
     /// Admit this buffer's backing owner onto `serving` and attach any acquired
@@ -367,14 +376,19 @@ impl<T: Element> Buffer<T> {
         Ok(())
     }
 
-    /// Replace any serving leases on `ledger_id` with `replacement`.
+    /// Replace any serving leases on `ledger_id` for this buffer's backing owner.
     #[doc(hidden)]
     pub fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,
     ) -> Result<()> {
-        self.leases.replace_for_ledger(ledger_id, replacement)
+        match self.owner_descriptor() {
+            Some(desc) if !desc.excluded && desc.chargeable_bytes > 0 => self
+                .leases
+                .replace_for_ledger_owner(ledger_id, desc.owner_id, &replacement),
+            _ => self.leases.replace_for_ledger(ledger_id, LeaseBag::empty()),
+        }
     }
 }
 

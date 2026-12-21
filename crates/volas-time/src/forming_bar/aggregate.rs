@@ -4,7 +4,8 @@ use volas_core::{Column, DataFrame, Result, RowGroups, SliceMode, Tz};
 use crate::agg::AggSpec;
 use crate::fold_input::{checkpoint_seed_bytes, CheckpointFold};
 use crate::fold_plan::{
-    checked_add_bytes, row_positions, CheckI64, FrameFold, FrameFoldError, GridLabels, ROLE,
+    checked_add_bytes, row_positions, slice_rows_admitted_funded, CheckI64, FrameFold,
+    FrameFoldError, GridLabels, ROLE,
 };
 use crate::time_frame::{period_key, TimeFrame};
 
@@ -166,7 +167,14 @@ impl RunningAggregate {
         budget: &MemoryBudget,
     ) -> Result<Self> {
         let end = display.height();
-        let mut current = display.slice_rows_funded(end - 1, end, SliceMode::LiveAppend, budget)?;
+        let mut current = slice_rows_admitted_funded(
+            display,
+            end - 1,
+            end,
+            SliceMode::LiveAppend,
+            budget,
+            "running aggregate",
+        )?;
         let positions = row_positions(bars.height(), budget)?;
         let checkpoint = CheckpointFold::seed(bars, positions.as_slice(), spec, budget)?;
         drop(positions);
