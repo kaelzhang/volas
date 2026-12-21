@@ -1,9 +1,7 @@
 //! Index: the row labels shared by a frame and the series drawn from it.
 
-use crate::bounds::admit_rows;
 use crate::column::Column;
 use crate::dtype::DType;
-use crate::materialization::AllocSink;
 use crate::MemoryBudget;
 use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
@@ -15,8 +13,7 @@ mod numeric;
 mod period;
 mod range;
 mod storage;
-use storage::{continuation, continuation_from, datetime_order_error, duplicate_label_error, range_overflow,
-    require_no_missing_labels, require_unique_labels, validate_datetime_slice_order, validate_labels, validate_range};
+use storage::{continuation, continuation_from, datetime_order_error, range_overflow, validate_range};
 pub(crate) use admission::{AppendMode, AppendPlan, PreparedIndex};
 use admission::ValidatedLabels;
 #[doc(hidden)]
@@ -44,36 +41,72 @@ pub use range::{RangeLabels, RowSelection, RowStride};
 /// The labels are reachable only through [`kind`](Self::kind) (read-only), which
 /// keeps the stored order true to them.
 #[derive(Clone, Debug)]
-pub(super) enum IndexName {
-    Plain(String),
-    Admitted(crate::AdmittedArc<(String, crate::AllocationOwner)>),
-    Held(crate::budget::TrackedHandle<String>),
+pub(super) struct IndexName {
+    handle: crate::budget::TrackedHandle<String>,
+    leases: crate::budget::LeaseBag,
 }
 
 impl IndexName {
     #[inline]
+    pub(super) fn from_handle(handle: crate::budget::TrackedHandle<String>) -> Self {
+        Self {
+            handle,
+            leases: crate::budget::LeaseBag::empty(),
+        }
+    }
+
+    pub(super) fn try_untracked(s: String) -> Result<Self> {
+        let cap = s.capacity() as u64;
+        let handle = crate::budget::TrackedHandle::try_new_untracked(s, cap, "index name")?;
+        Ok(Self::from_handle(handle))
+    }
+
+    pub(super) fn untracked_infallible(s: String) -> Self {
+        let cap = s.capacity() as u64;
+        let handle = crate::budget::TrackedHandle::new_untracked_infallible(s, cap);
+        Self::from_handle(handle)
+    }
+
+    #[inline]
     pub(super) fn as_str(&self) -> &str {
-        match self {
-            Self::Plain(s) => s.as_str(),
-            Self::Admitted(s) => s.0.as_str(),
-            Self::Held(s) => s.as_str(),
-        }
+        self.handle.as_str()
     }
 
     #[inline]
-    fn plain_capacity(&self) -> u128 {
-        match self {
-            Self::Plain(s) => s.capacity() as u128,
-            Self::Admitted(_) | Self::Held(_) => 0,
-        }
+    pub(super) fn descriptor(&self) -> crate::budget::OwnerDescriptor {
+        self.handle.descriptor()
     }
 
     #[inline]
-    fn total_capacity(&self) -> u128 {
-        match self {
-            Self::Plain(s) => s.capacity() as u128,
-            Self::Admitted(s) => s.0.capacity() as u128,
-            Self::Held(s) => s.capacity() as u128,
+    pub(super) fn ledger_id(&self) -> Option<usize> {
+        self.handle.hold().ledger_id()
+    }
+
+    #[inline]
+    pub(super) fn leases(&self) -> &crate::budget::LeaseBag {
+        &self.leases
+    }
+
+    pub(super) fn attach_leases(&mut self, leases: &crate::budget::LeaseBag) -> Result<()> {
+        let desc = self.descriptor();
+        if desc.excluded || desc.chargeable_bytes == 0 {
+            return Ok(());
+        }
+        self.leases.attach_for_owner(desc.owner_id, leases)
+    }
+
+    pub(super) fn replace_leases_for_ledger(
+        &mut self,
+        ledger_id: usize,
+        replacement: &crate::budget::LeaseBag,
+    ) -> Result<()> {
+        let desc = self.descriptor();
+        if !desc.excluded && desc.chargeable_bytes > 0 {
+            self.leases
+                .replace_for_ledger_owner(ledger_id, desc.owner_id, replacement)
+        } else {
+            self.leases
+                .replace_for_ledger(ledger_id, crate::budget::LeaseBag::empty())
         }
     }
 }
@@ -86,6 +119,8 @@ pub struct Index {
     kind: IndexKind,
     /// Whether the labels are non-decreasing / non-increasing.
     order: LabelOrder,
+    /// Cross-ledger serving leases for named timezone rule tables on bare `Index`.
+    tz_leases: crate::budget::LeaseBag,
 }
 
 impl PartialEq for Index {
@@ -319,116 +354,19 @@ impl DType {
 }
 
 impl Index {
-    /// Validate an `int64` label slice against the index uniqueness and row-count invariants.
-    pub fn validate_i64_slice(values: &[i64], sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        admit_rows(values.len())?;
-        require_unique_labels(values, "int64", sink)?;
-        Ok(())
-    }
-
-    /// Validate a string label slice against the index uniqueness and row-count invariants.
-    pub fn validate_str_slice(values: &[&str], sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        admit_rows(values.len())?;
-        require_unique_labels(values, "str", sink)?;
-        Ok(())
-    }
-
-    /// Validate a UTC epoch-nanosecond datetime label slice against the `DatetimeIndex`
-    /// no-NaT, uniqueness, strictly-increasing, and row-count invariants.
-    pub fn validate_datetime_slice(values: &[i64], _tz: &Tz, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        admit_rows(values.len())?;
-        validate_datetime_slice_order(values, sink)?;
-        Ok(())
-    }
     /// Construct an index after validating every label invariant (datetime: no NaT, strictly
     /// increasing; integer/string: unique). # Errors: returns `Value`/`Overflow`/`Memory` on invalid labels or OOM.
     #[inline]
     pub fn new(name: Option<String>, kind: IndexKind) -> Result<Index> {
-        let mut budget = crate::MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("index label uniqueness table");
-        Self::new_in(name, kind, &mut sink)
-    }
-
-    /// Construct an index after validating every label invariant against `sink`.
-    #[doc(hidden)]
-    #[inline]
-    pub fn new_in(
-        name: Option<String>,
-        kind: IndexKind,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Self> {
-        let mut check_sink = sink.with_role("index label uniqueness table");
-        let labels = ValidatedLabels::check_in(kind, &mut check_sink)?;
-        Ok(Self::from_validated(name, labels))
-    }
-
-    /// Construct an index after validating every label invariant against `budget`.
-    #[doc(hidden)]
-    #[inline]
-    pub fn new_in_budget(
-        name: Option<String>,
-        kind: IndexKind,
-        budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        let mut scope = budget.scope();
-        let index = {
-            let mut sink = scope.sink("index label uniqueness table");
-            Self::new_in(name, kind, &mut sink)?
-        };
-        index.admit_storage_in(&mut scope)?;
-        scope.commit();
-        Ok(index)
-    }
-
-    pub(crate) fn name_capacity(&self) -> u128 {
-        self.name.as_ref().map_or(0, IndexName::total_capacity)
-    }
-
-    pub(crate) fn plain_name_capacity(&self) -> u128 {
-        self.name.as_ref().map_or(0, IndexName::plain_capacity)
-    }
-
-    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
-        if let Some(IndexName::Admitted(name)) = &self.name {
-            f(crate::buffer::OwnerVisit::Owner {
-                owner: name.owner(),
-                count: 1,
-                fallback_bytes: 0,
-                role: "index name",
-            });
-            f(crate::buffer::OwnerVisit::Owner {
-                owner: &name.1,
-                count: 1,
-                fallback_bytes: 0,
-                role: "index name",
-            });
-        }
-        match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => {}
-            IndexKind::Int64(values) => values.visit_owners(f),
-            IndexKind::Datetime(values, tz) => {
-                values.visit_owners(f);
-                if let Tz::Named(rules) = tz {
-                    rules.visit_owners(f);
-                }
-            }
-            IndexKind::Str(values) => {
-                let (offsets, data) = values.buffers();
-                offsets.visit_owners(f);
-                data.visit_owners(f);
-            }
-        }
-    }
-
-    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
-        let mut res = Ok(());
-        self.visit_owners(&mut |visit| {
-            if res.is_ok() {
-                res = visit.admit_in(scope);
-            }
-        });
-        res
+        let budget = MemoryBudget::tracked();
+        let order = funded::validate_kind_funded(&kind, &budget)?;
+        let name = name.map(IndexName::try_untracked).transpose()?;
+        Ok(Self {
+            name,
+            kind,
+            order,
+            tz_leases: crate::budget::LeaseBag::empty(),
+        })
     }
 
     /// Construct a checked, unnamed positional index without moving a generic
@@ -506,12 +444,12 @@ impl Index {
 
     /// The only publication point for owned labels and their validation proof.
     fn from_validated(name: Option<String>, labels: ValidatedLabels) -> Self {
-        Self::from_validated_name(name.map(IndexName::Plain), labels)
+        Self::from_validated_name(name.map(IndexName::untracked_infallible), labels)
     }
 
     fn from_validated_name(name: Option<IndexName>, labels: ValidatedLabels) -> Self {
         let (kind, order) = labels.into_parts();
-        Self { name, kind, order }
+        Self { name, kind, order, tz_leases: crate::budget::LeaseBag::empty() }
     }
 
     /// The label storage / kind.
@@ -526,7 +464,7 @@ impl Index {
 
     /// Return this index with its name set (builder; consumes `self`).
     #[doc(hidden)] pub fn with_name(mut self, name: Option<String>) -> Index {
-        self.name = name.map(IndexName::Plain);
+        self.name = name.map(IndexName::untracked_infallible);
         self
     }
 
@@ -534,33 +472,7 @@ impl Index {
     /// column becomes a `DatetimeIndex`, an `I64` column an `Int64Index`, a `Str`
     /// column a string index. Float / bool columns are not valid labels.
     #[doc(hidden)] pub fn from_column(col: &Column) -> Result<Index> {
-        Self::from_column_tz_in_budget(col, Tz::Naive, &mut crate::MemoryBudget::tracked())
-    }
-
-    /// Build and validate column labels against the caller's remaining budget.
-    #[doc(hidden)]
-    pub fn from_column_tz_in_budget(
-        col: &Column,
-        tz: Tz,
-        budget: &mut crate::MemoryBudget,
-    ) -> Result<Index> {
-        col.dtype().check_label()?;
-        let kind_name = match col.dtype() {
-            DType::Datetime => "datetime",
-            DType::I64 => "int64",
-            DType::I32 => "int32",
-            DType::Utf8 => "str",
-            _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
-        };
-        require_no_missing_labels(col, kind_name)?;
-        let mut scope = budget.scope();
-        let labels = {
-            let mut sink = scope.sink("integer index labels");
-            let kind = col.to_index_kind_in(tz, &mut sink)?;
-            ValidatedLabels::check_in(kind, &mut sink)?
-        };
-        scope.commit();
-        Ok(Self::from_validated(None, labels))
+        Self::from_column_tz_funded(col, Tz::Naive, &MemoryBudget::tracked())
     }
 
     /// The timezone of a `Datetime` index ([`Tz::Naive`] for every other kind).
@@ -576,6 +488,7 @@ impl Index {
     #[doc(hidden)] pub fn with_tz(mut self, tz: Tz) -> Index {
         if let IndexKind::Datetime(_, cur) = &mut self.kind {
             *cur = tz;
+            self.tz_leases = crate::budget::LeaseBag::empty();
         }
         self
     }
@@ -615,34 +528,6 @@ impl Index {
     /// Whether the index is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Materialize the numeric labels as `i64`, funded from `sink`. Numeric indexes only —
-    /// string indexes are handled by their own paths (`label_slice` / `append` guard).
-    #[doc(hidden)]
-    pub fn to_i64_labels_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<crate::AdmittedVec<i64>> {
-        use admission::IndexLabels;
-        let mut label_sink = sink.with_role("index labels");
-        match self.kind.labels() {
-            IndexLabels::Range(labels) => {
-                let mut out = label_sink.vec::<i64>(labels.len())?;
-                for label in labels.iter() {
-                    out.try_push(label, &mut label_sink)?;
-                }
-                Ok(out)
-            }
-            IndexLabels::Int64(v) | IndexLabels::Datetime(v) => {
-                let mut out = label_sink.vec::<i64>(v.len())?;
-                out.try_extend_from_slice(v, &mut label_sink)?;
-                Ok(out)
-            }
-            IndexLabels::Str => Err(VolasError::DType("string indexes have no int64 labels".into())),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn take_in_budget(&self, idx: &[usize], budget: &mut crate::MemoryBudget) -> Result<Index> {
-        self.take_validated(idx, budget)
     }
 
     /// Value equality of the **labels** (pandas `.equals` index semantics): a
@@ -691,54 +576,6 @@ impl Index {
                     .into(),
             ))
         }
-    }
-
-    /// The positions that sort the index by label (`sort_index`), funded from `sink`.
-    /// Numeric kinds sort numerically, a string index lexicographically.
-    #[doc(hidden)]
-    pub fn argsort_in(&self, asc: bool, sink: &mut AllocSink<'_, '_>) -> Result<crate::AdmittedVec<usize>> {
-        let mut sort_sink = sink.with_role("row positions for index sorting");
-        let mut idx_buf = sort_sink.vec::<usize>(self.len())?;
-        for i in 0..self.len() {
-            idx_buf.try_push(i, &mut sort_sink)?;
-        }
-        drop(sort_sink);
-        let idx = idx_buf.as_mut_slice();
-        let cmp_dir = |o: std::cmp::Ordering| if asc { o } else { o.reverse() };
-        match &self.kind {
-            IndexKind::Str(v) => idx.sort_unstable_by(|&a, &b| cmp_dir(v.get(a).cmp(v.get(b)))),
-            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => {
-                idx.sort_unstable_by(|&a, &b| cmp_dir(v[a].cmp(&v[b])))
-            }
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-                if asc != self.order.increasing {
-                    idx.reverse();
-                }
-            }
-        }
-        Ok(idx_buf)
-    }
-
-    /// Materialize the labels as a [`Column`] (for `reset_index`), admitted against `budget`.
-    #[doc(hidden)]
-    pub fn to_column_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
-        Ok(match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-                let labels = self.range_labels().expect("range index labels");
-                let mut scope = budget.scope();
-                let column = {
-                    let mut sink = scope.sink("integer index labels");
-                    let mut values = sink.vec(labels.len())?;
-                    for label in labels.iter() { values.try_push(label, &mut sink)?; }
-                    Column::from_dense_i64_buffer(sink.buffer(values)?)
-                };
-                scope.commit();
-                column
-            }
-            IndexKind::Int64(v) => Column::from_dense_i64_buffer(v.clone()),
-            IndexKind::Datetime(v, _) => Column::from_dense_datetime_buffer(v.clone()),
-            IndexKind::Str(v) => Column::from_dense_str_buffer(v.clone()),
-        })
     }
 
     /// The append rule for an incoming row set's labels — the one
@@ -803,70 +640,17 @@ impl Index {
     /// # Errors: returns `Value`/`DType`/`Overflow`/`Memory` if `other` violates kind, timezone, ordering, or uniqueness rules.
     pub fn extend(&mut self, other: &Index) -> Result<()> {
         let plan = self.plan_append(other, AppendMode::Extend)?;
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink(self.growth_role());
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, self.growth_role())?;
         let mut staged = self.growth_needs_staging(&plan)?.then(|| self.clone());
         let candidate = staged.as_mut().unwrap_or(&mut *self);
-        let prepared = candidate.prepare_append_in(&plan, &mut sink)?;
+        let prepared = candidate.prepare_append_funded(&plan, &mut res)?;
         if let Some(staged) = staged {
             *self = staged;
         }
-        drop(sink);
-        scope.commit();
+        drop(res);
         self.commit_append(plan, prepared);
         Ok(())
-    }
-
-    /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
-    /// timezone when `tz` is `None`), funding allocations from `sink`.
-    #[doc(hidden)]
-    pub fn tz_localize_in(&self, tz: Option<Tz>, sink: &mut AllocSink<'_, '_>) -> Result<Index> {
-        let (values, cur) = match &self.kind {
-            IndexKind::Datetime(v, cur) => (v, cur),
-            _ => return Err(VolasError::DType("tz_localize requires a DatetimeIndex".into())),
-        };
-        let target = match tz {
-            Some(_) if cur.is_aware() => {
-                return Err(VolasError::DType(format!(
-                    "index is already tz-aware ({}); use tz_convert",
-                    cur.name()
-                )));
-            }
-            Some(target) => target,
-            None if !cur.is_aware() => return Ok(self.clone()),
-            None => Tz::Naive,
-        };
-        let mut loc_sink = sink.with_role("tz_localize index");
-        let shifted = target.localize_values_in(values, cur, &mut loc_sink)?;
-        let buffer = loc_sink.buffer(shifted)?;
-        let kind = IndexKind::Datetime(buffer, target);
-        let labels = ValidatedLabels::check_in(kind, &mut loc_sink)?;
-        let name = match &self.name {
-            Some(name) => {
-                let mut name_sink = loc_sink.with_role("index name");
-                let mut s = name_sink.string(name.as_str().len())?;
-                s.try_push_str(name.as_str(), &mut name_sink)?;
-                Some(IndexName::Admitted(name_sink.arc(s.into_parts())?))
-            }
-            None => None,
-        };
-        let index = Self::from_validated_name(name, labels);
-        Ok(index)
-    }
-
-    /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
-    /// timezone when `tz` is `None`), admitted against `budget`.
-    #[doc(hidden)]
-    pub fn tz_localize_in_budget(&self, tz: Option<Tz>, budget: &mut crate::MemoryBudget) -> Result<Index> {
-        let mut scope = budget.scope();
-        let index = {
-            let mut sink = scope.sink("tz_localize index");
-            self.tz_localize_in(tz, &mut sink)?
-        };
-        index.admit_storage_in(&mut scope)?;
-        scope.commit();
-        Ok(index)
     }
 
     /// Change an aware `DatetimeIndex`'s display timezone without moving any instant.

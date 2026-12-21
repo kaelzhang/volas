@@ -1,11 +1,13 @@
 //! Typed column selection without broadcasting replacements or copying conditions.
 
-use crate::{Column, DType, Result};
-use crate::materialization::{BudgetScope, MemoryBudget};
-
-use super::{ColumnValues, StrBuffer, Validity};
+use crate::budget::{
+    capacity_overflow, try_alloc_exact_vec, FundedStrBuilder, MemoryBudget,
+};
+use crate::buffer::Buffer;
 use crate::numeric::{binary_supertype, exact_into, fits, ExactTarget, ExactValue};
-use crate::VolasError;
+use crate::{Column, DType, Result, VolasError};
+
+use super::{ColumnValues, Validity};
 
 #[derive(Clone, Copy)]
 pub enum Keep<'a> {
@@ -21,7 +23,9 @@ impl<'a> Keep<'a> {
             Self::Condition { .. } => 0,
         };
         move |i| match self {
-            Self::Condition { values, keep_on_true } => values.truth_at(i).map(|truth| truth == keep_on_true),
+            Self::Condition { values, keep_on_true } => {
+                values.truth_at(i).map(|truth| truth == keep_on_true)
+            }
             Self::ValidOrBeyondLimit { .. } => {
                 if remaining == 0 || source.is_valid(i) {
                     Some(true)
@@ -59,11 +63,11 @@ impl<'a> Selection<'a> {
         if let Keep::Condition { values, .. } = keep {
             if values.len() != source.len() {
                 return Err(VolasError::Shape(format!(
-                    "condition has {} entries but the operands have {}", values.len(), source.len()
+                    "condition has {} entries but the operands have {}",
+                    values.len(),
+                    source.len()
                 )));
             }
-        }
-        if let Keep::Condition { values, .. } = keep {
             if values.dtype() != DType::Bool {
                 return Err(VolasError::DType("selection requires a Boolean condition".into()));
             }
@@ -71,7 +75,12 @@ impl<'a> Selection<'a> {
         Self::plan(source, keep, replacement, false)
     }
 
-    fn plan(source: &'a Column, keep: Keep<'a>, replacement: Replacement<'a>, replace_nan: bool) -> Result<Self> {
+    fn plan(
+        source: &'a Column,
+        keep: Keep<'a>,
+        replacement: Replacement<'a>,
+        replace_nan: bool,
+    ) -> Result<Self> {
         let predicate = || {
             let mut keep_at = keep.predicate(source);
             move |row| {
@@ -93,33 +102,7 @@ impl<'a> Selection<'a> {
         self.retained
     }
 
-    pub fn execute(self, budget: &mut MemoryBudget) -> Result<Column> {
-        use crate::materialization::{AllocLayout, AllocPlan};
-        if self.retained == 0 {
-            return Ok(self.source.clone());
-        }
-        struct SelectionLayout<'a>(Selection<'a>);
-        impl AllocLayout for SelectionLayout<'_> {
-            type Output = Column;
-            fn exact_bytes(&self) -> Result<u128> {
-                Ok(self.0.retained)
-            }
-            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
-                self.0.execute_in(sink)
-            }
-        }
-        let rows = self.source.len();
-        let mut plan = AllocPlan::empty();
-        let tok = plan.output(SelectionLayout(self))?;
-        let mut scope = budget.scope();
-        let funded = plan.fund(&mut scope, "selected column bytes", rows)?;
-        let output = funded.alloc(tok)?;
-        drop(funded);
-        scope.commit();
-        Ok(output)
-    }
-
-    pub fn execute_in(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+    pub fn execute(self, budget: &MemoryBudget) -> Result<Column> {
         if self.retained == 0 {
             return Ok(self.source.clone());
         }
@@ -129,20 +112,28 @@ impl<'a> Selection<'a> {
         let replace_nan = self.replace_nan;
         let cells = || {
             let mut keep_at = self.keep.predicate(source);
-            (0..rows).map(move |i| picked(source, replacement, i, if replace_nan {
-                Some(!source.valid_float_at(i).is_some_and(f64::is_nan))
-            } else {
-                keep_at(i)
-            }))
+            (0..rows).map(move |i| {
+                picked(
+                    source,
+                    replacement,
+                    i,
+                    if replace_nan {
+                        Some(!source.valid_float_at(i).is_some_and(f64::is_nan))
+                    } else {
+                        keep_at(i)
+                    },
+                )
+            })
         };
-        build_in_sink(self.target, rows, cells, sink)
+        build_funded(self.target, rows, cells, budget)
     }
 }
 
 fn check_shape(source: &Column, replacement: &Replacement<'_>) -> Result<()> {
     match replacement {
-        Replacement::Cell(other) if other.len() != 1 =>
-            Err(VolasError::Shape("selection replacement must have one cell".into())),
+        Replacement::Cell(other) if other.len() != 1 => {
+            Err(VolasError::Shape("selection replacement must have one cell".into()))
+        }
         Replacement::Aligned(other) => source.require_same_len(other).map(drop),
         _ => Ok(()),
     }
@@ -162,7 +153,11 @@ fn check_domain(source: DType, replacement: &Replacement<'_>) -> Result<()> {
     Ok(())
 }
 
-fn target_dtype(source: &Column, replacement: &Replacement<'_>, mut keep: impl FnMut(usize) -> Option<bool>) -> Result<DType> {
+fn target_dtype(
+    source: &Column,
+    replacement: &Replacement<'_>,
+    mut keep: impl FnMut(usize) -> Option<bool>,
+) -> Result<DType> {
     let dtype = source.dtype();
     let selected = (0..source.len()).find_map(|row| {
         if keep(row) != Some(false) {
@@ -172,7 +167,10 @@ fn target_dtype(source: &Column, replacement: &Replacement<'_>, mut keep: impl F
         (!matches!(cell, Cell::Missing)).then_some(cell)
     });
     let Some(cell) = selected else { return Ok(dtype) };
-    let cell = match cell { Cell::Float32(value) => Cell::Float(f64::from(value)), cell => cell };
+    let cell = match cell {
+        Cell::Float32(value) => Cell::Float(f64::from(value)),
+        cell => cell,
+    };
     if dtype == DType::Bool || dtype.is_float() && !matches!(replacement, Replacement::Aligned(_)) {
         return Ok(dtype);
     }
@@ -202,7 +200,8 @@ fn price(
     for i in 0..source.len() {
         let keep = keep_at(i);
         if keep != Some(true) {
-            changed |= source.is_valid_in_bounds(i) || keep == Some(false) && !matches!(replacement, Replacement::Missing);
+            changed |= source.is_valid_in_bounds(i)
+                || keep == Some(false) && !matches!(replacement, Replacement::Missing);
         }
         let value = picked(source, replacement, i, keep).cast(target)?;
         if matches!(value, Cell::Missing) {
@@ -215,7 +214,7 @@ fn price(
         }
     }
     Ok(if changed || target != source.dtype() {
-        admitted_peak_bytes(target, source.len(), missing, missing && !present, payload)
+        storage_bytes(target, source.len(), missing && present, payload)
     } else {
         0
     })
@@ -249,22 +248,27 @@ impl<'a> Cell<'a> {
 
     fn cast(self, target: DType) -> Result<Self> {
         Ok(match (self, target) {
-            (Self::Missing, _) | (Self::Text(_), DType::Utf8)
-            | (Self::Instant(_), DType::Datetime) | (Self::Bool(_), DType::Bool)
-            | (Self::Int(_), DType::I64) | (Self::Float(_), DType::F64) => self,
+            (Self::Missing, _)
+            | (Self::Text(_), DType::Utf8)
+            | (Self::Instant(_), DType::Datetime)
+            | (Self::Bool(_), DType::Bool)
+            | (Self::Int(_), DType::I64)
+            | (Self::Float(_), DType::F64) => self,
             (Self::Float32(_), DType::F32) => self,
             (Self::Float32(value), _) => Self::Float(f64::from(value)).cast(target)?,
-            (Self::Bool(value), target) if target.is_numeric() => Self::Int(i64::from(value)).cast(target)?,
+            (Self::Bool(value), target) if target.is_numeric() => {
+                Self::Int(i64::from(value)).cast(target)?
+            }
             (Self::Int(value), DType::I32) => {
                 exact_into(ExactValue::Int(i128::from(value)), ExactTarget::I32)?;
                 self
             }
-            (Self::Int(value), DType::F64) => {
-                Self::Float(exact_into(ExactValue::Int(i128::from(value)), ExactTarget::F64)?.as_f64())
-            }
-            (Self::Int(value), DType::F32) => {
-                Self::Float32(exact_into(ExactValue::Int(i128::from(value)), ExactTarget::F32)?.as_f32())
-            }
+            (Self::Int(value), DType::F64) => Self::Float(
+                exact_into(ExactValue::Int(i128::from(value)), ExactTarget::F64)?.as_f64(),
+            ),
+            (Self::Int(value), DType::F32) => Self::Float32(
+                exact_into(ExactValue::Int(i128::from(value)), ExactTarget::F32)?.as_f32(),
+            ),
             (Self::Float(value), DType::F32) => {
                 Self::Float32(exact_into(ExactValue::Float(value), ExactTarget::F32)?.as_f32())
             }
@@ -272,12 +276,21 @@ impl<'a> Cell<'a> {
                 let exact = ExactTarget::from_dtype(target).expect("integer selection target");
                 Self::Int(exact_into(ExactValue::Float(value), exact)?.as_i64())
             }
-            _ => return Err(VolasError::DType(format!("cannot store selected values in a {target} column"))),
+            _ => {
+                return Err(VolasError::DType(format!(
+                    "cannot store selected values in a {target} column"
+                )))
+            }
         })
     }
 }
 
-fn picked<'a>(source: &'a Column, replacement: &'a Replacement<'_>, i: usize, keep: Option<bool>) -> Cell<'a> {
+fn picked<'a>(
+    source: &'a Column,
+    replacement: &'a Replacement<'_>,
+    i: usize,
+    keep: Option<bool>,
+) -> Cell<'a> {
     match keep {
         Some(true) => return Cell::read(source, i),
         None => return Cell::Missing,
@@ -306,87 +319,11 @@ pub(crate) fn storage_bytes(target: DType, rows: usize, missing: bool, payload_b
     payload.saturating_add(validity)
 }
 
-pub(crate) fn admitted_peak_bytes(
-    target: DType,
-    rows: usize,
-    missing: bool,
-    all_missing: bool,
-    payload_bytes: u128,
-) -> u128 {
-    use crate::materialization::{AllocPlan, BufferLayout, Utf8BufferLayout, ValidityLayout};
-    let mut plan = AllocPlan::empty();
-    let res: Result<()> = (|| {
-        match target {
-            DType::Utf8 => {
-                let payload = usize::try_from(payload_bytes)
-                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
-                plan.output(Utf8BufferLayout::new(rows, payload))?;
-            }
-            DType::F64 => { plan.output(BufferLayout::<f64>::new(rows))?; }
-            DType::F32 => { plan.output(BufferLayout::<f32>::new(rows))?; }
-            DType::I64 | DType::Datetime => { plan.output(BufferLayout::<i64>::new(rows))?; }
-            DType::I32 => { plan.output(BufferLayout::<i32>::new(rows))?; }
-            DType::Bool => { plan.output(BufferLayout::<bool>::new(rows))?; }
-        }
-        if missing && !all_missing && rows > 0 {
-            plan.output(ValidityLayout::new(rows))?;
-        }
-        Ok(())
-    })();
-    match res {
-        Ok(()) => plan.peak_bytes(),
-        Err(_) => u128::MAX,
-    }
-}
-
-fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
+fn build_funded<'a, I: ExactSizeIterator<Item = Cell<'a>>>(
     target: DType,
     rows: usize,
     cells: impl Fn() -> I,
-    scope: &mut BudgetScope<'_>,
-) -> Result<Column> {
-    use crate::materialization::{AllocLayout, AllocPlan};
-    let mut missing = false;
-    let mut present = false;
-    let mut payload_bytes = 0u128;
-    for cell in cells() {
-        if matches!(cell, Cell::Missing) {
-            missing = true;
-        } else {
-            present = true;
-        }
-        if let Cell::Text(text) = cell {
-            payload_bytes += text.len() as u128;
-        }
-    }
-    let all_missing = missing && !present;
-    let peak = admitted_peak_bytes(target, rows, missing, all_missing, payload_bytes);
-    struct BuildLayout<F> {
-        target: DType,
-        rows: usize,
-        peak: u128,
-        cells: F,
-    }
-    impl<'a, I: Iterator<Item = Cell<'a>>, F: Fn() -> I> AllocLayout for BuildLayout<F> {
-        type Output = Column;
-        fn exact_bytes(&self) -> Result<u128> {
-            Ok(self.peak)
-        }
-        fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
-            build_in_sink(self.target, self.rows, self.cells, sink)
-        }
-    }
-    let mut plan = AllocPlan::empty();
-    let tok = plan.output(BuildLayout { target, rows, peak, cells })?;
-    let funded = plan.fund(scope, "selected column bytes", rows)?;
-    funded.alloc(tok)
-}
-
-fn build_in_sink<'a, I: Iterator<Item = Cell<'a>>>(
-    target: DType,
-    rows: usize,
-    cells: impl Fn() -> I,
-    sink: &mut crate::AllocSink<'_, '_>,
+    budget: &MemoryBudget,
 ) -> Result<Column> {
     let mut missing = false;
     let mut present = false;
@@ -402,36 +339,30 @@ fn build_in_sink<'a, I: Iterator<Item = Cell<'a>>>(
         }
     }
     let all_missing = missing && !present;
+    let mut res = budget.try_reserve(0, "selected column bytes")?;
     let valid = if all_missing {
         Validity::missing_prefix(rows, rows)
     } else if missing {
-        let mut words_sink = sink.with_role("validity words");
-        let count = crate::validity::words_for(rows);
-        let mut words = words_sink.vec(count)?;
-        for _ in 0..count {
-            words.try_push(0u64, &mut words_sink)?;
-        }
-        for (row, cell) in cells().enumerate() {
-            if !matches!(cell, Cell::Missing) {
-                words.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
-            }
-        }
-        Validity::from_admitted_words(words, rows, &mut words_sink)?
+        Validity::try_from_flags_funded(cells().map(|c| !matches!(c, Cell::Missing)), &mut res)?
     } else {
         Validity::dense()
     };
     macro_rules! values {
         ($variant:ident, $ty:ty, $missing:expr, $map:expr) => {{
-            let mut output = sink.vec::<$ty>(rows)?;
+            let mut output = try_alloc_exact_vec::<$ty>(rows, &mut res, "selected column bytes")?;
             for cell in cells() {
                 let val = match cell.cast(target)? {
                     Cell::$variant(value) => ($map)(value),
                     Cell::Missing => $missing,
                     _ => unreachable!("selected cell converted to the output dtype"),
                 };
-                output.try_push(val, sink)?;
+                output.push(val);
             }
-            sink.buffer(output)?
+            let bytes = (output.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<$ty>() as u128)
+                .min(u64::MAX as u128) as u64;
+            let carved = res.carve_retained(bytes, "selected column bytes")?;
+            Buffer::try_from_vec_with_reservation(output, carved)?
         }};
     }
     let out = match target {
@@ -443,92 +374,21 @@ fn build_in_sink<'a, I: Iterator<Item = Cell<'a>>>(
         DType::I64 => Column { data: ColumnValues::I64(values!(Int, i64, 0, std::convert::identity)), validity: valid },
         DType::Utf8 => {
             let payload = usize::try_from(payload_bytes)
-                .map_err(|_| crate::materialization::capacity_overflow("selected string bytes"))?;
-            let off_cap = rows.checked_add(1)
-                .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-            let mut offsets = {
-                let mut off_sink = sink.with_role("string offsets");
-                let mut v = off_sink.vec::<i64>(off_cap)?;
-                v.try_push(0, &mut off_sink)?;
-                v
-            };
-            let mut data = {
-                let mut data_sink = sink.with_role("selected string bytes");
-                data_sink.vec::<u8>(payload)?
-            };
+                .map_err(|_| capacity_overflow("selected string bytes"))?;
+            let mut builder = FundedStrBuilder::try_with_capacity(rows, payload, &mut res)?;
             for cell in cells() {
                 let text = match cell.cast(target)? {
                     Cell::Text(value) => value,
                     Cell::Missing => "",
                     _ => unreachable!("selected string cell"),
                 };
-                {
-                    let mut data_sink = sink.with_role("selected string bytes");
-                    data.try_extend_from_slice(text.as_bytes(), &mut data_sink)?;
-                }
-                let offset = i64::try_from(data.len())
-                    .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-                {
-                    let mut off_sink = sink.with_role("string offsets");
-                    offsets.try_push(offset, &mut off_sink)?;
-                }
+                builder.try_push(text)?;
             }
-            Column { data: ColumnValues::Str(StrBuffer::from_admitted_parts_in(offsets, data, sink)?), validity: valid }
+            Column { data: ColumnValues::Str(builder.finish()?), validity: valid }
         }
     };
+    drop(res);
     Ok(out)
-}
-
-impl Column {
-    #[doc(hidden)]
-    pub fn fill_nan_in_budget(&self, replacement: Replacement<'_>, budget: &mut MemoryBudget) -> Result<Column> {
-        match self.known_has_nan() {
-            Some(false) => {
-                check_shape(self, &replacement)?;
-                check_domain(self.dtype(), &replacement)?;
-                return Ok(self.clone());
-            }
-            Some(true) => {
-                check_shape(self, &replacement)?;
-                check_domain(self.dtype(), &replacement)?;
-            }
-            None => {}
-        }
-        Selection::plan(self, Keep::ValidOrBeyondLimit { limit: None }, replacement, true)?.execute(budget)
-    }
-
-    /// Build a dtype-preserving gather whose missing positions have no source row on `budget`.
-    #[doc(hidden)]
-    pub fn optional_gather_in(
-        &self,
-        positions: impl ExactSizeIterator<Item = Option<usize>> + Clone,
-        budget: &mut MemoryBudget,
-    ) -> Result<Column> {
-        crate::bounds::check_optional_positions(positions.clone(), self.len(), "column gather position")?;
-        let mut scope = budget.scope();
-        let out = build_in(
-            self.dtype(),
-            positions.len(),
-            || positions.clone().map(|i| i.map_or(Cell::Missing, |i| Cell::read(self, i))),
-            &mut scope,
-        )?;
-        scope.commit();
-        Ok(out)
-    }
-
-    pub(crate) fn optional_gather_in_sink(
-        &self,
-        positions: impl ExactSizeIterator<Item = Option<usize>> + Clone,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Column> {
-        crate::bounds::check_optional_positions(positions.clone(), self.len(), "column gather position")?;
-        build_in_sink(
-            self.dtype(),
-            positions.len(),
-            || positions.clone().map(|i| i.map_or(Cell::Missing, |i| Cell::read(self, i))),
-            sink,
-        )
-    }
 }
 
 #[cfg(test)]

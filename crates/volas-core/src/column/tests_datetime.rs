@@ -5,7 +5,7 @@ use crate::datetime::{self, Rounding};
 use crate::dtype::DType;
 use crate::error::VolasError;
 use crate::index::{Index, IndexKind};
-use crate::materialization::MemoryBudget;
+use crate::budget::MemoryBudget;
 use crate::series::Series;
 use crate::tz::Tz;
 use crate::validity::Validity;
@@ -79,8 +79,8 @@ fn dt_fields_match_expected_and_preserve_nat() {
         (DatetimeField::DaysInMonth, [Some(31), None, Some(29), Some(31), Some(30)]),
     ];
     for &(field, expected) in cases {
-        let mut budget = MemoryBudget::tracked();
-        let out = col.dt_field(field, &mut budget).unwrap();
+        let budget = MemoryBudget::tracked();
+        let out = col.dt_field_funded(field, &Tz::DATETIME_COLUMN, &budget).unwrap();
         assert_eq!(out.dtype(), DType::I64, "{field:?}");
         assert_eq!(i64_opt(&out), expected, "{field:?}");
     }
@@ -99,8 +99,8 @@ fn dt_predicates_match_expected_and_preserve_nat() {
         (DatetimePredicate::IsLeapYear, [Some(false), None, Some(true), Some(false), Some(true)]),
     ];
     for &(pred, expected) in cases {
-        let mut budget = MemoryBudget::tracked();
-        let out = col.dt_predicate(pred, &mut budget).unwrap();
+        let budget = MemoryBudget::tracked();
+        let out = col.dt_predicate_funded(pred, &Tz::DATETIME_COLUMN, &budget).unwrap();
         assert_eq!(out.dtype(), DType::Bool, "{pred:?}");
         assert_eq!(bool_opt(&out), expected, "{pred:?}");
     }
@@ -109,22 +109,22 @@ fn dt_predicates_match_expected_and_preserve_nat() {
 #[test]
 fn dt_names_and_strftime_cover_fixed_variable_empty_and_all_nat() {
     let col = sample_col();
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
 
-    let days = col.dt_name(DatetimeName::Day, &mut budget).unwrap();
+    let days = col.dt_name_funded(DatetimeName::Day, &Tz::DATETIME_COLUMN, &budget).unwrap();
     assert_eq!(days.dtype(), DType::Utf8);
     assert_eq!(
         str_opt(&days),
         vec![Some("Monday"), None, Some("Thursday"), Some("Friday"), Some("Wednesday")]
     );
 
-    let months = col.dt_name(DatetimeName::Month, &mut budget).unwrap();
+    let months = col.dt_name_funded(DatetimeName::Month, &Tz::DATETIME_COLUMN, &budget).unwrap();
     assert_eq!(
         str_opt(&months),
         vec![Some("January"), None, Some("February"), Some("December"), Some("April")]
     );
 
-    let fixed = col.dt_strftime("%Y/%m/%d %H:%M:%S", &mut budget).unwrap();
+    let fixed = col.dt_strftime_funded("%Y/%m/%d %H:%M:%S", &Tz::DATETIME_COLUMN, &budget).unwrap();
     assert_eq!(fixed.dtype(), DType::Utf8);
     assert_eq!(
         str_opt(&fixed),
@@ -137,32 +137,37 @@ fn dt_names_and_strftime_cover_fixed_variable_empty_and_all_nat() {
         ]
     );
 
-    let variable = col.dt_strftime("%B %d", &mut budget).unwrap();
+    let variable = col.dt_strftime_funded("%B %d", &Tz::DATETIME_COLUMN, &budget).unwrap();
     assert_eq!(
         str_opt(&variable),
         vec![Some("January 04"), None, Some("February 29"), Some("December 31"), Some("April 01")]
     );
 
-    let err = col.dt_strftime("%Q", &mut budget).unwrap_err();
+    let err = col.dt_strftime_funded("%Q", &Tz::DATETIME_COLUMN, &budget).unwrap_err();
     assert!(matches!(err, VolasError::Value(_)), "unexpected error: {err:?}");
 
     let empty = dt_col(&[]);
-    let out_empty = empty.dt_strftime("%Y", &mut budget).unwrap();
+    let out_empty = empty.dt_strftime_funded("%Y", &Tz::DATETIME_COLUMN, &budget).unwrap();
     assert_eq!(out_empty.len(), 0);
     assert_eq!(out_empty.dtype(), DType::Utf8);
 
     let all_nat = dt_col(&[None, None]);
-    let out_nat = all_nat.dt_strftime("%Y-%m-%d", &mut budget).unwrap();
+    let out_nat = all_nat.dt_strftime_funded("%Y-%m-%d", &Tz::DATETIME_COLUMN, &budget).unwrap();
     assert_eq!(out_nat.len(), 2);
     assert_eq!(out_nat.null_count(), 2);
+}
+
+fn dt_round_freq(col: &Column, freq: &str, mode: Rounding, budget: &MemoryBudget) -> crate::Result<Column> {
+    let step = datetime::parse_freq_ns(freq)?;
+    col.dt_round_funded(mode, step, &Tz::DATETIME_COLUMN, budget)
 }
 
 #[test]
 fn dt_round_and_round_freq_handle_modes_nat_and_errors() {
     let col = sample_col();
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
 
-    let norm = col.dt_round(datetime::NS_PER_DAY, Rounding::Floor, &mut budget).unwrap();
+    let norm = col.dt_round_funded(Rounding::Floor, datetime::NS_PER_DAY, &Tz::DATETIME_COLUMN, &budget).unwrap();
     assert_eq!(norm.dtype(), DType::Datetime);
     assert!(!norm.is_valid(1));
     assert_eq!(
@@ -174,31 +179,31 @@ fn dt_round_and_round_freq_handle_modes_nat_and_errors() {
         Some(datetime::parse_ns_in_tz("2024-02-29 00:00:00", &Tz::DATETIME_COLUMN).unwrap())
     );
 
-    let floored = col.dt_round_freq("15min", Rounding::Floor, &mut budget).unwrap();
+    let floored = dt_round_freq(&col, "15min", Rounding::Floor, &budget).unwrap();
     assert_eq!(
         dt_at(&floored, 0),
         Some(datetime::parse_ns_in_tz("2021-01-04 09:30:00", &Tz::DATETIME_COLUMN).unwrap())
     );
-    let ceiled = col.dt_round_freq("h", Rounding::Ceil, &mut budget).unwrap();
+    let ceiled = dt_round_freq(&col, "h", Rounding::Ceil, &budget).unwrap();
     assert_eq!(
         dt_at(&ceiled, 0),
         Some(datetime::parse_ns_in_tz("2021-01-04 10:00:00", &Tz::DATETIME_COLUMN).unwrap())
     );
-    let rounded = col.dt_round_freq("min", Rounding::HalfEven, &mut budget).unwrap();
+    let rounded = dt_round_freq(&col, "min", Rounding::HalfEven, &budget).unwrap();
     assert_eq!(
         dt_at(&rounded, 0),
         Some(datetime::parse_ns_in_tz("2021-01-04 09:32:00", &Tz::DATETIME_COLUMN).unwrap())
     );
 
-    let err = col.dt_round_freq("2 weeks", Rounding::Floor, &mut budget).unwrap_err();
+    let err = dt_round_freq(&col, "2 weeks", Rounding::Floor, &budget).unwrap_err();
     assert!(matches!(err, VolasError::Value(_)), "unexpected error: {err:?}");
 
     // Rounding overflow rolls back caller budget cleanly.
     let max_col = Column::datetime(vec![i64::MAX]).unwrap();
-    let mut ov_budget = MemoryBudget::tracked();
-    let err = max_col.dt_round(datetime::NS_PER_DAY, Rounding::Ceil, &mut ov_budget).unwrap_err();
+    let ov_budget = MemoryBudget::tracked();
+    let err = max_col.dt_round_funded(Rounding::Ceil, datetime::NS_PER_DAY, &Tz::DATETIME_COLUMN, &ov_budget).unwrap_err();
     assert!(matches!(err, VolasError::Overflow(_)), "unexpected error: {err:?}");
-    assert_eq!(ov_budget.ledger().committed(), 0);
+    assert_eq!(ov_budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -211,41 +216,43 @@ fn dt_isocalendar_handles_iso_boundaries_nat_empty_and_preserves_index() {
     ]);
     let idx = Index::new(None, IndexKind::Int64(vec![10, 20, 30, 40].into())).unwrap();
     let series = Series::new(Some("t".into()), col, SharedIndex::try_new(idx).unwrap()).unwrap();
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
 
-    let df = series.dt_isocalendar(&mut budget).unwrap();
+    let df = series.dt_isocalendar_funded(&budget).unwrap();
     assert_eq!(df.names(), &["year", "week", "day"]);
-    assert_eq!(df.index().to_i64_labels_in(&mut budget.scope().sink("test")).unwrap().as_slice(), &[10, 20, 30, 40]);
+    let mut res = budget.try_reserve(0, "test").unwrap();
+    assert_eq!(df.index().to_i64_labels_funded(&mut res).unwrap().as_slice(), &[10, 20, 30, 40]);
+    drop(res);
     assert_eq!(i64_opt(df.column("year").unwrap()), vec![Some(2020), None, Some(2021), Some(2024)]);
     assert_eq!(i64_opt(df.column("week").unwrap()), vec![Some(53), None, Some(1), Some(9)]);
     assert_eq!(i64_opt(df.column("day").unwrap()), vec![Some(5), None, Some(1), Some(4)]);
 
     let empty = Series::from_column(None, dt_col(&[])).unwrap();
-    let empty_iso = empty.dt_isocalendar(&mut budget).unwrap();
+    let empty_iso = empty.dt_isocalendar_funded(&budget).unwrap();
     assert_eq!(empty_iso.height(), 0);
     assert_eq!(empty_iso.names(), &["year", "week", "day"]);
 }
 
 #[test]
 fn dt_primitives_reject_non_datetime_and_enforce_budget() {
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     let ints = Column::i64(vec![1, 2, 3]);
-    assert!(matches!(ints.dt_field(DatetimeField::Year, &mut budget), Err(VolasError::DType(_))));
-    assert!(matches!(ints.dt_predicate(DatetimePredicate::IsLeapYear, &mut budget), Err(VolasError::DType(_))));
-    assert!(matches!(ints.dt_name(DatetimeName::Day, &mut budget), Err(VolasError::DType(_))));
-    assert!(matches!(ints.dt_round(datetime::NS_PER_DAY, Rounding::Floor, &mut budget), Err(VolasError::DType(_))));
-    assert!(matches!(ints.dt_round_freq("D", Rounding::Floor, &mut budget), Err(VolasError::DType(_))));
-    assert!(matches!(ints.dt_strftime("%Y", &mut budget), Err(VolasError::DType(_))));
-    assert!(matches!(ints.dt_isocalendar(&mut budget), Err(VolasError::DType(_))));
+    assert!(matches!(ints.dt_field_funded(DatetimeField::Year, &Tz::DATETIME_COLUMN, &budget), Err(VolasError::DType(_))));
+    assert!(matches!(ints.dt_predicate_funded(DatetimePredicate::IsLeapYear, &Tz::DATETIME_COLUMN, &budget), Err(VolasError::DType(_))));
+    assert!(matches!(ints.dt_name_funded(DatetimeName::Day, &Tz::DATETIME_COLUMN, &budget), Err(VolasError::DType(_))));
+    assert!(matches!(ints.dt_round_funded(Rounding::Floor, datetime::NS_PER_DAY, &Tz::DATETIME_COLUMN, &budget), Err(VolasError::DType(_))));
+    assert!(matches!(dt_round_freq(&ints, "D", Rounding::Floor, &budget), Err(VolasError::DType(_))));
+    assert!(matches!(ints.dt_strftime_funded("%Y", &Tz::DATETIME_COLUMN, &budget), Err(VolasError::DType(_))));
+    assert!(matches!(ints.dt_isocalendar_funded(&Tz::DATETIME_COLUMN, &budget), Err(VolasError::DType(_))));
 
     let col = sample_col();
-    let mut tight = MemoryBudget::with_cap(8);
-    assert!(matches!(col.dt_field(DatetimeField::Year, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.ledger().committed(), 0);
-    assert!(matches!(col.dt_name(DatetimeName::Day, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.ledger().committed(), 0);
-    assert!(matches!(col.dt_strftime("%Y-%m-%d", &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.ledger().committed(), 0);
-    assert!(matches!(col.dt_isocalendar(&mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.ledger().committed(), 0);
+    let tight = MemoryBudget::with_cap_and_quantum(8, 1);
+    assert!(matches!(col.dt_field_funded(DatetimeField::Year, &Tz::DATETIME_COLUMN, &tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(matches!(col.dt_name_funded(DatetimeName::Day, &Tz::DATETIME_COLUMN, &tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(matches!(col.dt_strftime_funded("%Y-%m-%d", &Tz::DATETIME_COLUMN, &tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(matches!(col.dt_isocalendar_funded(&Tz::DATETIME_COLUMN, &tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.report().reserved_bytes, 0);
 }

@@ -45,26 +45,22 @@ impl F64Export for CollectF64 {
     type Output = Result<Vec<f64>>;
 
     fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("float64 values");
-        let out = stats::collect_rows(values, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        Ok(out.into_parts().0)
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "float64 values")?;
+        let out = stats::collect_rows(values, &mut res)?;
+        drop(res);
+        Ok(out)
     }
 
     fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("float64 values");
-        let mut out = sink.vec::<f64>(values.len())?;
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "float64 values")?;
+        let mut out = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, "float64 values")?;
         for value in values {
-            out.try_push(value?, &mut sink)?;
+            out.push(value?);
         }
-        drop(sink);
-        scope.commit();
-        Ok(Ok(out.into_parts().0))
+        drop(res);
+        Ok(Ok(out))
     }
 }
 

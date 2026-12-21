@@ -1,7 +1,6 @@
 //! Exact comparison probes for columns and frames.
 
 use super::{pair::check_comparable_dtypes, CellKey, Column, DType, Scalar};
-use crate::materialization::{AdmittedHashSet, AllocSink, BudgetScope, MemoryBudget};
 use crate::Result;
 
 pub enum MembershipValue<'a> {
@@ -16,115 +15,6 @@ pub enum MembershipInput<'a> {
     Column(&'a Column),
     Values(&'a [MembershipValue<'a>]),
     U64s { values: &'a [u64], has_na: bool },
-}
-
-pub(crate) struct Membership<'a> {
-    keys: AdmittedHashSet<CellKey<'a>>,
-    has_na: bool,
-}
-
-impl Column {
-    pub fn isin_many(
-        &self, candidates: &[MembershipInput<'_>], budget: &mut MemoryBudget,
-    ) -> Result<Column> {
-        let mut scope = budget.scope();
-        let probes = Membership::new(self.dtype(), candidates, &mut scope)?;
-        let out = probes.apply(self, &mut scope)?;
-        scope.commit();
-        Ok(out)
-    }
-}
-
-impl<'a> Membership<'a> {
-    pub(crate) fn new(
-        dtype: DType, candidates: &[MembershipInput<'a>], scope: &mut BudgetScope<'_>,
-    ) -> Result<Self> {
-        let mut sink = scope.sink("isin membership set");
-        let mut set = Self {
-            keys: sink.hash_set::<CellKey<'a>, crate::SeededHashBuilder>(0)?,
-            has_na: false,
-        };
-        for source in candidates {
-            match *source {
-                MembershipInput::Column(column) => {
-                    let parse_text = dtype == DType::Datetime && column.dtype() == DType::Utf8;
-                    if !parse_text {
-                        check_comparable_dtypes(dtype, column.dtype())?;
-                    }
-                    for row in 0..column.len() {
-                        let probe = match column.cell_key(row) {
-                            None => Probe::Na,
-                            Some(CellKey::Str(text)) if parse_text => datetime_text(text)?,
-                            Some(key) => Probe::Key(key.comparable()),
-                        };
-                        set.insert(probe, &mut sink)?;
-                    }
-                }
-                MembershipInput::Values(values) => {
-                    for value in values {
-                        set.insert(probe_value(dtype, value)?, &mut sink)?;
-                    }
-                }
-                MembershipInput::U64s { values, has_na } => {
-                    if has_na {
-                        set.insert(Probe::Na, &mut sink)?;
-                    }
-                    for &value in values {
-                        set.insert(probe_value(dtype, &MembershipValue::U64(value))?, &mut sink)?;
-                    }
-                }
-            }
-        }
-        Ok(set)
-    }
-
-    fn insert(&mut self, probe: Probe<'a>, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        let key = match probe {
-            Probe::Na => {
-                self.has_na = true;
-                return Ok(());
-            }
-            Probe::Key(key) if !self.keys.contains(&key) => key,
-            _ => return Ok(()),
-        };
-        self.keys.try_insert(key, sink)?;
-        Ok(())
-    }
-
-    pub(crate) fn apply(&self, input: &Column, scope: &mut BudgetScope<'_>) -> Result<Column> {
-        use crate::materialization::{AllocPlan, BufferLayout};
-        let mut plan = AllocPlan::empty();
-        let tok = plan.output(BufferLayout::<bool>::new(input.len()))?;
-        let funded = plan.fund(scope, "isin result", input.len())?;
-        let mut values = funded.alloc(tok)?;
-        for row in 0..input.len() {
-            let present = input
-                .cell_key(row)
-                .map_or(self.has_na, |key| self.keys.contains(&key.comparable()));
-            values.push(present);
-        }
-        Ok(Column {
-            data: super::ColumnValues::Bool(values.finish()?),
-            validity: crate::Validity::dense(),
-        })
-    }
-
-    pub(crate) fn apply_in(
-        &self,
-        input: &Column,
-        sink: &mut AllocSink<'_, '_>,
-    ) -> Result<Column> {
-        let mut res_sink = sink.with_role("isin result");
-        let mut values = res_sink.vec::<bool>(input.len())?;
-        for row in 0..input.len() {
-            let present = input
-                .cell_key(row)
-                .map_or(self.has_na, |key| self.keys.contains(&key.comparable()));
-            values.try_push(present, &mut res_sink)?;
-        }
-        let data = super::ColumnValues::Bool(res_sink.buffer(values)?);
-        Ok(Column { data, validity: crate::Validity::dense() })
-    }
 }
 
 pub(super) enum Probe<'a> {
@@ -177,7 +67,8 @@ pub(super) fn datetime_text(text: &str) -> Result<Probe<'_>> {
     if is_nat_text(text) {
         return Ok(Probe::Na);
     }
-    Ok(locate_ns_in_tz(text, &crate::Tz::Naive)?.exact()
+    Ok(locate_ns_in_tz(text, &crate::Tz::Naive)?
+        .exact()
         .map_or(Probe::Inexact, |value| Probe::Key(CellKey::Datetime(value))))
 }
 

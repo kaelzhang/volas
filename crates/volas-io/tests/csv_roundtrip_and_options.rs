@@ -9,7 +9,7 @@ use volas_core::{
     datetime::EpochUnit, Column, DataFrame, Index, IndexKind, Tz, Validity, VolasError,
 };
 use volas_io::{
-    frame_to_csv_string_funded, read_csv, read_csv_reader_in, write_csv, write_csv_path,
+    frame_to_csv_string, read_csv, read_csv_reader_in, write_csv, write_csv_path,
     CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, FloatFormat, ReadCsvOptions,
     WriteCsvOptions,
 };
@@ -89,7 +89,7 @@ fn write_csv_handles_formatting_options_and_single_empty_field() {
     )
     .unwrap();
     let budget = ar7_tracked_budget();
-    let s = frame_to_csv_string_funded(
+    let s = frame_to_csv_string(
         &nums,
         &WriteCsvOptions {
             sep: b';',
@@ -110,7 +110,7 @@ fn write_csv_handles_formatting_options_and_single_empty_field() {
 
     // Empty frame with index=false and 0 columns is rejected.
     let empty = DataFrame::new(vec![], vec![], None).unwrap();
-    let err = frame_to_csv_string_funded(
+    let err = frame_to_csv_string(
         &empty,
         &WriteCsvOptions {
             index: false,
@@ -121,10 +121,10 @@ fn write_csv_handles_formatting_options_and_single_empty_field() {
     .unwrap_err();
     assert!(matches!(err, VolasError::Value(_)), "{err:?}");
 
-    // Tight budget rejects frame_to_csv_string_funded with VolasError::Memory.
+    // Tight budget rejects frame_to_csv_string with VolasError::Memory.
     let tiny = ar7_capped_budget(1);
     let mem_err =
-        frame_to_csv_string_funded(&nums, &WriteCsvOptions::default(), &tiny).unwrap_err();
+        frame_to_csv_string(&nums, &WriteCsvOptions::default(), &tiny).unwrap_err();
     assert!(matches!(mem_err, VolasError::Memory(_)), "{mem_err:?}");
     assert_ar7_cap_bounded(&tiny);
     assert_eq!(tiny.report().reserved_bytes, 0);
@@ -386,7 +386,7 @@ fn leading_bom_codepoint_roundtrips_in_the_first_wire_field() {
         write_csv(frame, &mut stream, &opts).unwrap();
         assert_eq!(stream.as_slice(), expected.as_bytes());
         let budget = ar7_tracked_budget();
-        let text = frame_to_csv_string_funded(frame, &opts, &budget).unwrap();
+        let text = frame_to_csv_string(frame, &opts, &budget).unwrap();
         assert_eq!(text.as_str(), expected);
         drop(text);
         assert_ar7_reclaimed(&budget, 1);

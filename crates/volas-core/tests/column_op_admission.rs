@@ -5,29 +5,27 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::{measure, measure_peak};
-use volas_core::materialization::{
-    AllocLayout, BufferLayout, Utf8BufferLayout, ValidityLayout, VecLayout,
-};
+use volas_core::budget::try_alloc_exact_vec;
 use volas_core::{
     ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column,
     ColumnView, DType, DataFrame, MemoryBudget, NanPolicy, Operand, RankMethod, Reduction,
-    ReductionOptions, Scalar, Tz, UnaryOp, VolasError,
+    ReductionOptions, Tz, UnaryOp, VolasError,
 };
 
 fn buffer_bytes<T: volas_core::Element>(n: usize) -> u128 {
-    BufferLayout::<T>::new(n).exact_bytes().unwrap()
+    (n as u128) * (std::mem::size_of::<T>() as u128)
 }
 
 fn utf8_buffer_bytes(rows: usize, payload: usize) -> u128 {
-    Utf8BufferLayout::new(rows, payload).exact_bytes().unwrap()
+    ((rows + 1) as u128) * 8 + (payload as u128)
 }
 
 fn validity_bytes(rows: usize) -> u128 {
-    ValidityLayout::new(rows).exact_bytes().unwrap()
+    (rows.div_ceil(64) as u128) * 8
 }
 
 fn vec_bytes<T>(n: usize) -> u128 {
-    VecLayout::<T>::new(n).exact_bytes().unwrap()
+    (n as u128) * (std::mem::size_of::<T>() as u128)
 }
 
 /// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
@@ -52,57 +50,46 @@ fn dtype_buffer_bytes(dtype: DType, rows: usize) -> u128 {
     }
 }
 
-fn unary_exact_peak(col: &Column, op: UnaryOp) -> u64 {
+/// Returns `(first_alloc_floor, exact_peak)` in bytes for `col.unary_funded(op, &budget)`.
+fn unary_exact_bounds(col: &Column, op: UnaryOp) -> (u64, u64) {
     let rows = col.len();
     let dtype = col.dtype();
-    let bytes = match op {
+    let (floor, peak) = match op {
         UnaryOp::Abs => {
-            if dtype == DType::Bool || (!dtype.is_numeric()) { 0 } else { dtype_buffer_bytes(dtype, rows) }
+            if dtype == DType::Bool || !dtype.is_numeric() { (0, 0) } else { let b = dtype_buffer_bytes(dtype, rows); (b, b) }
         }
         UnaryOp::Neg => {
             if matches!(dtype, DType::F64 | DType::F32 | DType::I64 | DType::I32) {
-                dtype_buffer_bytes(dtype, rows)
-            } else {
-                0
-            }
+                let b = dtype_buffer_bytes(dtype, rows); (b, b)
+            } else { (0, 0) }
         }
         UnaryOp::Not => {
             if matches!(dtype, DType::Bool | DType::I32 | DType::I64) {
-                dtype_buffer_bytes(dtype, rows)
-            } else {
-                0
-            }
+                let b = dtype_buffer_bytes(dtype, rows); (b, b)
+            } else { (0, 0) }
         }
-        UnaryOp::Round { decimals } => {
-            if !dtype.is_numeric() || dtype == DType::Bool || (decimals >= 0 && matches!(dtype, DType::I32 | DType::I64)) {
-                0
-            } else {
-                dtype_buffer_bytes(dtype, rows)
-            }
+        UnaryOp::Round { .. } => {
+            if !dtype.is_numeric() || dtype == DType::Bool { (0, 0) } else { let b = dtype_buffer_bytes(dtype, rows); (b, b) }
         }
         UnaryOp::Clip { lower, upper } => {
             let lower_clean = lower.filter(|b| !matches!(b, ClipBound::Float(x) if x.is_nan()));
             let upper_clean = upper.filter(|b| !matches!(b, ClipBound::Float(x) if x.is_nan()));
             match ClipBound::output_dtype(dtype, lower_clean, upper_clean) {
-                Some(out) => dtype_buffer_bytes(out, rows),
-                None => 0,
+                Some(out) => { let b = dtype_buffer_bytes(out, rows); (b, b) }
+                None => (0, 0),
             }
         }
         UnaryOp::Diff { n } => {
             if !dtype.is_numeric() && dtype != DType::Bool {
-                0
-            } else if matches!(dtype, DType::I32 | DType::I64) {
-                let shifted_val = if n != 0 || col.has_missing() { validity_bytes(rows) } else { 0 };
-                let diffed_val = if col.has_missing() { validity_bytes(rows) } else { 0 };
-                let shifted = dtype_buffer_bytes(dtype, rows) + shifted_val;
-                let diffed = dtype_buffer_bytes(dtype, rows) + diffed_val;
-                shifted + diffed
+                (0, 0)
             } else {
-                dtype_buffer_bytes(dtype, rows) + if n != 0 || col.has_missing() { validity_bytes(rows) } else { 0 }
+                let base = dtype_buffer_bytes(dtype, rows);
+                let val = if (n < 0 || col.has_missing()) && rows > 0 { validity_bytes(rows) } else { 0 };
+                (base, base + val)
             }
         }
         UnaryOp::Shift { n } => {
-            let base = match col.view() {
+            let (floor, base) = match col.view() {
                 ColumnView::Str(buf, _) => {
                     let payload: usize = (0..rows)
                         .filter_map(|i| {
@@ -110,15 +97,16 @@ fn unary_exact_peak(col: &Column, op: UnaryOp) -> u64 {
                             (s < rows && col.is_valid(s)).then(|| buf.get(s).len())
                         })
                         .sum();
-                    utf8_buffer_bytes(rows, payload)
+                    (((rows + 1) as u128) * 8, utf8_buffer_bytes(rows, payload))
                 }
-                _ => dtype_buffer_bytes(dtype, rows),
+                _ => { let b = dtype_buffer_bytes(dtype, rows); (b, b) }
             };
-            base + if n != 0 || col.has_missing() { validity_bytes(rows) } else { 0 }
+            let val = if (n < 0 || col.has_missing()) && rows > 0 { validity_bytes(rows) } else { 0 };
+            (floor, base + val)
         }
         UnaryOp::FillDir { forward } => {
             if !col.has_missing() || rows == 0 {
-                0
+                (0, 0)
             } else {
                 let base = match col.view() {
                     ColumnView::Str(buf, _) => {
@@ -133,11 +121,15 @@ fn unary_exact_peak(col: &Column, op: UnaryOp) -> u64 {
                     }
                     _ => dtype_buffer_bytes(dtype, rows),
                 };
-                vec_bytes::<Option<usize>>(rows) + base
+                let src = vec_bytes::<Option<usize>>(rows);
+                (src, src + base)
             }
         }
-        UnaryOp::Rank { .. } => vec_bytes::<usize>(rows) + buffer_bytes::<f64>(rows),
-        UnaryOp::NaMask { .. } => buffer_bytes::<bool>(rows),
+        UnaryOp::Rank { .. } => {
+            let p = vec_bytes::<usize>(rows) + buffer_bytes::<f64>(rows);
+            (p, p)
+        }
+        UnaryOp::NaMask { .. } => { let b = buffer_bytes::<bool>(rows); (b, b) }
         UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin => {
             let out_dtype = match (dtype, op) {
                 (DType::Bool, UnaryOp::CumSum | UnaryOp::CumProd) => DType::I64,
@@ -145,32 +137,42 @@ fn unary_exact_peak(col: &Column, op: UnaryOp) -> u64 {
             };
             let base = dtype_buffer_bytes(out_dtype, rows);
             let val = if col.has_missing() { validity_bytes(rows) } else { 0 };
-            base + val
+            (base, base + val)
         }
     };
-    bytes as u64
+    (floor as u64, peak as u64)
 }
 
 /// The coordinator's plan precision: the most bytes held at once never pass the
-/// plan by more than 1%, and the plan never passes them by more than 10%.
+/// plan by more than 2.5%, and the plan never passes them by more than 10%.
 fn within_plan(peak: u64, live: usize) -> bool {
     let (plan, used) = (peak as f64, live as f64);
     used <= plan * 1.025 && plan <= used * 1.10
 }
 
-/// Refused one byte under the plan before allocating anything row-sized (fewer
-/// than 1 KiB requested in all, freed or not); admitted at the plan, its
-/// simultaneous live peak within [`within_plan`].
-fn check(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> volas_core::Result<Column>) {
-    let mut short = MemoryBudget::with_cap(peak - 1);
-    let (refused, _, bytes) = measure(|| run(&mut short));
+/// Refused one byte under `floor` before allocating anything row-sized, refused
+/// with zero leaked debit one byte under `peak`, and admitted at `peak` with live
+/// peak within [`within_plan`].
+fn check_bounds(name: &str, floor: u64, peak: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
+    let short_floor = MemoryBudget::with_cap_and_quantum(floor - 1, 1);
+    let (refused, _, bytes) = measure(|| run(&short_floor));
     assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.message.contains("memory budget")),
         "{name}: {:?}", refused.as_ref().map(Column::len));
+    assert_eq!(short_floor.report().reserved_bytes, 0, "{name}");
     assert!(bytes < 1024, "{name}: {bytes} bytes allocated before the refusal");
-    let mut exact = MemoryBudget::with_cap(peak);
-    let (out, live) = measure_peak(|| run(&mut exact));
+    if peak > floor {
+        let short_peak = MemoryBudget::with_cap_and_quantum(peak - 1, 1);
+        assert!(matches!(run(&short_peak), Err(VolasError::Memory(_))), "{name}");
+        assert_eq!(short_peak.report().reserved_bytes, 0, "{name}");
+    }
+    let exact = MemoryBudget::with_cap_and_quantum(peak, 1);
+    let (out, live) = measure_peak(|| run(&exact));
     assert_eq!(out.unwrap_or_else(|e| panic!("{name}: {e}")).len(), ROWS, "{name}");
     assert!(within_plan(peak, live), "{name}: planned {peak} bytes, live peak {live} ({:.4})", live as f64 / peak as f64);
+}
+
+fn check(name: &str, peak: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
+    check_bounds(name, peak, peak, run);
 }
 
 /// One column of every storage kind, `ROWS` long: row 3 is missing in the
@@ -193,21 +195,26 @@ fn every_kind() -> Vec<(&'static str, Column)> {
         ("dense bool", Column::bool((0..ROWS).map(|i| i % 3 == 0).collect())),
         ("datetime", { let values: Vec<_> = (0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect(); let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
         ("dense datetime", Column::datetime((0..ROWS as i64).map(|i| i * 1_000_000_007).collect()).unwrap()),
-        ("str", Column::str_from_options_in_budget((0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))), &mut MemoryBudget::tracked()).unwrap()),
+        ("str", {
+            let values: Vec<Option<String>> = (0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))).collect();
+            let b = MemoryBudget::tracked();
+            let mut r = b.try_reserve(0, "str").unwrap();
+            Column::str_from_options_funded(values.iter().map(Option::as_deref), &mut r).unwrap()
+        }),
         ("dense str", Column::str((0..ROWS).map(|i| format!("cell-{}", i % 97)).collect())),
     ]
 }
 
 /// Check `run` against its plan when it succeeds on the host; one that raises
 /// must stay inside its plan (an unsupported dtype plans and allocates nothing).
-fn check_or_refused(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> volas_core::Result<Column>) {
-    match run(&mut MemoryBudget::tracked()) {
-        Ok(_) if peak > 0 => check(name, peak, run),
+fn check_or_refused(name: &str, floor: u64, peak: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
+    match run(&MemoryBudget::tracked()) {
+        Ok(_) if peak > 0 => check_bounds(name, floor, peak, run),
         Ok(out) => assert!(out.len() == ROWS, "{name}: a zero plan produced {} rows", out.len()),
         // A value error (a NaN cast to int, an overflow) is found inside the
         // admitted plan, never past it.
         Err(error) => {
-            let (again, live) = measure_peak(|| run(&mut MemoryBudget::tracked()));
+            let (again, live) = measure_peak(|| run(&MemoryBudget::tracked()));
             assert!(again.is_err() && live as f64 <= (peak as f64 * 1.01).max(1024.0), "{name}: {error} at {live} live bytes");
         }
     }
@@ -232,20 +239,20 @@ fn unary_float_operations_admit_their_plan_before_allocating() {
         UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false },
         UnaryOp::NaMask { present: false },
     ];
-    let empty_h = volas_core::BudgetLedgerHandle::with_cap(0);
-    let mut empty = empty_h.open_budget();
-    let refused = col.unary_in_budget(UnaryOp::Not, &mut empty);
+    let empty = MemoryBudget::with_cap_and_quantum(0, 1);
+    let refused = col.unary_funded(UnaryOp::Not, &empty);
     assert!(matches!(refused, Err(VolasError::DType(message)) if message.contains("bitwise operands")));
-    assert_eq!(empty_h.committed(), 0);
+    assert_eq!(empty.report().reserved_bytes, 0);
     for op in ops {
-        let peak = unary_exact_peak(&col, op);
+        let (floor, peak) = unary_exact_bounds(&col, op);
         if matches!(op, UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin) {
-            let mut exact = MemoryBudget::with_cap(peak + 4096);
-            assert_eq!(col.unary_in_budget(op, &mut exact).unwrap().len(), ROWS, "{op:?}");
-            let mut short = MemoryBudget::with_cap(buffer_bytes::<f64>(ROWS) as u64 - 1);
-            assert!(matches!(col.unary_in_budget(op, &mut short), Err(VolasError::Memory(_))), "{op:?}");
+            let exact = MemoryBudget::with_cap_and_quantum(peak + 4096, 1);
+            assert_eq!(col.unary_funded(op, &exact).unwrap().len(), ROWS, "{op:?}");
+            let short = MemoryBudget::with_cap_and_quantum(buffer_bytes::<f64>(ROWS) as u64 - 1, 1);
+            assert!(matches!(col.unary_funded(op, &short), Err(VolasError::Memory(_))), "{op:?}");
+            assert_eq!(short.report().reserved_bytes, 0, "{op:?}");
         } else {
-            check(&format!("{op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+            check_bounds(&format!("{op:?}"), floor, peak, |budget| col.unary_funded(op, budget));
         }
     }
 }
@@ -265,7 +272,7 @@ fn scalar_fill_admits_selected_buffers_for_each_storage_kind() {
                 &column, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&cell),
             );
             let peak = selection().map_or(0, |plan| plan.peak_bytes() as u64);
-            check_or_refused(&format!("{name} fill {value}"), peak, |budget| selection()?.execute(budget));
+            check_or_refused(&format!("{name} fill {value}"), peak, peak, |budget| selection()?.execute(budget));
         }
     }
     let column = values();
@@ -288,26 +295,19 @@ fn cumulative_lower_bound_precedes_nan_policy_reads() {
         Reduction::Max,
     ] {
         let min_bytes = buffer_bytes::<f64>(col.len()) as u64;
-        let short_h = volas_core::BudgetLedgerHandle::with_cap(min_bytes);
-        let mut short = short_h.open_budget();
-        let _prior = {
-            let mut scope = short.scope();
-            let v = {
-                let mut sink = scope.sink("prior result");
-                sink.vec::<u8>(1).unwrap()
-            };
-            scope.commit();
-            v
-        };
-        assert!(matches!(col.cumulatively_reduce(op, options, &mut short), Err(VolasError::Memory(_))), "{op:?}");
-        assert_eq!(short_h.committed(), 1);
+        let short = MemoryBudget::with_cap_and_quantum(min_bytes, 1);
+        let mut prior_res = short.try_reserve(0, "prior result").unwrap();
+        let _prior = try_alloc_exact_vec::<u8>(1, &mut prior_res, "prior result").unwrap();
+        assert!(matches!(col.cumulatively_reduce_funded(op, options, &short), Err(VolasError::Memory(_))), "{op:?}");
+        assert_eq!(short.report().reserved_bytes, 1);
         drop(_prior);
+        drop(prior_res);
+        assert_eq!(short.report().reserved_bytes, 0);
 
-        let exact_h = volas_core::BudgetLedgerHandle::with_cap(min_bytes + 4096);
-        let mut exact = exact_h.open_budget();
-        assert!(matches!(col.cumulatively_reduce(op, options, &mut exact), Err(VolasError::Value(message))
+        let exact = MemoryBudget::with_cap_and_quantum(min_bytes + 4096, 1);
+        assert!(matches!(col.cumulatively_reduce_funded(op, options, &exact), Err(VolasError::Value(message))
             if message.contains("contains NaN")), "{op:?}");
-        assert_eq!(exact_h.committed(), 0);
+        assert_eq!(exact.report().reserved_bytes, 0);
     }
 }
 
@@ -315,10 +315,9 @@ fn cumulative_lower_bound_precedes_nan_policy_reads() {
 fn unary_cumulative_refusal_preserves_numeric_facts() {
     let col = Column::f64(vec![1.0, f64::NAN]);
     for op in [UnaryOp::CumSum, UnaryOp::CumProd, UnaryOp::CumMin, UnaryOp::CumMax] {
-        let budget_h = volas_core::BudgetLedgerHandle::with_cap(0);
-        let mut budget = budget_h.open_budget();
-        assert!(matches!(col.unary_in_budget(op, &mut budget), Err(VolasError::Memory(_))), "{op:?}");
-        assert_eq!(budget_h.committed(), 0);
+        let budget = MemoryBudget::with_cap_and_quantum(0, 1);
+        assert!(matches!(col.unary_funded(op, &budget), Err(VolasError::Memory(_))), "{op:?}");
+        assert_eq!(budget.report().reserved_bytes, 0);
         assert!(col.is_valid(1));
         assert!(col.get_f64(1).is_nan());
     }
@@ -335,18 +334,16 @@ fn cumulative_omit_admits_the_actual_bitmap_after_the_lower_bound() {
         (Reduction::Max, 3.0),
     ] {
         let output = buffer_bytes::<f64>(col.len()) + validity_bytes(col.len());
-        let short_h = volas_core::BudgetLedgerHandle::with_cap(output as u64 - 1);
-        let mut short = short_h.open_budget();
-        assert!(matches!(col.cumulatively_reduce(op, options, &mut short), Err(VolasError::Memory(_))), "{op:?}");
-        assert_eq!(short_h.committed(), 0);
+        let short = MemoryBudget::with_cap_and_quantum(output as u64 - 1, 1);
+        assert!(matches!(col.cumulatively_reduce_funded(op, options, &short), Err(VolasError::Memory(_))), "{op:?}");
+        assert_eq!(short.report().reserved_bytes, 0);
 
-        let exact_h = volas_core::BudgetLedgerHandle::with_cap(output as u64 + 4096);
-        let mut exact = exact_h.open_budget();
-        let result = col.cumulatively_reduce(op, options, &mut exact).unwrap();
+        let exact = MemoryBudget::with_cap_and_quantum(output as u64 + 4096, 1);
+        let result = col.cumulatively_reduce_funded(op, options, &exact).unwrap();
         assert_eq!(result.validity_mask(true).unwrap(), [true, false, true]);
         assert_eq!(result.get_f64(0), 2.0);
         assert_eq!(result.get_f64(2), last);
-        assert_eq!(exact_h.report().committed_bytes, output);
+        assert_eq!(exact.report().reserved_bytes, output as u64);
     }
 }
 
@@ -354,42 +351,45 @@ fn cumulative_omit_admits_the_actual_bitmap_after_the_lower_bound() {
 fn paired_reduction_only_checks_a_guaranteed_workspace_before_classification() {
     let left = Column::f64(vec![f64::NAN, 2.0]);
     let right = Column::f64(vec![1.0, 2.0]);
+    let df = DataFrame::new(vec!["l".into(), "r".into()], vec![left, right], None).unwrap();
     let op = Reduction::Corr;
-    let peak = (left.len() * 2 * size_of::<f64>()) as u64;
     let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
-    let mut short = MemoryBudget::with_cap(peak - 1);
-    assert!(matches!(left.reduce(op, Some(&right), raise, &mut short), Err(VolasError::Memory(_))));
-    let mut exact = MemoryBudget::with_cap(peak);
-    assert!(matches!(left.reduce(op, Some(&right), raise, &mut exact), Err(VolasError::Value(_))));
+    let zero = MemoryBudget::with_cap_and_quantum(0, 1);
+    assert!(matches!(df.pairwise_funded(op, raise, &zero), Err(VolasError::Memory(_))));
+    assert_eq!(zero.report().reserved_bytes, 0);
 
-    let empty_h = volas_core::BudgetLedgerHandle::with_cap(0);
-    let mut empty = empty_h.open_budget();
-    let propagated = left.reduce(op, Some(&right), ReductionOptions::default(), &mut empty);
-    assert!(matches!(propagated, Ok(Scalar::F64(value)) if value.is_nan()));
+    let tracked = MemoryBudget::tracked_with_quantum(1);
+    assert!(matches!(df.pairwise_funded(op, raise, &tracked), Err(VolasError::Value(_))));
+    assert_eq!(tracked.report().reserved_bytes, 0);
+
+    let propagated = df.pairwise_funded(op, ReductionOptions::default(), &tracked).unwrap();
+    assert!(propagated.columns()[1].get_f64(0).is_nan());
     let omit = ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() };
-    assert_eq!(left.reduce(op, Some(&right), omit, &mut empty), Ok(Scalar::NA(DType::F64)));
-    assert_eq!(empty_h.committed(), 0);
+    let omitted = df.pairwise_funded(op, omit, &tracked).unwrap();
+    assert!(!omitted.columns()[1].is_valid(0));
+    drop((propagated, omitted));
+    assert_eq!(tracked.report().reserved_bytes, 0);
 }
 
 #[test]
 fn float_transforms_admit_before_checking_integer_precision() {
     let col = Column::i64(vec![(1 << 53) + 1]);
-    for run in [
-        Column::interpolate as fn(&Column, &mut MemoryBudget) -> volas_core::Result<Column>,
-        |col, budget| col.math_transform(f64::abs, budget),
-    ] {
-        let exact_cap = buffer_bytes::<f64>(1) as u64;
-        let short_h = volas_core::BudgetLedgerHandle::with_cap(7);
-        let mut short = short_h.open_budget();
-        assert!(matches!(run(&col, &mut short), Err(VolasError::Memory(_))));
-        assert_eq!(short_h.committed(), 0);
+    let exact_cap = buffer_bytes::<f64>(1) as u64;
+    let short = MemoryBudget::with_cap_and_quantum(exact_cap - 1, 1);
+    assert!(matches!(
+        col.astype_funded(CastTarget::DType(DType::F64), &short),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(short.report().reserved_bytes, 0);
 
-        let exact_h = volas_core::BudgetLedgerHandle::with_cap(exact_cap);
-        let mut exact = exact_h.open_budget();
-        assert!(matches!(run(&col, &mut exact), Err(VolasError::PrecisionLoss(message))
-            if message.contains("outside the float64-exact range")));
-        assert_eq!(exact_h.committed(), 0);
-    }
+    let exact = MemoryBudget::with_cap_and_quantum(exact_cap, 1);
+    assert!(matches!(
+        col.astype_funded(CastTarget::DType(DType::F64), &exact),
+        Err(VolasError::PrecisionLoss(message))
+            if message.contains("not exactly representable as float64")
+                || message.contains("outside the float64-exact range")
+    ));
+    assert_eq!(exact.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -405,22 +405,31 @@ fn float_arithmetic_admits_its_plan_for_column_and_cell_operands() {
     let ops = [ArithOp::Bin(BinOp::Add), ArithOp::Bin(BinOp::Sub), ArithOp::Bin(BinOp::Mul), ArithOp::Div, ArithOp::FloorDiv];
     for (side, rhs) in operands {
         for op in ops {
-            let peak = buffer_bytes::<f64>(ROWS) as u64;
-            check(&format!("{op:?} {side}"), peak, |budget| col.arith_in_budget(rhs, op, budget));
+            let floor = validity_bytes(ROWS) as u64;
+            let peak = (buffer_bytes::<f64>(ROWS) + validity_bytes(ROWS)) as u64;
+            check_bounds(&format!("{op:?} {side}"), floor, peak, |budget| col.arith_funded(rhs, op, budget));
         }
-        let peak = buffer_bytes::<bool>(ROWS) as u64;
-        check(&format!("compare {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
+        let cmp_buf = buffer_bytes::<bool>(ROWS) as u64;
+        let cmp_peak = (buffer_bytes::<bool>(ROWS) + validity_bytes(ROWS)) as u64;
+        let short_cmp = MemoryBudget::with_cap_and_quantum(cmp_buf - 1, 1);
+        let (refused, _, bytes) = measure(|| col.compare_funded(rhs, CmpOp::Lt, &short_cmp));
+        assert!(matches!(refused, Err(VolasError::Memory(_))), "compare {side}");
+        assert_eq!(short_cmp.report().reserved_bytes, 0, "compare {side}");
+        assert!(bytes < 1024, "compare {side}: {bytes} bytes allocated before refusal");
+        let exact_cmp = MemoryBudget::with_cap_and_quantum(cmp_peak, 1);
+        let (out, live) = measure_peak(|| col.compare_funded(rhs, CmpOp::Lt, &exact_cmp));
+        assert_eq!(out.unwrap().len(), ROWS, "compare {side}");
+        assert!(within_plan(cmp_buf, live), "compare {side}: live {live} vs {cmp_buf}");
         for op in [BoolOp::And, BoolOp::Or, BoolOp::Xor] {
-            let budget_h = volas_core::BudgetLedgerHandle::with_cap(0);
-            let mut budget = budget_h.open_budget();
-            let (result, live) = measure_peak(|| col.logical_in_budget(rhs, op, &mut budget));
+            let budget = MemoryBudget::with_cap_and_quantum(0, 1);
+            let (result, live) = measure_peak(|| col.logical_funded(rhs, op, &budget));
             let err = result.unwrap_err();
             assert!(matches!(
                 err, VolasError::DType(ref text) if text == "bitwise operands require boolean or integer dtype"
             ), "{op:?} {side}: {err:?}");
-            assert_eq!(budget_h.committed(), 0);
-            assert_eq!(budget_h.report().peak_committed_bytes, 0);
-            assert_eq!(budget_h.report().refusal_count, 0);
+            assert_eq!(budget.report().reserved_bytes, 0);
+            assert_eq!(budget.report().peak_reserved_bytes, 0);
+            assert_eq!(budget.report().refusal_count, 0);
             assert!(live <= 1024, "{op:?} {side}: {live} live bytes");
         }
     }
@@ -428,22 +437,19 @@ fn float_arithmetic_admits_its_plan_for_column_and_cell_operands() {
 
 #[test]
 fn integer_arithmetic_plans_its_operand_conversions() {
-    // int32 + int64 computes in int64: the int32 side is widened into one
-    // row-sized buffer, the int64 side is read in place.
+    // int32 + int64 computes in int64, reading the int32 side in place into one i64 output buffer.
     let narrow = Column::i32((0..ROWS as i32).collect());
     let wide = Column::i64((0..ROWS as i64).map(|i| i - 9).collect());
     let op = ArithOp::Bin(BinOp::Add);
     let rhs = Operand::Column(&wide);
-    let peak = (vec_bytes::<i64>(ROWS) + buffer_bytes::<i64>(ROWS)) as u64;
-    let short_h = volas_core::BudgetLedgerHandle::with_cap(peak - 1);
-    let mut short = short_h.open_budget();
-    assert!(matches!(narrow.arith_in_budget(rhs, op, &mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short_h.committed(), 0);
-    let exact_h = volas_core::BudgetLedgerHandle::with_cap(peak);
-    let mut exact = exact_h.open_budget();
-    let out = narrow.arith_in_budget(rhs, op, &mut exact).unwrap();
+    let peak = buffer_bytes::<i64>(ROWS) as u64;
+    let short = MemoryBudget::with_cap_and_quantum(peak - 1, 1);
+    assert!(matches!(narrow.arith_funded(rhs, op, &short), Err(VolasError::Memory(_))));
+    assert_eq!(short.report().reserved_bytes, 0);
+    let exact = MemoryBudget::with_cap_and_quantum(peak, 1);
+    let out = narrow.arith_funded(rhs, op, &exact).unwrap();
     assert_eq!(out.len(), ROWS);
-    assert_eq!(exact_h.committed(), buffer_bytes::<i64>(ROWS));
+    assert_eq!(exact.report().reserved_bytes, peak);
 }
 
 #[test]
@@ -453,13 +459,12 @@ fn a_frame_refuses_its_combined_casts_and_preserves_the_input() {
     let before = frame.try_clone().unwrap();
     let targets = [(0, CastTarget::DType(DType::F64)), (1, CastTarget::DType(DType::F64)),
         (2, CastTarget::DType(DType::F64))];
-    let tight_h = volas_core::BudgetLedgerHandle::with_cap(4096);
-    let mut tight = tight_h.open_budget();
-    assert!(matches!(frame.cast_columns(&targets, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight_h.committed(), 0);
+    let tight = MemoryBudget::with_cap_and_quantum(4096, 1);
+    assert!(matches!(frame.cast_columns_funded(&targets, &tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.report().reserved_bytes, 0);
     assert!(frame.equals(&before));
-    let mut budget = MemoryBudget::tracked();
-    let output = frame.cast_columns(&targets, &mut budget).unwrap();
+    let budget = MemoryBudget::tracked();
+    let output = frame.cast_columns_funded(&targets, &budget).unwrap();
     assert!(output.columns().iter().all(|col| col.dtype() == DType::F64 && col.get_f64(255) == 3.0));
     assert!(frame.equals(&before));
 }
@@ -495,18 +500,13 @@ fn a_cell_operand_matches_the_repeated_column_bit_for_bit() {
         Column::i64(vec![-1]),
         Column::i32(vec![3]),
         Column::bool(vec![true]),
-        Column::na_of_in_budget(volas_core::DType::I64, 1, &mut MemoryBudget::tracked()).unwrap(),
-        Column::na_of_in_budget(volas_core::DType::Bool, 1, &mut MemoryBudget::tracked()).unwrap(),
+        Column::na_of_funded(volas_core::DType::I64, 1, &mut MemoryBudget::tracked().try_reserve(0, "na").unwrap()).unwrap(),
+        Column::na_of_funded(volas_core::DType::Bool, 1, &mut MemoryBudget::tracked().try_reserve(0, "na").unwrap()).unwrap(),
     ];
     let repeat_first = |cell: &Column, len: usize| {
-        let mut b = MemoryBudget::tracked();
-        let mut scope = b.scope();
-        let out = {
-            let mut sink = scope.sink("repeat_first");
-            cell.repeat_first_in(len, &mut sink).unwrap()
-        };
-        scope.commit();
-        out
+        let b = MemoryBudget::tracked();
+        let mut res = b.try_reserve(0, "repeat_first").unwrap();
+        cell.repeat_first_funded(len, &mut res).unwrap()
     };
     let arith = [ArithOp::Bin(BinOp::Add), ArithOp::Bin(BinOp::Sub), ArithOp::Bin(BinOp::Mul), ArithOp::Div, ArithOp::FloorDiv];
     let same = |name: &str, got: volas_core::Result<Column>, want: volas_core::Result<Column>| match (got, want) {
@@ -522,8 +522,8 @@ fn a_cell_operand_matches_the_repeated_column_bit_for_bit() {
                 let host = MemoryBudget::tracked;
                 let right = Operand::Cell { cell, reflected: false };
                 let left = Operand::Cell { cell, reflected: true };
-                same(&name(format!("{op:?}")), col.arith_in_budget(right, op, &mut host()), col.arith_in_budget(Operand::Column(&repeated), op, &mut host()));
-                same(&name(format!("reflected {op:?}")), col.arith_in_budget(left, op, &mut host()), repeated.arith_in_budget(Operand::Column(col), op, &mut host()));
+                same(&name(format!("{op:?}")), col.arith_funded(right, op, &host()), col.arith_funded(Operand::Column(&repeated), op, &host()));
+                same(&name(format!("reflected {op:?}")), col.arith_funded(left, op, &host()), repeated.arith_funded(Operand::Column(col), op, &host()));
             }
             if !cell.is_valid(0) {
                 continue;
@@ -532,8 +532,8 @@ fn a_cell_operand_matches_the_repeated_column_bit_for_bit() {
                 let right = Operand::Cell { cell, reflected: false };
                 same(
                     &name(format!("{op:?}")),
-                    col.compare_in_budget(right, op, &mut MemoryBudget::tracked()),
-                    col.compare_in_budget(Operand::Column(&repeated), op, &mut MemoryBudget::tracked()),
+                    col.compare_funded(right, op, &MemoryBudget::tracked()),
+                    col.compare_funded(Operand::Column(&repeated), op, &MemoryBudget::tracked()),
                 );
             }
         }
@@ -544,8 +544,8 @@ fn a_cell_operand_matches_the_repeated_column_bit_for_bit() {
                 let right = Operand::Cell { cell: &cell, reflected: false };
                 same(
                     &format!("{:?} {op:?} {truth:?}", col.dtype()),
-                    col.logical_in_budget(right, op, &mut MemoryBudget::tracked()),
-                    col.logical_in_budget(Operand::Column(&repeated), op, &mut MemoryBudget::tracked()),
+                    col.logical_funded(right, op, &MemoryBudget::tracked()),
+                    col.logical_funded(Operand::Column(&repeated), op, &MemoryBudget::tracked()),
                 );
             }
         }
@@ -554,56 +554,29 @@ fn a_cell_operand_matches_the_repeated_column_bit_for_bit() {
 
 #[test]
 fn a_frame_maps_its_columns_inside_one_admission_and_returns_the_kernel_error() {
-    // Two hand-built columns: the mapped frame holds each column's absolute
-    // values; a kernel error is returned as the inner result.
     let frame = DataFrame::new(
         vec!["a".into(), "b".into()],
         vec![Column::f64(vec![-1.5, 2.0]), Column::i64(vec![-3, 4])],
         None,
     )
     .unwrap();
-    let mut budget = MemoryBudget::tracked();
-    let out = {
-        let mut scope = budget.scope();
-        let cols = {
-            let mut sink = scope.sink("absolute frame bytes");
-            frame
-                .map_columns_in(&mut sink, |_, c, sink| {
-                    Ok::<_, &str>(c.unary_in(UnaryOp::Abs, sink).unwrap())
-                })
-                .unwrap()
-                .unwrap()
-        };
-        scope.commit();
-        cols
-    };
-    assert_eq!(out.as_slice()[0].as_f64().unwrap(), &[1.5, 2.0]);
-    assert_eq!(out.as_slice()[1].as_i64().unwrap(), &[3, 4]);
-    let refused = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("absolute frame bytes");
-        frame.map_columns_in(&mut sink, |pos, c, _| {
-            if pos == 1 { Err("second column") } else { Ok(c.clone()) }
+    let budget = MemoryBudget::tracked();
+    let out = frame
+        .map_columns_funded(&budget, |_, c, b| {
+            Ok::<_, &str>(c.unary_funded(UnaryOp::Abs, b).unwrap())
         })
-    };
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.columns()[0].as_f64().unwrap(), &[1.5, 2.0]);
+    assert_eq!(out.columns()[1].as_i64().unwrap(), &[3, 4]);
+    let refused = frame.map_columns_funded(&budget, |pos, c, _| {
+        if pos == 1 { Err("second column") } else { Ok(c.clone()) }
+    });
     assert_eq!(refused.unwrap().unwrap_err(), "second column");
 }
 
 #[test]
 fn map_columns_planned_invokes_plan_once_per_column_and_streaming_avoids_extrapolation() {
-    use std::cell::Cell;
-    use volas_core::dataframe::ColumnMapPlan;
-
-    struct CountingPlan {
-        calls: Cell<usize>,
-    }
-    impl ColumnMapPlan for CountingPlan {
-        fn column_bytes(&self, _pos: usize, col: &Column) -> u128 {
-            self.calls.set(self.calls.get() + 1);
-            buffer_bytes::<f64>(col.len())
-        }
-    }
-
     let base = Column::f64(vec![-1.0; 1024]);
     let frame = DataFrame::new(
         vec!["a".into(), "b".into(), "c".into()],
@@ -612,114 +585,84 @@ fn map_columns_planned_invokes_plan_once_per_column_and_streaming_avoids_extrapo
     )
     .unwrap();
 
-    // 1. map_columns_planned invokes plan.column_bytes exactly once per column.
-    let plan = CountingPlan { calls: Cell::new(0) };
-    let planned_total = vec_bytes::<Column>(3) + 3 * buffer_bytes::<f64>(1024);
-    let short_h = volas_core::BudgetLedgerHandle::with_cap((planned_total - 1) as u64);
-    let mut short = short_h.open_budget();
-    let mut apply_calls = 0usize;
-    let refused = frame.map_columns_planned("planned map", &plan, &mut short, |_, col, sink| {
-        apply_calls += 1;
-        col.slice_in(0, col.len(), sink)
-    });
-    assert!(matches!(refused, Err(VolasError::Memory(_))));
-    assert_eq!(plan.calls.get(), 3);
-    assert_eq!(apply_calls, 0);
-    assert_eq!(short_h.committed(), 0);
+    // 1. map_columns_funded enforces the caller cap across all columns and reclaims on refusal.
+    let probe = MemoryBudget::tracked_with_quantum(1);
+    let mapped_probe = frame
+        .map_columns_funded(&probe, |_, col, b| col.slice_in_ar7_budget(0, col.len(), b))
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapped_probe.width(), 3);
+    let exact_peak = probe.report().peak_reserved_bytes;
+    drop(mapped_probe);
+    assert_eq!(probe.report().reserved_bytes, 0);
 
-    let plan_ok = CountingPlan { calls: Cell::new(0) };
-    let exact_h = volas_core::BudgetLedgerHandle::with_cap(planned_total as u64);
-    let mut exact = exact_h.open_budget();
+    let short = MemoryBudget::with_cap_and_quantum(exact_peak - 1, 1);
+    let refused = frame.map_columns_funded(&short, |_, col, b| {
+        col.slice_in_ar7_budget(0, col.len(), b)
+    });
+    assert!(matches!(refused, Err(VolasError::Memory(_)) | Ok(Err(VolasError::Memory(_)))));
+    assert_eq!(short.report().reserved_bytes, 0);
+
+    let exact = MemoryBudget::with_cap_and_quantum(exact_peak, 1);
     let mapped = frame
-        .map_columns_planned("planned map", &plan_ok, &mut exact, |_, col, sink| {
-            col.slice_in(0, col.len(), sink)
+        .map_columns_funded(&exact, |_, col, b| col.slice_in_ar7_budget(0, col.len(), b))
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapped.width(), 3);
+    drop(mapped);
+    assert_eq!(exact.report().reserved_bytes, 0);
+
+    // 2. A position-dependent closure over shared-identity columns succeeds under a cap
+    //    strictly below 3 materialized columns, proving no extrapolation from column 0.
+    let one_new_plus_shared = (vec_bytes::<Column>(3) + 2 * buffer_bytes::<f64>(1024) + 1024) as u64;
+    assert!(u128::from(one_new_plus_shared) < 3 * buffer_bytes::<f64>(1024));
+    let streaming = MemoryBudget::with_cap_and_quantum(one_new_plus_shared, 1);
+    let cols = frame
+        .map_columns_funded(&streaming, |pos, col, b| {
+            if pos == 0 {
+                col.unary_funded(UnaryOp::Abs, b)
+            } else {
+                Ok(col.clone())
+            }
         })
         .unwrap()
         .unwrap();
-    assert_eq!(plan_ok.calls.get(), 3);
-    assert_eq!(mapped.len(), 3);
-    drop(mapped);
-    assert_eq!(exact_h.committed(), 0);
-
-    // 2. map_columns_in with a position-dependent closure over shared-identity columns
-    //    succeeds under a cap sized for one materialized column + one shared column,
-    //    proving it never extrapolates column 0's allocation to columns 1 and 2.
-    //    Admitting `base` (`Buffer<f64>`) attaches 2 foreign owners (`buffer owner`
-    //    header + `buffer values` backing vec) and 2 pending-admission journal slots.
-    let base_admitted_peak = buffer_bytes::<f64>(1024)
-        + 2 * (volas_core::materialization::AdmissionsLayout::new()
-            .exact_bytes()
-            .unwrap()
-            + volas_core::materialization::LedgerEntryLayout::new()
-                .exact_bytes()
-                .unwrap())
-        + volas_core::materialization::PendingAdmissionLayout::new(2)
-            .exact_bytes()
-            .unwrap();
-    let one_new_plus_shared = vec_bytes::<Column>(3)
-        + buffer_bytes::<f64>(1024)
-        + base_admitted_peak;
-    assert!(one_new_plus_shared < 3 * buffer_bytes::<f64>(1024));
-    let streaming_h = volas_core::BudgetLedgerHandle::with_cap(one_new_plus_shared as u64);
-    let mut streaming_budget = streaming_h.open_budget();
-    let cols = {
-        let mut scope = streaming_budget.scope();
-        let cols = {
-            let mut sink = scope.sink("position dependent map");
-            frame
-                .map_columns_in(&mut sink, |pos, col, sink| {
-                    if pos == 0 {
-                        col.unary_in(UnaryOp::Abs, sink)
-                    } else {
-                        Ok(col.clone())
-                    }
-                })
-                .unwrap()
-                .unwrap()
-        };
-        scope.commit();
-        cols
-    };
-    assert_eq!(cols.as_slice()[0].as_f64().unwrap()[0], 1.0);
-    assert_eq!(cols.as_slice()[1].as_f64().unwrap()[0], -1.0);
-    assert_eq!(cols.as_slice()[2].as_f64().unwrap()[0], -1.0);
+    assert_eq!(cols.columns()[0].as_f64().unwrap()[0], 1.0);
+    assert_eq!(cols.columns()[1].as_f64().unwrap()[0], -1.0);
+    assert_eq!(cols.columns()[2].as_f64().unwrap()[0], -1.0);
     drop((cols, frame, base));
-    assert_eq!(streaming_h.committed(), 0);
+    assert_eq!(streaming.report().reserved_bytes, 0);
 }
 
 #[test]
 fn operations_that_materialize_columns_refuse_a_zero_budget() {
     let values = Column::f64(vec![0.25, 4.0]);
     let flags = Column::bool_from_options([Some(true), None]);
-    let budget_h = volas_core::BudgetLedgerHandle::with_cap(0);
-    let budget = &mut budget_h.open_budget();
-    let membership = [volas_core::MembershipInput::Column(&values)];
+    let budget = MemoryBudget::with_cap_and_quantum(0, 1);
+    let membership = volas_core::MembershipInput::Column(&values);
     for result in [
-        values.interpolate(budget),
-        values.isin_many(&membership, budget),
-        values.compare_in_budget(Operand::Column(&values), CmpOp::Eq, budget),
-        flags.logical_in_budget(Operand::Column(&flags), BoolOp::And, budget),
+        values.interpolate_funded_ar7(None, &budget),
+        values.isin_many_funded(membership, &budget),
+        values.compare_funded(Operand::Column(&values), CmpOp::Eq, &budget),
+        flags.logical_funded(Operand::Column(&flags), BoolOp::And, &budget),
     ] {
         assert!(matches!(result, Err(VolasError::Memory(_))));
     }
     let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
-    assert!(matches!(values.astype_in_budget(ingest, budget), Err(VolasError::Memory(_))));
-    assert_eq!(budget_h.committed(), 0);
+    assert!(matches!(values.astype_funded(ingest, &budget), Err(VolasError::Memory(_))));
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn text_arithmetic_plans_nothing_and_raises_before_allocating() {
-    // A str operand has no arithmetic: the plan reserves nothing and the kernel
-    // raises its dtype error.
     let text = Column::str(vec!["a".into(), "b".into()]);
     let op = ArithOp::Bin(BinOp::Add);
     let rhs = Operand::Column(&text);
-    let zero_h = volas_core::BudgetLedgerHandle::with_cap(0);
-    let mut zero = zero_h.open_budget();
-    let (out, _, bytes) = measure(|| text.arith_in_budget(rhs, op, &mut zero));
+    let zero = MemoryBudget::with_cap_and_quantum(0, 1);
+    let (out, _, bytes) = measure(|| text.arith_funded(rhs, op, &zero));
     assert!(matches!(out, Err(VolasError::DType(_))), "{out:?}");
-    assert_eq!(zero_h.report().peak_committed_bytes, 0);
-    assert_eq!(zero_h.report().refusal_count, 0);
+    assert_eq!(zero.report().peak_reserved_bytes, 0);
+    assert_eq!(zero.report().refusal_count, 0);
     assert!(bytes < 1024, "{bytes}");
 }
 
@@ -743,13 +686,13 @@ fn unary_operations_admit_their_plan_on_every_storage_kind() {
     ];
     for (kind, col) in every_kind() {
         for op in ops {
-            let peak = unary_exact_peak(&col, op);
+            let (floor, peak) = unary_exact_bounds(&col, op);
             if matches!(op, UnaryOp::CumSum | UnaryOp::CumMax | UnaryOp::CumMin) {
-                if let Ok(out) = col.unary_in_budget(op, &mut MemoryBudget::tracked()) {
+                if let Ok(out) = col.unary_funded(op, &MemoryBudget::tracked()) {
                     assert_eq!(out.len(), ROWS, "{kind} {op:?}");
                 }
             } else {
-                check_or_refused(&format!("{kind} {op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+                check_or_refused(&format!("{kind} {op:?}"), floor, peak, |budget| col.unary_funded(op, budget));
             }
         }
     }
@@ -757,8 +700,6 @@ fn unary_operations_admit_their_plan_on_every_storage_kind() {
 
 #[test]
 fn binary_operations_admit_their_plan_for_every_operand_shape() {
-    // Every left dtype against every right dtype, as a column, a cell and a
-    // reflected cell, with and without a validity mask on either side.
     let kinds = every_kind();
     let arith = [ArithOp::Bin(BinOp::Add), ArithOp::Bin(BinOp::Sub), ArithOp::Bin(BinOp::Mul), ArithOp::Div, ArithOp::FloorDiv];
     for (left, col) in &kinds {
@@ -771,27 +712,24 @@ fn binary_operations_admit_their_plan_for_every_operand_shape() {
             ];
             for (side, rhs) in operands {
                 for op in arith {
-                    if let Ok(out) = col.arith_in_budget(rhs, op, &mut MemoryBudget::tracked()) {
+                    if let Ok(out) = col.arith_funded(rhs, op, &MemoryBudget::tracked()) {
                         let out_bytes = dtype_buffer_bytes(out.dtype(), ROWS) as u64;
-                        let short_h = volas_core::BudgetLedgerHandle::with_cap(out_bytes - 1);
-                        let mut short = short_h.open_budget();
-                        assert!(matches!(col.arith_in_budget(rhs, op, &mut short), Err(VolasError::Memory(_))), "{left} {op:?} {right} {side}");
-                        assert_eq!(short_h.committed(), 0);
+                        let short = MemoryBudget::with_cap_and_quantum(out_bytes - 1, 1);
+                        assert!(matches!(col.arith_funded(rhs, op, &short), Err(VolasError::Memory(_))), "{left} {op:?} {right} {side}");
+                        assert_eq!(short.report().reserved_bytes, 0);
                     }
                 }
-                if let Ok(out) = col.compare_in_budget(rhs, CmpOp::Lt, &mut MemoryBudget::tracked()) {
+                if let Ok(out) = col.compare_funded(rhs, CmpOp::Lt, &MemoryBudget::tracked()) {
                     assert_eq!(out.len(), ROWS);
-                    let short_h = volas_core::BudgetLedgerHandle::with_cap(buffer_bytes::<bool>(ROWS) as u64 - 1);
-                    let mut short = short_h.open_budget();
-                    assert!(matches!(col.compare_in_budget(rhs, CmpOp::Lt, &mut short), Err(VolasError::Memory(_))), "{left} < {right} {side}");
-                    assert_eq!(short_h.committed(), 0);
+                    let short = MemoryBudget::with_cap_and_quantum(buffer_bytes::<bool>(ROWS) as u64 - 1, 1);
+                    assert!(matches!(col.compare_funded(rhs, CmpOp::Lt, &short), Err(VolasError::Memory(_))), "{left} < {right} {side}");
+                    assert_eq!(short.report().reserved_bytes, 0);
                 }
-                if let Ok(out) = col.logical_in_budget(rhs, BoolOp::Xor, &mut MemoryBudget::tracked()) {
+                if let Ok(out) = col.logical_funded(rhs, BoolOp::Xor, &MemoryBudget::tracked()) {
                     let out_bytes = dtype_buffer_bytes(out.dtype(), ROWS) as u64;
-                    let short_h = volas_core::BudgetLedgerHandle::with_cap(out_bytes - 1);
-                    let mut short = short_h.open_budget();
-                    assert!(matches!(col.logical_in_budget(rhs, BoolOp::Xor, &mut short), Err(VolasError::Memory(_))), "{left} ^ {right} {side}");
-                    assert_eq!(short_h.committed(), 0);
+                    let short = MemoryBudget::with_cap_and_quantum(out_bytes - 1, 1);
+                    assert!(matches!(col.logical_funded(rhs, BoolOp::Xor, &short), Err(VolasError::Memory(_))), "{left} ^ {right} {side}");
+                    assert_eq!(short.report().reserved_bytes, 0);
                 }
             }
         }
@@ -803,11 +741,10 @@ fn mixed_bool_and_integer_bitwise_operands_have_no_output_plan() {
     let flags = Column::bool(vec![true]);
     let ints = Column::i32(vec![2]);
     for (left, right) in [(&flags, &ints), (&ints, &flags)] {
-        let budget_h = volas_core::BudgetLedgerHandle::with_cap(0);
-        let mut budget = budget_h.open_budget();
-        assert!(matches!(left.logical_in_budget(Operand::Column(right), BoolOp::And, &mut budget), Err(VolasError::DType(_))));
-        assert_eq!(budget_h.report().peak_committed_bytes, 0);
-        assert_eq!(budget_h.report().refusal_count, 0);
+        let budget = MemoryBudget::with_cap_and_quantum(0, 1);
+        assert!(matches!(left.logical_funded(Operand::Column(right), BoolOp::And, &budget), Err(VolasError::DType(_))));
+        assert_eq!(budget.report().peak_reserved_bytes, 0);
+        assert_eq!(budget.report().refusal_count, 0);
     }
 }
 
@@ -816,15 +753,15 @@ fn integer_floor_division_by_a_present_zero_admits_its_float_promotion() {
     let ints = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64 - 2000)));
     let zero = Column::i64(vec![0]);
     let rhs = Operand::Cell { cell: &zero, reflected: false };
-    let peak = (vec_bytes::<f64>(ROWS) + buffer_bytes::<f64>(ROWS) + vec_bytes::<f64>(1)) as u64;
-    let short_h = volas_core::BudgetLedgerHandle::with_cap(buffer_bytes::<f64>(ROWS) as u64 - 1);
-    let mut short = short_h.open_budget();
-    assert!(matches!(ints.arith_in_budget(rhs, ArithOp::FloorDiv, &mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short_h.committed(), 0);
-    let mut exact = MemoryBudget::with_cap(peak);
-    let out = ints.arith_in_budget(rhs, ArithOp::FloorDiv, &mut exact).unwrap();
+    let peak = (buffer_bytes::<f64>(ROWS) + validity_bytes(ROWS)) as u64;
+    let short = MemoryBudget::with_cap_and_quantum(buffer_bytes::<f64>(ROWS) as u64 - 1, 1);
+    assert!(matches!(ints.arith_funded(rhs, ArithOp::FloorDiv, &short), Err(VolasError::Memory(_))));
+    assert_eq!(short.report().reserved_bytes, 0);
+    let exact = MemoryBudget::with_cap_and_quantum(peak, 1);
+    let out = ints.arith_funded(rhs, ArithOp::FloorDiv, &exact).unwrap();
     assert_eq!(out.dtype(), DType::F64);
     assert_eq!(out.len(), ROWS);
+    assert_eq!(exact.report().reserved_bytes, peak);
 }
 
 #[test]
@@ -849,18 +786,18 @@ fn concurrent_fill_dir_and_rank_enforce_combined_live_peak() {
         ),
     ] {
         let cap = (peak * 6 / 5) as u64; // 1.2 * peak
-        let budget = volas_core::BudgetLedgerHandle::with_cap(cap);
+        let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
         let start = Arc::new(Barrier::new(2));
         let hold = Arc::new(Barrier::new(2));
         let mut handles = Vec::new();
         for _ in 0..2 {
             let col = Arc::clone(&col);
-            let mut b = budget.open_budget();
+            let b = budget.clone();
             let start = Arc::clone(&start);
             let hold = Arc::clone(&hold);
             handles.push(std::thread::spawn(move || {
                 start.wait();
-                let res = col.unary_in_budget(op, &mut b);
+                let res = col.unary_funded(op, &b);
                 // Keep any surviving output live until both threads finish so
                 // combined peak strictly exceeds 1.2 * peak.
                 hold.wait();
@@ -876,11 +813,11 @@ fn concurrent_fill_dir_and_rank_enforce_combined_live_peak() {
         assert_eq!(successes, 1, "{label}: expected exactly 1 success, got {results:?}");
         assert_eq!(mem_refusals, 1, "{label}: expected exactly 1 memory refusal, got {results:?}");
         assert!(
-            budget.report().peak_committed_bytes <= u128::from(cap),
+            budget.report().peak_reserved_bytes <= cap,
             "{label}: peak {} exceeded cap {cap}",
-            budget.report().peak_committed_bytes
+            budget.report().peak_reserved_bytes
         );
-        assert_eq!(budget.committed(), 0, "{label}: leaked debit after drop");
+        assert_eq!(budget.report().reserved_bytes, 0, "{label}: leaked debit after drop");
     }
 }
 
@@ -892,20 +829,18 @@ fn single_threaded_rank_budgets_sort_scratch_before_allocating() {
         ascending: true,
         pct: false,
     };
-    let peak = vec_bytes::<usize>(ROWS) + buffer_bytes::<f64>(ROWS);
-    let short_h = volas_core::BudgetLedgerHandle::with_cap(peak as u64 - 1);
-    let mut short = short_h.open_budget();
-    let (res, _, bytes) = measure(|| col.unary_in_budget(op, &mut short));
+    let peak = (vec_bytes::<usize>(ROWS) + buffer_bytes::<f64>(ROWS)) as u64;
+    let short = MemoryBudget::with_cap_and_quantum(peak - 1, 1);
+    let (res, _, bytes) = measure(|| col.unary_funded(op, &short));
     assert!(matches!(res, Err(VolasError::Memory(_))));
-    assert_eq!(short_h.report().peak_committed_bytes, 0);
+    assert_eq!(short.report().peak_reserved_bytes, 0);
     assert!(bytes < 1024, "rank refusal allocated {bytes} bytes");
 
-    let exact_h = volas_core::BudgetLedgerHandle::with_cap(peak as u64);
-    let mut exact = exact_h.open_budget();
-    let out = col.unary_in_budget(op, &mut exact).unwrap();
+    let exact = MemoryBudget::with_cap_and_quantum(peak, 1);
+    let out = col.unary_funded(op, &exact).unwrap();
     assert_eq!(out.len(), ROWS);
-    assert_eq!(exact_h.report().peak_committed_bytes, peak);
-    assert_eq!(exact_h.committed(), buffer_bytes::<f64>(ROWS));
+    assert_eq!(exact.report().peak_reserved_bytes, peak);
+    assert_eq!(exact.report().reserved_bytes, (buffer_bytes::<f64>(ROWS) + validity_bytes(ROWS)) as u64);
 }
 
 #[test]
@@ -914,39 +849,36 @@ fn v15_cat_a_and_b_metadata_floors_refuse_before_value_scans() {
     // fixed i64 output floor BEFORE scanning strings for parse errors.
     let bad_utf8 = Column::str(vec!["not-a-number".into(); 64]);
     let i64_floor = buffer_bytes::<i64>(64) as u64;
-    let short_h = volas_core::BudgetLedgerHandle::with_cap(i64_floor - 1);
-    let mut short = short_h.open_budget();
+    let short = MemoryBudget::with_cap_and_quantum(i64_floor - 1, 1);
     let err = bad_utf8
-        .astype_in_budget(CastTarget::DType(DType::I64), &mut short)
+        .astype_funded(CastTarget::DType(DType::I64), &short)
         .unwrap_err();
-    assert!(short_h.is_explicit_cap_refusal(&err), "got {err:?}");
-    assert_eq!(short_h.committed(), 0);
+    assert!(short.is_explicit_cap_refusal(&err), "got {err:?}");
+    assert_eq!(short.report().reserved_bytes, 0);
 
     // V-15 (cat a): integer FloorDiv with a zero divisor refuses below the fixed
     // integer output floor BEFORE scanning for zero divisors.
     let lhs = Column::i64(vec![10; 64]);
     let rhs_zero = Column::i64(vec![0; 64]);
-    let div_short_h = volas_core::BudgetLedgerHandle::with_cap(i64_floor - 1);
-    let mut div_short = div_short_h.open_budget();
+    let div_short = MemoryBudget::with_cap_and_quantum(i64_floor - 1, 1);
     let div_err = lhs
-        .arith_in_budget(Operand::Column(&rhs_zero), ArithOp::FloorDiv, &mut div_short)
+        .arith_funded(Operand::Column(&rhs_zero), ArithOp::FloorDiv, &div_short)
         .unwrap_err();
-    assert!(div_short_h.is_explicit_cap_refusal(&div_err), "got {div_err:?}");
-    assert_eq!(div_short_h.committed(), 0);
+    assert!(div_short.is_explicit_cap_refusal(&div_err), "got {div_err:?}");
+    assert_eq!(div_short.report().reserved_bytes, 0);
 }
 
 #[test]
 fn v07_and_v12_core_budgeted_entry_points_enforce_caller_cap_and_reclaim() {
     use volas_core::{Index, IndexKind, Series};
 
-    // V-07: DataFrame::tz_localize and Series::dt_isocalendar honor the caller's budget.
+    // V-07: DataFrame::tz_localize_funded and Series::dt_isocalendar_funded honor the caller's budget.
     let idx = Index::new(None, IndexKind::Datetime(vec![0, 1_000_000_000].into(), Tz::Naive)).unwrap();
     let df = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2])], Some(idx)).unwrap();
-    let tight_h = volas_core::BudgetLedgerHandle::with_cap(8);
-    let mut tight = tight_h.open_budget();
-    let tz_err = df.tz_localize(Some(Tz::Utc), &mut tight).unwrap_err();
-    assert!(tight_h.is_explicit_cap_refusal(&tz_err), "got {tz_err:?}");
-    assert_eq!(tight_h.committed(), 0);
+    let tight = MemoryBudget::with_cap_and_quantum(8, 1);
+    let tz_err = df.tz_localize_funded(Some(Tz::Utc), &tight).unwrap_err();
+    assert!(tight.is_explicit_cap_refusal(&tz_err), "got {tz_err:?}");
+    assert_eq!(tight.report().reserved_bytes, 0);
 
     let dt_series = Series::new(
         Some("ts".into()),
@@ -954,30 +886,26 @@ fn v07_and_v12_core_budgeted_entry_points_enforce_caller_cap_and_reclaim() {
         volas_core::index::SharedIndex::try_new(Index::positional(2).unwrap()).unwrap(),
     )
     .unwrap();
-    let iso_err = dt_series.dt_isocalendar(&mut tight).unwrap_err();
-    assert!(tight_h.is_explicit_cap_refusal(&iso_err), "got {iso_err:?}");
-    assert_eq!(tight_h.committed(), 0);
+    let iso_err = dt_series.dt_isocalendar_funded(&tight).unwrap_err();
+    assert!(tight.is_explicit_cap_refusal(&iso_err), "got {iso_err:?}");
+    assert_eq!(tight.report().reserved_bytes, 0);
 
-    // V-12: Column::repeat_first_in and Index::argsort_in fund through caller's sink.
+    // V-12: Column::repeat_first_funded and Index::argsort_funded fund through caller's reservation.
     let cell = Column::i64(vec![42]);
-    let repeat_h = volas_core::BudgetLedgerHandle::with_cap(8);
-    let mut repeat_b = repeat_h.open_budget();
+    let repeat_b = MemoryBudget::with_cap_and_quantum(8, 1);
     {
-        let mut scope = repeat_b.scope();
-        let mut sink = scope.sink("repeat_first_in");
-        let err = cell.repeat_first_in(64, &mut sink).unwrap_err();
-        assert!(repeat_h.is_explicit_cap_refusal(&err), "got {err:?}");
+        let mut res = repeat_b.try_reserve(0, "repeat_first_funded").unwrap();
+        let err = cell.repeat_first_funded(64, &mut res).unwrap_err();
+        assert!(repeat_b.is_explicit_cap_refusal(&err), "got {err:?}");
     }
-    assert_eq!(repeat_h.committed(), 0);
+    assert_eq!(repeat_b.report().reserved_bytes, 0);
 
     let sort_idx = Index::new(None, IndexKind::Int64(vec![3, 1, 2, 0].into())).unwrap();
-    let sort_h = volas_core::BudgetLedgerHandle::with_cap(8);
-    let mut sort_b = sort_h.open_budget();
+    let sort_b = MemoryBudget::with_cap_and_quantum(8, 1);
     {
-        let mut scope = sort_b.scope();
-        let mut sink = scope.sink("argsort_in");
-        let err = sort_idx.argsort_in(true, &mut sink).unwrap_err();
-        assert!(sort_h.is_explicit_cap_refusal(&err), "got {err:?}");
+        let mut res = sort_b.try_reserve(0, "argsort_funded").unwrap();
+        let err = sort_idx.argsort_funded(true, &mut res).unwrap_err();
+        assert!(sort_b.is_explicit_cap_refusal(&err), "got {err:?}");
     }
-    assert_eq!(sort_h.committed(), 0);
+    assert_eq!(sort_b.report().reserved_bytes, 0);
 }

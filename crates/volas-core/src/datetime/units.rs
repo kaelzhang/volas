@@ -367,40 +367,38 @@ impl Datetime64Comparison {
         use CmpOp::*;
         let floor = self.floor;
         let on_floor = op.matches(self.on_floor);
-        let mut budget = crate::MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("datetime comparison");
+        let budget = crate::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "datetime comparison")?;
         let n = counts.len();
-        let mut out = sink.vec::<bool>(n)?;
+        let mut out = crate::budget::try_alloc_exact_vec::<bool>(n, &mut res, "datetime comparison")?;
         match op {
             Eq if on_floor => {
-                for raw in counts { out.try_push(raw == floor, &mut sink)?; }
+                for raw in counts { out.push(raw == floor); }
             }
             Eq => {
-                for _ in 0..n { out.try_push(false, &mut sink)?; }
+                out.resize(n, false);
             }
             Ne if on_floor => {
-                for _ in 0..n { out.try_push(true, &mut sink)?; }
+                out.resize(n, true);
             }
             Ne => {
-                for raw in counts { out.try_push(raw != floor, &mut sink)?; }
+                for raw in counts { out.push(raw != floor); }
             }
             Lt | Le if on_floor => {
-                for raw in counts { out.try_push(raw >= floor, &mut sink)?; }
+                for raw in counts { out.push(raw >= floor); }
             }
             Lt | Le => {
-                for raw in counts { out.try_push(raw > floor, &mut sink)?; }
+                for raw in counts { out.push(raw > floor); }
             }
             Gt | Ge if on_floor => {
-                for raw in counts { out.try_push(raw != NAT && raw <= floor, &mut sink)?; }
+                for raw in counts { out.push(raw != NAT && raw <= floor); }
             }
             Gt | Ge => {
-                for raw in counts { out.try_push(raw != NAT && raw < floor, &mut sink)?; }
+                for raw in counts { out.push(raw != NAT && raw < floor); }
             }
         }
-        drop(sink);
-        scope.commit();
-        Ok(out.into_parts().0)
+        drop(res);
+        Ok(out)
     }
 }
 

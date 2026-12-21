@@ -10,7 +10,7 @@ use arrow_array::new_empty_array;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_grow_exact_vec, BudgetArg,
+    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_grow_exact_vec,
     MemoryBudget, MemoryHold, MemoryReservation,
 };
 use volas_core::index::SharedIndex;
@@ -32,7 +32,7 @@ pub fn frame_to_c_stream_in_budget(
     names: &[String],
     columns: &[Column],
     height: usize,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<FFI_ArrowArrayStream> {
     named_columns(names, columns)?;
     if let Some(bad) = names.iter().find(|n| n.contains('\0')) {
@@ -40,8 +40,7 @@ pub fn frame_to_c_stream_in_budget(
             "column name {bad:?} contains a NUL byte, which the Arrow C interface cannot carry"
         )));
     }
-    let ar7 = budget.ar7_budget();
-    export_stream(names, columns, height, &ar7)
+    export_stream(names, columns, height, budget)
 }
 
 /// Take ownership of an `FFI_ArrowArrayStream` from a live capsule payload,
@@ -192,10 +191,9 @@ pub fn import_frame_stream_bytes(schema: &ArrowSchema, chunk_rows: &[usize]) -> 
 pub unsafe fn import_frame_stream_in(
     stream: FFI_ArrowArrayStream,
     options: BudgetImportOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
-    let ar7 = budget.ar7_budget();
-    unsafe { consume_frame(stream, options, &ar7, false) }
+    unsafe { consume_frame(stream, options, budget, false) }
 }
 
 unsafe fn consume_frame(
@@ -263,10 +261,9 @@ pub unsafe fn import_column_stream(
 pub unsafe fn import_column_stream_in(
     stream: FFI_ArrowArrayStream,
     options: BudgetImportOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    let ar7 = budget.ar7_budget();
-    unsafe { consume_column(stream, options, &ar7, false) }
+    unsafe { consume_column(stream, options, budget, false) }
 }
 
 unsafe fn consume_column(

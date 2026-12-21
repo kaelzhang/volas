@@ -4,7 +4,7 @@
 
 use volas_compute::IndicatorOptions;
 use volas_core::budget::{
-    try_alloc_exact_vec, BudgetArg, LeaseBag, MemoryBudget, MemoryReservation, TrackedHandle,
+    try_alloc_exact_vec, LeaseBag, MemoryBudget, MemoryReservation, TrackedHandle,
 };
 use volas_core::{Column, DataFrame, PhysicalRow, Result, VolasError};
 
@@ -419,7 +419,7 @@ impl LiveFrame {
         window: usize,
         declared: &[&str],
         options: IndicatorOptions,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let spec = BoundedOptions::from_directives(window, declared, options)?;
         Self::bounded_with(frame, spec, budget).map_err(VolasError::from)
@@ -431,10 +431,9 @@ impl LiveFrame {
     pub fn bounded_with(
         frame: DataFrame,
         options: BoundedOptions,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        let mut budget = budget.ar7_budget(); // M26 compat
-        Self::new_funded(frame, &budget)?.into_bounded_in_budget(options, &mut budget)
+        Self::new_funded(frame, budget)?.into_bounded_in_budget(options, budget)
     }
 
     /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
@@ -448,10 +447,9 @@ impl LiveFrame {
             options,
             require_directive,
         }: BoundedOptions,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.install_window_structured(state, &budget)?;
+        self.install_window_structured(state, budget)?;
         let mut res = budget.try_reserve(0, "bounded declared directives")?;
         let mut nodes = try_alloc_exact_vec::<(String, Ast)>(
             declared.len(),
@@ -480,13 +478,13 @@ impl LiveFrame {
             if self.is_computed(canonical) {
                 self.require_cached_options(canonical, options)?;
             } else {
-                self.install_computed_funded(canonical, node.clone(), options, &budget)?;
+                self.install_computed_funded(canonical, node.clone(), options, budget)?;
             }
             self.declare_window_column(canonical.clone());
         }
         drop(nodes);
         drop(res);
-        self.maybe_compact_funded(&budget)?;
+        self.maybe_compact_funded(budget)?;
         Ok(self)
     }
 
@@ -615,10 +613,9 @@ impl LiveFrame {
         &self,
         name: &str,
         values: Column,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<(Column, usize)> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.prepare_whole_column_funded(name, values, &budget)
+        self.prepare_whole_column_funded(name, values, budget)
     }
 
     pub(super) fn prepare_whole_column_funded(

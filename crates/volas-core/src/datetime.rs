@@ -635,13 +635,11 @@ pub fn month_name_ns(epoch_ns: i64, tz: &Tz) -> &'static str {
 /// name — both empty for a naive `tz`, like pandas. An invalid or unformattable
 /// format is a `Value` error, never a panic.
 pub fn strftime(ns: i64, tz: &Tz, fmt: &str) -> Result<String> {
-    let mut budget = crate::MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("strftime");
-    let formatter = Strftime::new_in(fmt, &mut sink)?;
-    let out = formatter.format_in(ns, tz, &mut sink)?;
-    drop(sink);
-    scope.commit();
+    let budget = crate::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "strftime")?;
+    let formatter = Strftime::new_funded(fmt, &mut res)?;
+    let mut out = String::new();
+    formatter.format_into_funded(ns, tz, &mut out, &mut res)?;
     Ok(out)
 }
 
@@ -703,7 +701,7 @@ mod tests {
             (&on_grid, Eq), (&off_grid, Eq), (&off_grid, Ne), (&on_grid, Ne),
             (&on_grid, Le), (&on_grid, Lt), (&on_grid, Ge), (&on_grid, Gt),
         ] {
-            let _g = crate::materialization::fail_next_alloc_vec(0);
+            let _g = crate::budget::fail_next_alloc_vec(0);
             assert!(matches!(grid.compare_values(values.into_iter(), op), Err(VolasError::Memory(_))));
         }
     }
@@ -713,7 +711,6 @@ pub mod civil;
 mod format;
 pub use format::{Strftime, StrftimeFunded};
 pub use parse::{DatetimeParseErrors, Strptime, StrptimeFunded};
-pub(crate) use parse::StrptimeLayout;
 mod parse;
 pub use civil::Civil;
 

@@ -111,30 +111,6 @@ impl Column {
         }
     }
 
-    /// Admit only the newly allocated backing buffers of `self` that are not
-    /// shared with `input` or `operand`.
-    pub(crate) fn admit_new_storage_in(
-        &self,
-        input: &Column,
-        operand: Option<&Column>,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<()> {
-        let out_id = self.storage_identity();
-        let in_id = input.storage_identity();
-        let op_id = operand.map(Column::storage_identity);
-        let shares_data = |id: ColumnIdentity| {
-            id.1 == out_id.1 && id.2 == out_id.2 && id.4 == out_id.4
-        };
-        if !shares_data(in_id) && !op_id.is_some_and(shares_data) {
-            dispatch_fixed_buffer!(&self.data, values => values.admit_storage_in(scope), Str(values) => values.admit_storage_in(scope))?;
-        }
-        let shares_mask = |id: ColumnIdentity| id.3.is_some() && id.3 == out_id.3;
-        if !shares_mask(in_id) && !op_id.is_some_and(shares_mask) {
-            self.validity.admit_storage_in(scope)?;
-        }
-        Ok(())
-    }
-
     /// Capacity of the owned or shared backing allocations held by this column.
     #[doc(hidden)]
     pub fn allocated_bytes(&self) -> u128 {
@@ -225,67 +201,6 @@ impl Column {
         Ok(!ready || self.validity.growth_needs_staging(self.len(), added, has_missing, replacement)?)
     }
 
-    /// Prepare COW and allocation before index/replacement/cache publication.
-    /// Values and input facts stay unchanged, including on a reservation error.
-    pub(crate) fn prepare_growth_in_budget(
-        &mut self,
-        added: usize,
-        source: Option<&Column>,
-        cell: Option<usize>,
-        replaces: bool,
-        budget: &mut crate::MemoryBudget,
-    ) -> Result<()> {
-        let str_bytes = source_str_bytes(source, cell);
-        let missing = missing(source, cell);
-        let replacement = replacement_valid(source, cell, replaces);
-        if !self.frame_growth_needs_staging(added, str_bytes, missing, replacement)? {
-            self.validity.mark_growth_prepared();
-            return Ok(());
-        }
-        let mut scope = budget.scope();
-        let mut staged = self.clone();
-        {
-            let mut sink = scope.sink("column growth");
-            staged.prepare_growth_in(added, str_bytes, missing, replacement, &mut sink)?;
-        }
-        *self = staged;
-        scope.commit();
-        Ok(())
-    }
-
-    pub(crate) fn row_growth_plan_bytes(
-        &self, added: usize, source: Option<&Self>, replaces: bool,
-    ) -> Result<(bool, u128)> {
-        let bytes = source_str_bytes(source, None);
-        let missing = missing(source, None);
-        let replacement = replacement_valid(source, None, replaces);
-        if !self.frame_growth_needs_staging(added, bytes, missing, replacement)? {
-            return Ok((false, 0));
-        }
-        let len = self.len();
-        let data_bytes = dispatch_fixed_buffer!(
-            &self.data,
-            buffer => buffer.growth_bytes_after_clone(written_from(len, replaces), added)?,
-            Str(buffer) => {
-                let net = str_net_growth(buffer, bytes, replaces);
-                let (offsets, data) = buffer.buffers();
-                let last = written_from(len, replaces);
-                let off_bytes = offsets.growth_bytes_after_clone(last.saturating_add(1), added)?;
-                let data_start = offsets.get(last).map_or(data.len(), |&offset| offset as usize);
-                let data_bytes = if buffer.releases_empty_payload(added, net, replaces) {
-                    0
-                } else {
-                    data.growth_bytes_after_clone(data_start, net)?
-                };
-                off_bytes.saturating_add(data_bytes)
-            }
-        );
-        let validity_bytes = self
-            .validity
-            .growth_bytes_for_edit_after_clone(len, added, missing, replacement)?;
-        Ok((true, data_bytes.saturating_add(validity_bytes)))
-    }
-
     /// Payload-only row growth bytes (omits AR6 header bookkeeping under M20).
     pub(crate) fn row_growth_payload_bytes(
         &self,
@@ -323,73 +238,14 @@ impl Column {
         } else {
             let total = len
                 .checked_add(added)
-                .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
-            let target = crate::materialization::growth_capacity(
+                .ok_or_else(|| crate::budget::capacity_overflow("validity words"))?;
+            let target = crate::budget::growth_capacity(
                 crate::validity::words_for(len),
                 crate::validity::words_for(total),
             );
             (target as u128).saturating_mul(8)
         };
         Ok((true, data_bytes.saturating_add(validity_bytes)))
-    }
-
-    pub(crate) fn stage_row_growth_in(
-        &self,
-        added: usize,
-        source: Option<&Self>,
-        replaces: bool,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Option<Self>> {
-        let bytes = source_str_bytes(source, None);
-        let missing = missing(source, None);
-        let replacement = replacement_valid(source, None, replaces);
-        if !self.frame_growth_needs_staging(added, bytes, missing, replacement)? {
-            return Ok(None);
-        }
-        let mut column = self.clone();
-        column.prepare_growth_in(added, bytes, missing, replacement, sink)?;
-        Ok(Some(column))
-    }
-
-    pub(crate) fn stage_fold_growth(
-        &mut self,
-        added: usize,
-        str_bytes: usize,
-        has_missing: bool,
-        replacement: Option<bool>,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Option<Self>> {
-        let mut sink = scope.sink("column growth");
-        let out = if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replacement)? {
-            self.prepare_growth_in(added, str_bytes, has_missing, replacement, &mut sink)?;
-            None
-        } else {
-            let mut staged = self.clone();
-            staged.prepare_growth_in(added, str_bytes, has_missing, replacement, &mut sink)?;
-            Some(staged)
-        };
-        Ok(out)
-    }
-
-    fn prepare_growth_in(
-        &mut self,
-        added: usize,
-        bytes: usize,
-        missing: bool,
-        replacement: Option<bool>,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<()> {
-        let replaces = replacement.is_some();
-        let len = self.len();
-        dispatch_fixed_buffer!(
-            &mut self.data,
-            buffer => reserve_buffer_in(buffer, written_from(len, replaces), added, sink)?,
-            Str(buffer) => {
-                let net = str_net_growth(buffer, bytes, replaces);
-                buffer.prepare_growth_in(added, net, replaces, sink)?;
-            }
-        );
-        self.validity.prepare_growth_in(len, added, missing, replacement, sink)
     }
 
     pub(crate) fn prepare_growth_funded(
@@ -458,36 +314,9 @@ impl Column {
         self.validity.mark_growth_prepared();
     }
 
-    /// Bytes required to make rows
-    /// from `from` on (and their validity mask) exclusively writable.
-    #[doc(hidden)]
-    pub fn scatter_growth_bytes(&self, from: usize, has_missing: bool) -> Result<u128> {
-        let len = self.len();
-        crate::bounds::check_start(from, len, "scatter start")?;
-        let data_bytes = self.scatter_value_growth_bytes(from)?;
-        Ok(data_bytes.saturating_add(self.validity.scatter_growth_bytes(len, from, has_missing)?))
-    }
-
-    pub(crate) fn scatter_value_growth_bytes(&self, from: usize) -> Result<u128> {
-        dispatch_fixed_buffer!(
-            &self.data,
-            b => b.growth_bytes(from, 0),
-            Str(_s) => Err(VolasError::DType("cannot scatter in place into a string column".into()))
-        )
-    }
-
     pub(crate) fn finish_growth(&mut self) {
         self.validity.finish_growth();
     }
-}
-
-pub(crate) fn reserve_buffer_in<T: crate::Element>(
-    buf: &mut Buffer<T>,
-    from: usize,
-    additional: usize,
-    sink: &mut crate::AllocSink<'_, '_>,
-) -> Result<()> {
-    buf.try_reserve_from_in(from, additional, sink)
 }
 
 pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
@@ -495,18 +324,6 @@ pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
         DType::F64 | DType::I64 | DType::Datetime => 8,
         DType::F32 | DType::I32 => 4,
         DType::Bool => 1,
-        DType::Utf8 => 0,
-    }
-}
-
-pub(crate) fn fixed_buffer_bytes(dtype: DType, len: usize) -> u128 {
-    use crate::materialization::{AllocLayout as _, BufferLayout};
-    match dtype {
-        DType::F64 => BufferLayout::<f64>::new(len).exact_bytes().unwrap_or(u128::MAX),
-        DType::F32 => BufferLayout::<f32>::new(len).exact_bytes().unwrap_or(u128::MAX),
-        DType::I64 | DType::Datetime => BufferLayout::<i64>::new(len).exact_bytes().unwrap_or(u128::MAX),
-        DType::I32 => BufferLayout::<i32>::new(len).exact_bytes().unwrap_or(u128::MAX),
-        DType::Bool => BufferLayout::<bool>::new(len).exact_bytes().unwrap_or(u128::MAX),
         DType::Utf8 => 0,
     }
 }
@@ -521,13 +338,13 @@ mod tests {
         assert!(matches!(buffer.try_reserve(usize::MAX), Err(VolasError::Overflow(_))));
         assert_eq!(buffer, before);
         let mut validity = Validity::dense();
-        let mut budget = crate::MemoryBudget::tracked();
-        let mut scope = budget.scope();
+        let budget = crate::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "validity growth").unwrap();
         assert!(matches!(
-            validity.prepare_growth_funded(usize::MAX, 1, true, None, &mut scope),
+            validity.prepare_growth_ar7(usize::MAX, 1, true, None, &mut res),
             Err(VolasError::Overflow(_))
         ));
-        drop(scope);
+        drop(res);
         assert_eq!(validity, Validity::dense());
     }
 }

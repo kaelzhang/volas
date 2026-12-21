@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use volas_core::budget::{
-    try_alloc_exact_string, try_alloc_exact_vec, BudgetArg, MemoryBudget,
+    try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget,
 };
 use volas_core::index::{RowSelection as CoreSelection, RowStride};
 use volas_core::{CastTarget, DataFrame, Tz, VolasError};
@@ -45,10 +45,9 @@ impl LiveFrame {
         &self,
         start: usize,
         end: usize,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.slice_rows_funded(start, end, &budget)
+        self.slice_rows_funded(start, end, budget)
     }
 
     pub(super) fn slice_rows_funded(
@@ -73,9 +72,8 @@ impl LiveFrame {
     pub fn select_rows(
         &self,
         selection: RowSelection<'_>,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
         let view = self.visible_view();
         let len = view.height();
         let check_range = |range: Range<usize>| {
@@ -90,7 +88,7 @@ impl LiveFrame {
         let selection = match selection {
             RowSelection::Contiguous(range) => {
                 let (start, end) = check_range(range)?;
-                let mut next = self.slice_rows_funded(start, end, &budget)?;
+                let mut next = self.slice_rows_funded(start, end, budget)?;
                 next.window = None;
                 return Ok(next);
             }
@@ -124,7 +122,7 @@ impl LiveFrame {
         };
         if let Some((first, end)) = selection.contiguous_range() {
             let (start, end) = check_range(first..end)?;
-            let mut next = self.slice_rows_funded(start, end, &budget)?;
+            let mut next = self.slice_rows_funded(start, end, budget)?;
             next.window = None;
             return Ok(next);
         }
@@ -132,7 +130,7 @@ impl LiveFrame {
             CoreSelection::Stride(stride) => {
                 let (first, count, step) = stride.parts();
                 let phys_first = view.phys_start().as_usize() + first;
-                self.take_data_stride_funded(RowStride::new(phys_first, count, step), &budget)?
+                self.take_data_stride_funded(RowStride::new(phys_first, count, step), budget)?
             }
             CoreSelection::Positions(positions) => {
                 let mut res = budget.try_reserve(0, "physical row positions")?;
@@ -147,7 +145,7 @@ impl LiveFrame {
                         .ok_or_else(|| VolasError::Index("row selection is out of bounds".into()))?;
                     physical.push(phys.as_usize());
                 }
-                let out = self.take_data_funded(&physical, &budget);
+                let out = self.take_data_funded(&physical, budget);
                 drop(physical);
                 drop(res);
                 out?
@@ -160,7 +158,7 @@ impl LiveFrame {
             .map(|forming| forming.relabelled(&data, &mut b))
             .transpose()?
             .flatten();
-        let mut next = Self::new_funded(data, &budget)?;
+        let mut next = Self::new_funded(data, budget)?;
         next.forming = forming.map(Box::new);
         Ok(next)
     }
@@ -168,9 +166,8 @@ impl LiveFrame {
     pub fn project_columns(
         &self,
         columns: &[&str],
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
         let frame = {
             let mut res = budget.try_reserve(0, "projected column names")?;
             let mut names = try_alloc_exact_vec::<String>(
@@ -190,12 +187,12 @@ impl LiveFrame {
             }) {
                 let phys = self.visible_view().phys_range();
                 self.frame
-                    .project_funded(&names, phys.start, phys.end, &budget)
+                    .project_funded(&names, phys.start, phys.end, budget)
                     .map_err(ServiceError::from)
             } else {
-                let mut staged = self.clone_untracked(&budget)?;
+                let mut staged = self.clone_untracked(budget)?;
                 staged
-                    .materialize_projection(&names, None, &budget)
+                    .materialize_projection(&names, None, budget)
                     .map(|(df, _)| df)
             };
             drop(names);
@@ -208,7 +205,7 @@ impl LiveFrame {
             .as_ref()
             .map(|forming| forming.projected(&frame, &mut b))
             .transpose()?;
-        let mut next = Self::new_funded(frame, &budget)?;
+        let mut next = Self::new_funded(frame, budget)?;
         next.forming = forming.map(Box::new);
         Ok(next)
     }
@@ -216,9 +213,8 @@ impl LiveFrame {
     pub fn edit(
         &self,
         edit: FrameEdit<'_>,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
         if let FrameEdit::DropColumns(names) = edit {
             if let Some(cause) = self.stale_cause() {
                 if !names
@@ -232,18 +228,18 @@ impl LiveFrame {
                     }));
                 }
             }
-            let mut source = self.clone_untracked(&budget)?;
+            let mut source = self.clone_untracked(budget)?;
             for name in self.frame.names() {
                 if self.is_computed(name) && !names.contains(&name.as_str()) {
-                    source.refresh_cached_funded(Some(name), &budget)?;
+                    source.refresh_cached_funded(Some(name), budget)?;
                 }
             }
-            let selected = source.drop_columns_funded(names, &budget)?;
+            let selected = source.drop_columns_funded(names, budget)?;
             let phys = selected.visible_view().phys_range();
-            let mut next = selected.slice_rows_funded(phys.start, phys.end, &budget)?;
+            let mut next = selected.slice_rows_funded(phys.start, phys.end, budget)?;
             next.window = None;
             if let Some(forming) = self.forming.as_ref() {
-                let data = next.data_frame_funded(&budget)?;
+                let data = next.data_frame_funded(budget)?;
                 let mut b = budget.clone();
                 next.forming = Some(Box::new(forming.projected(&data, &mut b)?));
             }
@@ -251,7 +247,7 @@ impl LiveFrame {
         }
 
         let phys = self.visible_view().phys_range();
-        let base = self.data_slice_funded(phys.start, phys.end, &budget)?;
+        let base = self.data_slice_funded(phys.start, phys.end, budget)?;
         let resolve = |name: &str| {
             super::namespace::data_column_name_in(&base, name, false)
                 .ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))
@@ -269,7 +265,7 @@ impl LiveFrame {
                         }
                     }
                 }
-                let frame = base.rename_funded(&mapping, &budget)?;
+                let frame = base.rename_funded(&mapping, budget)?;
                 let mut b = budget.clone();
                 let forming = self
                     .forming
@@ -279,13 +275,13 @@ impl LiveFrame {
                 (frame, forming)
             }
             FrameEdit::SetIndex(name) => {
-                let frame = base.set_index_funded(&resolve(name)?, &budget)?;
-                let forming = self.relabel_forming(&frame, &budget)?;
+                let frame = base.set_index_funded(&resolve(name)?, budget)?;
+                let forming = self.relabel_forming(&frame, budget)?;
                 (frame, forming)
             }
             FrameEdit::ResetIndex { label } => {
-                let frame = base.reset_index_funded(label, &budget)?;
-                let forming = self.relabel_forming(&frame, &budget)?;
+                let frame = base.reset_index_funded(label, budget)?;
+                let forming = self.relabel_forming(&frame, budget)?;
                 (frame, forming)
             }
             FrameEdit::Rezone(tz) => {
@@ -299,7 +295,7 @@ impl LiveFrame {
                 (frame, forming)
             }
             FrameEdit::Localize(tz) => {
-                let frame = base.tz_localize_funded(tz.clone(), &budget)?;
+                let frame = base.tz_localize_funded(tz.clone(), budget)?;
                 let forming = if let Some(forming) = self.forming.as_ref() {
                     let mut b = budget.clone();
                     forming.rezoned(&frame, &mut b, |bars, b| {
@@ -325,16 +321,16 @@ impl LiveFrame {
                     let name = resolve(name)?;
                     selected.push((base.require_column_pos(&name)?, *target));
                 }
-                let frame_res = cast_columns_funded(&base, &selected, role, &budget);
+                let frame_res = cast_columns_funded(&base, &selected, role, budget);
                 drop(selected);
                 drop(res);
                 let frame = frame_res?;
-                let forming = self.relabel_forming(&frame, &budget)?;
+                let forming = self.relabel_forming(&frame, budget)?;
                 (frame, forming)
             }
             FrameEdit::DropColumns(_) => unreachable!("drop continues the existing series"),
         };
-        let mut live = Self::new_funded(frame, &budget)?;
+        let mut live = Self::new_funded(frame, budget)?;
         live.forming = forming.map(Box::new);
         Ok(live)
     }
@@ -356,11 +352,10 @@ impl LiveFrame {
         &self,
         target: TimeFrame,
         spec: AggSpec,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
         let phys = self.visible_view().phys_range();
-        let data = self.data_slice_funded(phys.start, phys.end, &budget)?;
+        let data = self.data_slice_funded(phys.start, phys.end, budget)?;
         spec.check(&data)?;
         if let Some(forming) = self.forming.as_ref() {
             forming.check_coarsen(target)?;
@@ -379,7 +374,7 @@ impl LiveFrame {
             _ => Cumulator::from_frame_in_budget(&data, target, spec, &mut b)?
                 .into_parts(&mut b)?,
         };
-        let mut next = Self::new_funded(frame, &budget)?;
+        let mut next = Self::new_funded(frame, budget)?;
         next.forming = forming.map(Box::new);
         Ok(next)
     }

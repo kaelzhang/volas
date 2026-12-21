@@ -5,7 +5,7 @@
 
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_schema::Field;
-use volas_core::budget::{BudgetArg, MemoryBudget};
+use volas_core::budget::MemoryBudget;
 use volas_core::{Column, Result};
 
 pub use crate::import::ArrowInput;
@@ -19,10 +19,9 @@ pub fn column_to_c_data(column: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSch
 /// Export owned C Data handles whose allocations stay funded through release.
 pub fn column_to_c_data_in(
     column: &Column,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    let ar7 = budget.ar7_budget();
-    crate::export::export_column(column, &ar7)
+    crate::export::export_column(column, budget)
 }
 
 /// Just the C-Data schema for a column (the `__arrow_c_schema__` half).

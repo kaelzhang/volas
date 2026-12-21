@@ -193,8 +193,9 @@ fn offset_suffix_forms() {
 }
 
 fn explicit_utc(text: &str, format: &str) -> crate::Result<i64> {
-    let mut budget = crate::MemoryBudget::tracked();
-    Ok(crate::datetime::Strptime::new_in_budget(format, &mut budget)?
-        .parse_in_budget(text, &crate::Tz::Utc, crate::DatetimeParseErrors::Raise, &mut budget)?
+    let budget = crate::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "strptime test")?;
+    Ok(crate::datetime::Strptime::new_funded(format, &mut res)?
+        .parse_funded(text, &crate::Tz::Utc, crate::DatetimeParseErrors::Raise, &mut res)?
         .expect("strict explicit parse yields an instant"))
 }

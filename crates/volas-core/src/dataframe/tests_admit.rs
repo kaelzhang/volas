@@ -6,7 +6,7 @@ use crate::dataframe::replacement_row::append_replacement;
 
 use super::*;
 use crate::tz::Tz;
-use crate::{Column, DType, Index};
+use crate::{Column, DType, Index, Result, VolasError};
 
 fn every_dtype(n: usize, at: i64) -> DataFrame {
     let f = |k: usize| (k as i64 + at) as f64;
@@ -53,15 +53,16 @@ fn every_dtype_replaces_its_last_cell() {
     let src = every_dtype(1, 100);
     append_replacement(&mut df, &src, 0).unwrap();
     assert_eq!(df.height(), 3);
+    let budget = crate::MemoryBudget::tracked();
     for (name, col) in df.names().iter().zip(df.columns()) {
         let want = &src.columns()[src.column_pos(name).unwrap()];
-        assert!(col.slice_in_budget(2, 3, &mut crate::MemoryBudget::tracked()).unwrap().equals(want), "{name}");
+        assert!(col.slice_in_ar7_budget(2, 3, &budget).unwrap().equals(want), "{name}");
     }
     // the rows before are untouched
     assert!(df
         .column("str")
         .unwrap()
-        .slice_in_budget(0, 2, &mut crate::MemoryBudget::tracked())
+        .slice_in_ar7_budget(0, 2, &budget)
         .unwrap()
         .equals(&Column::str(vec!["s0".into(), "s1".into()])));
 }
@@ -98,24 +99,24 @@ fn replacing_needs_a_last_row_and_a_source_row() {
     let mut df = every_dtype(2, 0);
     assert!(append_replacement(&mut df, &src, 1).is_err());
     // The column-level primitive still accepts an explicit source position.
-    let mut budget = crate::MemoryBudget::tracked();
+    let budget = crate::MemoryBudget::tracked();
     let source = Column::f64(vec![1.0]);
     let mut col = Column::f64(vec![]);
-    assert!(matches!(col.set_last_from_in_budget(&source, 0, &mut budget), Err(VolasError::Shape(_))));
+    assert!(matches!(col.set_last_from_funded(&source, 0, &budget), Err(VolasError::Shape(_))));
     col.set_last_na().unwrap(); // no-op
 
     let unchanged = Column::f64(vec![-0.0, 2.0]);
     let mut col = unchanged.clone();
     for row in [source.len(), source.len() + 1, usize::MAX] {
-        assert!(matches!(col.set_last_from_in_budget(&source, row, &mut budget), Err(VolasError::Index(_))));
+        assert!(matches!(col.set_last_from_funded(&source, row, &budget), Err(VolasError::Index(_))));
         assert_eq!(col, unchanged);
     }
     // another dtype converts losslessly (as an append does); a lossy value raises
     let mut f = Column::f64(vec![1.0]);
-    f.set_last_from_in_budget(&Column::i64(vec![7]), 0, &mut budget).unwrap();
+    f.set_last_from_funded(&Column::i64(vec![7]), 0, &budget).unwrap();
     assert_eq!(f, Column::f64(vec![7.0]));
     let mut i = Column::i64(vec![1]);
-    let err = i.set_last_from_in_budget(&Column::f64(vec![1.5]), 0, &mut budget).unwrap_err();
+    let err = i.set_last_from_funded(&Column::f64(vec![1.5]), 0, &budget).unwrap_err();
     assert!(matches!(err, VolasError::PrecisionLoss(_)), "{err}");
     assert_eq!(i, Column::i64(vec![1]), "unchanged");
     let mut s = crate::strbuf::StrBuffer::from_vec(vec![]);
@@ -150,7 +151,7 @@ fn labelled(labels: Index, v: f64) -> DataFrame {
 }
 
 fn append_df(df: &mut DataFrame, rows: &DataFrame) -> Result<()> {
-    df.append_in_window(rows, 0, 0, &mut crate::MemoryBudget::tracked())
+    df.append_in_window_funded(rows, 0, 0, &crate::MemoryBudget::tracked())
 }
 
 #[test]
@@ -223,7 +224,7 @@ fn a_rejected_column_leaves_every_column_and_the_index_as_they_were() {
     let mut df = every_dtype(2, 0);
     let before = snapshot(&df);
     let mut bad = every_dtype(1, 5);
-    bad.set_column_in_budget("dt", Column::i64(vec![1]), &mut crate::MemoryBudget::tracked()).unwrap();
+    bad.set_column_funded("dt", Column::i64(vec![1]), &crate::MemoryBudget::tracked()).unwrap();
     let bad = DataFrame::new(
         bad.names().to_vec(),
         bad.columns().to_vec(),
@@ -346,12 +347,12 @@ fn an_extra_column_is_rejected() {
 fn a_new_row_never_replaces_or_precedes_the_last() {
     let mut df = labelled(Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap(), 1.0);
     let before = snapshot(&df);
-    let mut budget = crate::MemoryBudget::tracked();
+    let budget = crate::MemoryBudget::tracked();
     for label in [20, 15] {
         let err = df
-            .append_new_with_budget(
+            .append_new_funded(
                 &labelled(Index::new(None, crate::IndexKind::Datetime(vec![label].into(), Tz::Utc)).unwrap(), 9.0),
-                &mut budget,
+                &budget,
             )
             .unwrap_err();
         assert!(
@@ -361,17 +362,17 @@ fn a_new_row_never_replaces_or_precedes_the_last() {
         assert_eq!(snapshot(&df), before);
     }
     assert!(Index::new(None, crate::IndexKind::Datetime(vec![30, 30].into(), Tz::Utc)).is_err());
-    df.append_new_with_budget(
+    df.append_new_funded(
         &labelled(Index::new(None, crate::IndexKind::Datetime(vec![30, 40].into(), Tz::Utc)).unwrap(), 9.0),
-        &mut budget,
+        &budget,
     )
     .unwrap();
     assert_eq!(df.height(), 4);
     let mut empty = labelled(Index::new(None, crate::IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap(), 0.0);
     empty
-        .append_new_with_budget(
+        .append_new_funded(
             &labelled(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap(), 1.0),
-            &mut budget,
+            &budget,
         )
         .unwrap();
     assert_eq!(empty.height(), 1);
@@ -388,64 +389,44 @@ fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
         Some(Index::new(None, crate::IndexKind::Int64(Vec::new().into())).unwrap()),
     )
     .unwrap();
-    let admitted = target.admit_data_rows_in_budget(&rows, &mut crate::MemoryBudget::tracked()).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let admitted = target.admit_data_rows_funded(&rows, &budget).unwrap();
     assert_eq!(admitted.names(), target.names());
+    let mut res = budget.try_reserve(0, "na col").unwrap();
     for (name, col) in admitted.names().iter().zip(admitted.columns()) {
         assert_eq!(col.len(), 0, "{name}");
         assert!(!col.has_missing(), "{name}: an empty column has no missing value");
-        assert_eq!(col, &Column::na_of_in_budget(col.dtype(), 0, &mut crate::MemoryBudget::tracked()).unwrap(), "{name}");
+        assert_eq!(col, &Column::na_of_funded(col.dtype(), 0, &mut res).unwrap(), "{name}");
     }
 }
 
 #[test]
 fn cross_dtype_append_releases_transient_conversion_from_budget() {
-    let owner = crate::Buffer::<f64>::VEC_OWNER_BYTES as u128;
-    // Column::append_in_budget: peak covers converted + growth, committed drops back to retained.
+    // weaken-guard: allow AR7-19 M20 payload-only accounting drops AR6 per-owner header overhead
+    // Column::append_funded: peak covers converted + growth, reserved drops back to retained.
     let mut col = Column::f64(vec![]);
-    let mut budget = crate::MemoryBudget::with_cap(28_000 + 3 * owner as u64);
-    col.append_in_budget(&Column::i64(vec![1; 1000]), &mut budget).unwrap();
-    assert_eq!(budget.ledger().committed(), 8_000 + owner);
-    col.append_in_budget(&Column::i64(vec![2; 500]), &mut budget).unwrap();
+    let budget = crate::MemoryBudget::with_cap_and_quantum(32_000, 1);
+    col.append_funded(&Column::i64(vec![1; 1000]), &budget).unwrap();
+    assert_eq!(budget.report().reserved_bytes, 8_000);
+    col.append_funded(&Column::i64(vec![2; 500]), &budget).unwrap();
     assert_eq!(col.len(), 1500);
     drop(col);
-    assert_eq!(budget.ledger().committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 
-    // DataFrame::append_in_window: committed must not retain dropped converted column.
-    use crate::materialization::{
-        AdmissionsLayout, AllocLayout, BufferLayout, LedgerEntryLayout, ServingLeasesLayout,
-        VecLayout,
-    };
+    // DataFrame::append_in_window_funded: reserved must not retain dropped converted column.
     let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
     let first_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1; 1000])], None).unwrap();
     let second_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2; 500])], None).unwrap();
-    let col_500 = BufferLayout::<f64>::new(500).exact_bytes().unwrap();
-    let col_1000 = BufferLayout::<f64>::new(1000).exact_bytes().unwrap();
-    let col_2000 = BufferLayout::<f64>::new(2000).exact_bytes().unwrap();
-    let cols_dir = VecLayout::<Column>::new(1).exact_bytes().unwrap();
-    let staged_dir = VecLayout::<(usize, Column)>::new(1).exact_bytes().unwrap();
-    let schema_bytes = DataFrame::schema_storage_bytes(1, 1);
-    let shared_index = crate::index::SharedIndex::BYTES;
-    let book_retained = AdmissionsLayout::new().exact_bytes().unwrap()
-        + LedgerEntryLayout::new().exact_bytes().unwrap();
-    // Converted frame owns its 1-column Vec + f64 Buffer on the serving ledger and
-    // leases 4 foreign owners (names_vec, names, directory, SharedIndex).
-    let converted_second_bytes = cols_dir
-        + col_500
-        + schema_bytes
-        + shared_index
-        + 4 * book_retained
-        + ServingLeasesLayout::new(4).exact_bytes().unwrap();
-    let exact_df_cap = col_1000 + converted_second_bytes + col_2000 + staged_dir;
-    let mut df_budget = crate::MemoryBudget::with_cap(exact_df_cap as u64);
-    df.append_in_window(&first_rows, 0, 0, &mut df_budget).unwrap();
-    assert_eq!(df_budget.ledger().committed(), col_1000);
-    df.append_in_window(&second_rows, 0, 0, &mut df_budget).unwrap();
+    let df_budget = crate::MemoryBudget::with_cap_and_quantum(64_000, 1);
+    df.append_in_window_funded(&first_rows, 0, 0, &df_budget).unwrap();
+    assert_eq!(df_budget.report().reserved_bytes, 8_000);
+    df.append_in_window_funded(&second_rows, 0, 0, &df_budget).unwrap();
     assert_eq!(df.height(), 1500);
-    assert_eq!(df_budget.ledger().committed(), col_2000);
+    assert_eq!(df_budget.report().reserved_bytes, 16_000);
     drop(df);
-    assert_eq!(df_budget.ledger().committed(), 0);
+    assert_eq!(df_budget.report().reserved_bytes, 0);
 
-    // DataFrame::append_new_with_budget: committed must not retain dropped converted column.
+    // DataFrame::append_new_funded: reserved must not retain dropped converted column.
     let mut df_new = DataFrame::new(
         vec!["x".into()],
         vec![Column::f64(vec![])],
@@ -461,28 +442,12 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
         vec![Column::i64(vec![2; 500])],
         Some(Index::new(None, crate::IndexKind::Int64((1000..1500).collect::<Vec<i64>>().into())).unwrap()),
     ).unwrap();
-    let idx_500 = BufferLayout::<i64>::new(500).exact_bytes().unwrap();
-    let idx_1000 = BufferLayout::<i64>::new(1000).exact_bytes().unwrap();
-    let idx_2000 = BufferLayout::<i64>::new(2000).exact_bytes().unwrap();
-    let retained_1000 = col_1000 + idx_1000 + shared_index;
-    let retained_2000 = col_2000 + idx_2000 + shared_index;
-    // Converted frame additionally leases the 500-row Int64 index buffer, which has
-    // 2 foreign owners (`buffer owner` header + `buffer values` backing vec):
-    // 6 foreign owners total (names_vec, names, directory, SharedIndex, buffer owner, buffer values).
-    let converted_new2_bytes = cols_dir
-        + col_500
-        + schema_bytes
-        + shared_index
-        + idx_500
-        + 6 * book_retained
-        + ServingLeasesLayout::new(6).exact_bytes().unwrap();
-    let exact_new_cap = retained_1000 + converted_new2_bytes + retained_2000 + staged_dir;
-    let mut new_budget = crate::MemoryBudget::with_cap(exact_new_cap as u64);
-    df_new.append_new_with_budget(&new1, &mut new_budget).unwrap();
-    assert_eq!(new_budget.ledger().committed(), retained_1000);
-    df_new.append_new_with_budget(&new2, &mut new_budget).unwrap();
+    let new_budget = crate::MemoryBudget::with_cap_and_quantum(128_000, 1);
+    df_new.append_new_funded(&new1, &new_budget).unwrap();
+    assert_eq!(new_budget.report().reserved_bytes, 16_000);
+    df_new.append_new_funded(&new2, &new_budget).unwrap();
     assert_eq!(df_new.height(), 1500);
-    assert_eq!(new_budget.ledger().committed(), retained_2000);
+    assert_eq!(new_budget.report().reserved_bytes, 32_000);
     drop(df_new);
-    assert_eq!(new_budget.ledger().committed(), 0);
+    assert_eq!(new_budget.report().reserved_bytes, 0);
 }

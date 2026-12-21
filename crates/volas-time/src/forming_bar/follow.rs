@@ -1,6 +1,6 @@
 use std::mem::size_of;
 
-use volas_core::budget::{try_alloc_exact_vec, BudgetArg, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
 use volas_core::{Column, CombineOp, DataFrame, Result, VolasError};
 
 use crate::agg::check_display_dtype;
@@ -20,9 +20,8 @@ impl FormingBar {
         before: Option<&DataFrame>,
         after: Option<&DataFrame>,
         empty_next: Option<&DataFrame>,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<(), TimeError> {
-        let budget = budget.ar7_budget();
         self.prepare_funded(
             FormingEdit::Follow {
                 before,
@@ -30,7 +29,7 @@ impl FormingBar {
                 empty_next,
             },
             |_, _| Ok(()),
-            &budget,
+            budget,
         )?
         .land();
         Ok(())

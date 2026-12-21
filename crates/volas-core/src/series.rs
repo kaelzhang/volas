@@ -2,11 +2,11 @@
 
 use crate::index::SharedIndex;
 
+use crate::budget::MemoryBudget;
 use crate::column::Column;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::index::Index;
-use crate::materialization::MemoryBudget;
 
 /// A one-dimensional, named, indexed column with opaque structure.
 ///
@@ -106,101 +106,7 @@ impl Series {
     /// dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
         self.data
-            .scatter_in_budget(positions, values, &mut MemoryBudget::tracked())
-    }
-
-    #[doc(hidden)]
-    pub fn scatter_in_budget(
-        &mut self, positions: &[usize], values: &Column, budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        self.data.scatter_in_budget(positions, values, budget)
-    }
-
-    /// Drop missing values and preserve the labels at the retained positions.
-    #[doc(hidden)]
-    pub fn drop_missing(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let count = self.len() - self.data.null_count();
-        if count == self.len() {
-            return Ok(self.clone());
-        }
-        let role = "drop missing series bytes";
-        let mut scope = budget.scope();
-        let positions_bytes = (count as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
-        let data_payload = if let crate::ColumnView::Str(values, _) = self.data.view() {
-            (0..self.len())
-                .filter(|&i| self.data.is_valid(i))
-                .map(|i| values.get(i).len() as u128)
-                .sum()
-        } else {
-            0
-        };
-        let data_peak = crate::column::selection::admitted_peak_bytes(
-            self.data.dtype(),
-            count,
-            false,
-            false,
-            data_payload,
-        );
-        let index_peak = match self.index.kind() {
-            crate::IndexKind::Str(values) => {
-                let label_bytes: u128 = (0..self.len())
-                    .filter(|&i| self.data.is_valid(i))
-                    .map(|i| values.get(i).len() as u128)
-                    .sum();
-                crate::column::selection::admitted_peak_bytes(crate::DType::Utf8, count, false, false, label_bytes)
-            }
-            _ => crate::column::selection::admitted_peak_bytes(crate::DType::I64, count, false, false, 0),
-        };
-        let shared_index_bytes = SharedIndex::BYTES
-            .saturating_add(self.index.name().map_or(0, |name| name.len() as u128));
-        let total_peak = positions_bytes
-            .saturating_add(data_peak)
-            .saturating_add(index_peak)
-            .saturating_add(shared_index_bytes);
-        struct DropnaLayout<'a> {
-            series: &'a Series,
-            count: usize,
-            total_peak: u128,
-        }
-        impl crate::materialization::AllocLayout for DropnaLayout<'_> {
-            type Output = (Column, SharedIndex);
-            fn exact_bytes(&self) -> Result<u128> {
-                Ok(self.total_peak)
-            }
-            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<(Column, SharedIndex)> {
-                let mut retained = sink.vec::<usize>(self.count)?;
-                for i in 0..self.series.len() {
-                    if self.series.data.is_valid(i) {
-                        retained.try_push(i, sink)?;
-                    }
-                }
-                let index = self.series.index.gather_in(retained.as_slice().iter().copied(), sink)?;
-                let data = self.series.data.gather_in(retained.as_slice().iter().copied(), sink)?;
-                let index = SharedIndex::try_new_in(index, sink)?;
-                Ok((data, index))
-            }
-        }
-        let mut plan = crate::materialization::AllocPlan::empty();
-        let tok = plan.output(DropnaLayout { series: self, count, total_peak })?;
-        let funded = plan.fund(&mut scope, role, count)?;
-        let (data, index) = funded.alloc(tok)?;
-        drop(funded);
-        index.admit_storage_in(&mut scope)?;
-        let result = Self::new(self.name.clone(), data, index)?;
-        scope.commit();
-        Ok(result)
-    }
-
-    /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
-    /// timezone when `tz` is `None`), returning a new Series.
-    #[doc(hidden)]
-    pub fn tz_localize(&self, tz: Option<crate::Tz>, budget: &mut MemoryBudget) -> Result<Series> {
-        let mut scope = budget.scope();
-        let index = self.index.tz_localize_in_budget(tz, scope.budget_mut())?;
-        let shared = SharedIndex::try_new_in_budget(index, scope.budget_mut())?;
-        let result = Series::new(self.name.clone(), self.data.clone(), shared)?;
-        scope.commit();
-        Ok(result)
+            .scatter_funded(positions, values, &MemoryBudget::tracked())
     }
 
     /// Change an aware `DatetimeIndex`'s display timezone without moving any
@@ -209,36 +115,6 @@ impl Series {
     pub fn tz_convert(&self, tz: crate::Tz) -> Result<Series> {
         let index = self.index.tz_convert(tz)?;
         Series::new(self.name.clone(), self.data.clone(), SharedIndex::try_new(index)?)
-    }
-
-    /// Decompose a `datetime64[ns]` Series into an ISO calendar `DataFrame`
-    /// with `year`, `week`, and `day` `int64` columns sharing this Series's index.
-    #[doc(hidden)]
-    pub fn dt_isocalendar(&self, budget: &mut MemoryBudget) -> Result<crate::DataFrame> {
-        let mut scope = budget.scope();
-        let [year, week, day] = self.data.dt_isocalendar(scope.budget_mut())?;
-        let (names, columns) = {
-            let mut sink = scope.sink("isocalendar frame");
-            let mut names = sink.vec::<crate::AdmittedString>(3)?;
-            for label in ["year", "week", "day"] {
-                let mut s = sink.string(label.len())?;
-                s.try_push_str(label, &mut sink)?;
-                names.push_reserved(s);
-            }
-            let mut cols = sink.vec::<Column>(3)?;
-            cols.push_reserved(year);
-            cols.push_reserved(week);
-            cols.push_reserved(day);
-            (names, cols)
-        };
-        let df = crate::DataFrame::from_admitted_parts_funded(
-            names,
-            columns,
-            self.index.as_ref().clone(),
-            &mut scope,
-        )?;
-        scope.commit();
-        Ok(df)
     }
 
     // --- AR7 quantized-reservation hooks & operators ---------------------------------------
@@ -271,10 +147,48 @@ impl Series {
                 retained.push(i);
             }
         }
-        let index = self.index.take_funded(&retained, budget)?;
-        let data = self.data.gather_funded(&retained, &mut res)?;
+        // Upfront exact floor preflight before allocating index/data buffers.
+        let index_str_payload = if matches!(self.index.kind(), crate::IndexKind::Str(_)) {
+            Some(self.index.take_str_payload_bytes(&retained)?)
+        } else {
+            None
+        };
+        let index_bytes: u128 = self.index.name().map_or(0, |s| s.len() as u128).saturating_add(
+            match self.index.kind() {
+                crate::IndexKind::Str(_) => {
+                    ((count as u128).saturating_add(1)).saturating_mul(8)
+                        .saturating_add(index_str_payload.unwrap_or(0) as u128)
+                }
+                _ => (count as u128).saturating_mul(8),
+            },
+        );
+        let data_str_payload = if self.data.dtype() == crate::DType::Utf8 {
+            Some(self.data.gather_str_payload_bytes(&retained)?)
+        } else {
+            None
+        };
+        let data_bytes: u128 = match self.data.dtype() {
+            crate::DType::Utf8 => {
+                ((count as u128).saturating_add(1)).saturating_mul(8)
+                    .saturating_add(data_str_payload.unwrap_or(0) as u128)
+            }
+            crate::DType::F64 | crate::DType::I64 | crate::DType::Datetime => {
+                (count as u128).saturating_mul(8)
+            }
+            crate::DType::F32 | crate::DType::I32 => (count as u128).saturating_mul(4),
+            crate::DType::Bool => count as u128,
+        };
+        let preflight = budget.try_reserve(
+            index_bytes.saturating_add(data_bytes),
+            "drop missing series",
+        )?;
+        drop(preflight);
+        let mut out_res = budget.try_reserve(0, "drop missing series")?;
+        let index = self.index.take_on_res_validated(&retained, index_str_payload, &mut out_res)?;
+        let data = self.data.gather_funded_with_str_payload(&retained, data_str_payload, &mut out_res)?;
         drop(retained);
         drop(res);
+        drop(out_res);
         let shared = SharedIndex::try_new_funded(index)?;
         Self::new(self.name.clone(), data, shared)
     }
@@ -351,6 +265,14 @@ impl Series {
         self.index.attach_leases(leases)
     }
 
+    /// Returns `true` if this series's column and index are already admitted onto
+    /// `serving` without performing any heap allocations.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_admitted_on(&self, serving: &crate::budget::MemoryBudget) -> bool {
+        self.data.is_admitted_on(serving) && self.index.is_admitted_on(serving)
+    }
+
     /// Admit this series's backing owners onto `serving`.
     #[doc(hidden)]
     pub fn admit_on(
@@ -358,6 +280,9 @@ impl Series {
         serving: &crate::budget::MemoryBudget,
         role: &'static str,
     ) -> Result<()> {
+        if self.is_admitted_on(serving) {
+            return Ok(());
+        }
         let mut owners = Vec::new();
         self.collect_owners(&mut owners)?;
         let bag = crate::budget::LeaseBag::admit_owners(owners, serving, role)?;
@@ -443,13 +368,12 @@ mod tests {
         )
         .unwrap();
         // Enough for the 3*8 = 24 B shifted timestamps, too tight for the uniqueness hash table.
-        let handle = crate::BudgetLedgerHandle::with_cap(32);
-        let mut budget = handle.open_budget();
-        let err = s.tz_localize(None, &mut budget).unwrap_err();
+        let budget = crate::MemoryBudget::with_cap_and_quantum(32, 1);
+        let err = s.tz_localize_funded(None, &budget).unwrap_err();
         assert!(
             matches!(err, VolasError::Memory(_)),
             "expected Memory error, got {err:?}"
         );
-        assert_eq!(handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }

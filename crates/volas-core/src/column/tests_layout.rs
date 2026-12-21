@@ -36,7 +36,7 @@ fn a_frame_rejects_a_column_whose_mask_does_not_cover_it() {
     // nor through set_column, which leaves the frame unchanged
     let mut df = crate::DataFrame::new(vec!["a".into()], vec![Column::f64(vec![1.0, 2.0, 3.0])], None).unwrap();
     let forged = Column { data: ColumnValues::I64(Buffer::from_vec(vec![1, 2, 3])), validity: na(2, &[1]) };
-    assert!(matches!(df.set_column_in_budget("x", forged, &mut crate::MemoryBudget::tracked()), Err(VolasError::Shape(_))));
+    assert!(matches!(df.set_column_funded("x", forged, &crate::MemoryBudget::tracked()), Err(VolasError::Shape(_))));
     assert_eq!(df.width(), 1);
 }
 
@@ -58,7 +58,7 @@ fn optional_cells_build_a_column_whose_layout_holds() {
     assert_eq!((c.len(), c.null_count(), c.get_i64(2)), (3, 1, 6));
     let b = Column::bool_from_options(vec![None, Some(true)]);
     assert_eq!((b.null_count(), b.truth_at(1)), (1, Some(true)));
-    let s = Column::str_from_options_in_budget([Some("a".to_string()), None], &mut MemoryBudget::tracked()).unwrap();
+    let s = Column::str_from_options_funded([Some("a"), None].into_iter(), &mut MemoryBudget::tracked().try_reserve(0, "str").unwrap()).unwrap();
     assert_eq!((s.str_at(0), s.is_valid(1)), (Some("a"), false));
     for col in [c, b, s] {
         col.check_layout().unwrap();
@@ -82,7 +82,7 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
         assert_eq!((out.dtype(), out.is_valid(0), out.is_valid(1)), (col.dtype(), true, false));
         assert_eq!(out.validity_mask(false).unwrap(), mask);
         assert_eq!(out.validity_mask(true).unwrap(), [true, false]);
-        assert_eq!(out.slice_in_budget(1, 2, &mut MemoryBudget::tracked()).unwrap().validity_mask(false).unwrap(), [true]);
+        assert_eq!(out.slice_in_ar7_budget(1, 2, &MemoryBudget::tracked()).unwrap().validity_mask(false).unwrap(), [true]);
         let err = col.with_missing_mask(&[false; 3]).unwrap_err();
         assert_eq!(err, VolasError::Shape("missing mask has 3 entries but the column has 2".into()));
     }
@@ -141,47 +141,61 @@ fn scatter_stores_another_dtype_only_losslessly() {
 #[test]
 fn row_order_is_exact_and_missing_aware() {
     use std::cmp::Ordering::*;
+    fn order_rows(left: &Column, right: &Column) -> Result<Vec<Option<std::cmp::Ordering>>> {
+        if left.len() != right.len() {
+            return Err(VolasError::Shape(format!("operand lengths differ: {} vs {}", left.len(), right.len())));
+        }
+        let pair = super::pair::Pair::of(left, Operand::Column(right));
+        pair.check_comparable()?;
+        let mut out = Vec::with_capacity(left.len());
+        pair.for_each_order(|order| out.push(order));
+        Ok(out)
+    }
     let big = (1i64 << 53) + 1;
     let a = Column::i64_masked(vec![big, 1, 5], na(3, &[1]));
     let b = Column::f64(vec![9007199254740992.0, 1.0, f64::NAN]);
-    let mut budget = MemoryBudget::tracked();
-    assert_eq!(a.order_rows_in_budget(&b, &mut budget).unwrap().as_slice(), &[Some(Greater), None, None]);
-    assert_eq!(b.order_rows_in_budget(&a, &mut budget).unwrap().as_slice(), &[Some(Less), None, None]);
+    assert_eq!(order_rows(&a, &b).unwrap().as_slice(), &[Some(Greater), None, None]);
+    assert_eq!(order_rows(&b, &a).unwrap().as_slice(), &[Some(Less), None, None]);
     let s = Column::str(vec!["b".into()]);
-    assert_eq!(s.order_rows_in_budget(&Column::str(vec!["a".into()]), &mut budget).unwrap().as_slice(), &[Some(Greater)]);
-    assert!(matches!(s.order_rows_in_budget(&a, &mut budget), Err(VolasError::Shape(_))));
-    assert!(matches!(s.order_rows_in_budget(&Column::f64(vec![1.0]), &mut budget), Err(VolasError::DType(_))));
+    assert_eq!(order_rows(&s, &Column::str(vec!["a".into()])).unwrap().as_slice(), &[Some(Greater)]);
+    assert!(matches!(order_rows(&s, &a), Err(VolasError::Shape(_))));
+    assert!(matches!(order_rows(&s, &Column::f64(vec![1.0])), Err(VolasError::DType(_))));
 }
 
 #[test]
 fn reduction_scalars_keep_bool_and_missing() {
-    let mut budget = crate::MemoryBudget::tracked();
-    let bools = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))], &mut budget).unwrap();
+    use crate::dataframe::funded_ops::column_from_scalars_funded;
+    let budget = crate::MemoryBudget::tracked();
+    let bools = column_from_scalars_funded(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))], &budget).unwrap();
     assert_eq!((bools.dtype(), bools.truth_at(0), bools.is_valid(1)), (DType::Bool, Some(true), false));
-    let mixed = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))], &mut budget).unwrap();
+    let mixed = column_from_scalars_funded(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))], &budget).unwrap();
     assert_eq!(mixed, Column::i64(vec![1, 3]));
-    let ints = Column::from_scalars_in_budget(&[(DType::I64, Scalar::NA(DType::I64))], &mut budget).unwrap();
+    let ints = column_from_scalars_funded(&[(DType::I64, Scalar::NA(DType::I64))], &budget).unwrap();
     assert!(!ints.is_valid(0));
 }
 
 #[test]
 fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
-    let mut budget = crate::MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("test joined column bytes");
-    let bools = Column::bool(vec![true])
-        .join_lossless_in(&Column::bool_from_options([None, Some(false)]), &mut sink, 0).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "join").unwrap();
+    let b1 = Column::bool(vec![true]);
+    let b2 = Column::bool_from_options([None, Some(false)]);
+    let bools = Column::join_segments_funded(&[(&b1, 0, 1), (&b2, 0, 2)], 0, &mut res).unwrap();
     assert_eq!((bools.dtype(), bools.len(), bools.is_valid(1)), (DType::Bool, 3, false));
-    let mixed = Column::i64(vec![1 << 53]).join_lossless_in(&Column::bool(vec![true]), &mut sink, 0).unwrap();
+    let i1 = Column::i64(vec![1 << 53]);
+    let mixed = Column::join_segments_funded(&[(&i1, 0, 1), (&b1, 0, 1)], 0, &mut res).unwrap();
     assert_eq!(mixed, Column::i64(vec![1 << 53, 1]));
-    let floats = Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![2]), &mut sink, 0).unwrap();
+    let f1 = Column::f64(vec![0.5]);
+    let i2 = Column::i64(vec![2]);
+    let floats = Column::join_segments_funded(&[(&f1, 0, 1), (&i2, 0, 1)], 0, &mut res).unwrap();
     assert_eq!(floats, Column::f64(vec![0.5, 2.0]));
-    assert!(Column::f64(vec![0.5]).join_lossless_in(&Column::i64(vec![(1 << 53) + 1]), &mut sink, 0).is_err());
-    drop(sink);
-    scope.commit();
-    let segments = [];
-    let mut join_budget = MemoryBudget::tracked();
-    let none = Column::join_segments_in_budget(&segments, &mut join_budget).unwrap();
+    let big = Column::i64(vec![(1 << 53) + 1]);
+    assert!(Column::join_segments_funded(&[(&f1, 0, 1), (&big, 0, 1)], 0, &mut res).is_err());
+    drop(res);
+    let segments: [(&Column, usize, usize); 0] = [];
+    let join_budget = MemoryBudget::tracked();
+    let mut join_res = join_budget.try_reserve(0, "join").unwrap();
+    let none = Column::join_segments_funded(&segments, 0, &mut join_res).unwrap();
     assert_eq!((none.dtype(), none.len()), (DType::F64, 0));
 }
 
@@ -298,7 +312,7 @@ fn a_float32_fill_is_stored_by_the_lossless_conversion() {
 
 #[test]
 fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
-    use crate::materialization::{fail_next_alloc_vec, MemoryBudget};
+    use crate::budget::{fail_next_alloc_vec, MemoryBudget};
     use crate::stats::RankMethod;
 
     let f64_col = Column::f64(vec![1.0, 2.0, 3.0]);
@@ -326,7 +340,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
         assert!(matches!(f64_col.rank(RankMethod::Average, true, false), Err(VolasError::Memory(_))), "stats rank");
     }
     assert!(matches!(
-        f64_col.unary_in_budget(UnaryOp::CumMax, &mut MemoryBudget::with_cap(8)),
+        f64_col.unary_funded(UnaryOp::CumMax, &MemoryBudget::with_cap_and_quantum(8, 1)),
         Err(VolasError::Memory(_))
     ));
 
@@ -348,7 +362,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     }
     {
         let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap().unwrap();
-        assert!(matches!(plan.run_in_budget(&mut MemoryBudget::with_cap(8)), Err(VolasError::Memory(_))));
+        assert!(matches!(plan.run_funded(&MemoryBudget::with_cap_and_quantum(8, 1)), Err(VolasError::Memory(_))));
     }
 
     // 4. column/kernels.rs: bool_running, shift_fill, clip_vec
@@ -373,10 +387,10 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
         let cell = Column::f64(vec![2.0]);
         let _g = fail_next_alloc_vec(0);
         assert!(matches!(
-            f64_col.arith_in_budget(
+            f64_col.arith_funded(
                 Operand::Cell { cell: &cell, reflected: false },
                 ArithOp::Bin(BinOp::Add),
-                &mut MemoryBudget::tracked(),
+                &MemoryBudget::tracked(),
             ),
             Err(VolasError::Memory(_))
         ), "pair map_rows");
@@ -392,7 +406,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
         assert!(matches!(str_col.cast(DType::F64), Err(VolasError::Memory(_))), "cast str->f64");
     }
     assert!(matches!(
-        str_col.astype_in_budget(CastTarget::DType(DType::F64), &mut MemoryBudget::with_cap(8)),
+        str_col.astype_funded(CastTarget::DType(DType::F64), &MemoryBudget::with_cap_and_quantum(8, 1)),
         Err(VolasError::Memory(_))
     ));
 
@@ -407,21 +421,20 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     }
     {
         let _g = fail_next_alloc_vec(0);
-        let mut b = MemoryBudget::tracked();
-        assert!(matches!(f64_col.compare_in_budget(Operand::Column(&f64_col), CmpOp::Lt, &mut b), Err(VolasError::Memory(_))), "ops compare_floats");
+        let b = MemoryBudget::tracked();
+        assert!(matches!(f64_col.compare_funded(Operand::Column(&f64_col), CmpOp::Lt, &b), Err(VolasError::Memory(_))), "ops compare_floats");
+    }
+    {
+        let cell = Column::str(vec!["1".into()]);
+        let _g = fail_next_alloc_vec(0);
+        let b = MemoryBudget::tracked();
+        assert!(matches!(str_col.compare_funded(Operand::Cell { cell: &cell, reflected: false }, CmpOp::Eq, &b), Err(VolasError::Memory(_))), "ops compare_str_scalar");
     }
     {
         let _g = fail_next_alloc_vec(0);
-        let mut b = MemoryBudget::tracked();
-        assert!(matches!(str_col.compare_str_scalar_in_budget("1", CmpOp::Eq, &mut b), Err(VolasError::Memory(_))), "ops compare_str_scalar");
-    }
-    {
-        let _g = fail_next_alloc_vec(0);
-        let mut budget = crate::MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("joined column bytes");
-        assert!(matches!(i64_col.clone().join_lossless_in(&i64_col, &mut sink, 0), Err(VolasError::Memory(_))), "lossless join");
-        drop(sink);
+        let budget = crate::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "join").unwrap();
+        assert!(matches!(Column::join_segments_funded(&[(&i64_col, 0, i64_col.len()), (&i64_col, 0, i64_col.len())], 0, &mut res), Err(VolasError::Memory(_))), "lossless join");
     }
 
     // 8. column/transform.rs: neg, diff, fillna, ffill
@@ -442,28 +455,28 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
         assert!(matches!(null_f64.unary(UnaryOp::FillDir { forward: true }), Err(VolasError::Memory(_))), "transform ffill");
     }
     assert!(matches!(
-        null_f64.unary_in_budget(UnaryOp::FillDir { forward: true }, &mut MemoryBudget::with_cap(8)),
+        null_f64.unary_funded(UnaryOp::FillDir { forward: true }, &MemoryBudget::with_cap_and_quantum(8, 1)),
         Err(VolasError::Memory(_))
     ));
 }
 
 #[test]
 fn isnan_isfinite_and_na_mask_use_fallible_alloc() {
-    use crate::materialization::{fail_next_alloc_vec, MemoryBudget};
+    use crate::budget::{fail_next_alloc_vec, MemoryBudget};
     let col = Column::f64(vec![1.0, f64::NAN, f64::INFINITY]);
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     {
         let _g = fail_next_alloc_vec(0);
-        assert!(matches!(col.isnan_in_budget(&mut budget), Err(VolasError::Memory(_))), "isnan");
+        assert!(matches!(col.isnan_funded(&budget), Err(VolasError::Memory(_))), "isnan");
     }
     {
         let _g = fail_next_alloc_vec(0);
-        assert!(matches!(col.isfinite_in_budget(&mut budget), Err(VolasError::Memory(_))), "isfinite");
+        assert!(matches!(col.isfinite_funded(&budget), Err(VolasError::Memory(_))), "isfinite");
     }
     {
         let _g = fail_next_alloc_vec(0);
         assert!(
-            matches!(col.unary_in_budget(UnaryOp::NaMask { present: true }, &mut budget), Err(VolasError::Memory(_))),
+            matches!(col.unary_funded(UnaryOp::NaMask { present: true }, &budget), Err(VolasError::Memory(_))),
             "na_mask"
         );
     }
@@ -477,5 +490,5 @@ fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
         Keep::ValidOrBeyondLimit { limit: None },
         Replacement::Cell(&cell),
     )?
-    .execute(&mut crate::MemoryBudget::tracked())
+    .execute(&crate::MemoryBudget::tracked())
 }

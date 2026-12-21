@@ -21,25 +21,23 @@ fn homogeneous_arithmetic_keeps_every_float_bit() {
     pairs32.extend(pairs.iter().map(|&(a, b)| (a as u32, b as u32)));
     let af: Vec<_> = pairs32.iter().map(|p| f32::from_bits(p.0)).collect();
     let bf: Vec<_> = pairs32.iter().map(|p| f32::from_bits(p.1)).collect();
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
+    let budget = MemoryBudget::tracked();
     for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
-        let mut sink = scope.sink("arithmetic bits test");
-        let want = binary_kernel(a.len(), |i| (a[i], b[i]), op, &Validity::dense(), &mut sink).unwrap();
+        let mut res = budget.try_reserve(0, "arithmetic bits test").unwrap();
+        let want = binary_kernel(a.len(), |i| (a[i], b[i]), op, &Validity::dense(), &mut res).unwrap();
         let out = Column::f64(a.clone()).binary(&Column::f64(b.clone()), op).unwrap();
         assert_eq!(out.dtype(), DType::F64);
         assert_eq!(out.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-        let want = binary_kernel(af.len(), |i| (af[i], bf[i]), op, &Validity::dense(), &mut sink).unwrap();
-        drop(sink);
+        let want = binary_kernel(af.len(), |i| (af[i], bf[i]), op, &Validity::dense(), &mut res).unwrap();
+        drop(res);
         let out = Column::f32(af.clone()).binary(&Column::f32(bf.clone()), op).unwrap();
         assert_eq!(out.dtype(), DType::F32);
         assert_eq!(match &out.data { ColumnValues::F32(v) => v.iter(), _ => unreachable!() }.map(|v| v.to_bits()).collect::<Vec<_>>(), want.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
-    scope.commit();
     for (a, b) in [(Column::f64(a), Column::f64(b)), (Column::f32(af), Column::f32(bf))] {
         let av = a.to_f64_vec().unwrap(); let bv = b.to_f64_vec().unwrap();
         let want: Vec<_> = av.iter().zip(&bv).map(|(&x, &y)| (x / y).to_bits()).collect();
-        let out = a.arith_in_budget(Operand::Column(&b), ArithOp::Div, &mut crate::MemoryBudget::tracked()).unwrap();
+        let out = a.arith_funded(Operand::Column(&b), ArithOp::Div, &crate::MemoryBudget::tracked()).unwrap();
         assert_eq!(out.dtype(), DType::F64);
         assert_eq!(out.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
     }
@@ -47,7 +45,7 @@ fn homogeneous_arithmetic_keeps_every_float_bit() {
         for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
             assert_eq!(a.binary(&a, op).unwrap().dtype(), a.dtype());
         }
-        assert_eq!(a.arith_in_budget(Operand::Column(&a), ArithOp::Div, &mut crate::MemoryBudget::tracked()).unwrap().len(), 0);
+        assert_eq!(a.arith_funded(Operand::Column(&a), ArithOp::Div, &crate::MemoryBudget::tracked()).unwrap().len(), 0);
         assert!(matches!(a.binary(&Column::str(vec!["x".into()]), BinOp::Add), Err(VolasError::Shape(_))));
     }
 }

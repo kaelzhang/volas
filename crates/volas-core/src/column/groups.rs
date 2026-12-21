@@ -113,9 +113,9 @@ impl<'a> RowGroups<'a> {
 
     fn reduce_inner(&self, source: &Column, op: CombineOp, spare: usize, bytes: usize, headroom: bool) -> GroupResult<Column> {
         let capacity = FoldCapacity { spare, bytes, headroom };
-        let mut budget = MemoryBudget::try_tracked().map_err(|err| (0, err))?;
+        let budget = MemoryBudget::try_tracked().map_err(|err| (0, err))?;
         let fold = self.plan_fold_inner(source, op, ReductionOptions::default(), capacity)?;
-        fold.execute(&mut budget)
+        fold.execute_funded(&budget).map_err(|err| (0, err))
     }
 
     /// Bind one column's reduction and capacity for budgeted execution.
@@ -168,7 +168,7 @@ impl<'a> RowGroups<'a> {
                 || (dtype.is_float() && options.nan_policy == NanPolicy::Omit)
                 || (options.min_count > 1 && self.selections().any(|rows| rows.len() < options.min_count)));
             count.checked_add(spare)
-                .ok_or_else(|| (0, crate::materialization::capacity_overflow("column values")))?;
+                .ok_or_else(|| (0, crate::budget::capacity_overflow("column values")))?;
             let rows = if output == DType::Bool {
                 super::fold::reserved_capacity::<bool>(count, spare)
             } else {
@@ -227,57 +227,28 @@ pub struct FoldPlan<'g, 'c> {
 }
 
 impl FoldPlan<'_, '_> {
-    /// Byte footprint of materializing this column's fold output (buffers,
-    /// owner headers, and validity).
+    /// Payload-only byte footprint of materializing this column's fold output.
     #[doc(hidden)]
     pub fn output_bytes(&self) -> u128 {
-        use crate::materialization::{AllocLayout as _, BufferLayout, ValidityLayout};
         let output = self.op.result_dtype(self.source.dtype());
         let cap = &self.capacity;
         let values = match output {
             DType::Utf8 => {
-                let total_rows = cap
-                    .rows
-                    .saturating_add(cap.spare_rows)
+                let total_rows = (cap.rows as u128)
+                    .saturating_add(cap.spare_rows as u128)
                     .saturating_add(1);
                 let total_bytes = cap.payload_bytes.saturating_add(cap.spare_bytes);
-                let offsets = BufferLayout::<i64>::new(total_rows).exact_bytes().unwrap_or(u128::MAX);
-                let data = match usize::try_from(total_bytes) {
-                    Ok(bytes) => BufferLayout::<u8>::new(bytes).exact_bytes().unwrap_or(u128::MAX),
-                    Err(_) => total_bytes.saturating_add(Buffer::<u8>::VEC_OWNER_BYTES as u128),
-                };
-                offsets.saturating_add(data)
+                total_rows.saturating_mul(8).saturating_add(total_bytes)
             }
-            DType::Bool => BufferLayout::<bool>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
-            DType::F32 => BufferLayout::<f32>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
-            DType::I32 => BufferLayout::<i32>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
-            DType::F64 => BufferLayout::<f64>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
-            DType::I64 | DType::Datetime => BufferLayout::<i64>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
+            other => (cap.rows as u128)
+                .saturating_mul(super::capacity::fixed_elem_bytes(other) as u128),
         };
         let validity = if cap.has_nulls {
-            ValidityLayout::new(self.groups.len()).exact_bytes().unwrap_or(u128::MAX)
+            (crate::validity::words_for(self.groups.len()) as u128).saturating_mul(8)
         } else {
             0
         };
         values.saturating_add(validity)
-    }
-
-    /// Execute the operation and fund its output on `budget`.
-    pub fn execute(self, budget: &mut MemoryBudget) -> GroupResult<Column> {
-        let mut scope = budget.scope();
-        let result = {
-            let mut sink = scope.sink("fold output");
-            self.execute_in(&mut sink)?
-        };
-        scope.commit();
-        Ok(result)
-    }
-
-    /// Execute the operation and fund its output from `sink`.
-    pub fn execute_in(self, sink: &mut crate::AllocSink<'_, '_>) -> GroupResult<Column> {
-        let Self { groups, source, op, options, capacity } = self;
-        let output = super::fold::FoldOutput { capacity };
-        source.reduce_groups_in(op, options, groups.selections(), output, sink)
     }
 }
 

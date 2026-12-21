@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::MemoryRefusalOrigin;
-use crate::materialization::state::StateShare;
+use super::refcount::StateShare;
 use crate::{host_memory, Result, VolasError};
 
 use super::lease::LeaseRegistry;

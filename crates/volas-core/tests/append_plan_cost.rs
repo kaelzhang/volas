@@ -13,8 +13,8 @@ fn string_append_allocates_only_the_labels_it_keeps() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(values)], Some(Index::new(None, IndexKind::Str(labels.into())).unwrap())).unwrap();
     let incoming: Vec<String> = (0..16).map(|i| format!("new-{i:02}")).collect();
     let rows = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![4.; incoming.len()])], Some(Index::new(None, IndexKind::Str(incoming.into())).unwrap())).unwrap();
-    let mut budget = volas_core::MemoryBudget::tracked();
-    let (result, allocations, _) = measure(|| target.append_in_window(&rows, 0, 0, &mut budget));
+    let budget = volas_core::MemoryBudget::tracked();
+    let (result, allocations, _) = measure(|| target.append_in_window_funded(&rows, 0, 0, &budget));
     result.unwrap();
     assert!(allocations <= 18, "one allocation per retained string plus storage growth; got {allocations}");
     assert_eq!(target.height(), 19);
@@ -29,8 +29,8 @@ fn replacement_and_append_do_not_materialize_a_second_label_selection() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(values)], Some(Index::new(None, IndexKind::Str(labels.into())).unwrap())).unwrap();
     let incoming: Vec<String> = ["m".to_owned()].into_iter().chain((0..16).map(|i| format!("new-{i:02}"))).collect();
     let rows = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![4.; incoming.len()])], Some(Index::new(None, IndexKind::Str(incoming.into())).unwrap())).unwrap();
-    let mut budget = volas_core::MemoryBudget::tracked();
-    let (result, allocations, _) = measure(|| target.append_in_window(&rows, 0, 0, &mut budget));
+    let budget = volas_core::MemoryBudget::tracked();
+    let (result, allocations, _) = measure(|| target.append_in_window_funded(&rows, 0, 0, &budget));
     result.unwrap();
     assert!(allocations <= 18, "only the appended strings should allocate; got {allocations}");
     assert_eq!(target.height(), 19);

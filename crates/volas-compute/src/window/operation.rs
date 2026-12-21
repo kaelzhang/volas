@@ -3,7 +3,7 @@
 use crate::buf::{carve_vec_hold, drop_vec};
 use crate::missing::{classify_row, validate_inputs_at, KernelClock, KernelRow};
 use crate::{Clock, ObsCount, WindowSpan};
-use volas_core::budget::{try_alloc_exact_vec, BudgetArg, MemoryBudget, MemoryHold};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryHold};
 use volas_core::{
     Column, DType, DataFrame, NanPolicy, RankMethod, Reduction, ReductionOptions, Result,
     VolasError,
@@ -135,7 +135,7 @@ impl WindowRequest {
         self,
         source: &Column,
         other: Option<&Column>,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<Column> {
         self.run_from(source, other, 0, budget)
     }
@@ -151,10 +151,9 @@ impl WindowRequest {
         source: &Column,
         other: Option<&Column>,
         origin: usize,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<Column> {
-        let budget = budget.ar7_budget();
-        self.run_in_budget(source, other, origin, &budget)
+        self.run_in_budget(source, other, origin, budget)
     }
 
     pub(super) fn run_in_budget(
@@ -198,9 +197,8 @@ impl WindowRequest {
     pub fn run_frame(
         self,
         frame: &DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let budget = budget.ar7_budget();
         self.validate_parameters()?;
         let paired = match self {
             Self::Trailing { metric, .. } => metric.paired(),
@@ -215,7 +213,7 @@ impl WindowRequest {
                 Vec::new(),
                 MemoryHold::empty(),
                 frame.index().clone(),
-                &budget,
+                budget,
             );
         }
         for source in frame.columns() {
@@ -272,7 +270,7 @@ impl WindowRequest {
         drop(shared_spill);
         let cols_hold = carve_vec_hold(&columns, &mut frame_res, role)?;
         drop(frame_res);
-        frame.same_schema_funded(columns, cols_hold, frame.index().clone(), &budget)
+        frame.same_schema_funded(columns, cols_hold, frame.index().clone(), budget)
     }
 
     /// Single owner of the compacted column dtype for observation-clock trailing windows.

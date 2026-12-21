@@ -26,7 +26,6 @@ pub struct ZoneRules {
     /// The widest setback of the wall clock a transition can make, in seconds: the
     /// spread of the zone's offsets.
     setback: i64,
-    charge: crate::materialization::StateLock<Option<crate::materialization::AllocationOwner>>,
 }
 
 impl fmt::Debug for ZoneRules {
@@ -59,40 +58,6 @@ struct LocalSpan { start: i64, kind: Local }
 impl ZoneRules {
     pub(super) fn load(key: &str, bytes: Vec<u8>, source: String, version: Option<String>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self::compile(key.to_string(), bytes, source, version)?))
-    }
-
-    pub(super) fn load_in_budget(
-        key: &str, bytes: &[u8], source: &str, release: Option<&str>,
-        scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Arc<Self>> {
-        // TZif limits the designation directory to 256 referenced types.
-        // The nanosecond axis bounds recurring footer expansion to about 600
-        // years independently of the record. Include its events and sorting.
-        let metadata = key.len() as u128 + source.len() as u128 + release.map_or(0, |text| text.len()) as u128;
-        let peak = metadata + bytes.len() as u128 * 512 + 512 * 1024;
-        let reservation = scope.sink("record timezone rules").reserve(1, peak)?;
-        let mut rules = Self::compile(key.to_owned(), bytes.to_vec(), source.to_owned(), release.map(str::to_owned))?;
-        let owner = reservation.publish_from_scope(scope, rules.storage_bytes())?;
-        rules.charge = crate::materialization::StateLock::new(Some(owner));
-        Ok(Arc::new(rules))
-    }
-
-    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
-        f(crate::buffer::OwnerVisit::ZoneRules(self));
-    }
-
-    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
-        let bytes = self.storage_bytes();
-        if bytes == 0 {
-            return Ok(());
-        }
-        let mut slot = self.charge.lock();
-        if let Some(owner) = slot.as_ref() {
-            return owner.admit_in(scope);
-        }
-        let reservation = scope.sink("timezone rules").reserve(1, bytes)?;
-        *slot = Some(reservation.publish_from_scope(scope, bytes)?);
-        Ok(())
     }
 
     pub(crate) fn storage_bytes(&self) -> u128 {
@@ -153,7 +118,7 @@ impl ZoneRules {
         let local = local_index(&spans, &types, last + 1);
         let offsets = || spans.iter().map(|s| i64::from(types[s.kind].offset));
         let setback = offsets().max().unwrap_or(0) - offsets().min().unwrap_or(0);
-        Ok(Self { key, bytes, source, version, types, utc: spans, local, setback, charge: Default::default() })
+        Ok(Self { key, bytes, source, version, types, utc: spans, local, setback })
     }
 
     /// The name supplied with the snapshot (aliases keep their own names).

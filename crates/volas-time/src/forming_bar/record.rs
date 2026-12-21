@@ -1,7 +1,7 @@
 //! Canonical Time continuation payload. Frame fragments are owned by Core.
 
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, BudgetArg,
+    capacity_overflow, try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec,
     MemoryBudget, MemoryReservation,
 };
 use volas_core::{CombineOp, DataFrame, NanPolicy, ReductionOptions, Result, VolasError};
@@ -59,19 +59,6 @@ impl FormingBar {
         drop(encoded);
         res.shrink(cap);
         write_result
-    }
-
-    // M26 compat: deleted in Step 10 Contract
-    pub fn encode_state(
-        &self,
-        out: &mut volas_core::materialization::AdmittedVec<u8>,
-        sink: &mut volas_core::materialization::AllocSink<'_, '_>,
-    ) -> Result<()> {
-        let budget = MemoryBudget::try_tracked()?;
-        let mut res = budget.try_reserve(0, "time record")?;
-        let mut buf = Vec::new();
-        self.encode_state_funded(&mut buf, &mut res)?;
-        out.try_extend_from_slice(&buf, sink)
     }
 
     /// Restore a [`FormingBar`] from `display` and encoded continuation `bytes` funded on `budget` (AR7).
@@ -145,10 +132,9 @@ impl FormingBar {
     pub fn restore(
         display: &DataFrame,
         bytes: &[u8],
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, TimeError> {
-        let budget = budget.ar7_budget();
-        Self::restore_funded(display, bytes, &budget)
+        Self::restore_funded(display, bytes, budget)
     }
 }
 

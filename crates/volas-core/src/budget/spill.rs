@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 
 use volas_numeric::{SpillAccount, SpillAccountHandle, SpillBudget, SpillExhausted};
 
-use crate::materialization::state::StateShare;
+use super::refcount::StateShare;
 use crate::{Result, VolasError};
 
 use super::ledger::{MemoryBudget, MemoryReservation};

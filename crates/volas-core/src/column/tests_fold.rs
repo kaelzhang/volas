@@ -9,19 +9,20 @@ fn fold_cells(dtype: DType, op: CombineOp, cells: &[(&Column, usize)]) -> Result
     if !op.supports(dtype) {
         return Err(op.unsupported(dtype));
     }
-    let mut budget = MemoryBudget::tracked();
-    let mut fold = ColumnFold::<String>::new(dtype, op, ReductionOptions::default(), &mut budget)?;
+    let budget = MemoryBudget::tracked();
+    let mut fold = ColumnFold::<String>::new_funded(dtype, op, ReductionOptions::default(), &budget)?;
     for &(src, row) in cells {
-        let slice = src.slice_in_budget(row, row + 1, &mut budget)?;
+        let slice = src.slice_in_ar7_budget(row, row + 1, &budget)?;
         let converted = if src.dtype() == dtype {
             slice
         } else {
-            slice.convert_lossless(dtype, &mut budget)?
+            slice.convert_lossless_funded(dtype, &budget)?
         };
-        fold.push(converted.fold_value_at(0), &mut budget, |s, _| Ok(s.to_string()))?;
+        fold.push_funded(converted.fold_value_at(0), &budget, |s, _| Ok(s.to_string()))?;
     }
-    let out = fold.finish_in_budget(&mut budget)?;
-    let mut col = Column::na_of_in_budget(dtype, 1, &mut budget)?;
+    let out = fold.finish_funded(&budget)?;
+    let mut res = budget.try_reserve(0, "fold result")?;
+    let mut col = Column::na_of_funded(dtype, 1, &mut res)?;
     col.write_fold_value(0, out.as_fold_value())?;
     Ok(col)
 }
@@ -142,7 +143,7 @@ fn an_int_fold_reads_presence_never_the_placeholder() {
         let expected = match op { Max => 7, Min => -5, Sum => 2, _ => unreachable!() };
         assert_eq!(c, Column::i64(vec![expected]), "{op:?}");
         let base32 = Column::i32(vec![-5]);
-        let na32 = na(0).convert_lossless(DType::I32, &mut MemoryBudget::tracked()).unwrap();
+        let na32 = na(0).convert_lossless_funded(DType::I32, &MemoryBudget::tracked()).unwrap();
         let c = fold_cells(DType::I32, op, &[(&base32, 0), (&na32, 0)]).unwrap();
         assert_eq!(c, Column::i32(vec![-5]), "{op:?}");
     }
@@ -187,7 +188,7 @@ fn bool_and_str_fold_their_first_and_last() {
     assert_eq!(b.truth_at(0), Some(true), "first skips a missing input");
     let sa = Column::str(vec!["a".into()]);
     let sz = Column::str(vec!["z".into()]);
-    let sna = Column::str_from_options_in_budget([None], &mut MemoryBudget::tracked()).unwrap();
+    let sna = Column::str_from_options_funded([None].into_iter(), &mut MemoryBudget::tracked().try_reserve(0, "str").unwrap()).unwrap();
     let s = fold_cells(DType::Utf8, Replace, &[(&sa, 0), (&sz, 0)]).unwrap();
     assert_eq!(s.str_at(0), Some("z"));
     let s = fold_cells(DType::Utf8, Replace, &[(&sz, 0), (&sna, 0)]).unwrap();
@@ -229,7 +230,7 @@ fn one_pass_reduce_selection_equals_column_fold() {
                 continue;
             }
             for rows in [vec![0, 1, 2, 3], vec![1, 3], vec![2]] {
-                let one = src.reduce_selection_in_budget(op, &rows, ReductionOptions::default(), &mut MemoryBudget::tracked()).unwrap();
+                let one = src.reduce_selection_funded(op, &rows, ReductionOptions::default(), &MemoryBudget::tracked()).unwrap();
                 let pairs: Vec<(&Column, usize)> = rows.iter().map(|&r| (src, r)).collect();
                 let streamed = fold_cells(src.dtype(), op, &pairs).unwrap();
                 assert!(one.equals(&streamed), "{} {op:?} {rows:?}", src.dtype());
@@ -308,7 +309,7 @@ fn single_value_fold_is_the_aggregate_of_one_value() {
     let bt = Column::bool(vec![true]);
     let b = fold_cells(DType::Bool, Keep, &[(&bt, 0)]).unwrap();
     assert_eq!(b.truth_at(0), Some(true));
-    let sna = Column::str_from_options_in_budget([None], &mut MemoryBudget::tracked()).unwrap();
+    let sna = Column::str_from_options_funded([None].into_iter(), &mut MemoryBudget::tracked().try_reserve(0, "str").unwrap()).unwrap();
     let s = fold_cells(DType::Utf8, Replace, &[(&sna, 0)]).unwrap();
     assert!(!s.is_valid(0));
     let sb = Column::str(vec!["b".into()]);
@@ -340,7 +341,7 @@ fn unchanged_missing_float_folds_keep_shared_buffers_and_facts() {
     for op in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum] {
         for col in [Column::f64(vec![1., 2., 3., f64::NAN]), Column::f32(vec![1., 2., 3., f32::NAN])] {
             let input = Column::i64(vec![4])
-                .convert_lossless(col.dtype(), &mut MemoryBudget::tracked())
+                .convert_lossless_funded(col.dtype(), &MemoryBudget::tracked())
                 .unwrap();
             assert!(col.has_nan());
             assert!(col.has_nonfinite());

@@ -49,29 +49,6 @@ impl FmtCtx for FundedCtx<'_> {
     }
 }
 
-// M26 compat: replaced by frame_to_csv_string_funded / try_format_funded in Step 10 Contract
-struct AdmittedCtx<'a, 's, 'b>(&'a mut volas_core::materialization::AllocSink<'s, 'b>);
-
-// M26 compat: replaced by frame_to_csv_string_funded / try_format_funded in Step 10 Contract
-impl FmtCtx for AdmittedCtx<'_, '_, '_> {
-    type Buf = volas_core::materialization::AdmittedString;
-
-    #[inline]
-    fn clear(buf: &mut Self::Buf) {
-        buf.clear();
-    }
-
-    #[inline]
-    fn as_str(buf: &Self::Buf) -> &str {
-        buf.as_str()
-    }
-
-    #[inline]
-    fn push_str(&mut self, buf: &mut Self::Buf, s: &str) -> Result<()> {
-        buf.try_push_str(s, self.0)
-    }
-}
-
 pub(crate) struct CtxFmt<'a, C: FmtCtx> {
     pub(crate) out: &'a mut C::Buf,
     pub(crate) ctx: &'a mut C,
@@ -196,22 +173,6 @@ impl FloatFormat {
         drop(rounded);
         res.shrink(freed);
         result
-    }
-
-    // M26 compat: replaced by frame_to_csv_string_funded / try_format_funded in Step 10 Contract
-    /// Apply this float format specification to `val` on the caller's allocation sink.
-    pub fn try_format_in(
-        &self,
-        val: f64,
-        sink: &mut volas_core::materialization::AllocSink<'_, '_>,
-    ) -> Result<volas_core::materialization::AdmittedString> {
-        let [field_cap, rounded_cap] = self.scratch_caps();
-        let mut fmt_sink = sink.with_role("CSV float format");
-        let mut field = fmt_sink.string(field_cap)?;
-        let mut rounded = fmt_sink.string(rounded_cap)?;
-        let mut ctx = AdmittedCtx(&mut fmt_sink);
-        self.write_formatted(val, &mut field, &mut rounded, &mut ctx)?;
-        Ok(field)
     }
 
     pub(crate) fn scratch_caps(self) -> [usize; 2] {

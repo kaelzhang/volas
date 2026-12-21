@@ -164,14 +164,9 @@ fn cursors_agree_with_scalar_queries_in_both_directions() {
     values.reverse();
     values.push(datetime::NAT);
     let localize = |z: &Tz, vals: &[i64], from: &Tz| {
-        let mut budget = crate::MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let out = {
-            let mut sink = scope.sink("tz localize test");
-            z.localize_values_in(vals, from, &mut sink)?
-        };
-        scope.commit();
-        Ok::<_, VolasError>(out)
+        let budget = crate::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "tz localize test")?;
+        z.localize_values_funded(vals, from, &mut res)
     };
     let got = localize(&tz, &values, &Tz::Naive).unwrap();
     for (&ns, &result) in values.iter().zip(got.as_slice()) {
@@ -267,22 +262,17 @@ pub(super) fn negative_dst_zone() -> Tz {
 
 #[test]
 fn localize_values_reserves_exact_capacity_and_refuses_alloc_failure() {
-    use crate::materialization::fail_next_alloc_vec;
+    use crate::budget::fail_next_alloc_vec;
     let tz = Tz::Offset(3600);
     let values: Vec<i64> = (0..100).map(|i| i * 1_000_000_000).collect();
     let localize = || {
-        let mut budget = crate::MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let out = {
-            let mut sink = scope.sink("tz localize test");
-            tz.localize_values_in(&values, &Tz::Naive, &mut sink)?
-        };
-        scope.commit();
-        Ok::<_, VolasError>(out)
+        let budget = crate::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "tz localize test")?;
+        tz.localize_values_funded(&values, &Tz::Naive, &mut res)
     };
     let got = localize().unwrap();
     assert_eq!(got.len(), values.len());
-    assert_eq!(got.into_parts().0.capacity(), values.len(), "localize_values must reserve exact 1x capacity");
+    assert_eq!(got.capacity(), values.len(), "localize_values must reserve exact 1x capacity");
     let _g = fail_next_alloc_vec(0);
     assert!(matches!(localize(), Err(VolasError::Memory(_))));
 }

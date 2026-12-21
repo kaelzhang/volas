@@ -33,7 +33,7 @@ fn validate_lagged_pairs<const N: usize>(
 
 pub(crate) fn lagged<const N: usize>(
     inputs: [&Column; N], lag: usize, reads_current: bool, origin: usize,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
     evaluate: impl Fn([f64; N], [f64; N]) -> f64,
 ) -> Result<Column> {
     let len = inputs[0].len();
@@ -58,7 +58,7 @@ pub(crate) fn lagged<const N: usize>(
         }
     };
     if lag == 1 {
-        return admit(&budget.ar7_budget(), |res| {
+        return admit(budget, |res| {
             let mut previous: Option<(usize, KernelRow)> = None;
             output(res, len, (0..len).map(|row| {
                 let current_class = classify(row);
@@ -73,7 +73,7 @@ pub(crate) fn lagged<const N: usize>(
             }))
         });
     }
-    admit(&budget.ar7_budget(), |res| {
+    admit(budget, |res| {
         let rows = ObservationPlan::classify(0..len, res, classify)?;
         let mut observed = 0usize;
         let col = {
@@ -102,7 +102,7 @@ pub(crate) fn lagged<const N: usize>(
 macro_rules! momentum {
     ($name:ident, $metric:ident) => {
         pub fn $name(
-            data: &Column, period: usize, options: IndicatorOptions, budget: &mut impl BudgetArg,
+            data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
         ) -> Result<Column> {
             let kernel = IndicatorKernel::LaggedMomentum { period, metric: Momentum::$metric };
             IndicatorCodec::new(kernel, options)?.column(&[data], PhysicalRow(0), budget)
@@ -117,54 +117,54 @@ momentum!(rocr, Rocr);
 momentum!(rocr100, Rocr100);
 
 pub fn change(
-    data: &Column, period: usize, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(period)?;
     lagged([data], period - 1, true, 0, options, budget, |[current], [prior]| Momentum::Change.value(current, prior))
 }
 
 pub fn tr(
-    high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::TrueRange, options)?.column(&[high, low, close], PhysicalRow(0), budget)
 }
 
 pub fn cdp(
-    high: &Column, low: &Column, close: &Column, line: CdpLine, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    high: &Column, low: &Column, close: &Column, line: CdpLine, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cdp_from(high, low, close, line, 0, options, budget)
 }
 
 pub fn cdp_from(
     high: &Column, low: &Column, close: &Column, line: CdpLine, origin: usize,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     prior_level([high, low, close], origin, options, budget, |values| raw::cdp_level(values, line))
 }
 
 pub fn pivot_points(
     high: &Column, low: &Column, close: &Column, line: PivotLine,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     pivot_points_from(high, low, close, line, 0, options, budget)
 }
 
 pub fn pivot_points_from(
     high: &Column, low: &Column, close: &Column, line: PivotLine, origin: usize,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     prior_level([high, low, close], origin, options, budget, |values| raw::pivot_level(values, line))
 }
 
 fn prior_level(
-    inputs: [&Column; 3], origin: usize, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    inputs: [&Column; 3], origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
     project: impl Fn([f64; 3]) -> f64,
 ) -> Result<Column> {
     lagged(inputs, 1, false, origin, options, budget, |_, prior| project(prior))
 }
 
 pub fn generic_ma(
-    data: &Column, period: usize, matype: usize, origin: usize, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    data: &Column, period: usize, matype: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
     validate_period(period)?;
@@ -176,7 +176,7 @@ pub fn generic_ma(
 #[allow(clippy::too_many_arguments)]
 pub fn ichimoku(
     high: &Column, low: &Column, close: &Column, tenkan: usize, kijun: usize, senkou_b: usize,
-    line: IchimokuLine, origin: usize, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    line: IchimokuLine, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     for value in [tenkan, kijun, senkou_b] {
         validate_period(value)?;
@@ -192,14 +192,14 @@ pub fn ichimoku(
     match line {
         IchimokuLine::Tenkan => midprice(high, low, tenkan, origin, options, budget),
         IchimokuLine::Kijun => midprice(high, low, kijun, origin, options, budget),
-        IchimokuLine::Chikou => pointwise([close], origin, options, &budget.ar7_budget(), |[close]| close),
+        IchimokuLine::Chikou => pointwise([close], origin, options, budget, |[close]| close),
         IchimokuLine::SenkouA | IchimokuLine::SenkouB => {
             let period = match line {
                 IchimokuLine::SenkouA => tenkan.max(kijun),
                 _ => senkou_b,
             };
             let lookback = warmup(period).saturating_add(kijun);
-            batch::evaluate_with_support_admitted([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, &budget.ar7_budget(), |[high, low], res| {
+            batch::evaluate_with_support_admitted([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], res| {
                 // These two lines do not use the close.
                 raw::ichimoku_in(high, low, high, tenkan, kijun, senkou_b, line, false, res)
             })
@@ -211,11 +211,11 @@ pub fn ichimoku(
 /// is emitted only at the confirmation bar `i + right`, with no back-fill of earlier rows.
 pub fn pivot(
     source: &Column, left: usize, right: usize, high: bool, origin: usize,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let lookback = left.saturating_add(right);
     let len = source.len();
-    run(&[source], origin, KernelClock::Window { span: lookback.saturating_add(1) }, options, &budget.ar7_budget(), |rows, res| {
+    run(&[source], origin, KernelClock::Window { span: lookback.saturating_add(1) }, options, budget, |rows, res| {
         let observations = rows.observations();
         let position = |row| match &observations {
             ObservationRows::Dense(positions) => positions.start + row,
@@ -257,7 +257,7 @@ pub fn pivot(
 #[allow(clippy::too_many_arguments)]
 pub fn kdj_k(
     high: &Column, low: &Column, close: &Column, period_rsv: usize, period_k: usize, init: f64,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     kdj([high, low, close], period_rsv, period_k, 1, init, KdjLine::K, options, budget)
 }
@@ -265,7 +265,7 @@ pub fn kdj_k(
 #[allow(clippy::too_many_arguments)]
 pub fn kdj_d(
     high: &Column, low: &Column, close: &Column, period_rsv: usize, period_k: usize, period_d: usize, init: f64,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     kdj([high, low, close], period_rsv, period_k, period_d, init, KdjLine::D, options, budget)
 }
@@ -273,7 +273,7 @@ pub fn kdj_d(
 #[allow(clippy::too_many_arguments)]
 pub fn kdj_j(
     high: &Column, low: &Column, close: &Column, period_rsv: usize, period_k: usize, period_d: usize, init: f64,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     kdj([high, low, close], period_rsv, period_k, period_d, init, KdjLine::J, options, budget)
 }
@@ -281,7 +281,7 @@ pub fn kdj_j(
 #[allow(clippy::too_many_arguments)]
 fn kdj(
     inputs: [&Column; 3], period_rsv: usize, period_k: usize, period_d: usize, init: f64,
-    line: KdjLine, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    line: KdjLine, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let kernel = IndicatorKernel::Kdj { period_rsv, period_k, period_d, init, line };
     IndicatorCodec::new(kernel, options)?.column(&inputs, PhysicalRow(0), budget)
@@ -290,7 +290,7 @@ fn kdj(
 /// Compare consecutive observations (or positions under `Clock::Positions`) and apply
 /// Kleene AND to the last `repeat` comparisons.
 pub fn increase(
-    data: &Column, repeat: usize, direction: i32, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    data: &Column, repeat: usize, direction: i32, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     increase_from(data, repeat, direction, 0, options, budget)
 }
@@ -298,7 +298,7 @@ pub fn increase(
 /// [`increase`] reporting participating `NaN` errors against `origin`-based absolute rows.
 pub fn increase_from(
     data: &Column, repeat: usize, direction: i32, origin: usize,
-    options: IndicatorOptions, budget: &mut impl BudgetArg,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let kernel = IndicatorKernel::Increase { repeat, direction };
     IndicatorCodec::new(kernel, options)?.column(&[data], PhysicalRow(origin), budget)
@@ -306,11 +306,10 @@ pub fn increase_from(
 
 /// Apply Kleene AND to the last `period` truth values of a numeric or boolean column.
 pub fn repeat(
-    data: &Column, period: usize, budget: &mut impl BudgetArg,
+    data: &Column, period: usize, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(period)?;
     data.require_numeric()?;
-    let budget = budget.ar7_budget();
     let role = "repeat output";
     let rows = data.len();
     let mut res = budget.try_reserve(0, role)?;

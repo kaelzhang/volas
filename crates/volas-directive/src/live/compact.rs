@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use volas_core::budget::{BudgetArg, MemoryBudget};
+use volas_core::budget::MemoryBudget;
 use volas_core::{Result, SliceMode};
 
 use crate::operands::Frame;
@@ -14,9 +14,8 @@ impl LiveFrame {
     /// Compact the head of this frame down to the last `keep` rows, staging every
     /// carried-state column's checkpoint at the new head atomically before dropping rows.
     /// On any error, `self` and `budget` are unchanged.
-    pub fn compact_to(&mut self, keep: usize, budget: &mut impl BudgetArg) -> Result<()> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.compact_to_in(keep, &budget)
+    pub fn compact_to(&mut self, keep: usize, budget: &mut MemoryBudget) -> Result<()> {
+        self.compact_to_in(keep, budget)
     }
 
     pub(super) fn compact_to_in(&mut self, keep: usize, budget: &MemoryBudget) -> Result<()> {

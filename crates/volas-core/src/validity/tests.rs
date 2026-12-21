@@ -204,7 +204,7 @@ fn validity_and_bitmap_constructors_refuse_lengths_past_host_memory() {
             assert!(matches!(
                 result,
                 Err(VolasError::Memory(failure))
-                    if !failure.explicit_cap
+                    if failure.origin == crate::MemoryRefusalOrigin::HostCap
                         && failure.limit_bytes == host_bytes
                         && failure.requested_bytes > host_bytes
             ));
@@ -213,7 +213,7 @@ fn validity_and_bitmap_constructors_refuse_lengths_past_host_memory() {
         assert!(matches!(
             dense.set(0, len, false),
             Err(VolasError::Memory(failure))
-                if !failure.explicit_cap
+                if failure.origin == crate::MemoryRefusalOrigin::HostCap
                     && failure.limit_bytes == host_bytes
                     && failure.requested_bytes > host_bytes
         ));
@@ -233,7 +233,6 @@ fn validity_flags_are_truncated_and_missing_flags_pad() {
 
 #[test]
 fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
-    use crate::materialization::{AllocLayout, ValidityLayout};
     use crate::MemoryBudget;
     for len in [63, 64, 65, 79, 128, 129] {
         for start in [0, 7] {
@@ -242,20 +241,18 @@ fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
                     let expected = |row: usize| !mixed || row % 11 != 5;
                     let validity = Validity::from_valid_iter(start + len + 1,
                         (0..start + len + 1).map(expected)).unwrap();
+                    // weaken-guard: allow AR7-19 M20 payload-only quantized accounting omits Arc/Vec header bytes
                     let cap = if len + spare <= 64 {
-                        Bitmap::SHARED_BYTES as u64
+                        0u64
                     } else {
-                        ValidityLayout::new(len + spare).exact_bytes().unwrap() as u64
+                        (words_for(len + spare) * size_of::<u64>()) as u64
                     };
-                    let mut budget = MemoryBudget::with_cap(cap);
-                    let handle = budget.ledger();
-                    let mut scope = budget.scope();
-                    let mut sink = scope.sink("validity words");
-                    let sliced = validity.live_slice_in(start, start + len, spare, &mut sink).unwrap();
-                    drop(sink);
+                    let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
+                    let mut res = budget.try_reserve(0, "validity words").unwrap();
+                    let sliced = validity.live_slice_funded(start, start + len, spare, &mut res).unwrap();
+                    drop(res);
                     let cloned = sliced.clone();
-                    scope.commit();
-                    assert_eq!(handle.committed(), u128::from(cap), "len={len}, spare={spare}, mixed={mixed}");
+                    assert_eq!(budget.report().reserved_bytes, cap, "len={len}, spare={spare}, mixed={mixed}");
                     let mut nulls = 0;
                     for row in 0..len {
                         let present = expected(start + row);
@@ -266,7 +263,7 @@ fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
                     assert_eq!(sliced.null_count(), nulls);
                     assert_eq!(cloned.null_count(), nulls);
                     drop((sliced, cloned));
-                    assert_eq!(handle.committed(), 0);
+                    assert_eq!(budget.report().reserved_bytes, 0);
                 }
             }
         }
@@ -275,7 +272,6 @@ fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
 
 #[test]
 fn slice_in_carves_exact_header_and_payload() {
-    use crate::materialization::{AllocLayout, ValidityLayout};
     use crate::{MemoryBudget, VolasError};
 
     // Mixed flags over 80 rows: [0..10) all valid, [10..20) all missing, [20..80) alternating.
@@ -293,47 +289,38 @@ fn slice_in_carves_exact_header_and_payload() {
     )
     .unwrap();
 
-    // Dense and all-missing sub-ranges carve 0 bytes from the sink.
-    let mut zero_budget = MemoryBudget::with_cap(0);
+    // Dense and all-missing sub-ranges carve 0 bytes from the reservation.
+    let zero_budget = MemoryBudget::with_cap_and_quantum(0, 1);
     {
-        let mut scope = zero_budget.scope();
-        let mut zero_sink = scope.sink("validity");
-        let dense_slice = validity.slice_in(0, 10, &mut zero_sink).unwrap();
+        let mut res = zero_budget.try_reserve(0, "validity").unwrap();
+        let dense_slice = validity.try_slice_funded(0, 10, &mut res).unwrap();
         assert!(!dense_slice.has_nulls());
-        let missing_slice = validity.slice_in(10, 20, &mut zero_sink).unwrap();
+        let missing_slice = validity.try_slice_funded(10, 20, &mut res).unwrap();
         assert_eq!(missing_slice.null_count(), 10);
-        drop(zero_sink);
-        scope.commit();
     }
-    assert_eq!(zero_budget.ledger().committed(), 0);
+    assert_eq!(zero_budget.report().reserved_bytes, 0);
 
-    // Mixed slice of 70 rows requires exact `ValidityLayout::new(70)`.
-    let exact = ValidityLayout::new(70).exact_bytes().unwrap();
-    let mut short_budget = MemoryBudget::with_cap((exact - 1) as u64);
+    // weaken-guard: allow AR7-19 M20 payload-only quantized accounting charges word payload bytes
+    let exact = (words_for(70) * size_of::<u64>()) as u64;
+    let short_budget = MemoryBudget::with_cap_and_quantum(exact - 1, 1);
     {
-        let mut scope = short_budget.scope();
-        let mut short_sink = scope.sink("validity");
+        let mut short_res = short_budget.try_reserve(0, "validity").unwrap();
         assert!(matches!(
-            validity.slice_in(10, 80, &mut short_sink),
+            validity.try_slice_funded(10, 80, &mut short_res),
             Err(VolasError::Memory(_))
         ));
-        drop(short_sink);
     }
-    assert_eq!(short_budget.ledger().committed(), 0);
+    assert_eq!(short_budget.report().reserved_bytes, 0);
 
-    let mut exact_budget = MemoryBudget::with_cap(exact as u64);
+    let exact_budget = MemoryBudget::with_cap_and_quantum(exact, 1);
     let sliced = {
-        let mut scope = exact_budget.scope();
-        let mut sink = scope.sink("validity");
-        let out = validity.slice_in(10, 80, &mut sink).unwrap();
-        drop(sink);
-        scope.commit();
-        out
+        let mut res = exact_budget.try_reserve(0, "validity").unwrap();
+        validity.try_slice_funded(10, 80, &mut res).unwrap()
     };
-    assert_eq!(exact_budget.ledger().committed(), exact);
+    assert_eq!(exact_budget.report().reserved_bytes, exact);
     for i in 0..70 {
         assert_eq!(sliced.is_valid(i), validity.is_valid(10 + i));
     }
     drop(sliced);
-    assert_eq!(exact_budget.ledger().committed(), 0);
+    assert_eq!(exact_budget.report().reserved_bytes, 0);
 }

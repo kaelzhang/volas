@@ -5,10 +5,9 @@ use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
 use crate::budget::{
-    try_alloc_exact_vec, KeepAlive, LeaseBag, MemoryBudget, MemoryHold, MemoryReservation,
-    OwnerChargeClass, OwnerDescriptor, RefSlot,
+    capacity_overflow, try_alloc_exact_vec, KeepAlive, LeaseBag, MemoryBudget, MemoryHold,
+    MemoryReservation, OwnerChargeClass, OwnerDescriptor, RefSlot, StateShare,
 };
-use crate::materialization::{AdmittedArc, AllocationOwner};
 use crate::missing::InputFact;
 use crate::{Result, VolasError};
 
@@ -39,13 +38,7 @@ impl<T: Element> Buffer<T> {
             drop(res);
             return Ok(Self::empty());
         }
-        let slot = match RefSlot::try_alloc(
-            AllocationOwner::untracked_with_bytes(
-                SharedAllocation::<T>::VEC_OWNER_BYTES as u128,
-                "buffer owner",
-            ),
-            "buffer owner",
-        ) {
+        let slot = match RefSlot::try_alloc((), "buffer owner") {
             Ok(slot) => slot,
             Err(_) => {
                 // AR7 §5.1: destroy backing memory strictly BEFORE refunding `res`.
@@ -104,7 +97,7 @@ impl<T: Element> Buffer<T> {
     ) -> Result<Self> {
         let cap = len
             .checked_add(spare)
-            .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
+            .ok_or_else(|| capacity_overflow(role))?;
         if cap == 0 {
             return Ok(Self::empty());
         }
@@ -133,13 +126,7 @@ impl<T: Element> Buffer<T> {
         len: usize,
         keepalive: KeepAlive,
     ) -> Result<Self> {
-        let slot = match RefSlot::try_alloc(
-            AllocationOwner::untracked_with_bytes(
-                Self::FOREIGN_OWNER_BYTES as u128,
-                "borrowed buffer owner",
-            ),
-            "borrowed buffer owner",
-        ) {
+        let slot = match RefSlot::try_alloc((), "borrowed buffer owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(keepalive);
@@ -147,10 +134,9 @@ impl<T: Element> Buffer<T> {
             }
         };
         let bytes = (len as u128).saturating_mul(std::mem::size_of::<T>() as u128);
-        let foreign = AdmittedArc::from_ref_handle(slot.init(ForeignAllocation {
+        let foreign = StateShare::from_ref_handle(slot.init(ForeignAllocation {
             guard: empty_arc_guard(),
             ar7_keepalive: keepalive,
-            values_owner: AllocationOwner::untracked("borrowed buffer values"),
             ar7_class: OwnerChargeClass::ExcludedProducer,
             bytes,
         }));
@@ -174,13 +160,7 @@ impl<T: Element> Buffer<T> {
         res: MemoryReservation,
         chargeable_bytes: u64,
     ) -> Result<Self> {
-        let slot = match RefSlot::try_alloc(
-            AllocationOwner::untracked_with_bytes(
-                Self::FOREIGN_OWNER_BYTES as u128,
-                "borrowed buffer owner",
-            ),
-            "borrowed buffer owner",
-        ) {
+        let slot = match RefSlot::try_alloc((), "borrowed buffer owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(keepalive);
@@ -189,10 +169,9 @@ impl<T: Element> Buffer<T> {
             }
         };
         let hold = res.into_hold_infallible();
-        let foreign = AdmittedArc::from_ref_handle(slot.init(ForeignAllocation {
+        let foreign = StateShare::from_ref_handle(slot.init(ForeignAllocation {
             guard: empty_arc_guard(),
             ar7_keepalive: keepalive,
-            values_owner: AllocationOwner::untracked("borrowed buffer values"),
             ar7_class: OwnerChargeClass::Tracked {
                 hold,
                 chargeable_bytes,
@@ -321,20 +300,20 @@ impl<T: Element> Buffer<T> {
                 }
                 let ledger_id = arc.ar7_hold.ledger_id();
                 Some(OwnerDescriptor {
-                    owner_id: AdmittedArc::allocation_id(arc),
+                    owner_id: arc.identity(),
                     ledger_id,
                     chargeable_bytes: bytes,
                     excluded: false,
                 })
             }
-            Owner::Foreign(owner) => Some(owner.ar7_class.descriptor(AdmittedArc::allocation_id(owner))),
+            Owner::Foreign(owner) => Some(owner.ar7_class.descriptor(owner.identity())),
             Owner::Slab(slab) => {
                 let bytes = self.chargeable_bytes();
                 if bytes == 0 {
                     return None;
                 }
                 Some(OwnerDescriptor {
-                    owner_id: AdmittedArc::allocation_id(slab),
+                    owner_id: slab.identity(),
                     ledger_id: slab.ar7_hold.ledger_id(),
                     chargeable_bytes: bytes,
                     excluded: false,
@@ -365,10 +344,28 @@ impl<T: Element> Buffer<T> {
         self.leases.attach_for_owner(desc.owner_id, leases)
     }
 
+    /// Returns `true` if this buffer's backing owner is already admitted onto `serving`
+    /// without performing any heap allocations.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+        let Some(desc) = self.owner_descriptor() else {
+            return true;
+        };
+        if desc.excluded || desc.chargeable_bytes == 0 {
+            return true;
+        }
+        let target = serving.ledger_id();
+        desc.ledger_id == Some(target) || self.leases.has_live_owner_on_ledger(desc.owner_id, target)
+    }
+
     /// Admit this buffer's backing owner onto `serving` and attach any acquired
     /// lease onto `self` (0 extra debit if excluded or already on `serving`).
     #[doc(hidden)]
     pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {
+        if self.is_admitted_on(serving) {
+            return Ok(());
+        }
         if let Some(desc) = self.owner_descriptor() {
             let bag = LeaseBag::admit_owners([desc], serving, role)?;
             self.leases.merge_from(&bag)?;
@@ -430,13 +427,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         res: MemoryReservation,
     ) -> Result<impl Fn(std::ops::Range<usize>, bool, Option<InputFact>) -> Option<Self> + use<T>>
     {
-        let slot = match RefSlot::try_alloc(
-            AllocationOwner::untracked_with_bytes(
-                AdmittedArc::<SlabAllocation<T>>::allocation_bytes(),
-                "float slab owner",
-            ),
-            "float slab owner",
-        ) {
+        let slot = match RefSlot::try_alloc((), "float slab owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(values);
@@ -445,9 +436,8 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
             }
         };
         let hold = res.into_hold_infallible();
-        let slab = AdmittedArc::from_ref_handle(slot.init(SlabAllocation {
+        let slab = StateShare::from_ref_handle(slot.init(SlabAllocation {
             values,
-            values_owner: AllocationOwner::untracked("float slab values"),
             ar7_hold: hold,
         }));
         Ok(

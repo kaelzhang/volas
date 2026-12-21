@@ -158,7 +158,6 @@ mod order;
 mod membership;
 pub(crate) mod record;
 pub use membership::{MembershipInput, MembershipValue};
-pub(crate) use membership::Membership;
 pub use order::DuplicateKeep;
 #[doc(hidden)]
 pub mod reduce;
@@ -171,7 +170,6 @@ mod replace;
 pub use replace::CellReplacement;
 #[doc(hidden)]
 pub mod pair;
-use pair::{CellSide, Pair};
 
 impl Column {
     /// Build an `F64` column with an explicit [`Validity`] mask.
@@ -258,52 +256,6 @@ impl Column {
         })
     }
 
-    /// Write a single scalar into `row` with checked, sink-funded copy-on-write
-    /// for both values and validity (`V-01`).
-    pub(crate) fn write_admitted_scalar_in(
-        &mut self,
-        row: usize,
-        value: Scalar,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<()> {
-        let len = self.len();
-        crate::bounds::check_pos(row, len, "row position")?;
-        macro_rules! put_present {
-            ($buf:ident, $v:expr) => {{
-                if !$buf.can_put_in_place(row) {
-                    $buf.try_reserve_from_in(row, 0, sink)?;
-                }
-                self.validity.set_in(row, len, true, sink)?;
-                $buf.put_in(row, $v, sink)?;
-            }};
-        }
-        match (&mut self.data, value) {
-            (ColumnValues::F64(buf), Scalar::F64(v)) => put_present!(buf, v),
-            (ColumnValues::F32(buf), Scalar::F32(v)) => put_present!(buf, v),
-            (ColumnValues::I64(buf), Scalar::I64(v)) => put_present!(buf, v),
-            (ColumnValues::I32(buf), Scalar::I32(v)) => put_present!(buf, v),
-            (ColumnValues::Bool(buf), Scalar::Bool(v)) => put_present!(buf, v),
-            (
-                ColumnValues::F64(_)
-                | ColumnValues::F32(_)
-                | ColumnValues::I64(_)
-                | ColumnValues::I32(_)
-                | ColumnValues::Bool(_),
-                Scalar::NA(_),
-            ) => {
-                self.validity.set_in(row, len, false, sink)?;
-            }
-            _ => {
-                return Err(VolasError::DType(format!(
-                    "cannot write a {} scalar into a {} column",
-                    value.dtype(),
-                    self.dtype()
-                )));
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn from_dense_i64_buffer(values: Buffer<i64>) -> Self {
         Self { data: ColumnValues::I64(values), validity: Validity::dense() }
     }
@@ -328,59 +280,6 @@ impl Column {
             ColumnValues::Str(v) => CellKey::Str(v.get(row)),
             ColumnValues::Datetime(v) => CellKey::Datetime(v[row]),
         })
-    }
-
-    #[doc(hidden)]
-    pub fn true_positions(&self, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
-        if self.dtype() != DType::Bool { return Err(VolasError::DType("filter requires a Boolean column".into())); }
-        let count = (0..self.len()).filter(|&row| self.truth_at(row) == Some(true)).count();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("true positions");
-        let mut out = sink.vec::<usize>(count)?;
-        for row in 0..self.len() {
-            if self.truth_at(row) == Some(true) {
-                out.try_push(row, &mut sink)?;
-            }
-        }
-        drop(sink);
-        let (out, _owner) = out.into_parts();
-        scope.commit();
-        Ok(out)
-    }
-
-    #[doc(hidden)]
-    pub fn isnan_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("column values");
-        let values = stats::collect_rows(
-            (0..self.len()).map(|row| self.valid_float_at(row).is_some_and(f64::is_nan)),
-            &mut sink,
-        )?;
-        let out = Column {
-            data: ColumnValues::Bool(sink.buffer(values)?),
-            validity: Validity::dense(),
-        };
-        drop(sink);
-        scope.commit();
-        Ok(out)
-    }
-
-    #[doc(hidden)]
-    pub fn isfinite_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("column values");
-        let values = stats::collect_rows(
-            (0..self.len())
-                .map(|row| self.is_valid_in_bounds(row) && self.valid_float_at(row).is_none_or(f64::is_finite)),
-            &mut sink,
-        )?;
-        let out = Column {
-            data: ColumnValues::Bool(sink.buffer(values)?),
-            validity: Validity::dense(),
-        };
-        drop(sink);
-        scope.commit();
-        Ok(out)
     }
 
     #[doc(hidden)]
@@ -443,16 +342,14 @@ impl Column {
     /// Returns [`VolasError::Memory`] if the mask cannot be admitted or reserved.
     pub fn validity_mask(&self, present: bool) -> Result<Vec<bool>> {
         let validity = &self.validity;
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("column validity mask");
-        let mut out = sink.vec::<bool>(self.len())?;
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "column validity mask")?;
+        let mut out = crate::budget::try_alloc_exact_vec::<bool>(self.len(), &mut res, "column validity mask")?;
         for i in 0..self.len() {
-            out.try_push(validity.is_valid_in_bounds(i) == present, &mut sink)?;
+            out.push(validity.is_valid_in_bounds(i) == present);
         }
-        drop(sink);
-        scope.commit();
-        Ok(out.into_parts().0)
+        drop(res);
+        Ok(out)
     }
 
     /// Read cell `i` of an integer-like column (int / bool / datetime) as its exact
@@ -526,14 +423,12 @@ impl Column {
     fn project_f64_vec(&self) -> Result<Vec<f64>> {
         match &self.data {
             ColumnValues::F64(v) if !self.validity.has_nulls() => {
-                let mut budget = MemoryBudget::tracked();
-                let mut scope = budget.scope();
-                let mut sink = scope.sink("float64 values");
-                let mut out = sink.vec::<f64>(v.len())?;
-                out.try_extend_from_slice(v, &mut sink)?;
-                drop(sink);
-                scope.commit();
-                Ok(out.into_parts().0)
+                let budget = MemoryBudget::tracked();
+                let mut res = budget.try_reserve(0, "float64 values")?;
+                let mut out = crate::budget::try_alloc_exact_vec::<f64>(v.len(), &mut res, "float64 values")?;
+                out.extend_from_slice(v);
+                drop(res);
+                Ok(out)
             }
             _ => self.project_f64(0..self.len(), export::CollectF64),
         }
@@ -603,10 +498,7 @@ impl Column {
 }
 
 mod kernels;
-pub(crate) use kernels::shift_source;
-use kernels::{
-    append_validity, bool_running, clip_value, group_by, ifloordiv, present,
-};
+use kernels::{append_validity, present};
 #[cfg(test)]
 use kernels::binary_kernel;
 pub use kernels::{compare_numeric, kleene};
@@ -630,7 +522,7 @@ fn select_aligned(source: &Column, condition: &[bool], other: &Column) -> Result
     use selection::{Keep, Replacement, Selection};
     let values = Column::bool(condition.to_vec());
     Selection::new(source, Keep::Condition { values: &values, keep_on_true: true, }, Replacement::Aligned(other))?
-    .execute(&mut crate::MemoryBudget::tracked())
+    .execute(&crate::MemoryBudget::tracked())
 }
 
 #[cfg(test)]

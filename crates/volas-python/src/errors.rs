@@ -76,9 +76,6 @@ pub(crate) fn pyerr(error: VolasError) -> PyErr {
         VolasError::Shape(m) => PyValueError::new_err(m),
         VolasError::Value(m) => PyValueError::new_err(m),
         VolasError::DuplicateIndexLabel { .. } => PyValueError::new_err(error.detail().into_owned()),
-        // M26 Step 9/10 transition: covers legacy error variants until Step 10 Contract removes them.
-        #[allow(unreachable_patterns)]
-        _ => PyMemoryError::new_err(error.detail().into_owned()),
     }
 }
 

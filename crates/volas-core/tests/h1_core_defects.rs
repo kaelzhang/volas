@@ -42,10 +42,10 @@ fn g1_dataframe_replace_multiple_fixed_columns_does_not_exhaust_plan() {
     )
     .unwrap();
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     let replaced = df
-        .replace_cells_in_budget(
-            |_pos, col| match col.view() {
+        .map_columns_funded(&budget, |_pos, col, b| {
+            let plan = match col.view() {
                 ColumnView::I64(vals, valid) => {
                     let vals = vals.to_vec();
                     let valid = valid.to_owned();
@@ -56,7 +56,7 @@ fn g1_dataframe_replace_multiple_fixed_columns_does_not_exhaust_plan() {
                             Column::from_i64_buffer(Buffer::from_vec(vec![99]), Validity::dense())
                                 .unwrap(),
                         )
-                    })
+                    })?
                 }
                 ColumnView::F64(vals, valid) => {
                     let vals = vals.to_vec();
@@ -71,7 +71,7 @@ fn g1_dataframe_replace_multiple_fixed_columns_does_not_exhaust_plan() {
                             )
                             .unwrap(),
                         )
-                    })
+                    })?
                 }
                 ColumnView::I32(vals, valid) => {
                     let vals = vals.to_vec();
@@ -83,16 +83,16 @@ fn g1_dataframe_replace_multiple_fixed_columns_does_not_exhaust_plan() {
                             Column::from_i32_buffer(Buffer::from_vec(vec![77]), Validity::dense())
                                 .unwrap(),
                         )
-                    })
+                    })?
                 }
                 _ => unreachable!("test frame only has i64/f64/i32"),
-            },
-            &mut budget,
-        )
-        .expect("replace_cells_in_budget must not exhaust funded plan")
+            }?;
+            plan.run_funded(b)
+        })
+        .expect("map_columns_funded must not exhaust budget")
         .expect("replacement closure succeeds");
 
-    let cols = replaced.as_slice();
+    let cols = replaced.columns();
     assert_eq!(cols.len(), 3);
     assert_eq!(cols[0].as_i64().unwrap(), &[99, 2, 99, 3, 99]);
     assert_eq!(cols[1].as_f64().unwrap(), &[99.5, 2.0, 99.5, 4.0, 99.5]);
@@ -115,10 +115,10 @@ fn g2_dataframe_interpolate_multi_column_does_not_exhaust_plan() {
     )
     .unwrap();
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     let out = df
-        .interpolate_in_budget(&mut budget)
-        .expect("interpolate_in_budget must not exhaust funded plan");
+        .interpolate_funded(&budget)
+        .expect("interpolate_funded must not exhaust budget");
 
     let a = out.column("a").unwrap();
     assert_eq!(a.as_f64().unwrap()[0], 1.0);
@@ -159,9 +159,9 @@ fn g3_to_datetime_defers_invalid_format_on_empty_whitespace_and_missing_batches(
         };
         for batch in &batches {
             let col = str_opt_col(batch);
-            let mut budget = MemoryBudget::tracked();
+            let budget = MemoryBudget::tracked();
             let out = col
-                .astype_in_budget(target, &mut budget)
+                .astype_funded(target, &budget)
                 .unwrap_or_else(|e| panic!("format {fmt:?} on {batch:?} failed: {e}"));
             assert_eq!(out.len(), batch.len());
             assert_eq!(out.null_count(), batch.len());
@@ -178,9 +178,9 @@ fn g3_to_datetime_defers_invalid_format_on_empty_whitespace_and_missing_batches(
                 errors,
                 nan_to_na: FloatNaNMode::Preserve,
             };
-            let mut budget = MemoryBudget::tracked();
+            let budget = MemoryBudget::tracked();
             let err = non_empty
-                .astype_in_budget(target_err, &mut budget)
+                .astype_funded(target_err, &budget)
                 .expect_err("invalid format must fail once a non-empty cell is parsed");
             assert!(
                 matches!(err, VolasError::Value(_)),

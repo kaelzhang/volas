@@ -230,7 +230,7 @@ impl Index {
         // The rows after the append are a height a frame can have (both counts are
         // admitted ones, so the sum cannot wrap): a range's are unbacked, an integer
         // index's are materialized as labels.
-        admit_rows(self.len() + added)?;
+        crate::bounds::admit_rows(self.len() + added)?;
         match &plan.labels.labels {
             Labels::Range { labels, unlabelled: true, .. } => {
                 let len = labels.len();
@@ -256,7 +256,7 @@ impl Index {
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 }
             }
-            Labels::Datetime(v, _) => {
+            Labels::Datetime(v) => {
                 if let (IndexKind::Datetime(held, _), Some(first)) = (&self.kind, v.first()) {
                     if let Some(last) = held.last().filter(|&last| last >= first) {
                         return Err(match mode {
@@ -384,7 +384,7 @@ impl Index {
         let added = plan.appended();
         match (&self.kind, &plan.labels.labels) {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => true,
-            (IndexKind::Datetime(a, _), Labels::Datetime(_, _))
+            (IndexKind::Datetime(a, _), Labels::Datetime(_))
             | (IndexKind::Int64(a), Labels::Int64(_))
             | (IndexKind::Int64(a), Labels::Range { .. }) => {
                 added == 0 || a.is_reserved_from(a.len(), added)
@@ -414,40 +414,12 @@ impl Index {
         }
     }
 
-    pub(crate) fn append_growth_bytes(&self, plan: &AppendPlan<'_>) -> Result<u128> {
-        use crate::materialization::{AllocLayout as _, BufferLayout};
-        let added = plan.appended();
-        Ok(match (&self.kind, &plan.labels.labels) {
-            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => 0,
-            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
-                values.growth_bytes_after_clone(values.len(), added)?
-            }
-            (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
-                values.growth_bytes_after_clone(values.len(), added)?
-            }
-            (IndexKind::Str(values), Labels::Str(rows)) => {
-                if added == 0 {
-                    0
-                } else {
-                    let (offsets, data) = values.buffers();
-                    offsets
-                        .growth_bytes_after_clone(offsets.len(), added)?
-                        .saturating_add(data.growth_bytes_after_clone(data.len(), rows.byte_len())?)
-                }
-            }
-            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
-                BufferLayout::<i64>::new(self.materialized_range_capacity(added)?).exact_bytes()?
-            }
-            _ => unreachable!("kind admitted"),
-        })
-    }
-
     /// Payload-only index append growth bytes (omits AR6 header bookkeeping under M20).
     pub(crate) fn append_growth_payload_bytes(&self, plan: &AppendPlan<'_>) -> Result<u128> {
         let added = plan.appended();
         Ok(match (&self.kind, &plan.labels.labels) {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => 0,
-            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
+            (IndexKind::Datetime(values, _), Labels::Datetime(_)) => {
                 values.growth_payload_bytes_after_clone(values.len(), added)?
             }
             (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
@@ -472,52 +444,6 @@ impl Index {
         })
     }
 
-    pub(crate) fn prepare_append_in(
-        &mut self,
-        plan: &AppendPlan<'_>,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<PreparedIndex> {
-        let added = plan.appended();
-        match (&mut self.kind, &plan.labels.labels) {
-            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => {
-                Ok(PreparedIndex::InPlace)
-            }
-            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
-                let len = values.len();
-                crate::column::capacity::reserve_buffer_in(values, len, added, sink)
-                    .map_err(|err| index_reservation_error(err, added, "datetime index labels"))?;
-                Ok(PreparedIndex::InPlace)
-            }
-            (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
-                let len = values.len();
-                crate::column::capacity::reserve_buffer_in(values, len, added, sink)
-                    .map_err(|err| index_reservation_error(err, added, "integer index labels"))?;
-                Ok(PreparedIndex::InPlace)
-            }
-            (IndexKind::Str(values), Labels::Str(rows)) => {
-                if added != 0 {
-                    values
-                        .prepare_growth_in(added, rows.byte_len(), false, sink)
-                        .map_err(|err| index_reservation_error(err, added, "string index labels"))?;
-                }
-                Ok(PreparedIndex::InPlace)
-            }
-            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
-                let held = self.range_labels().expect("range kind");
-                let capacity = self.materialized_range_capacity(added)?;
-                let mut idx_sink = sink.with_role("integer index labels");
-                let mut labels = idx_sink.vec::<i64>(capacity)?;
-                for label in held.iter() {
-                    labels.try_push(label, &mut idx_sink)?;
-                }
-                let buf = idx_sink.buffer(labels)?;
-                drop(idx_sink);
-                Ok(PreparedIndex::Materialized(buf))
-            }
-            _ => unreachable!("kind admitted"),
-        }
-    }
-
     pub(crate) fn prepare_append_funded(
         &mut self,
         plan: &AppendPlan<'_>,
@@ -528,7 +454,7 @@ impl Index {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => {
                 Ok(PreparedIndex::InPlace)
             }
-            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
+            (IndexKind::Datetime(values, _), Labels::Datetime(_)) => {
                 let len = values.len();
                 values
                     .try_reserve_from_funded(len, added, res)
@@ -582,7 +508,7 @@ impl Index {
                 *len += added;
                 self.order = LabelOrder { increasing: true, decreasing: *len <= 1 };
             }
-            (IndexKind::Datetime(a, _), Labels::Datetime(b, _)) => {
+            (IndexKind::Datetime(a, _), Labels::Datetime(b)) => {
                 if !b.is_empty() {
                     a.extend_from_slice(b);
                     self.order = LabelOrder { increasing: true, decreasing: a.len() <= 1 };

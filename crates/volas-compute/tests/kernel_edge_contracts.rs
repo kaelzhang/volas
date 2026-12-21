@@ -2,7 +2,9 @@ use volas_compute::indicators::change;
 use volas_compute::kernels;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_core::budget::MemoryBudget;
-use volas_core::test_support::{ar7_capped_budget_with_quantum, ar7_tracked_budget};
+use volas_core::test_support::ar7_capped_budget_with_quantum;
+#[cfg(volas_test_work)]
+use volas_core::test_support::ar7_tracked_budget;
 use volas_core::{Column, NanPolicy, Validity};
 use volas_compute::{Clock, IndicatorOptions};
 

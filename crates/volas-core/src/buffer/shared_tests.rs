@@ -243,30 +243,27 @@ fn truncation_narrows_the_view_and_frees_only_unpublished_rows() {
 
 #[test]
 fn into_admitted_vec_reuses_the_allocation_only_as_its_sole_owner() {
-    let mut budget = crate::MemoryBudget::tracked();
+    let budget = crate::MemoryBudget::tracked();
     {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("into_admitted_vec");
+        let mut res = budget.try_reserve(0, "into_admitted_vec").unwrap();
         let sole = roomy(&[1.0, 2.0], 8);
         let at = sole.as_ptr();
-        let values = sole.into_admitted_vec(&mut sink).unwrap();
+        let (values, hold) = sole.try_into_vec_funded(&mut res, "into_admitted_vec").unwrap();
         assert_eq!((values.as_slice().as_ptr(), values.capacity(), values.as_slice()), (at, 8, &[1.0, 2.0][..]));
-        drop(values);
+        drop((values, hold));
         let mut shared = roomy(&[1.0], 8);
         let series = shared.clone();
         shared.append(&[2.0]);
         let at = shared.as_ptr();
-        let values = shared.into_admitted_vec(&mut sink).unwrap();
+        let (values, hold) = shared.try_into_vec_funded(&mut res, "into_admitted_vec").unwrap();
         assert_ne!(values.as_slice().as_ptr(), at);
         assert_eq!(values.as_slice(), &[1.0, 2.0]);
-        drop(values);
-        let series_vec = series.into_admitted_vec(&mut sink).unwrap();
+        drop((values, hold));
+        let (series_vec, series_hold) = series.try_into_vec_funded(&mut res, "into_admitted_vec").unwrap();
         assert_eq!(series_vec.as_slice(), &[1.0]);
-        drop(series_vec);
-        drop(sink);
-        scope.commit();
+        drop((series_vec, series_hold));
     }
-    assert_eq!(budget.ledger().report().committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use support::{ar7_capped_budget, ar7_capped_budget_with_quantum, ar7_tracked_bud
 use volas::directive::{execute, parse, ServiceError};
 use volas::time::{cumulate, AggSpec, Cumulator};
 use volas::{
-    frame_to_csv_string_funded, Column, DataFrame, HeldString, Index, IndexKind, IndicatorOptions,
+    frame_to_csv_string, Column, DataFrame, HeldString, Index, IndexKind, IndicatorOptions,
     NanPolicy, TimeFrame, Tz, VolasError, WriteCsvOptions,
 };
 
@@ -172,7 +172,7 @@ fn held_csv_string_stays_charged_across_competing_reservation_and_refunds_on_dro
     let frame = utc_minute_bars();
     let budget = ar7_capped_budget_with_quantum(1 << 16, 64);
     let csv: HeldString =
-        frame_to_csv_string_funded(&frame, &WriteCsvOptions::default(), &budget).unwrap();
+        frame_to_csv_string(&frame, &WriteCsvOptions::default(), &budget).unwrap();
     assert!(csv.as_str().contains("open,high,low,close,volume"));
     let csv_reserved = budget.report().reserved_bytes;
     assert!(csv_reserved >= csv.len() as u64);

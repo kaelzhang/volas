@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::mem::size_of;
 
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_push_exact_vec, BudgetArg,
+    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_push_exact_vec,
     LeaseBag, MemoryBudget, MemoryReservation,
 };
 use volas_core::index::SharedIndex;
@@ -61,24 +61,23 @@ impl Cumulator {
         fine: &DataFrame,
         tf: TimeFrame,
         spec: AggSpec,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, TimeError> {
-        let budget = budget.ar7_budget();
         spec.check(fine)?;
         cumulation_index(fine)?;
         let mut cumulator = Self::new(tf, spec);
         let (mut closed, state) = if fine.height() == 0 {
-            let empty = fine.try_clone_funded(&budget)?;
-            let closed = cumulator.spec.empty_aggregate_frame(&empty, &budget)?;
+            let empty = fine.try_clone_funded(budget)?;
+            let closed = cumulator.spec.empty_aggregate_frame(&empty, budget)?;
             (Some(closed), FormingState::EmptySeed(empty))
         } else {
-            cumulator.stage_grouped(fine, true, &budget)?
+            cumulator.stage_grouped(fine, true, budget)?
         };
-        let admitted_spec = cumulator.spec.admitted_on(&budget)?;
+        let admitted_spec = cumulator.spec.admitted_on(budget)?;
         let mut forming = FormingBar::from_admitted(tf, admitted_spec, state);
-        forming.admit_and_attach(&budget)?;
+        forming.admit_and_attach(budget)?;
         if let Some(closed) = &mut closed {
-            closed.admit_on(&budget, ROLE)?;
+            closed.admit_on(budget, ROLE)?;
         }
         cumulator.forming = Some(forming);
         cumulator.closed = closed;
@@ -89,9 +88,8 @@ impl Cumulator {
     pub fn append(
         &mut self,
         fine: &DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<(), TimeError> {
-        let budget = budget.ar7_budget();
         let raw = self.forming.as_ref().and_then(FormingBar::raw_bars_or_seed);
         if raw.is_none() {
             self.spec.check(fine)?;
@@ -99,18 +97,18 @@ impl Cumulator {
         let (timestamps, fine_tz) = cumulation_index(fine)?;
         if timestamps.is_empty() {
             if let Some(raw) = raw {
-                validate_empty_append_funded(raw, fine, &budget)?;
+                validate_empty_append_funded(raw, fine, budget)?;
             }
             return Err(VolasError::Value("the data frame to be appended is empty".into()).into());
         }
-        let _held = self.admit_existing_on(&budget)?;
+        let _held = self.admit_existing_on(budget)?;
 
         if let Some(forming) = &mut self.forming {
             if let (1, Some(current)) = (timestamps.len(), forming.current_row()) {
                 let tz = current.index().tz();
                 let key = InstantNs(self.tf.period_start(timestamps[0], &tz)?);
                 let closing = if forming.open_key_ns().is_some_and(|open| key > open) {
-                    Some(current.try_clone_funded(&budget)?)
+                    Some(current.try_clone_funded(budget)?)
                 } else {
                     None
                 };
@@ -121,12 +119,12 @@ impl Cumulator {
                         index_name: fine.index().name(),
                     },
                     |_, _| Ok(()),
-                    &budget,
+                    budget,
                 ) {
                     Ok(transition) => {
-                        land_closed(&mut self.closed, closing, &budget)?;
+                        land_closed(&mut self.closed, closing, budget)?;
                         if let Some(closed) = &mut self.closed {
-                            closed.admit_on(&budget, ROLE)?;
+                            closed.admit_on(budget, ROLE)?;
                         }
                         transition.land();
                         return Ok(());
@@ -138,27 +136,27 @@ impl Cumulator {
             }
         }
 
-        let (closing, state) = self.stage_grouped(fine, false, &budget)?;
+        let (closing, state) = self.stage_grouped(fine, false, budget)?;
         if let Some(forming) = &mut self.forming {
             let mut owners = Vec::new();
             forming.spec().collect_owners(&mut owners)?;
             state.collect_owners(&mut owners)?;
-            let staged = LeaseBag::admit_owners(owners, &budget, "forming bar")?;
+            let staged = LeaseBag::admit_owners(owners, budget, "forming bar")?;
             let mut next_leases = forming.leases.clone();
             next_leases.replace_for_ledger(budget.ledger_id(), staged)?;
             let transition = forming.transition_with_leases(Some(state), None, false, next_leases);
-            land_closed(&mut self.closed, closing, &budget)?;
+            land_closed(&mut self.closed, closing, budget)?;
             if let Some(closed) = &mut self.closed {
-                closed.admit_on(&budget, ROLE)?;
+                closed.admit_on(budget, ROLE)?;
             }
             transition.land();
         } else {
-            let admitted_spec = self.spec.admitted_on(&budget)?;
+            let admitted_spec = self.spec.admitted_on(budget)?;
             let mut forming = FormingBar::from_admitted(self.tf, admitted_spec, state);
-            forming.admit_and_attach(&budget)?;
-            land_closed(&mut self.closed, closing, &budget)?;
+            forming.admit_and_attach(budget)?;
+            land_closed(&mut self.closed, closing, budget)?;
             if let Some(closed) = &mut self.closed {
-                closed.admit_on(&budget, ROLE)?;
+                closed.admit_on(budget, ROLE)?;
             }
             self.forming = Some(forming);
         }
@@ -202,21 +200,20 @@ impl Cumulator {
     /// Closed periods plus the current coarse row. The serving budget keeps
     /// the returned storage charged through its last view. Shared capacity
     /// is charged once.
-    pub fn frame(&self, budget: &mut impl BudgetArg) -> Result<DataFrame> {
-        let budget = budget.ar7_budget();
+    pub fn frame(&self, budget: &mut MemoryBudget) -> Result<DataFrame> {
         let _held = if let Some(closed) = &self.closed {
             let mut owners = Vec::new();
             closed.collect_owners(&mut owners)?;
-            LeaseBag::admit_owners(owners, &budget, ROLE)?
+            LeaseBag::admit_owners(owners, budget, ROLE)?
         } else {
             LeaseBag::empty()
         };
-        let open = self.last_funded(&budget)?;
+        let open = self.last_funded(budget)?;
         match (&self.closed, open) {
-            (Some(closed), Some(open)) => concat_snapshot(closed, &open, &budget),
-            (Some(closed), None) => closed.try_clone_funded(&budget),
+            (Some(closed), Some(open)) => concat_snapshot(closed, &open, budget),
+            (Some(closed), None) => closed.try_clone_funded(budget),
             (None, Some(open)) => Ok(open),
-            (None, None) => DataFrame::try_new_funded(Vec::new(), Vec::new(), None, Some(0), &budget),
+            (None, None) => DataFrame::try_new_funded(Vec::new(), Vec::new(), None, Some(0), budget),
         }
     }
 
@@ -224,16 +221,14 @@ impl Cumulator {
     /// forming period on the serving budget.
     pub fn into_parts(
         self,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<(DataFrame, Option<FormingBar>)> {
-        let budget = budget.ar7_budget();
-        self.into_output(true, &budget)
+        self.into_output(true, budget)
     }
 
     /// Consume this cumulator and return its coarse frame.
-    pub fn into_frame(self, budget: &mut impl BudgetArg) -> Result<DataFrame> {
-        let budget = budget.ar7_budget();
-        self.into_output(false, &budget).map(|(frame, _)| frame)
+    pub fn into_frame(self, budget: &mut MemoryBudget) -> Result<DataFrame> {
+        self.into_output(false, budget).map(|(frame, _)| frame)
     }
 
     fn into_output(
@@ -260,9 +255,8 @@ impl Cumulator {
 
     /// Return the currently open coarse row, if any. Its backing allocations
     /// stay charged until the last view drops. Shared capacity counts once.
-    pub fn last(&self, budget: &mut impl BudgetArg) -> Result<Option<DataFrame>> {
-        let budget = budget.ar7_budget();
-        self.last_funded(&budget)
+    pub fn last(&self, budget: &mut MemoryBudget) -> Result<Option<DataFrame>> {
+        self.last_funded(budget)
     }
 
     fn last_funded(&self, budget: &MemoryBudget) -> Result<Option<DataFrame>> {

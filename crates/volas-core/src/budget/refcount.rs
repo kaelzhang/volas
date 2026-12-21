@@ -1,163 +1,14 @@
-//! Capacity ledger and unified strong-only reference-counted storage.
+//! Unified strong-only reference-counted heap storage with fallible allocation.
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
-
-use volas_numeric::SpillAccount;
 
 use crate::Result;
 
-use super::budget::CapSource;
-use super::{reservation_error, StateLock};
-
-struct SpillSlot(StateLock<Option<Weak<dyn SpillAccount>>>);
-
-impl SpillSlot {
-    fn new() -> Self {
-        Self(StateLock::new(None))
-    }
-}
-
-impl std::fmt::Debug for SpillSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SpillSlot")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct CapacityCounters {
-    used: u64,
-    peak: u64,
-    refusal_count: u64,
-}
-
-/// Bytes held in a budget ledger.
-///
-/// Tracks `used`, `peak`, and `refusal_count` under a single [`StateLock`]
-/// so concurrent readers never observe torn counters.
-#[derive(Debug)]
-pub(super) struct Capacity {
-    limit: u64,
-    cap_source: CapSource,
-    counters: StateLock<CapacityCounters>,
-    spill: SpillSlot,
-    live_handles: AtomicUsize,
-}
-
-impl Capacity {
-    pub(super) fn new(limit: u64, cap_source: CapSource) -> Self {
-        Self {
-            limit,
-            cap_source,
-            counters: StateLock::new(CapacityCounters::default()),
-            spill: SpillSlot::new(),
-            live_handles: AtomicUsize::new(0),
-        }
-    }
-
-    #[inline]
-    pub(super) fn inc_live_handle(&self) {
-        self.live_handles.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(super) fn dec_live_handle(&self) {
-        self.live_handles.fetch_sub(1, Ordering::Release);
-    }
-
-    #[inline]
-    pub(super) fn is_live(&self) -> bool {
-        self.live_handles.load(Ordering::Acquire) > 0
-    }
-
-    pub(super) fn try_cached_spill(
-        &self,
-        make: impl FnOnce() -> Result<Arc<dyn SpillAccount>>,
-    ) -> Result<Arc<dyn SpillAccount>> {
-        let mut slot = self.spill.0.lock();
-        if let Some(account) = slot.as_ref().and_then(Weak::upgrade) {
-            return Ok(account);
-        }
-        let account = make()?;
-        *slot = Some(Arc::downgrade(&account));
-        Ok(account)
-    }
-
-    pub(super) fn over_budget_error(
-        &self,
-        count: usize,
-        role: &'static str,
-        used: u64,
-        peak: u128,
-    ) -> crate::VolasError {
-        self.cap_source
-            .over_limit(count, role, u128::from(used).saturating_add(peak))
-    }
-
-    pub(super) fn used(&self) -> u64 {
-        self.counters.lock().used
-    }
-
-    pub(super) fn remaining(&self) -> u128 {
-        u128::from(self.limit.saturating_sub(self.counters.lock().used))
-    }
-
-    pub(super) fn snapshot(&self) -> (u64, u64, u64) {
-        let c = *self.counters.lock();
-        (c.used, c.peak, c.refusal_count)
-    }
-
-    pub(super) fn reset_peak(&self) {
-        let mut c = self.counters.lock();
-        c.peak = c.used;
-    }
-
-    pub(super) fn record_refusal(&self) {
-        let mut c = self.counters.lock();
-        c.refusal_count = c.refusal_count.saturating_add(1);
-    }
-
-    pub(super) fn reserve(&self, peak: u64, retained: u64) -> std::result::Result<(), u64> {
-        let peak = peak.max(retained);
-        let mut c = self.counters.lock();
-        if peak > self.limit.saturating_sub(c.used) {
-            c.refusal_count = c.refusal_count.saturating_add(1);
-            return Err(c.used);
-        }
-        let high = c.used.saturating_add(peak);
-        if high > c.peak {
-            c.peak = high;
-        }
-        c.used = c.used.saturating_add(retained);
-        Ok(())
-    }
-
-    pub(super) fn refund(&self, bytes: u64) {
-        if bytes > 0 {
-            let mut c = self.counters.lock();
-            c.used = c.used.saturating_sub(bytes);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn restore(&self, bytes: u64) {
-        if bytes > 0 {
-            let mut c = self.counters.lock();
-            c.used = c.used.saturating_add(bytes);
-            if c.used > c.peak {
-                c.peak = c.used;
-            }
-        }
-    }
-}
-
-pub(super) fn state_protocol_error(role: &str, detail: &str) -> crate::VolasError {
-    crate::VolasError::Value(format!("{role}: {detail}"))
-}
+use super::reservation_error;
 
 #[doc(hidden)]
 pub fn try_box<T>(value: T, role: &'static str) -> Result<Box<T>> {
@@ -249,8 +100,7 @@ impl<T, C> Drop for RefSlot<T, C> {
 }
 
 /// Sole `unsafe` strong-only reference-counted handle backing [`StateShare`]
-/// (`C = ()`), [`super::AdmittedArc`] (`C = AllocationOwner`), and AR7
-/// `TrackedHandle` (`C = MemoryHold`).
+/// (`C = ()`) and `TrackedHandle` (`C = (MemoryHold, u64)`).
 #[doc(hidden)]
 pub struct RefHandle<T, C>(NonNull<RefBlock<T, C>>);
 
@@ -381,6 +231,11 @@ pub const fn share_bytes<T>() -> usize {
 pub struct StateShare<T>(RefHandle<T, ()>);
 
 impl<T> StateShare<T> {
+    #[inline]
+    pub(crate) const fn allocation_bytes() -> u128 {
+        RefHandle::<T, ()>::allocation_bytes()
+    }
+
     #[doc(hidden)]
     pub fn try_new(value: T, role: &'static str) -> Result<Self> {
         Ok(Self(RefHandle::try_new(value, (), role)?))
@@ -388,6 +243,11 @@ impl<T> StateShare<T> {
 
     pub(crate) fn new_infallible(value: T) -> Self {
         Self(RefHandle::new_infallible(value, ()))
+    }
+
+    #[inline]
+    pub(crate) fn from_ref_handle(handle: RefHandle<T, ()>) -> Self {
+        Self(handle)
     }
 
     #[doc(hidden)]
@@ -400,6 +260,18 @@ impl<T> StateShare<T> {
     #[inline]
     pub fn get_mut(&mut self) -> Option<&mut T> {
         self.0.get_mut()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
     }
 
     #[doc(hidden)]
@@ -431,30 +303,17 @@ impl<T> Clone for StateShare<T> {
     }
 }
 
-impl<T: std::fmt::Debug> std::fmt::Debug for StateShare<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.get().fmt(f)
+impl<T: PartialEq> PartialEq for StateShare<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0) || self.0.get() == other.0.get()
     }
 }
 
-#[cfg(test)]
-mod capacity_tests {
-    use super::{CapSource, Capacity};
+impl<T: Eq> Eq for StateShare<T> {}
 
-    #[test]
-    fn capacity_reserve_enforces_peak_at_least_retained() {
-        let cap = Capacity::new(100, CapSource::ExplicitCap { cap: 100, host: 100 });
-        assert!(cap.reserve(50, 200).is_err());
-        assert_eq!(cap.used(), 0);
-        assert_eq!(cap.snapshot(), (0, 0, 1));
-    }
-
-    #[test]
-    fn capacity_reserve_saturates_when_used_exceeds_limit() {
-        let cap = Capacity::new(100, CapSource::ExplicitCap { cap: 100, host: 100 });
-        cap.restore(150);
-        assert_eq!(cap.used(), 150);
-        assert_eq!(cap.reserve(1, 1), Err(150));
-        assert_eq!(cap.used(), 150);
+impl<T: std::fmt::Debug> std::fmt::Debug for StateShare<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
     }
 }

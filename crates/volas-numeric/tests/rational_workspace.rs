@@ -4,7 +4,7 @@ use std::cell::Cell;
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{FixedWide, Wide};
 use volas_numeric::window::SlidingQuotientSum;
-use volas_numeric::{SpillAccount, SpillBudget, SpillExhausted};
+use volas_numeric::{SpillAccount, SpillAccountHandle, SpillBudget, SpillExhausted};
 
 #[path = "support/spill_account.rs"]
 mod spill_account;

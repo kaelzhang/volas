@@ -4,7 +4,7 @@ use volas_numeric::moments::Dispersion;
 use volas_numeric::quotient::{Quotient, QuotientSum};
 use volas_numeric::wide::{FixedWide, Wide, WideExpansion};
 use volas_numeric::window::{SlidingBetaState, SlidingPowerState, SlidingQuotientSum};
-use volas_numeric::{SpillAccount, SpillBudget, SpillExhausted};
+use volas_numeric::{SpillAccount, SpillAccountHandle, SpillBudget, SpillExhausted};
 
 #[path = "support/spill_account.rs"]
 mod spill_account;

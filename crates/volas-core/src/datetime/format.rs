@@ -4,9 +4,7 @@ use std::fmt::Write;
 
 use super::{Civil, NAT};
 use crate::{
-    coords::InstantNs,
     error::{Result, VolasError},
-    materialization::{AdmittedString, AdmittedVec, AllocSink, MemoryBudget},
     tz::Tz,
 };
 
@@ -49,30 +47,6 @@ pub(super) enum Token<'a> {
     Literal(&'a str),
     Space(&'a str),
     Field(Spec),
-}
-
-pub(super) fn tokens_in<'a>(
-    fmt: &'a str,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<Option<AdmittedVec<Token<'a>>>> {
-    let mut count = 0;
-    if tokenize(fmt, &mut |_| count += 1).is_none() {
-        return Ok(None);
-    }
-    let mut tokens = sink.vec::<Token<'a>>(count)?;
-    let mut alloc_err = None;
-    tokenize(fmt, &mut |token| {
-        if alloc_err.is_none() {
-            if let Err(err) = tokens.try_push(token, sink) {
-                alloc_err = Some(err);
-            }
-        }
-    })
-    .expect("validated datetime format");
-    if let Some(err) = alloc_err {
-        return Err(err);
-    }
-    Ok(Some(tokens))
 }
 
 pub(super) fn tokenize<'a>(fmt: &'a str, emit: &mut impl FnMut(Token<'a>)) -> Option<()> {
@@ -286,125 +260,13 @@ fn fixed_field_bytes(spec: Spec) -> usize {
     }
 }
 
-/// Format one instant's civil fields with Python's six-digit `%f` and its real
-/// UTC `%s`; all zone fields come from the value's retained rules.
-pub struct Strftime<'a> {
-    fmt: &'a str,
-    tokens: AdmittedVec<Token<'a>>,
-    width: OutputWidth,
-}
+/// Entry point for compiling a `strftime` format on an AR7 [`crate::budget::MemoryReservation`].
+pub struct Strftime;
 
-impl<'a> Strftime<'a> {
-    /// Exact byte layout of the token storage required by [`Self::new_in`],
-    /// without allocating. Returns `Err(VolasError::Value(..))` on invalid format.
-    #[doc(hidden)]
-    pub fn token_layout(fmt: &str) -> Result<crate::materialization::VecLayout<u8>> {
-        let mut count = 0usize;
-        let mut has_alternate = false;
-        let ok = tokenize(fmt, &mut |token| {
-            count += 1;
-            if let Token::Field(spec) = token {
-                if spec.alternate {
-                    has_alternate = true;
-                }
-            }
-        });
-        if ok.is_none() || has_alternate {
-            return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
-        }
-        let bytes = count
-            .checked_mul(std::mem::size_of::<Token<'static>>())
-            .ok_or_else(|| crate::materialization::capacity_overflow("strftime format tokens"))?;
-        Ok(crate::materialization::VecLayout::new(bytes))
-    }
-
-    /// Parse and validate `fmt` at construction time, funding tokens from `sink`.
-    /// Invalid format strings immediately return `Err(VolasError::Value(..))` even
-    /// if only `NAT` is formatted later.
-    pub fn new_in(fmt: &'a str, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
-        let mut token_sink = sink.with_role("strftime format tokens");
-        let Some(tokens) = tokens_in(fmt, &mut token_sink)? else {
-            drop(token_sink);
-            return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
-        };
-        drop(token_sink);
-        let width = OutputWidth::from_tokens(tokens.as_slice());
-        if width.has_alternate {
-            return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
-        }
-        Ok(Self { fmt, tokens, width })
-    }
-
-    /// Parse and validate `fmt` at construction time against `budget`.
-    pub fn new_in_budget(fmt: &'a str, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("strftime format tokens");
-        let out = Self::new_in(fmt, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        Ok(out)
-    }
-
-    /// Whether every non-NaT instant in any valid zone produces the same byte length.
-    #[inline]
-    pub fn is_fixed_width(&self) -> bool {
-        !self.width.has_alternate && self.width.var_mask == 0
-    }
-
-    /// Exact UTF-8 byte length emitted for `(ns, tz)`, validating the offset before any allocation.
-    pub fn output_bytes(&self, ns: i64, tz: &Tz) -> Result<u128> {
-        output_bytes_for(self.fmt, &self.width, ns, tz)
-    }
-
-    /// Format one value with the shared compiled vocabulary.
-    pub fn format(&self, ns: i64, tz: &Tz) -> Result<String> {
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("strftime bytes");
-        let out = self.format_in(ns, tz, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        Ok(out)
-    }
-
-    pub(super) fn format_in(&self, ns: i64, tz: &Tz, sink: &mut AllocSink<'_, '_>) -> Result<String> {
-        let mut out = sink.string(0)?;
-        self.format_into(InstantNs(ns), tz, &mut out, sink)?;
-        Ok(out.into_parts().0)
-    }
-
-    /// Format one value into an admitted scratch string (cleared first), reserving its
-    /// exact byte length against `sink`.
-    pub fn format_into(
-        &self,
-        ns: InstantNs,
-        tz: &Tz,
-        out: &mut AdmittedString,
-        sink: &mut AllocSink<'_, '_>,
-    ) -> Result<()> {
-        out.clear();
-        let exact = self.output_bytes(ns.0, tz)?;
-        let need = usize::try_from(exact)
-            .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
-        let mut str_sink = sink.with_role("strftime bytes");
-        out.try_reserve_exact(need, &mut str_sink)?;
-        let mut writer = AdmittedWriter { out, sink: &mut str_sink, err: None };
-        self.write_prepared_to(ns.0, tz, &mut writer);
-        if let Some(err) = writer.err {
-            return Err(err);
-        }
-        drop(str_sink);
-        debug_assert_eq!(out.len() as u128, exact);
-        Ok(())
-    }
-
-    pub(crate) fn write_prepared_to(&self, ns: i64, tz: &Tz, out: &mut impl Write) {
-        write_tokens_to(self.tokens.as_slice(), ns, tz, out);
-    }
-
+impl Strftime {
     /// Compile and validate `fmt` funded on an AR7 [`crate::budget::MemoryReservation`].
     #[doc(hidden)]
-    pub fn new_funded(
+    pub fn new_funded<'a>(
         fmt: &'a str,
         res: &mut crate::budget::MemoryReservation,
     ) -> Result<StrftimeFunded<'a>> {
@@ -477,7 +339,7 @@ impl<'a> StrftimeFunded<'a> {
         out.clear();
         let exact = self.output_bytes(ns, tz)?;
         let need = usize::try_from(exact)
-            .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
+            .map_err(|_| crate::budget::capacity_overflow("strftime bytes"))?;
         crate::budget::try_grow_exact_string(out, need, res, "strftime bytes")?;
         self.write_prepared_to(ns, tz, out);
         debug_assert_eq!(out.len() as u128, exact);
@@ -584,25 +446,6 @@ fn write_tokens_to(tokens: &[Token<'_>], ns: i64, tz: &Tz, out: &mut impl Write)
                 }
             }
         }
-    }
-}
-
-struct AdmittedWriter<'a, 's, 'b> {
-    out: &'a mut AdmittedString,
-    sink: &'a mut AllocSink<'s, 'b>,
-    err: Option<VolasError>,
-}
-
-impl Write for AdmittedWriter<'_, '_, '_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        if self.err.is_some() {
-            return Err(std::fmt::Error);
-        }
-        if let Err(err) = self.out.try_push_str(s, self.sink) {
-            self.err = Some(err);
-            return Err(std::fmt::Error);
-        }
-        Ok(())
     }
 }
 

@@ -10,7 +10,7 @@ use volas_numeric::{SpillExhausted, SpillVec};
 use crate::budget::{
     admit_owner_on, LeaseBag, MemoryHold, OwnerChargeClass, OwnerDescriptor, TrackedHandle,
 };
-use crate::materialization::test_support::{
+use crate::budget::test_support::{
     ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
     assert_ar7_reclaimed, refuse_nth_allocation,
 };

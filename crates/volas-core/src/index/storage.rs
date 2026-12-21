@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::bounds::admit_rows;
-use crate::datetime::NAT;
-use crate::materialization::{capacity_overflow, growth_capacity, AllocSink};
+use crate::budget::{capacity_overflow, growth_capacity};
 
 impl Index {
     /// Byte footprint of materializing `[start, end)` of this index.
@@ -46,30 +45,6 @@ impl Index {
     }
 }
 
-/// The single label-invariant owner, used by every explicit constructor.
-pub(super) fn validate_labels(kind: &IndexKind, sink: &mut AllocSink<'_, '_>) -> Result<LabelOrder> {
-    let mut table_sink = sink.with_role("index label uniqueness table");
-    let order = match kind {
-        IndexKind::Datetime(labels, _) => validate_datetime_slice_order(labels.as_slice(), &mut table_sink)?,
-        IndexKind::Int64(labels) => require_unique_labels(labels.as_slice(), "int64", &mut table_sink)?,
-        IndexKind::IntRange(labels) => labels.order(),
-        IndexKind::Str(labels) => require_unique_labels(&labels.cells(), "str", &mut table_sink)?,
-        IndexKind::Range { start, len } => {
-            validate_range(*start, *len)?;
-            LabelOrder::ascending(*len)
-        }
-    };
-    drop(table_sink);
-    Ok(order)
-}
-
-pub(super) fn validate_datetime_slice_order(labels: &[i64], sink: &mut AllocSink<'_, '_>) -> Result<LabelOrder> {
-    if labels.first() == Some(&NAT) || labels.windows(2).any(|w| w[1] == NAT || w[0] >= w[1]) {
-        return invalid_datetime_labels(labels, sink);
-    }
-    Ok(LabelOrder::ascending(labels.len()))
-}
-
 /// The range invariant shared by explicit construction and append plans.
 #[inline]
 pub(super) fn validate_range(start: i64, len: usize) -> Result<()> {
@@ -85,18 +60,6 @@ pub(super) fn validate_range(start: i64, len: usize) -> Result<()> {
 #[cold]
 #[inline(never)]
 pub(super) fn range_overflow() -> VolasError { VolasError::Overflow("range index labels overflow int64".into()) }
-
-/// Detailed failures stay off the valid, single-pass datetime construction path.
-#[cold]
-#[inline(never)]
-fn invalid_datetime_labels(labels: &[i64], sink: &mut AllocSink<'_, '_>) -> Result<LabelOrder> {
-    if labels.contains(&NAT) {
-        return Err(VolasError::Value(
-            "a DatetimeIndex must be without NaT; drop or fill the missing index timestamps first".into()));
-    }
-    require_unique_labels(labels, "datetime", sink)?;
-    Err(datetime_order_error())
-}
 
 pub(super) fn datetime_order_error() -> VolasError {
     VolasError::Value("a DatetimeIndex must be strictly increasing (monotonic, time-sorted); sort the rows by time first".into())
@@ -117,47 +80,6 @@ pub(super) fn require_no_missing_labels(col: &Column, kind: &str) -> Result<()> 
         )));
     }
     Ok(())
-}
-
-/// Label access assumes unique labels (a duplicate-label
-/// index makes `.loc[label]` ill-defined (one row or many?), so it is rejected
-/// at creation — the same creation-time guard as the NA-label rule above.
-pub(super) fn require_unique_labels<R: LabelRun + ?Sized>(
-    labels: &R,
-    kind: &str,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<LabelOrder> {
-    if labels.strictly(true) {
-        // The same pass proves uniqueness and order for an increasing index.
-        return Ok(LabelOrder { increasing: true, decreasing: labels.count() <= 1 });
-    }
-    unique_unordered_labels_in(labels, kind, sink)
-}
-
-/// Strictly decreasing labels also prove uniqueness without a set. Only
-/// unordered labels need hashing, admitted against `sink` via `AdmittedHashSet`.
-#[cold]
-#[inline(never)]
-fn unique_unordered_labels_in<R: LabelRun + ?Sized>(
-    labels: &R,
-    kind: &str,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<LabelOrder> {
-    if labels.strictly(false) {
-        return Ok(LabelOrder { increasing: labels.count() <= 1, decreasing: true });
-    }
-    let total = labels.count();
-    let mut table_sink = sink.with_role("index label uniqueness table");
-    let mut seen = table_sink.hash_set::<&R::Label, crate::SeededHashBuilder>(0)?;
-    for i in 0..total {
-        let label = labels.at(i);
-        if !seen.try_insert(label, &mut table_sink)? {
-            drop(table_sink);
-            return Err(duplicate_label_error(kind));
-        }
-    }
-    drop(table_sink);
-    Ok(LabelOrder::NONE)
 }
 
 /// The first label `k` unlabelled rows take after the integer labels `labels`

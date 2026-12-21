@@ -76,7 +76,7 @@ impl Drop for OwnedBuffer {
 /// signed `npy_intp` bound NumPy enforces). Checked before allocating buffers or
 /// calling NumPy so oversized zero-column shapes fail deterministically.
 pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
-    volas_core::materialization::checked_array_cells(shape, itemsize, "matrix cells")
+    volas_core::budget::checked_array_cells(shape, itemsize, "matrix cells")
         .map_err(|_| crate::errors::val_err(format!(
             "a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold"
         )))

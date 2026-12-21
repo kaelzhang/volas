@@ -2,7 +2,7 @@
 
 use volas_compute::IndicatorOptions;
 use volas_core::budget::{
-    try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, BudgetArg, LeaseBag,
+    try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, LeaseBag, MemoryBudget,
     MemoryHold, MemoryReservation,
 };
 use volas_core::{Column, DType, DataFrame, IndexKind, Result, VolasError};
@@ -143,9 +143,8 @@ impl LiveFrame {
     /// Encode this live frame's continuation state into the sole `VOLASCT1` binary envelope.
     pub fn encode_continuation(
         &self,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<ContinuationBytes, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
         let mut res = budget.try_reserve(0, "live continuation envelope")?;
         let mut out = try_alloc_exact_vec::<u8>(64, &mut res, "live continuation envelope")?;
 
@@ -174,7 +173,7 @@ impl LiveFrame {
             // 4. Retained lead columns in physical schema order
             let (lead_entries, lead_hold) = match &self.lead {
                 Some(lead) if lead.len() > 0 => {
-                    lead.export_ordered_in(self.frame.names(), &budget)?
+                    lead.export_ordered_in(self.frame.names(), budget)?
                 }
                 _ => (Vec::new(), MemoryHold::empty()),
             };
@@ -247,9 +246,8 @@ impl LiveFrame {
     pub fn restore(
         data: DataFrame,
         record: &[u8],
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
         let EnvelopeSections {
             frame_binding: frame_binding_bytes,
             coords: coords_bytes,
@@ -262,11 +260,11 @@ impl LiveFrame {
         let leases = {
             let mut owners = Vec::new();
             data.collect_owners(&mut owners)?;
-            LeaseBag::admit_owners(owners, &budget, "restored frame storage")?
+            LeaseBag::admit_owners(owners, budget, "restored frame storage")?
         };
 
-        let expected_computed = validate_frame_binding(&data, frame_binding_bytes, &budget)?;
-        let coords = decode_coordinates(coords_bytes, &budget)?;
+        let expected_computed = validate_frame_binding(&data, frame_binding_bytes, budget)?;
+        let coords = decode_coordinates(coords_bytes, budget)?;
         let height = data.height();
         let retained_start = coords
             .origin
@@ -279,7 +277,7 @@ impl LiveFrame {
         )
         .map_err(|_| malformed())?;
 
-        let source_history = decode_source_history(source_bytes, &budget)?;
+        let source_history = decode_source_history(source_bytes, budget)?;
         source_history
             .validate(retained_start..held_end)
             .map_err(|_| malformed())?;
@@ -289,7 +287,7 @@ impl LiveFrame {
             &expected_computed,
             coords.lead_rows,
             lead_bytes,
-            &budget,
+            budget,
         )?;
 
         let mut computed = decode_computed_entries(
@@ -300,7 +298,7 @@ impl LiveFrame {
             coords.origin,
             coords.stale_by_write,
             computed_bytes,
-            &budget,
+            budget,
         )?;
         if coords.window.is_some() {
             for name in data.names() {
@@ -352,8 +350,8 @@ impl LiveFrame {
         }
 
         if let Some(forming_bytes) = forming_bytes {
-            let data_only = live.data_frame_funded(&budget)?;
-            let forming = FormingBar::restore_funded(&data_only, forming_bytes, &budget)?;
+            let data_only = live.data_frame_funded(budget)?;
+            let forming = FormingBar::restore_funded(&data_only, forming_bytes, budget)?;
             live.forming = Some(Box::new(forming));
         }
 

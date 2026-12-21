@@ -5,7 +5,7 @@ use crate::budget::{
     MemoryBudget, MemoryHold, MemoryReservation, OwnerDescriptor,
 };
 use crate::buffer::Buffer;
-use crate::materialization::capacity_overflow;
+use crate::budget::capacity_overflow;
 use crate::{Result, VolasError};
 
 use super::StrBuffer;
@@ -251,9 +251,20 @@ impl StrBuffer {
         self.data.replace_leases_for_ledger(ledger_id, replacement)
     }
 
+    /// Returns `true` if both backing buffers are already admitted onto `serving`
+    /// without performing any heap allocations.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+        self.offsets.is_admitted_on(serving) && self.data.is_admitted_on(serving)
+    }
+
     /// Admit both backing buffers onto `serving`.
     #[doc(hidden)]
     pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {
+        if self.is_admitted_on(serving) {
+            return Ok(());
+        }
         let mut owners = Vec::new();
         self.collect_owners(&mut owners)?;
         let bag = LeaseBag::admit_owners(owners, serving, role)?;

@@ -133,7 +133,24 @@ impl Column {
     }
 
     #[doc(hidden)]
+    #[inline]
+    pub fn is_admitted_on(&self, serving: &Ar7Budget) -> bool {
+        let data_ok = match &self.data {
+            ColumnValues::F64(b) => b.is_admitted_on(serving),
+            ColumnValues::F32(b) => b.is_admitted_on(serving),
+            ColumnValues::Bool(b) => b.is_admitted_on(serving),
+            ColumnValues::I64(b) | ColumnValues::Datetime(b) => b.is_admitted_on(serving),
+            ColumnValues::I32(b) => b.is_admitted_on(serving),
+            ColumnValues::Str(sb) => sb.is_admitted_on(serving),
+        };
+        data_ok && self.validity.is_admitted_on(serving)
+    }
+
+    #[doc(hidden)]
     pub fn admit_on(&mut self, serving: &Ar7Budget, role: &'static str) -> Result<()> {
+        if self.is_admitted_on(serving) {
+            return Ok(());
+        }
         let mut owners = Vec::new();
         self.collect_owners(&mut owners)?;
         let bag = LeaseBag::admit_owners(owners, serving, role)?;
@@ -316,6 +333,17 @@ impl Column {
         precomputed_payload: Option<usize>,
         res: &mut MemoryReservation,
     ) -> Result<Column> {
+        self.gather_funded_with_spare(positions, precomputed_payload, 0, 0, res)
+    }
+
+    pub(crate) fn gather_funded_with_spare(
+        &self,
+        positions: &[usize],
+        precomputed_payload: Option<usize>,
+        spare_rows: usize,
+        spare_bytes: usize,
+        res: &mut MemoryReservation,
+    ) -> Result<Column> {
         crate::bounds::check_positions(positions.iter().copied(), self.len(), "column gather position")?;
         let count = positions.len();
         let val = &self.validity;
@@ -340,7 +368,13 @@ impl Column {
                     Some(p) => p,
                     None => self.gather_str_payload_bytes(positions)?,
                 };
-                let mut builder = FundedStrBuilder::try_with_capacity(count, payload, res)?;
+                let rows_cap = count
+                    .checked_add(spare_rows)
+                    .ok_or_else(|| capacity_overflow("string offsets"))?;
+                let bytes_cap = payload
+                    .checked_add(spare_bytes)
+                    .ok_or_else(|| capacity_overflow("string bytes"))?;
+                let mut builder = FundedStrBuilder::try_with_capacity(rows_cap, bytes_cap, res)?;
                 for &i in positions {
                     builder.try_push(if val.is_valid_in_bounds(i) { v.get(i) } else { "" })?;
                 }

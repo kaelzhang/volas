@@ -396,7 +396,17 @@ impl Column {
                     return Err(err);
                 }
             };
-            pair.for_each_order(|order| out.push(op.matches_optional(order)));
+            let mask_missing = pair.left.dtype() == DType::Utf8;
+            let mut i = 0usize;
+            pair.for_each_order(|order| {
+                let value = if mask_missing && !validity.is_valid_in_bounds(i) {
+                    false
+                } else {
+                    op.matches_optional(order)
+                };
+                out.push(value);
+                i += 1;
+            });
             return Ok(Column {
                 data: ColumnValues::Bool(finish_vec_buffer(out, &mut res, "column values")?),
                 validity,

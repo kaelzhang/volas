@@ -10,7 +10,7 @@ use crate::budget::{
     MemoryBudget as Ar7Budget, MemoryHold, MemoryReservation, OwnerDescriptor,
     ReservationHashSet, StateShare, TrackedHandle,
 };
-use crate::buffer::{Buffer, Element, StorageCharge};
+use crate::buffer::{Buffer, Element};
 use crate::column::record::invalid_record;
 use crate::column::{Column, DuplicateKeep};
 use crate::error::{Result, VolasError};
@@ -184,11 +184,9 @@ impl DataFrame {
         height: usize, res: &mut MemoryReservation, names_already_charged: bool, budget: &Ar7Budget,
     ) -> Result<Self> {
         if names.is_empty() && columns.is_empty() {
-            let (empty_names, empty_dir, empty_charge) = schema::empty_schema_parts();
+            let (empty_names, empty_dir) = schema::empty_schema_parts();
             let mut frame = Self {
-                names: empty_names, columns, columns_charge: StorageCharge::default(),
-                name_to_idx: empty_dir, schema_charge: empty_charge, index, height,
-                serving_leases: crate::ServingLeases::default(),
+                names: empty_names, columns, name_to_idx: empty_dir, index, height,
                 ar7_columns_hold: columns_hold, ar7_schema_hold: None, ar7_leases: LeaseBag::empty(),
             };
             frame.admit_on(budget, "frame storage")?;
@@ -221,9 +219,7 @@ impl DataFrame {
         let dir_share = StateShare::try_new(directory, "frame shared name directory")?;
         let schema_hold = TrackedHandle::try_new((), schema_res, actual_bytes, "frame schema")?;
         let mut frame = Self {
-            names: names_share, columns, columns_charge: StorageCharge::default(),
-            name_to_idx: dir_share, schema_charge: schema::empty_schema_charge(), index, height,
-            serving_leases: crate::ServingLeases::default(),
+            names: names_share, columns, name_to_idx: dir_share, index, height,
             ar7_columns_hold: columns_hold, ar7_schema_hold: Some(schema_hold), ar7_leases: LeaseBag::empty(),
         };
         frame.admit_on(budget, "frame storage")?;
@@ -249,9 +245,7 @@ impl DataFrame {
             admit_layout(name, col)?;
         }
         let mut frame = Self {
-            names: self.names.clone(), columns, columns_charge: StorageCharge::default(),
-            name_to_idx: self.name_to_idx.clone(), schema_charge: self.schema_charge.clone(),
-            index, height, serving_leases: crate::ServingLeases::default(),
+            names: self.names.clone(), columns, name_to_idx: self.name_to_idx.clone(), index, height,
             ar7_columns_hold: columns_hold, ar7_schema_hold: self.ar7_schema_hold.clone(),
             ar7_leases: LeaseBag::empty(),
         };
@@ -298,6 +292,17 @@ impl DataFrame {
         self.index.collect_owners(out)?;
         for col in &self.columns { col.collect_owners(out)?; }
         Ok(())
+    }
+
+    /// Total distinct chargeable storage bytes across this frame's owners.
+    #[doc(hidden)]
+    pub fn admit_storage_bytes(&self) -> u128 {
+        let mut owners = Vec::new();
+        if self.collect_owners(&mut owners).is_err() { return 0; }
+        owners.retain(|o| !o.excluded);
+        owners.sort_unstable_by_key(|o| o.owner_id);
+        owners.dedup_by_key(|o| o.owner_id);
+        owners.iter().map(|o| u128::from(o.chargeable_bytes)).sum()
     }
 
     /// Attach cross-ledger serving leases onto frame, index, and every column (AR7 §4.3).

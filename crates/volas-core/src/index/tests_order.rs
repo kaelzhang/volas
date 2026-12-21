@@ -48,18 +48,18 @@ fn order_is_computed_for_every_kind() {
 
 #[test]
 fn derived_indexes_recompute_their_order() {
-    let mut budget = crate::MemoryBudget::tracked();
+    let budget = crate::MemoryBudget::tracked();
     let ix = int(&[3, 0, 1, 2]);
-    assert_eq!(order(&ix.try_slice_in_budget(1, 4, &mut budget).unwrap()), (true, false));
-    assert_eq!(order(&ix.take_in_budget(&[0, 1], &mut budget).unwrap()), (false, true));
-    assert_eq!(order(&Index::new(None, crate::IndexKind::Range { start: 0, len: 5 }).unwrap().try_slice_in_budget(2, 4, &mut budget).unwrap()), (true, false));
+    assert_eq!(order(&ix.slice_funded(1, 4, &budget).unwrap()), (true, false));
+    assert_eq!(order(&ix.take_funded(&[0, 1], &budget).unwrap()), (false, true));
+    assert_eq!(order(&Index::new(None, crate::IndexKind::Range { start: 0, len: 5 }).unwrap().slice_funded(2, 4, &budget).unwrap()), (true, false));
     let mut grown = int(&[1, 2]);
     grown.extend(&int(&[0])).unwrap();
     assert_eq!(order(&grown), (false, false));
     let from = Index::from_column(&Column::i64(vec![3, 1])).unwrap();
     assert_eq!(order(&from), (false, true));
     // the order is a fact of the labels: equal labels give equal indexes
-    assert_eq!(int(&[0, 1, 2]).take_in_budget(&[0, 1, 2], &mut budget).unwrap(), int(&[0, 1, 2]));
+    assert_eq!(int(&[0, 1, 2]).take_funded(&[0, 1, 2], &budget).unwrap(), int(&[0, 1, 2]));
 }
 
 #[test]

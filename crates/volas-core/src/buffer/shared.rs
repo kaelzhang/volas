@@ -34,7 +34,7 @@
 //! value — the one word a snapshot and the next append share).
 
 use super::*;
-use crate::materialization::{AdmittedArc, AllocationOwner};
+use crate::budget::{RefHandle, StateShare};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::AtomicUsize;
 
@@ -42,7 +42,6 @@ use std::sync::atomic::AtomicUsize;
 pub(super) struct Allocation<T: Copy> {
     ptr: NonNull<T>,
     cap: usize,
-    pub(super) values_owner: AllocationOwner,
     pub(super) ar7_hold: crate::budget::MemoryHold,
     /// Where the unwritten end starts: no view or export holds more rows.
     tail: AtomicUsize,
@@ -63,7 +62,6 @@ impl<T: Copy> Allocation<T> {
             // SAFETY: a `Vec`'s pointer is never null.
             ptr: unsafe { NonNull::new_unchecked(values.as_mut_ptr()) },
             cap: values.capacity(),
-            values_owner: AllocationOwner::untracked("buffer values"),
             ar7_hold: crate::budget::MemoryHold::empty(),
             tail: AtomicUsize::new(values.len()),
             published: AtomicUsize::new(0),
@@ -104,8 +102,8 @@ impl<T: Copy> Drop for Allocation<T> {
     }
 }
 
-/// Shared handle to a volas-owned `Allocation<T>` backed by [`AdmittedArc`].
-pub(super) struct SharedAllocation<T: Copy>(Option<AdmittedArc<Allocation<T>>>);
+/// Shared handle to a volas-owned `Allocation<T>` backed by [`StateShare`].
+pub(super) struct SharedAllocation<T: Copy>(Option<StateShare<Allocation<T>>>);
 
 impl<T: Element> Buffer<T> {
     /// Exact byte cost of the shared owner control block wrapping a `Buffer<T>`'s vector.
@@ -114,11 +112,11 @@ impl<T: Element> Buffer<T> {
     /// Exact byte cost of the foreign owner control block wrapping a borrowed `Buffer<T>`.
     #[doc(hidden)]
     pub const FOREIGN_OWNER_BYTES: usize =
-        AdmittedArc::<super::ForeignAllocation>::allocation_bytes() as usize;
+        StateShare::<super::ForeignAllocation>::allocation_bytes() as usize;
 }
 
 impl<T: Copy> SharedAllocation<T> {
-    pub(super) const VEC_OWNER_BYTES: usize = AdmittedArc::<Allocation<T>>::allocation_bytes() as usize;
+    pub(super) const VEC_OWNER_BYTES: usize = StateShare::<Allocation<T>>::allocation_bytes() as usize;
 
     #[inline]
     pub(super) fn empty() -> Self {
@@ -126,20 +124,13 @@ impl<T: Copy> SharedAllocation<T> {
     }
 
     #[inline]
-    pub(super) fn from_admitted_arc(arc: AdmittedArc<Allocation<T>>) -> Self {
-        Self(Some(arc))
-    }
-
-    #[inline]
-    pub(super) fn from_ref_handle(
-        handle: crate::materialization::state::RefHandle<Allocation<T>, AllocationOwner>,
-    ) -> Self {
-        Self(Some(AdmittedArc::from_ref_handle(handle)))
+    pub(super) fn from_ref_handle(handle: RefHandle<Allocation<T>, ()>) -> Self {
+        Self(Some(StateShare::from_ref_handle(handle)))
     }
 
     #[inline]
     pub(super) fn from_vec_owner(owner: Allocation<T>) -> Self {
-        Self(Some(AdmittedArc::new_untracked(owner, "buffer owner")))
+        Self(Some(StateShare::new_infallible(owner)))
     }
 
     pub(super) fn take_unique_vec(values: Vec<T>) -> (NonNull<T>, usize, Self) {
@@ -160,7 +151,7 @@ impl<T: Copy> SharedAllocation<T> {
     }
 
     #[inline]
-    pub(super) fn arc(&self) -> Option<&AdmittedArc<Allocation<T>>> {
+    pub(super) fn arc(&self) -> Option<&StateShare<Allocation<T>>> {
         self.0.as_ref()
     }
 
@@ -190,14 +181,14 @@ impl<T: Copy> SharedAllocation<T> {
 
     #[inline]
     fn vec_owner_mut(&mut self) -> Option<&mut Allocation<T>> {
-        self.0.as_mut().and_then(AdmittedArc::get_mut)
+        self.0.as_mut().and_then(StateShare::get_mut)
     }
 
     #[inline]
     fn is_sole_vec_owner(&self) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|arc| AdmittedArc::strong_count(arc) == 1)
+            .is_some_and(|arc| arc.strong_count() == 1)
     }
 
     #[inline]
@@ -206,7 +197,7 @@ impl<T: Copy> SharedAllocation<T> {
     ) -> std::result::Result<Option<Allocation<T>>, Self> {
         match self.0 {
             None => Ok(None),
-            Some(arc) => match AdmittedArc::try_unwrap(arc) {
+            Some(arc) => match arc.try_unwrap() {
                 Ok(alloc) => Ok(Some(alloc)),
                 Err(arc) => Err(Self(Some(arc))),
             },
@@ -361,7 +352,7 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Whether no other view or export can read rows `[from, len)` of this view.
-    /// When this handle is the sole owner (`AdmittedArc::get_mut`), resets `published` to 0.
+    /// When this handle is the sole owner (`StateShare::get_mut`), resets `published` to 0.
     #[inline]
     pub(super) fn exclusive_from(&mut self, from: usize) -> bool {
         match &mut self.owner {
@@ -510,31 +501,6 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub(crate) fn can_put_in_place(&self, i: usize) -> bool {
         !self.is_borrowed() && i < self.len && self.is_exclusive_from(i)
-    }
-
-    /// Overwrite row `i` with sink-funded copy-on-write when another view can
-    /// read it. Rejects out-of-bounds `i` without mutating storage.
-    #[inline]
-    pub(crate) fn put_in(
-        &mut self,
-        i: usize,
-        value: T,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> crate::Result<()>
-    where
-        T: Clone,
-    {
-        crate::bounds::check_pos(i, self.len, "buffer index")?;
-        if !self.can_put_in_place(i) {
-            self.try_reserve_from_in(i, 0, sink)?;
-        }
-        self.forget_valid_float_facts();
-        self.set_nan_state(UNKNOWN);
-        self.set_input_state(UNKNOWN);
-        // SAFETY: `i < self.len` was checked above and storage is exclusively
-        // writable from `i` after `try_reserve_from_in`.
-        unsafe { self.ptr.as_ptr().add(i).write(value) };
-        Ok(())
     }
 
     /// Overwrite row `i` — in place when no other view can read it, else

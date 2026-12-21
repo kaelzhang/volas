@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use volas_core::budget::{capacity_overflow, BudgetArg, LeaseBag, MemoryBudget};
+use volas_core::budget::{capacity_overflow, LeaseBag, MemoryBudget};
 use volas_core::dataframe::PreparedRowAppendFunded;
 use volas_core::{ColumnView, CombineOp, DataFrame, InstantNs, Result, SliceMode, Tz, VolasError};
 
@@ -119,10 +119,9 @@ impl FormingBar {
         &'a mut self,
         edit: FormingEdit<'e>,
         check_integer: impl FnMut(&str, i64) -> Result<()>,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<FormingTransition<'a, 'e>, TimeError> {
-        let budget = budget.ar7_budget();
-        self.prepare_funded(edit, check_integer, &budget)
+        self.prepare_funded(edit, check_integer, budget)
     }
 
     pub(crate) fn prepare_funded<'a, 'e>(

@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::Path;
 
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_vec, BudgetArg, HeldString, MemoryBudget, MemoryReservation,
+    capacity_overflow, try_alloc_exact_vec, HeldString, MemoryBudget, MemoryReservation,
     ReservationHashSet,
 };
 use volas_core::datetime::EpochUnit;
@@ -403,12 +403,11 @@ pub fn read_csv_path_in(
     path: &std::path::Path,
     opts: &ReadCsvOptions,
     selection: CsvReadSelection<'_>,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> std::result::Result<DataFrame, IoError> {
     check_delimiter(opts.delimiter)?;
-    let ar7 = budget.ar7_budget();
     let reader = File::open(path).map_err(|error| IoError::io(error, Some(path.to_path_buf())))?;
-    read_csv_at(reader, Some(path), opts, selection, &ar7)
+    read_csv_at(reader, Some(path), opts, selection, budget)
 }
 
 /// Decode and type CSV directly from a reader on the caller's budget.
@@ -416,11 +415,10 @@ pub fn read_csv_reader_in(
     reader: impl std::io::Read,
     opts: &ReadCsvOptions,
     selection: CsvReadSelection<'_>,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> std::result::Result<DataFrame, IoError> {
     check_delimiter(opts.delimiter)?;
-    let ar7 = budget.ar7_budget();
-    read_csv_at(reader, None, opts, selection, &ar7)
+    read_csv_at(reader, None, opts, selection, budget)
 }
 
 fn read_csv_at(

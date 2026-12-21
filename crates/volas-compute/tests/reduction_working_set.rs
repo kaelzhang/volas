@@ -4,8 +4,10 @@ use volas_compute::metadata::BollLine;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
 use volas_core::budget::MemoryBudget;
+#[cfg(volas_test_work)]
+use volas_core::test_support::ar7_capped_budget;
 use volas_core::test_support::{
-    ar7_capped_budget, ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+    ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed,
 };
 use volas_core::{Reduction, VolasError};
 

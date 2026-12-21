@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use volas_core::budget::{try_alloc_exact_vec, BudgetArg, LeaseBag, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, LeaseBag, MemoryBudget};
 use volas_core::index::RowStride;
 use volas_core::{CellWrite, Column, DataFrame, Result, SliceMode, VolasError};
 
@@ -77,10 +77,9 @@ impl LiveFrame {
     /// no computed columns are cached).
     pub fn data_frame_in_budget(
         &self,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<Cow<'_, DataFrame>> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.data_frame_funded(&budget)
+        self.data_frame_funded(budget)
     }
 
     pub(super) fn data_frame_funded(&self, budget: &MemoryBudget) -> Result<Cow<'_, DataFrame>> {
@@ -129,10 +128,9 @@ impl LiveFrame {
         &self,
         start: usize,
         end: usize,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.data_slice_funded(start, end, &budget)
+        self.data_slice_funded(start, end, budget)
     }
 
     pub(super) fn data_slice_funded(
@@ -153,10 +151,9 @@ impl LiveFrame {
     pub fn take_data(
         &self,
         positions: &[usize],
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.take_data_funded(positions, &budget)
+        self.take_data_funded(positions, budget)
     }
 
     pub(super) fn take_data_funded(
@@ -173,10 +170,9 @@ impl LiveFrame {
     pub fn take_data_stride_in_budget(
         &self,
         stride: RowStride,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.take_data_stride_funded(stride, &budget)
+        self.take_data_stride_funded(stride, budget)
     }
 
     pub(super) fn take_data_stride_funded(
@@ -196,10 +192,9 @@ impl LiveFrame {
         names: &[String],
         start: usize,
         end: usize,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.project_funded(names, start, end, &budget)
+        self.project_funded(names, start, end, budget)
     }
 
     pub(super) fn project_funded(
@@ -214,9 +209,8 @@ impl LiveFrame {
 
     /// Drop `names` from this live frame, demoting any cached column whose
     /// directive inputs are no longer present in the remaining schema to plain data.
-    pub fn drop_columns(&self, names: &[&str], budget: &mut impl BudgetArg) -> Result<Self> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.drop_columns_funded(names, &budget)
+    pub fn drop_columns(&self, names: &[&str], budget: &mut MemoryBudget) -> Result<Self> {
+        self.drop_columns_funded(names, budget)
     }
 
     pub(super) fn drop_columns_funded(

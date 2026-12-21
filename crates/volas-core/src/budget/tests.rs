@@ -17,11 +17,15 @@ use super::{
     MemoryReservation, OwnerDescriptor, ReservationHashAllocator, ReservationHashMap,
     ReservationHashSet, TrackedHandle, DEFAULT_QUANTUM_BYTES,
 };
-use crate::materialization::test_support::{
+use super::test_support::{
     ar7_capped_budget, ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
     assert_ar7_reclaimed, measure, measure_peak, measure_retained, refuse_nth_allocation,
+    CountingAllocator,
 };
 use crate::{host_memory, Buffer, MemoryRefusalOrigin, VolasError};
+
+#[global_allocator]
+static TEST_ALLOCATOR: CountingAllocator = CountingAllocator;
 
 // ---------------------------------------------------------------------------
 // §8.2(a) Exact ledger arithmetic & refusal payloads
@@ -113,7 +117,6 @@ fn early_over_limit_rejection_preserves_wide_u128_and_origin() {
     match &err_cap {
         VolasError::Memory(f) => {
             assert_eq!(f.origin, MemoryRefusalOrigin::ExplicitCap);
-            assert!(f.explicit_cap);
             assert_eq!(f.requested_bytes, 101);
             assert_eq!(f.additional_debit_bytes, 101);
             assert_eq!(f.available_bytes, 36);
@@ -133,7 +136,6 @@ fn early_over_limit_rejection_preserves_wide_u128_and_origin() {
     match &err_wide {
         VolasError::Memory(f) => {
             assert_eq!(f.origin, MemoryRefusalOrigin::HostCap);
-            assert!(!f.explicit_cap);
             assert_eq!(f.requested_bytes, wide);
             assert_eq!(f.additional_debit_bytes, wide);
             assert_eq!(f.available_bytes, 36);
@@ -159,7 +161,6 @@ fn early_over_limit_rejection_preserves_wide_u128_and_origin() {
     match &err_host {
         VolasError::Memory(f) => {
             assert_eq!(f.origin, MemoryRefusalOrigin::HostCap);
-            assert!(!f.explicit_cap);
             assert_eq!(f.requested_bytes, over_host);
             assert_eq!(f.limit_bytes, u128::from(host));
         }
@@ -189,7 +190,6 @@ fn quantized_refusal_payload_matches_ar7_section_6_6_example() {
     match &err {
         VolasError::Memory(f) => {
             assert_eq!(f.origin, MemoryRefusalOrigin::ExplicitCap);
-            assert!(f.explicit_cap);
             assert_eq!(f.requested_bytes, 1);
             assert_eq!(f.additional_debit_bytes, 64);
             assert_eq!(f.available_bytes, 36);

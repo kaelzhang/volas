@@ -4,37 +4,27 @@ use super::*;
 use crate::datetime::NAT;
 
 fn idx_to_column(idx: &Index) -> Result<Column> {
-    idx.to_column_in_budget(&mut crate::MemoryBudget::tracked())
+    idx.to_column_funded(&crate::MemoryBudget::tracked())
 }
 
 fn idx_i64_labels(idx: &Index) -> Result<Vec<i64>> {
-    let mut b = crate::MemoryBudget::tracked();
-    let mut scope = b.scope();
-    let out = {
-        let mut sink = scope.sink("labels");
-        idx.to_i64_labels_in(&mut sink)
-    };
-    if out.is_ok() { scope.commit(); }
-    out.map(|v| v.as_slice().to_vec())
+    let b = crate::MemoryBudget::tracked();
+    let mut res = b.try_reserve(0, "labels")?;
+    idx.to_i64_labels_funded(&mut res)
 }
 
 fn idx_slice(idx: &Index, start: usize, end: usize) -> Result<Index> {
-    idx.try_slice_in_budget(start, end, &mut crate::MemoryBudget::tracked())
+    idx.slice_funded(start, end, &crate::MemoryBudget::tracked())
 }
 
 fn idx_take(idx: &Index, pos: &[usize]) -> Result<Index> {
-    idx.take_in_budget(pos, &mut crate::MemoryBudget::tracked())
+    idx.take_funded(pos, &crate::MemoryBudget::tracked())
 }
 
 fn idx_argsort(idx: &Index, asc: bool) -> Result<Vec<usize>> {
-    let mut b = crate::MemoryBudget::tracked();
-    let mut scope = b.scope();
-    let out = {
-        let mut sink = scope.sink("argsort");
-        idx.argsort_in(asc, &mut sink)
-    };
-    if out.is_ok() { scope.commit(); }
-    out.map(|v| v.as_slice().to_vec())
+    let b = crate::MemoryBudget::tracked();
+    let mut res = b.try_reserve(0, "argsort")?;
+    idx.argsort_funded(asc, &mut res)
 }
 
 #[test]

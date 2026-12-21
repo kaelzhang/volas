@@ -16,17 +16,17 @@ fn precision_err<T: std::fmt::Debug>(r: Result<T>) -> bool {
 
 #[test]
 fn numeric_compare_is_exact() {
-    let mut budget = crate::MemoryBudget::tracked();
+    let budget = crate::MemoryBudget::tracked();
     let b = Column::i64(vec![B, 1]);
-    assert_eq!(bools(b.compare_in_budget(Operand::Column(&Column::i64(vec![T, 1])), CmpOp::Gt, &mut budget).unwrap()), [true, false]);
-    assert_eq!(bools(b.compare_in_budget(Operand::Column(&Column::f64(vec![T as f64, f64::NAN])), CmpOp::Ne, &mut budget).unwrap()), [true, true]);
-    assert_eq!(bools(Column::f64(vec![T as f64, 0.5]).compare_in_budget(Operand::Column(&b), CmpOp::Lt, &mut budget).unwrap()), [true, true]);
+    assert_eq!(bools(b.compare_funded(Operand::Column(&Column::i64(vec![T, 1])), CmpOp::Gt, &budget).unwrap()), [true, false]);
+    assert_eq!(bools(b.compare_funded(Operand::Column(&Column::f64(vec![T as f64, f64::NAN])), CmpOp::Ne, &budget).unwrap()), [true, true]);
+    assert_eq!(bools(Column::f64(vec![T as f64, 0.5]).compare_funded(Operand::Column(&b), CmpOp::Lt, &budget).unwrap()), [true, true]);
     // a missing int side: only `!=` holds
     let na = Column::i64_masked(vec![0, 1], Validity::from_valid_iter(2, [false, true]).unwrap());
-    assert_eq!(bools(na.compare_in_budget(Operand::Column(&Column::f64(vec![0.0, 1.0])), CmpOp::Eq, &mut budget).unwrap()), [false, true]);
-    assert_eq!(bools(Column::f64(vec![0.0, 1.0]).compare_in_budget(Operand::Column(&na), CmpOp::Ne, &mut budget).unwrap()), [true, false]);
-    assert_eq!(bools(Column::i32(vec![1]).compare_in_budget(Operand::Column(&Column::bool(vec![true])), CmpOp::Eq, &mut budget).unwrap()), [true]);
-    assert_eq!(bools(Column::f32(vec![1.5]).compare_in_budget(Operand::Column(&Column::f64(vec![1.5])), CmpOp::Eq, &mut budget).unwrap()), [true]);
+    assert_eq!(bools(na.compare_funded(Operand::Column(&Column::f64(vec![0.0, 1.0])), CmpOp::Eq, &budget).unwrap()), [false, true]);
+    assert_eq!(bools(Column::f64(vec![0.0, 1.0]).compare_funded(Operand::Column(&na), CmpOp::Ne, &budget).unwrap()), [true, false]);
+    assert_eq!(bools(Column::i32(vec![1]).compare_funded(Operand::Column(&Column::bool(vec![true])), CmpOp::Eq, &budget).unwrap()), [true]);
+    assert_eq!(bools(Column::f32(vec![1.5]).compare_funded(Operand::Column(&Column::f64(vec![1.5])), CmpOp::Eq, &budget).unwrap()), [true]);
 }
 
 #[test]
@@ -40,17 +40,18 @@ fn monotonic_is_typed() {
 
 #[test]
 fn from_scalars_takes_the_supertype_losslessly() {
-    let mut budget = crate::MemoryBudget::tracked();
-    let ints = Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(B)), (DType::I64, Scalar::NA(DType::I64))], &mut budget).unwrap();
+    use crate::dataframe::funded_ops::column_from_scalars_funded;
+    let budget = crate::MemoryBudget::tracked();
+    let ints = column_from_scalars_funded(&[(DType::I64, Scalar::I64(B)), (DType::I64, Scalar::NA(DType::I64))], &budget).unwrap();
     assert_eq!(ints.as_i64().unwrap()[0], B);
     assert!(!ints.is_valid(1));
-    let i32s = Column::from_scalars_in_budget(&[(DType::I32, Scalar::I32(3))], &mut budget).unwrap();
+    let i32s = column_from_scalars_funded(&[(DType::I32, Scalar::I32(3))], &budget).unwrap();
     assert_eq!(i32s, Column::i32(vec![3]));
-    let mixed = Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(1 << 60)), (DType::F32, Scalar::F32(0.5))], &mut budget);
+    let mixed = column_from_scalars_funded(&[(DType::I64, Scalar::I64(1 << 60)), (DType::F32, Scalar::F32(0.5))], &budget);
     assert!(mixed.unwrap().equals(&Column::f64(vec![(1u64 << 60) as f64, 0.5])));
-    assert!(Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(B)), (DType::F64, Scalar::F64(0.5))], &mut budget).is_err());
-    assert!(Column::from_scalars_in_budget(&[(DType::I64, Scalar::Bool(true))], &mut budget).unwrap().equals(&Column::i64(vec![1])));
-    assert_eq!(Column::from_scalars_in_budget(&[], &mut budget).unwrap().dtype(), DType::F64);
+    assert!(column_from_scalars_funded(&[(DType::I64, Scalar::I64(B)), (DType::F64, Scalar::F64(0.5))], &budget).is_err());
+    assert!(column_from_scalars_funded(&[(DType::I64, Scalar::Bool(true))], &budget).unwrap().equals(&Column::i64(vec![1])));
+    assert_eq!(column_from_scalars_funded(&[], &budget).unwrap().dtype(), DType::F64);
     let dtypes = [Scalar::F64(0.0), Scalar::F32(0.0), Scalar::I64(0), Scalar::I32(0), Scalar::Bool(true)]
         .map(|s| s.dtype());
     assert_eq!(dtypes, [DType::F64, DType::F32, DType::I64, DType::I32, DType::Bool]);
@@ -63,9 +64,9 @@ fn float64_math_guard() {
     let hidden = Column::i64_masked(vec![B, 1], Validity::from_valid_iter(2, [false, true]).unwrap());
     assert!(hidden.to_f64_domain("mean").is_ok()); // a missing payload is not a value
     assert_eq!(Column::i64(vec![T, -T]).to_f64_domain("mean").unwrap(), vec![T as f64, -T as f64]);
-    let mut budget = crate::MemoryBudget::tracked();
-    assert!(precision_err(big.arith_in_budget(Operand::Column(&Column::i64(vec![1, 1])), ArithOp::Div, &mut budget)));
-    assert!(precision_err(big.arith_in_budget(Operand::Column(&Column::i64(vec![0, 1])), ArithOp::FloorDiv, &mut budget)));
+    let budget = crate::MemoryBudget::tracked();
+    assert!(precision_err(big.arith_funded(Operand::Column(&Column::i64(vec![1, 1])), ArithOp::Div, &budget)));
+    assert!(precision_err(big.arith_funded(Operand::Column(&Column::i64(vec![0, 1])), ArithOp::FloorDiv, &budget)));
     assert!(precision_err(big.binary(&Column::f64(vec![0.5, 0.5]), BinOp::Add)));
     assert!(precision_err(big.clip(Some(ClipBound::Float(0.5)), None)));
 }
@@ -116,7 +117,7 @@ fn change_detection_compares_present_bits_and_ignores_missing_payloads() {
     for (a, b) in pairs {
         assert_eq!(a.equals_exact(&b), a.dtype() == DType::I64);
         assert_eq!(b.equals_exact(&a), a.dtype() == DType::I64);
-        assert!(!a.equals_exact(&b.slice_in_budget(0, 1, &mut crate::MemoryBudget::tracked()).unwrap()));
+        assert!(!a.equals_exact(&b.slice_in_ar7_budget(0, 1, &crate::MemoryBudget::tracked()).unwrap()));
     }
     for (a, b) in [
         (Column::f64(vec![f64::NAN]), Column::f64(vec![0.0])),
@@ -140,5 +141,5 @@ fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
         Keep::ValidOrBeyondLimit { limit: None },
         Replacement::Cell(&cell),
     )?
-    .execute(&mut crate::MemoryBudget::tracked())
+    .execute(&crate::MemoryBudget::tracked())
 }

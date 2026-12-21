@@ -5,15 +5,14 @@ fn nan() -> f64 {
 }
 
 fn reduce_dense(col: &Column, op: Reduction) -> volas_core::Result<Scalar> {
-    col.reduce(
+    col.reduce_funded(
         op,
-        None,
         ReductionOptions {
             skipna: false,
             min_count: 0,
             ..ReductionOptions::default()
         },
-        &mut MemoryBudget::tracked(),
+        &MemoryBudget::tracked(),
     )
 }
 

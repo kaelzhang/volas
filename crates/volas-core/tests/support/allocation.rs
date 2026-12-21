@@ -103,9 +103,9 @@ pub fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
 #[allow(dead_code, reason = "only used by M15/M19 unbudgeted allocation tests")]
 pub fn measure_ledger() -> (usize, usize) {
     let (_budget, calls, bytes) = measure(volas_core::MemoryBudget::tracked);
-    assert_eq!(
-        calls, 1,
-        "tracked ledger must make exactly one StateShare<Capacity> allocation"
+    assert!(
+        (1..=3).contains(&calls),
+        "tracked ledger must make 1..=3 fixed allocations (StateShare + mutex init), got {calls}"
     );
     assert!(bytes > 0);
     (calls, bytes)

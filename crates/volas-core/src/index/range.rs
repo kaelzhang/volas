@@ -44,18 +44,17 @@ impl RowStride {
         (0..self.len).map(move |i| self.first.wrapping_add_signed(self.step.wrapping_mul(i as isize)))
     }
 
-    /// Materialize the positions funded from `sink` only when the caller actually needs a gather.
+    /// Materialize the positions funded on `res` only when the caller actually needs a gather.
     #[doc(hidden)]
-    pub fn positions_in(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<crate::AdmittedVec<usize>> {
+    pub fn positions_funded(self, res: &mut crate::budget::MemoryReservation) -> Result<Vec<usize>> {
         if usize::try_from(self.last()?).is_err() {
             return Err(VolasError::Index("row stride is out of bounds".into()));
         }
-        let mut pos_sink = sink.with_role("strided row positions");
-        let mut positions = pos_sink.vec::<usize>(self.len)?;
+        let mut positions =
+            crate::budget::try_alloc_exact_vec::<usize>(self.len, res, "strided row positions")?;
         for pos in self.iter() {
-            positions.try_push(pos, &mut pos_sink)?;
+            positions.push(pos);
         }
-        drop(pos_sink);
         Ok(positions)
     }
 }
@@ -275,26 +274,15 @@ mod tests {
         assert_eq!(range.continuation_clash(8, 0..5), Some(20));
         assert_eq!(range.continuation_clash(8, 1..4), Some(18));
         assert_eq!(range.continuation_clash(8, 8..9), None);
-        let mut budget = crate::MemoryBudget::tracked();
         let i64_labels = |idx: &Index| {
-            let mut b = crate::MemoryBudget::tracked();
-            let mut scope = b.scope();
-            let out = {
-                let mut sink = scope.sink("labels");
-                idx.to_i64_labels_in(&mut sink)
-            };
-            if out.is_ok() { scope.commit(); }
-            out.map(|v| v.as_slice().to_vec())
+            let b = crate::MemoryBudget::tracked();
+            let mut res = b.try_reserve(0, "labels")?;
+            idx.to_i64_labels_funded(&mut res)
         };
         let argsort = |idx: &Index, asc: bool| {
-            let mut b = crate::MemoryBudget::tracked();
-            let mut scope = b.scope();
-            let out = {
-                let mut sink = scope.sink("argsort");
-                idx.argsort_in(asc, &mut sink).unwrap()
-            };
-            scope.commit();
-            out.as_slice().to_vec()
+            let b = crate::MemoryBudget::tracked();
+            let mut res = b.try_reserve(0, "argsort").unwrap();
+            idx.argsort_funded(asc, &mut res).unwrap()
         };
         assert_eq!(argsort(&range, true), [4, 3, 2, 1, 0]);
         assert_eq!(argsort(&range, false), [0, 1, 2, 3, 4]);
@@ -306,30 +294,19 @@ mod tests {
             .extend(&Index::integer_range(None, -4, -1, 3).unwrap())
             .unwrap();
         assert_eq!(i64_labels(&target).unwrap(), [7, 6, 2, -4, -5, -6]);
-        let _ = &mut budget;
     }
 
     #[test]
     fn stride_geometry_handles_extreme_labels_and_count() {
         let i64_labels = |idx: &Index| {
-            let mut b = crate::MemoryBudget::tracked();
-            let mut scope = b.scope();
-            let out = {
-                let mut sink = scope.sink("labels");
-                idx.to_i64_labels_in(&mut sink).unwrap()
-            };
-            scope.commit();
-            out.as_slice().to_vec()
+            let b = crate::MemoryBudget::tracked();
+            let mut res = b.try_reserve(0, "labels").unwrap();
+            idx.to_i64_labels_funded(&mut res).unwrap()
         };
         let positions = |stride: RowStride| {
-            let mut b = crate::MemoryBudget::tracked();
-            let mut scope = b.scope();
-            let out = {
-                let mut sink = scope.sink("positions");
-                stride.positions_in(&mut sink)
-            };
-            if out.is_ok() { scope.commit(); }
-            out.map(|v| v.as_slice().to_vec())
+            let b = crate::MemoryBudget::tracked();
+            let mut res = b.try_reserve(0, "positions")?;
+            stride.positions_funded(&mut res)
         };
         let extremes = Index::integer_range(None, i64::MIN, u64::MAX as i128, 2).unwrap();
         assert_eq!(i64_labels(&extremes), [i64::MIN, i64::MAX]);
@@ -367,16 +344,11 @@ mod tests {
     #[test]
     fn explicit_range_answers_label_queries_from_its_parameters() {
         let i64_labels = |idx: &Index| {
-            let mut b = crate::MemoryBudget::tracked();
-            let mut scope = b.scope();
-            let out = {
-                let mut sink = scope.sink("labels");
-                idx.to_i64_labels_in(&mut sink)
-            };
-            if out.is_ok() { scope.commit(); }
-            out.map(|v| v.as_slice().to_vec())
+            let b = crate::MemoryBudget::tracked();
+            let mut res = b.try_reserve(0, "labels")?;
+            idx.to_i64_labels_funded(&mut res)
         };
-        let mut budget = crate::MemoryBudget::tracked();
+        let budget = crate::MemoryBudget::tracked();
         assert!(matches!(
             Index::integer_range(None, i64::MAX, 1, 2),
             Err(VolasError::Overflow(_))
@@ -386,9 +358,9 @@ mod tests {
         assert_eq!(rising.position_in(&Label::I64(8), 0..3), None);
         assert_eq!(falling.position_in(&Label::I64(12), 0..3), None);
         assert_eq!(falling.position_in(&Label::I64(6), 0..3), Some(2));
-        assert_eq!(i64_labels(&falling.take_in_budget(&[2, 0], &mut budget).unwrap()).unwrap(), [6, 10]);
+        assert_eq!(i64_labels(&falling.take_funded(&[2, 0], &budget).unwrap()).unwrap(), [6, 10]);
         let unit = Index::integer_range(None, -3, 1, 4).unwrap();
-        assert_eq!(i64_labels(&unit.take_in_budget(&[3, 0], &mut budget).unwrap()).unwrap(), [0, -3]);
+        assert_eq!(i64_labels(&unit.take_funded(&[3, 0], &budget).unwrap()).unwrap(), [0, -3]);
         assert_eq!(i64_labels(&unit).unwrap(), [-3, -2, -1, 0]);
         let mut target = rising.clone();
         target
@@ -407,25 +379,23 @@ mod tests {
 
     #[test]
     fn scalar_broadcast_keeps_dtypes_and_missing_values() {
-        let mut budget = crate::MemoryBudget::tracked();
+        let budget = crate::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "str").unwrap();
+        let na_str = Column::str_from_options_funded([None].into_iter(), &mut res).unwrap();
+        drop(res);
         let inputs = [
             Column::i32(vec![2]),
             Column::f32(vec![2.0]),
             Column::datetime(vec![1]).unwrap(),
             Column::bool(vec![true]),
             Column::i64_from_options([None]),
-            Column::str_from_options_in_budget([None], &mut budget).unwrap(),
+            na_str,
             Column::str(vec!["é".into()]),
         ];
         let repeat_first = |col: &Column, count: usize| {
-            let mut b = crate::MemoryBudget::tracked();
-            let mut scope = b.scope();
-            let out = {
-                let mut sink = scope.sink("repeat_first");
-                col.repeat_first_in(count, &mut sink)
-            };
-            if out.is_ok() { scope.commit(); }
-            out
+            let b = crate::MemoryBudget::tracked();
+            let mut res = b.try_reserve(0, "repeat_first")?;
+            col.repeat_first_funded(count, &mut res)
         };
         for col in inputs {
             for count in [0, 1, 3, 65] {

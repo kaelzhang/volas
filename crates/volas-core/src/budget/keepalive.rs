@@ -5,7 +5,7 @@ use std::any::Any;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
 
-use crate::materialization::state::try_box;
+use super::refcount::try_box;
 use crate::{Result, VolasError};
 
 use super::lease::LeaseBag;

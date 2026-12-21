@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::budget::{try_alloc_exact_vec, BudgetArg, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
 use volas_core::{Column, DataFrame, PhysicalRow, Result, Series, VolasError};
 
 use crate::operands::Frame;
@@ -224,10 +224,9 @@ impl LiveFrame {
         name: &str,
         directive: Ast,
         options: IndicatorOptions,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<(), ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.install_computed_funded(name, directive, options, &budget)
+        self.install_computed_funded(name, directive, options, budget)
     }
 
     pub(super) fn install_computed_funded(
@@ -249,20 +248,19 @@ impl LiveFrame {
         Ok(())
     }
 
-    pub fn with_series<R, E, B: BudgetArg>(
+    pub fn with_series<R, E>(
         &mut self,
         request: &str,
         options: Option<IndicatorOptions>,
-        budget: &mut B,
+        budget: &mut MemoryBudget,
         map_error: impl FnOnce(ServiceError) -> E,
-        materialize: impl FnOnce(&Series, &mut B) -> std::result::Result<R, E>,
+        materialize: impl FnOnce(&Series, &mut MemoryBudget) -> std::result::Result<R, E>,
     ) -> std::result::Result<(R, bool), E> {
         enum Failure<E> {
             Service(ServiceError),
             Materialize(E),
         }
 
-        let ar7 = budget.ar7_budget(); // M26 compat
         let run = || -> std::result::Result<(R, bool), Failure<E>> {
             let resolved = self
                 .resolve_name(request)
@@ -278,10 +276,10 @@ impl LiveFrame {
             if let ResolvedColumn::Column(name) = &resolved {
                 if !self.stale_computed_names().any(|stale| stale == name) {
                     let _leases = self
-                        .admit_on(&ar7, "live frame storage")
+                        .admit_on(budget, "live frame storage")
                         .map_err(|e| Failure::Service(e.into()))?;
                     let series = self
-                        .present_series(CachedColumn::Frame(name.clone()), &ar7)
+                        .present_series(CachedColumn::Frame(name.clone()), budget)
                         .map_err(|e| Failure::Service(e.into()))?;
                     let out = materialize(&series, budget).map_err(Failure::Materialize)?;
                     return Ok((out, false));
@@ -292,13 +290,13 @@ impl LiveFrame {
                         prev_anchors,
                     } = guard
                         .live
-                        .try_step_single_row_in_place(name, &ar7)
+                        .try_step_single_row_in_place(name, budget)
                         .map_err(Failure::Service)?
                     {
                         guard.prev_anchors = prev_anchors;
                         let series = guard
                             .live
-                            .present_series(CachedColumn::Frame(name.clone()), &ar7)
+                            .present_series(CachedColumn::Frame(name.clone()), budget)
                             .map_err(|e| Failure::Service(e.into()))?;
                         let out = materialize(&series, budget).map_err(Failure::Materialize)?;
                         guard.disarm();
@@ -308,16 +306,16 @@ impl LiveFrame {
                 }
             }
 
-            let mut tx = FrameTransaction::begin(self, &ar7).map_err(Failure::Service)?;
+            let mut tx = FrameTransaction::begin(self, budget).map_err(Failure::Service)?;
             let cached = match resolved {
                 ResolvedColumn::Column(name) => {
                     if tx.candidate().is_computed(&name) {
                         if let Some(change) = tx
                             .candidate()
-                            .prepare_refresh(&name, &ar7)
+                            .prepare_refresh(&name, budget)
                             .map_err(Failure::Service)?
                         {
-                            tx.stage_cache(&name, change, &ar7)
+                            tx.stage_cache(&name, change, budget)
                                 .map_err(Failure::Service)?;
                         }
                     }
@@ -335,17 +333,17 @@ impl LiveFrame {
                         tx.candidate(),
                         &directive,
                         effective_options,
-                        &ar7,
+                        budget,
                     )
                     .map_err(Failure::Service)?;
-                    tx.stage_cache(&storage, CacheChange::Install(install), &ar7)
+                    tx.stage_cache(&storage, CacheChange::Install(install), budget)
                         .map_err(Failure::Service)?;
                     CachedColumn::Frame(storage)
                 }
             };
             let series = tx
                 .candidate()
-                .present_series(cached, &ar7)
+                .present_series(cached, budget)
                 .map_err(|e| Failure::Service(e.into()))?;
             let out = materialize(&series, budget).map_err(Failure::Materialize)?;
             let outcome = tx.publish();
@@ -377,9 +375,8 @@ impl LiveFrame {
         directive: &str,
         bound: Option<&crate::Ast>,
         options: IndicatorOptions,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Column, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
         let owned;
         let bound = match bound {
             Some(bound) => bound,
@@ -394,7 +391,7 @@ impl LiveFrame {
             self.require_cached_options(&storage, options)?;
         }
         self.check_bound_admission(bound, directive)?;
-        let _leases = self.admit_on(&budget, "live frame storage")?;
+        let _leases = self.admit_on(budget, "live frame storage")?;
         let view = self.visible_view();
         let start = view.phys_start().as_usize();
         let len = view.height();
@@ -410,7 +407,7 @@ impl LiveFrame {
             .map_err(ServiceError::map_missing_input)?;
         }
         let combined = if self.window().is_some() && self.lead_rows() > 0 {
-            Some(super::lead::lead_frame_in(self, &budget)?)
+            Some(super::lead::lead_frame_in(self, budget)?)
         } else {
             None
         };
@@ -422,7 +419,7 @@ impl LiveFrame {
             .with_origin(eval_origin)
             .with_source(Some(self.source_view()))
             .with_options(options);
-        let full = match crate::exec::execute_frame_in(eval_frame, bound, &budget) {
+        let full = match crate::exec::execute_frame_in(eval_frame, bound, budget) {
             Ok(col) => col,
             Err(ServiceError::Core(err))
                 if self.window().is_some()
@@ -436,13 +433,13 @@ impl LiveFrame {
                     options,
                     true,
                     err,
-                    &budget,
+                    budget,
                 )?;
                 let visible_offset = start - restart_rel;
                 let result = if visible_offset == 0 && len == sub.len() {
                     sub
                 } else {
-                    crate::exec::slice_operand(&sub, visible_offset, visible_offset + len, &budget)?
+                    crate::exec::slice_operand(&sub, visible_offset, visible_offset + len, budget)?
                 };
                 return Ok(result);
             }
@@ -452,7 +449,7 @@ impl LiveFrame {
         let result = if visible_offset == 0 && len == full.len() {
             full
         } else {
-            crate::exec::slice_operand(&full, visible_offset, visible_offset + len, &budget)?
+            crate::exec::slice_operand(&full, visible_offset, visible_offset + len, budget)?
         };
         Ok(result)
     }
@@ -550,9 +547,8 @@ impl LiveFrame {
     }
 
     /// Compact the physical head once row count reaches the window's drop bound.
-    pub fn maybe_compact(&mut self, budget: &mut impl BudgetArg) -> Result<bool> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.maybe_compact_funded(&budget)
+    pub fn maybe_compact(&mut self, budget: &mut MemoryBudget) -> Result<bool> {
+        self.maybe_compact_funded(budget)
     }
 
     pub(super) fn maybe_compact_funded(&mut self, budget: &MemoryBudget) -> Result<bool> {

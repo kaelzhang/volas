@@ -7,8 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
 use volas_core::{
-    BudgetLedgerHandle, Column, DataFrame, Index, IndexKind, Label, MemoryBudget, SliceBound, Tz,
-    VolasError,
+    Column, DataFrame, Index, IndexKind, Label, MemoryBudget, SliceBound, Tz, VolasError,
 };
 thread_local! {
     static REFUSE_LARGE: Cell<bool> = const { Cell::new(false) };
@@ -35,15 +34,14 @@ static ALLOCATOR: FailReservation = FailReservation;
 #[test]
 fn lossless_cast_reports_reservation_failure() {
     let source = Column::i64(vec![3; 8192]);
-    let budget_h = BudgetLedgerHandle::tracked();
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::tracked_with_quantum(1);
     REFUSE_LARGE.with(|refuse| refuse.set(true));
-    let result = source.convert_lossless(volas_core::DType::F64, &mut budget);
+    let result = source.convert_lossless_funded(volas_core::DType::F64, &budget);
     REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
     assert_eq!(source.as_i64().unwrap()[0], 3);
-    assert_eq!(source.convert_lossless(volas_core::DType::F64, &mut budget).unwrap().get_f64(0), 3.0);
+    assert_eq!(source.convert_lossless_funded(volas_core::DType::F64, &budget).unwrap().get_f64(0), 3.0);
 }
 
 #[test]
@@ -51,16 +49,15 @@ fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     let mut target = DataFrame::new(vec!["a".into(), "b".into()], vec![Column::i64(vec![1]), Column::f64(vec![2.])], None).unwrap();
     let before = target.clone();
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
-    let budget_h = BudgetLedgerHandle::with_cap(80_000);
-    let mut budget = budget_h.open_budget();
-    let error = target.append_in_window(&rows, 0, 0, &mut budget).unwrap_err();
-    assert_eq!(budget_h.committed(), 0);
+    let budget = MemoryBudget::with_cap_and_quantum(80_000, 1);
+    let error = target.append_in_window_funded(&rows, 0, 0, &budget).unwrap_err();
+    assert_eq!(budget.report().reserved_bytes, 0);
     assert!(matches!(error, VolasError::Memory(_)));
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
     assert_eq!(target.series("a").unwrap().data().null_count(), 0);
     // A retry uses the prepared capacity safely, including the restored mask.
-    target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked()).unwrap();
+    target.append_in_window_funded(&rows, 0, 0, &MemoryBudget::tracked()).unwrap();
     assert_eq!(target.height(), 8193);
     assert_eq!(target.column("a").unwrap().null_count(), 8192);
 }
@@ -85,11 +82,10 @@ fn warmed_shared_computed_append_does_not_allocate_again() {
     let mut target = DataFrame::new(vec!["x".into(), "cached".into()], vec![Column::f64(vec![1.; 128]), Column::f64(vec![7.; 128])], None).unwrap();
     let snapshot = target.series("cached").unwrap();
     let row = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], None).unwrap();
-    target.append_in_window(&row, 0, 0, &mut MemoryBudget::tracked()).unwrap();
-    let warm_h = BudgetLedgerHandle::with_cap(0);
-    let mut warm_only = warm_h.open_budget();
-    target.append_in_window(&row, 0, 0, &mut warm_only).unwrap();
-    assert_eq!(warm_h.committed(), 0);
+    target.append_in_window_funded(&row, 0, 0, &MemoryBudget::tracked()).unwrap();
+    let warm_only = MemoryBudget::with_cap_and_quantum(0, 1);
+    target.append_in_window_funded(&row, 0, 0, &warm_only).unwrap();
+    assert_eq!(warm_only.report().reserved_bytes, 0);
     assert_eq!(snapshot.data().len(), 128);
     assert_eq!(snapshot.data().get_f64(127), 7.);
     assert_eq!(target.height(), 130);
@@ -102,8 +98,8 @@ fn last_string_replacement_reserves_only_its_net_payload_growth() {
     let snapshot = target.series("s").unwrap();
     let label = Index::new(None, IndexKind::Int64(vec![31].into())).unwrap();
     let replacement = DataFrame::new(source.names().to_vec(), source.columns().to_vec(), Some(label)).unwrap();
-    let mut budget = MemoryBudget::with_cap(70_000);
-    target.append_in_window(&replacement, 0, 0, &mut budget).unwrap();
+    let budget = MemoryBudget::with_cap_and_quantum(70_000, 1);
+    target.append_in_window_funded(&replacement, 0, 0, &budget).unwrap();
     assert_eq!(snapshot.data().str_at(31).unwrap(), "a".repeat(2048));
     assert_eq!(target.column("s").unwrap().str_at(31).unwrap(), "b".repeat(2048));
 }
@@ -115,8 +111,8 @@ fn warm_range_materialization_keeps_the_next_labels_spare() {
     let row = |label| DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], Some(Index::new(None, IndexKind::Int64(vec![label].into())).unwrap())).unwrap();
     let warm = row(128);
     let next = row(129);
-    target.append_in_window(&warm, 0, 0, &mut MemoryBudget::tracked()).unwrap();
-    target.append_in_window(&next, 0, 0, &mut MemoryBudget::with_cap(0)).unwrap();
+    target.append_in_window_funded(&warm, 0, 0, &MemoryBudget::tracked()).unwrap();
+    target.append_in_window_funded(&next, 0, 0, &MemoryBudget::with_cap_and_quantum(0, 1)).unwrap();
     assert_eq!(snapshot.index().len(), 128);
     assert_eq!(target.index().len(), 130);
     assert!(matches!(target.index().kind(), IndexKind::Int64(v) if v.last() == Some(&129)));
@@ -130,14 +126,14 @@ fn a_failed_range_label_reservation_keeps_the_frame_ready_for_retry() {
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
 
     REFUSE_LARGE.with(|refuse| refuse.set(true));
-    let result = target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked());
+    let result = target.append_in_window_funded(&rows, 0, 0, &MemoryBudget::tracked());
     REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(result, Err(VolasError::Memory(message)) if message.message.contains("integer index labels")));
     assert!(target.equals(&before));
     assert_eq!(target.index(), before.index());
     assert_eq!(target.height(), 1);
 
-    target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked()).unwrap();
+    target.append_in_window_funded(&rows, 0, 0, &MemoryBudget::tracked()).unwrap();
     assert_eq!(target.height(), 8193);
     let IndexKind::Int64(labels) = target.index().kind() else {
         panic!("expected materialized integer labels");
@@ -277,12 +273,11 @@ fn index_growth_refusal_preserves_append_and_replace_for_each_label_domain() {
                 vec!["value".into()], vec![Column::i64(vec![2; labels.len()])],
                 Some(make_index(labels, false)),
             ).unwrap();
-            let tight_h = BudgetLedgerHandle::with_cap(0);
-            let mut tight = tight_h.open_budget();
-            assert!(matches!(target.append_in_window(&rows, 0, 0, &mut tight), Err(VolasError::Memory(_))));
+            let tight = MemoryBudget::with_cap_and_quantum(0, 1);
+            assert!(matches!(target.append_in_window_funded(&rows, 0, 0, &tight), Err(VolasError::Memory(_))));
             assert!(target.equals(&old));
-            assert_eq!(tight_h.committed(), 0);
-            target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked()).unwrap();
+            assert_eq!(tight.report().reserved_bytes, 0);
+            target.append_in_window_funded(&rows, 0, 0, &MemoryBudget::tracked()).unwrap();
             assert_eq!(target.height(), 129);
             assert_eq!(target.columns()[0].as_i64().unwrap()[0], if replaces { 2 } else { 1 });
             assert_eq!(target.columns()[0].as_i64().unwrap()[128], 2);

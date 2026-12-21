@@ -6,11 +6,12 @@ use replacement_row::append_replacement;
 #[path = "support/allocation.rs"]
 mod allocation;
 
+use volas_core::budget::{checked_array_cells, try_alloc_exact_vec};
 use volas_core::{
-    datetime, BinOp, Buffer, BudgetLedgerHandle, CastTarget, ClipBound, Column, CombineOp,
-    DataFrame, DType, DatetimeParseErrors, DuplicateKeep, FloatNaNMode, Index,
-    MemoryBudget, Operand, QuantileMethod, Reduction, ReductionOptions, RowGroups, Scalar,
-    Series, StrBuffer, Tz, UnaryOp, Validity, VolasError,
+    datetime, BinOp, Buffer, CastTarget, ClipBound, Column, CombineOp, DataFrame, DType,
+    DatetimeParseErrors, DuplicateKeep, FloatNaNMode, Index, MemoryBudget, Operand,
+    QuantileMethod, Reduction, ReductionOptions, RowGroups, Series, StrBuffer, Tz, UnaryOp,
+    Validity, VolasError,
 };
 
 #[test]
@@ -20,13 +21,13 @@ fn cast_columns_rejects_duplicate_positions_without_panic() {
         (0, CastTarget::DType(DType::F64)),
         (0, CastTarget::DType(DType::I64)),
     ];
-    let mut budget = MemoryBudget::tracked();
-    assert!(matches!(df.cast_columns(&targets, &mut budget), Err(VolasError::Value(_))));
+    let budget = MemoryBudget::tracked();
+    assert!(matches!(df.cast_columns_funded(&targets, &budget), Err(VolasError::Value(_))));
     let targets_str = [
         (0, CastTarget::DType(DType::Utf8)),
         (0, CastTarget::DType(DType::F64)),
     ];
-    assert!(matches!(df.cast_columns(&targets_str, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(df.cast_columns_funded(&targets_str, &budget), Err(VolasError::Value(_))));
 }
 
 #[test]
@@ -74,8 +75,9 @@ fn column_export_and_compact_reject_reversed_and_oob_ranges() {
     ));
 
     let df = DataFrame::from_columns(vec!["a".into()], vec![Column::i64(vec![1, 2, 3])], 3).unwrap();
-    assert!(matches!(df.slice_rows_in_budget(2, 1, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::tracked()), Err(VolasError::Index(_))));
-    assert!(matches!(df.slice_rows_in_budget(0, 4, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::tracked()), Err(VolasError::Index(_))));
+    let budget = MemoryBudget::tracked();
+    assert!(matches!(df.slice_rows_funded(2, 1, volas_core::SliceMode::ReadOnly, &budget), Err(VolasError::Index(_))));
+    assert!(matches!(df.slice_rows_funded(0, 4, volas_core::SliceMode::ReadOnly, &budget), Err(VolasError::Index(_))));
 }
 
 #[test]
@@ -161,13 +163,12 @@ fn static_dtype_check_precedes_argument_value_checks() {
     assert!(matches!(dt.clip(lo, hi), Err(VolasError::DType(_))));
     assert!(matches!(dt.unary(UnaryOp::Clip { lower: lo, upper: hi }), Err(VolasError::DType(_))));
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     assert!(matches!(
-        s.reduce(
+        s.reduce_funded(
             Reduction::Quantile { q: 2.0, interpolation: QuantileMethod::Linear },
-            None,
             ReductionOptions::default(),
-            &mut budget
+            &budget
         ),
         Err(VolasError::DType(_))
     ));
@@ -192,7 +193,10 @@ fn static_dtype_check_precedes_argument_value_checks() {
 #[test]
 fn empty_f64_column_with_out_of_domain_i64_scalar_matches_all_na() {
     let empty = Column::f64(vec![]);
-    let all_na = Column::na_of_in_budget(DType::F64, 1, &mut MemoryBudget::tracked()).unwrap();
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "na").unwrap();
+    let all_na = Column::na_of_funded(DType::F64, 1, &mut res).unwrap();
+    drop(res);
     let scalar = Column::i64(vec![(1_i64 << 53) + 1]);
 
     for reflected in [false, true] {
@@ -244,10 +248,8 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
         cases.push(("Buffer::slice", Box::new(move || b.slice(start, end).is_err())));
         let sb = sbuf.clone();
         cases.push(("StrBuffer::slice", Box::new(move || sb.slice(start, end).is_err())));
-        let v = val.clone();
-        cases.push(("Validity::slice", Box::new(move || v.slice_in_budget(start, end, &mut MemoryBudget::tracked()).is_err())));
         let c = col.clone();
-        cases.push(("Column::slice", Box::new(move || c.slice_in_budget(start, end, &mut MemoryBudget::tracked()).is_err())));
+        cases.push(("Column::slice_in_ar7_budget", Box::new(move || c.slice_in_ar7_budget(start, end, &MemoryBudget::tracked()).is_err())));
         let c = col.clone();
         cases.push(("Column::check_f64_export", Box::new(move || c.check_f64_export(start..end, None).is_err())));
         let sc = scol.clone();
@@ -255,27 +257,19 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
             sc.selected_string_bytes(CombineOp::Keep, start..end, ReductionOptions::default()).is_err()
         })));
         let d = df.clone();
-        cases.push(("DataFrame::slice_rows_in_budget", Box::new(move || {
-            d.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::tracked()).is_err()
+        cases.push(("DataFrame::slice_rows_funded", Box::new(move || {
+            d.slice_rows_funded(start, end, volas_core::SliceMode::ReadOnly, &MemoryBudget::tracked()).is_err()
         })));
-        let d = df.clone();
-        cases.push(("DataFrame::prepare_compact_tail_in", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            let mut scope = budget.scope();
-            d.prepare_compact_tail_in(start, end, 0, |_| false, |_| false, &mut scope)
-                .is_err()
-        })));
-        let d = df.clone();
-        let o = other_df.clone();
-        cases.push(("DataFrame::plan_append_in_window", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            d.plan_append_in_window(&o, start, end, &mut budget).is_err()
+        let mut d = df.clone();
+        cases.push(("DataFrame::compact_tail_funded", Box::new(move || {
+            let budget = MemoryBudget::tracked();
+            d.compact_tail_funded(start, end, Index::positional(0).unwrap(), &budget).is_err()
         })));
         let mut d = df.clone();
         let o = other_df.clone();
-        cases.push(("DataFrame::append_in_window", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            d.append_in_window(&o, start, end, &mut budget).is_err()
+        cases.push(("DataFrame::append_in_window_funded", Box::new(move || {
+            let budget = MemoryBudget::tracked();
+            d.append_in_window_funded(&o, start, end, &budget).is_err()
         })));
     }
 
@@ -289,49 +283,48 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
         let c = col.clone();
         cases.push(("Column::take", Box::new(move || c.take(&[pos]).is_err())));
         let c = col.clone();
-        cases.push(("Column::optional_gather_in", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            c.optional_gather_in([Some(pos)].into_iter(), &mut budget).is_err()
+        cases.push(("Column::optional_gather_funded", Box::new(move || {
+            let budget = MemoryBudget::tracked();
+            let mut res = budget.try_reserve(0, "gather").unwrap();
+            c.optional_gather_funded(&[Some(pos)], &mut res).is_err()
         })));
         let sc = scol.clone();
         cases.push(("Column::take (str)", Box::new(move || sc.take(&[pos]).is_err())));
         let c = col.clone();
-        cases.push(("Column::reduce_selection", Box::new(move || {
-            c.reduce_selection_in_budget(CombineOp::Sum, &[pos], ReductionOptions::default(), &mut MemoryBudget::tracked()).is_err()
+        cases.push(("Column::reduce_selection_funded", Box::new(move || {
+            c.reduce_selection_funded(CombineOp::Sum, &[pos], ReductionOptions::default(), &MemoryBudget::tracked()).is_err()
         })));
         let mut c = col.clone();
         let src = col.clone();
-        cases.push(("Column::set_last_from", Box::new(move || c.set_last_from_in_budget(&src, pos, &mut MemoryBudget::tracked()).is_err())));
+        cases.push(("Column::set_last_from_funded", Box::new(move || c.set_last_from_funded(&src, pos, &MemoryBudget::tracked()).is_err())));
         let mut c = col.clone();
         let o = one.clone();
-        cases.push(("Column::scatter", Box::new(move || c.scatter_in_budget(&[pos], &o, &mut MemoryBudget::tracked()).is_err())));
+        cases.push(("Column::scatter_funded", Box::new(move || c.scatter_funded(&[pos], &o, &MemoryBudget::tracked()).is_err())));
         let mut ser = Series::new(Some("a".into()), col.clone(), SharedIndex::try_new(idx.clone()).unwrap()).unwrap();
         let o = one.clone();
-        cases.push(("Series::scatter", Box::new(move || ser.scatter(&[pos], &o).is_err())));
+        cases.push(("Series::scatter_funded", Box::new(move || ser.scatter_funded(&[pos], &o, &MemoryBudget::tracked()).is_err())));
         let ix = idx.clone();
-        cases.push(("Index::take", Box::new(move || ix.take_in_budget(&[pos], &mut MemoryBudget::tracked()).is_err())));
+        cases.push(("Index::take_funded", Box::new(move || ix.take_funded(&[pos], &MemoryBudget::tracked()).is_err())));
         let d = df.clone();
-        cases.push(("DataFrame::take_in_budget", Box::new(move || d.take_in_budget(&[pos], &mut volas_core::MemoryBudget::tracked()).is_err())));
+        cases.push(("DataFrame::take_funded", Box::new(move || d.take_funded(&[pos], &MemoryBudget::tracked()).is_err())));
         let mut d = df.clone();
         let src = df.clone();
         cases.push(("replacement source row", Box::new(move || append_replacement(&mut d, &src, pos).is_err())));
         let d = df.clone();
-        cases.push(("DataFrame::slice_rows_in_budget", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            d.slice_rows_in_budget(pos, pos.saturating_add(1), volas_core::SliceMode::ReadOnly, &mut budget).is_err()
+        cases.push(("DataFrame::slice_rows_funded", Box::new(move || {
+            let budget = MemoryBudget::tracked();
+            d.slice_rows_funded(pos, pos.saturating_add(1), volas_core::SliceMode::ReadOnly, &budget).is_err()
         })));
         cases.push(("RowGroups::new", Box::new(move || RowGroups::new(&[vec![pos]], len).is_err())));
         cases.push(("RowGroups::single", Box::new(move || RowGroups::single(&[pos], len).is_err())));
         cases.push(("RowGroups::from_offsets", Box::new(move || RowGroups::from_offsets(&[pos], &[0, 1], len).is_err())));
     }
 
-    // Start-cursor APIs reject `len + 1` and `usize::MAX` (`len` is a valid empty-tail cursor).
-    for start in [len + 1, usize::MAX] {
-        let c = col.clone();
-        cases.push(("Column::scatter_growth_bytes", Box::new(move || c.scatter_growth_bytes(start, false).is_err())));
+    // Out-of-bounds row positions on write_rows_funded reject `len`, `len + 1`, and `usize::MAX`.
+    for start in [len, len + 1, usize::MAX] {
         let mut c = col.clone();
         let o = one.clone();
-        cases.push(("Column::write_rows", Box::new(move || c.write_rows(start, &o, &mut volas_core::MemoryBudget::tracked()).is_err())));
+        cases.push(("Column::write_rows_funded", Box::new(move || c.write_rows_funded(&[start], &o, &MemoryBudget::tracked()).is_err())));
     }
 
     // Column-position APIs on DataFrame reject `width`, `width + 1`, `usize::MAX`.
@@ -341,45 +334,32 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
         cases.push(("DataFrame::replace_column_at", Box::new(move || d.replace_column_at(pos, c.clone()).is_err())));
         let mut d = df.clone();
         let o = one.clone();
-        cases.push(("DataFrame::write_column_rows", Box::new(move || d.write_column_rows(pos, 0, &o, &mut volas_core::MemoryBudget::tracked()).is_err())));
-        let mut d = df.clone();
-        cases.push(("DataFrame::prepare_column_scatter", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("test");
-            let err = d.prepare_column_scatter(pos, 0, false, 0, &mut sink, "test").is_err();
-            drop(sink);
-            scope.commit();
-            err
-        })));
-        let mut d = df.clone();
-        cases.push(("DataFrame::write_admitted_scalar_at", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("test");
-            let err = d.write_admitted_scalar_at(pos, 0, Scalar::I64(1), &mut sink).is_err();
-            drop(sink);
-            scope.commit();
-            err
+        cases.push(("DataFrame::stage_cell_writes_funded(oob col)", Box::new(move || {
+            let budget = MemoryBudget::tracked();
+            d.stage_cell_writes_funded(
+                &[volas_core::CellWrite { col: pos, rows: vec![0], values: o.clone() }],
+                &budget,
+            )
+            .is_err()
         })));
         let d = df.clone();
-        cases.push(("DataFrame::row_duplicated", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            d.row_duplicated(Some(&[pos]), DuplicateKeep::First, &mut budget).is_err()
-        })));
-        let d = df.clone();
-        cases.push(("DataFrame::cast_columns(oob)", Box::new(move || {
-            let mut budget = MemoryBudget::tracked();
-            d.cast_columns(&[(pos, CastTarget::DType(DType::F64))], &mut budget).is_err()
+        cases.push(("DataFrame::cast_columns_funded(oob)", Box::new(move || {
+            let budget = MemoryBudget::tracked();
+            d.cast_columns_funded(&[(pos, CastTarget::DType(DType::F64))], &budget).is_err()
         })));
     }
+    let d = df.clone();
+    cases.push(("DataFrame::row_duplicated_funded(missing subset)", Box::new(move || {
+        let budget = MemoryBudget::tracked();
+        d.row_duplicated_funded(Some(&["missing"]), DuplicateKeep::First, &budget).is_err()
+    })));
 
     // Duplicate-position contract checks.
     let d = df.clone();
-    cases.push(("DataFrame::cast_columns(dup)", Box::new(move || {
-        let mut budget = MemoryBudget::tracked();
+    cases.push(("DataFrame::cast_columns_funded(dup)", Box::new(move || {
+        let budget = MemoryBudget::tracked();
         matches!(
-            d.cast_columns(&[(0, CastTarget::DType(DType::F64)), (0, CastTarget::DType(DType::I64))], &mut budget),
+            d.cast_columns_funded(&[(0, CastTarget::DType(DType::F64)), (0, CastTarget::DType(DType::I64))], &budget),
             Err(VolasError::Value(_))
         )
     })));
@@ -394,9 +374,7 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
 
 #[test]
 fn admitted_scalar_write_and_scatter_reject_unsupported_dtypes_without_panicking() {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("scatter test");
+    let budget = MemoryBudget::tracked();
     let mut dt_df = DataFrame::new(
         vec!["t".into()],
         vec![Column::datetime(vec![1_000_000_000]).unwrap()],
@@ -404,11 +382,14 @@ fn admitted_scalar_write_and_scatter_reject_unsupported_dtypes_without_panicking
     )
     .unwrap();
     assert!(matches!(
-        dt_df.prepare_column_scatter(0, 0, true, 0, &mut sink, "scatter test"),
+        dt_df.stage_cell_writes_funded(
+            &[volas_core::CellWrite { col: 0, rows: vec![0], values: Column::i64(vec![1]) }],
+            &budget,
+        ),
         Err(VolasError::DType(_))
     ));
     assert!(matches!(
-        dt_df.write_admitted_scalar_at(0, 0, Scalar::NA(DType::Datetime), &mut sink),
+        dt_df.columns()[0].clone().scatter_funded(&[0], &Column::str(vec!["x".into()]), &budget),
         Err(VolasError::DType(_))
     ));
 
@@ -419,31 +400,31 @@ fn admitted_scalar_write_and_scatter_reject_unsupported_dtypes_without_panicking
     )
     .unwrap();
     assert!(matches!(
-        str_df.prepare_column_scatter(0, 0, true, 0, &mut sink, "scatter test"),
+        str_df.stage_cell_writes_funded(
+            &[volas_core::CellWrite { col: 0, rows: vec![0], values: Column::i64(vec![1]) }],
+            &budget,
+        ),
         Err(VolasError::DType(_))
     ));
     assert!(matches!(
-        str_df.write_admitted_scalar_at(0, 0, Scalar::NA(DType::Utf8), &mut sink),
+        str_df.columns()[0].clone().scatter_funded(&[0], &Column::bool(vec![true]), &budget),
         Err(VolasError::DType(_))
     ));
-    drop(sink);
-    scope.commit();
 }
 
 #[test]
 fn capacity_arithmetic_and_allocation_admission_have_distinct_errors() {
     use volas_core::StrBufferBuilder;
-    let budget_h = BudgetLedgerHandle::with_cap(0);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(0, 1);
     {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("string storage");
-        assert!(matches!(sink.vec::<u64>(usize::MAX), Err(VolasError::Overflow(_))));
-        assert!(matches!(sink.reserve(1, 1), Err(VolasError::Memory(_))));
-        drop(sink);
-        scope.commit();
+        let mut res = budget.try_reserve(0, "string storage").unwrap();
+        assert!(matches!(
+            try_alloc_exact_vec::<u64>(usize::MAX, &mut res, "string storage"),
+            Err(VolasError::Overflow(_))
+        ));
+        assert!(matches!(budget.try_reserve(1, "string storage"), Err(VolasError::Memory(_))));
     }
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     assert!(matches!(StrBufferBuilder::try_with_total(usize::MAX, 0), Err(VolasError::Overflow(_))));
     assert!(matches!(
@@ -454,48 +435,30 @@ fn capacity_arithmetic_and_allocation_admission_have_distinct_errors() {
 
 #[test]
 fn impossible_capacity_and_actual_reservation_refusals_are_distinct() {
-    use volas_core::column::join::ColumnSegment;
-    use volas_core::materialization::checked_array_cells;
-
-    assert!(matches!(
-        Column::plan_join_segments(&[ColumnSegment::Missing(usize::MAX), ColumnSegment::Missing(1)], DType::I64),
-        Err(VolasError::Overflow(message)) if message.contains("joined column length")
-    ));
     assert!(matches!(
         checked_array_cells(&[usize::MAX, 2], size_of::<i64>(), "matrix cells"),
         Err(VolasError::Overflow(message)) if message.contains("matrix cells")
     ));
 
-    let mut host = MemoryBudget::tracked();
+    let host = MemoryBudget::tracked();
     {
-        let mut scope = host.scope();
-        let mut sink = scope.sink("state cells");
+        let mut res = host.try_reserve(0, "state cells").unwrap();
         assert!(matches!(
-            sink.vec::<u64>(isize::MAX as usize / size_of::<u64>() + 1),
+            try_alloc_exact_vec::<u64>(isize::MAX as usize / size_of::<u64>() + 1, &mut res, "state cells"),
             Err(VolasError::Overflow(message)) if message.contains("state cells")
         ));
         let (result, fired) = allocation::refuse_next_layout(size_of::<u64>(), align_of::<u64>(), || {
-            sink.vec::<u64>(1)
+            try_alloc_exact_vec::<u64>(1, &mut res, "state cells")
         });
         assert!(fired);
         assert!(matches!(result, Err(VolasError::Memory(message)) if message.message == "cannot reserve 1 state cells"));
-        assert_eq!(sink.vec::<u64>(1).unwrap().capacity(), 1);
-        drop(sink);
-        scope.commit();
+        assert_eq!(try_alloc_exact_vec::<u64>(1, &mut res, "state cells").unwrap().capacity(), 1);
     }
 
-    let budget_h = BudgetLedgerHandle::with_cap(7);
-    let mut budget = budget_h.open_budget();
-    {
-        use volas_core::materialization::{AllocPlan, VecLayout};
-        let mut scope = budget.scope();
-        let mut plan = AllocPlan::empty();
-        let _ = plan.output(VecLayout::<u8>::new(8)).unwrap();
-        let refusal = plan.fund(&mut scope, "state cells", 1).unwrap_err();
-        assert!(matches!(refusal, VolasError::Memory(message) if message.message.contains("memory budget")));
-        scope.commit();
-    }
-    assert_eq!(budget_h.committed(), 0);
+    let budget = MemoryBudget::with_cap_and_quantum(7, 1);
+    let refusal = budget.try_reserve(8, "state cells").unwrap_err();
+    assert!(matches!(refusal, VolasError::Memory(message) if message.message.contains("memory budget")));
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -513,47 +476,40 @@ fn an_unrepresentable_group_output_reports_overflow_before_consulting_host_capac
 #[test]
 fn datetime_index_slicing_labels_refuse_budget_and_allocator_separately() {
     let index = Index::new(None, volas_core::IndexKind::Datetime(vec![10, 20, 30].into(), Tz::Utc)).unwrap();
-    let short_h = BudgetLedgerHandle::with_cap(15);
-    let mut short = short_h.open_budget();
+    let short = MemoryBudget::with_cap_and_quantum(15, 1);
     assert!(matches!(
-        index.try_slice_in_budget(1, 3, &mut short),
-        Err(VolasError::Memory(message)) if message.message.contains("2 datetime index labels") && message.message.contains("memory budget"),
+        index.slice_funded(1, 3, &short),
+        Err(VolasError::Memory(message)) if message.message.contains("index slice") && message.message.contains("memory budget"),
     ));
-    assert_eq!(short_h.committed(), 0);
-    let exact_bytes = {
-        use volas_core::materialization::{AllocLayout, BufferLayout};
-        BufferLayout::<i64>::new(2).exact_bytes().unwrap()
-    };
-    assert!(exact_bytes >= 16);
-    let one_short_h = BudgetLedgerHandle::with_cap(exact_bytes as u64 - 1);
-    let mut one_short = one_short_h.open_budget();
+    assert_eq!(short.report().reserved_bytes, 0);
+    let exact_bytes = (2 * size_of::<i64>()) as u64;
+    assert_eq!(exact_bytes, 16);
+    let one_short = MemoryBudget::with_cap_and_quantum(exact_bytes - 1, 1);
     assert!(matches!(
-        index.try_slice_in_budget(1, 3, &mut one_short),
+        index.slice_funded(1, 3, &one_short),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(one_short_h.report().committed_bytes, 0);
-    let exact_h = BudgetLedgerHandle::with_cap(exact_bytes as u64);
-    let mut exact = exact_h.open_budget();
+    assert_eq!(one_short.report().reserved_bytes, 0);
+    let exact = MemoryBudget::with_cap_and_quantum(exact_bytes, 1);
     let (error, fired) = allocation::refuse_next_layout(16, align_of::<i64>(), || {
-        index.try_slice_in_budget(1, 3, &mut exact)
+        index.slice_funded(1, 3, &exact)
     });
     assert!(fired);
-    assert!(matches!(error, Err(VolasError::Memory(message)) if message.message == "cannot reserve 2 datetime index labels"));
-    assert_eq!(exact_h.committed(), 0);
-    let sliced = index.try_slice_in_budget(1, 3, &mut exact).unwrap();
-    assert_eq!(sliced.to_i64_labels_in(&mut MemoryBudget::tracked().scope().sink("test")).unwrap().as_slice(), &[20, 30]);
-    assert_eq!(exact_h.report().committed_bytes, exact_bytes);
+    assert!(matches!(error, Err(VolasError::Memory(message)) if message.message == "cannot reserve 2 index slice"));
+    assert_eq!(exact.report().reserved_bytes, 0);
+    let sliced = index.slice_funded(1, 3, &exact).unwrap();
+    let probe = MemoryBudget::tracked();
+    let mut lres = probe.try_reserve(0, "test").unwrap();
+    assert_eq!(sliced.to_i64_labels_funded(&mut lres).unwrap().as_slice(), &[20, 30]);
+    assert_eq!(exact.report().reserved_bytes, exact_bytes);
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
-    let mut budget = volas_core::MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("strptime");
-    let parser = volas_core::datetime::Strptime::new_in(format, &mut sink)?;
+    let budget = volas_core::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "strptime")?;
+    let parser = volas_core::datetime::Strptime::new_funded(format, &mut res)?;
     let out = parser
-        .parse_in(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut sink)?
+        .parse_funded(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut res)?
         .expect("strict explicit parse yields an instant");
-    drop(sink);
-    scope.commit();
     Ok(out)
 }

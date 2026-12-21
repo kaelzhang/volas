@@ -66,7 +66,7 @@ fn scalar_as_f64(value: Scalar) -> Result<f64> {
     })
 }
 
-fn column_from_scalars_funded(parts: &[(DType, Scalar)], budget: &Ar7Budget) -> Result<Column> {
+pub(crate) fn column_from_scalars_funded(parts: &[(DType, Scalar)], budget: &Ar7Budget) -> Result<Column> {
     if let Some((dtype, _)) = parts.iter().find(|(d, v)| {
         matches!(d, DType::Utf8 | DType::Datetime) || matches!(v.dtype(), DType::Utf8 | DType::Datetime)
     }) {
@@ -128,58 +128,6 @@ fn column_from_scalars_with_target_funded(
         }),
         other => Err(VolasError::DType(format!("cannot materialize {other} as a numeric or bool reduction result"))),
     }
-}
-
-fn paired_reduce_funded(
-    left: &Column, right: &Column, operation: Reduction, options: ReductionOptions, budget: &Ar7Budget,
-) -> Result<Scalar> {
-    let classify = |row: usize| joint_cell_fact([left.cell_fact_in_bounds(row), right.cell_fact_in_bounds(row)]);
-    let is_val = |f: JointCellFact| matches!(
-        f, JointCellFact::Finite | JointCellFact::PositiveInfinity | JointCellFact::NegativeInfinity | JointCellFact::MixedInfinity
-    );
-    let (mut count, mut has_na, mut has_nan, mut has_inf) = (0usize, false, false, false);
-    for row in 0..left.len() {
-        match classify(row) {
-            JointCellFact::Na => has_na = true,
-            JointCellFact::Nan if options.nan_policy == NanPolicy::Omit => {}
-            JointCellFact::Nan => { has_nan = true; count += 1; }
-            JointCellFact::Finite => count += 1,
-            _ => { has_inf = true; count += 1; }
-        }
-    }
-    if let Some(special) = reduction_special(DType::F64, count, has_na, has_nan, options, operation.minimum_observations())? {
-        if matches!(special, Scalar::NA(_)) && (left.dtype() == DType::I64 || right.dtype() == DType::I64) {
-            for row in 0..left.len() {
-                if is_val(classify(row)) {
-                    scalar_as_f64(left.numeric_scalar_at(row)?)?;
-                    scalar_as_f64(right.numeric_scalar_at(row)?)?;
-                }
-            }
-        }
-        return Ok(special);
-    }
-    let mut scratch = budget.try_reserve(0, "paired reduction values")?;
-    let mut l_vals = try_alloc_exact_vec::<f64>(count, &mut scratch, "paired reduction values")?;
-    let mut r_vals = try_alloc_exact_vec::<f64>(count, &mut scratch, "paired reduction values")?;
-    for row in 0..left.len() {
-        if is_val(classify(row)) {
-            l_vals.push(scalar_as_f64(left.numeric_scalar_at(row)?)?);
-            r_vals.push(scalar_as_f64(right.numeric_scalar_at(row)?)?);
-        }
-    }
-    let spill = budget.try_spill_budget("paired reduction spill")?;
-    let spill_err = |_| budget.spill_refusal_error("paired reduction spill");
-    let value = if has_inf {
-        f64::NAN
-    } else {
-        match operation {
-            Reduction::Corr => volas_numeric::moments::try_corr(&l_vals, &r_vals, &spill).map_err(spill_err)?,
-            Reduction::Cov { ddof } => volas_numeric::moments::try_cov(&l_vals, &r_vals, ddof, &spill).map_err(spill_err)?,
-            _ => unreachable!("pairwise only supports Corr and Cov"),
-        }
-    };
-    drop(spill); drop(l_vals); drop(r_vals); drop(scratch);
-    Ok(Scalar::F64(value))
 }
 
 fn reduce_all_minmax_mixed_i64_f64(values: &[Scalar], want_max: bool, options: ReductionOptions) -> Result<Scalar> {
@@ -567,7 +515,7 @@ impl DataFrame {
             let mut values = try_alloc_exact_vec::<f64>(width, &mut col_res, "pairwise output")?;
             let mut val_builder = FundedValidityBuilder::new(width, &mut col_res);
             for &left in &sources {
-                match paired_reduce_funded(left, right, operation, options, budget)? {
+                match left.paired_reduce_funded(right, operation, options, budget)? {
                     Scalar::NA(_) => { values.push(0.0); val_builder.push(false)?; }
                     Scalar::F64(v) => { values.push(v); val_builder.push(true)?; }
                     other => return Err(VolasError::DType(format!("unexpected pairwise reduction scalar: {other:?}"))),
@@ -578,11 +526,12 @@ impl DataFrame {
             drop(col_res);
             columns.push(Column::from_f64_buffer(buf, validity)?);
         }
-        drop(sources); drop(scratch);
         let index = SharedIndex::try_new_funded(str_index_funded(names.iter().map(String::as_str), budget)?)?;
         let cols_hold = carve_vec_cols_hold(&columns, &mut cols_res, "pairwise output")?;
         drop(cols_res);
-        Self::assemble_schema_funded(names, columns, cols_hold, index, width, Some(&mut names_res), budget)
+        let result = Self::assemble_schema_funded(names, columns, cols_hold, index, width, Some(&mut names_res), budget)?;
+        drop(sources); drop(scratch);
+        Ok(result)
     }
 
     /// Per-column count of distinct present values (excluding NA), sharing work across aliases.
@@ -590,6 +539,7 @@ impl DataFrame {
     pub fn nunique_funded(&self, budget: &Ar7Budget) -> Result<Series> {
         let mut out_res = budget.try_reserve(0, "nunique counts")?;
         let mut counts = try_alloc_exact_vec::<i64>(self.width(), &mut out_res, "nunique counts")?;
+        let index;
         {
             let mut cache = ReservationHashMap::<ColumnIdentity, i64>::try_with_capacity(0, budget, "nunique column cache")?;
             for col in &self.columns {
@@ -604,10 +554,10 @@ impl DataFrame {
                 };
                 counts.push(count);
             }
+            index = str_index_funded(self.names.iter().map(String::as_str), budget)?;
             drop(cache);
         }
         let col = Column::from_i64_buffer(Buffer::try_from_vec_with_reservation(counts, out_res)?, Validity::dense())?;
-        let index = str_index_funded(self.names.iter().map(String::as_str), budget)?;
         Series::new(None, col, SharedIndex::try_new_funded(index)?)
     }
 
@@ -751,6 +701,7 @@ impl DataFrame {
     pub fn stage_cell_writes_funded<'a>(
         &'a mut self, writes: &[CellWrite], budget: &Ar7Budget,
     ) -> Result<StagedCellWritesFunded<'a>> {
+        let mut non_empty = 0usize;
         for write in writes.iter().filter(|w| !w.rows.is_empty()) {
             crate::bounds::check_pos(write.col, self.columns.len(), "column position")?;
             let n = write.rows.len();
@@ -759,41 +710,136 @@ impl DataFrame {
             }
             crate::bounds::check_positions(write.rows.iter().copied(), self.height, "row position")?;
             self.columns[write.col].check_write_dtype(write.values.dtype())?;
+            non_empty += 1;
         }
         let mut res = budget.try_reserve(0, "staged cell writes")?;
-        let mut staged_columns: Vec<(usize, Column)> = Vec::new();
+        if non_empty == 0 {
+            return Ok(StagedCellWritesFunded { frame: self, staged_columns: Vec::new(), _res: res });
+        }
+        let mut staged_columns: Vec<StagedColumn> = Vec::new();
         {
+            let mut group_res = budget.try_reserve(0, "cell write grouping")?;
+            let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut col_map = ReservationHashMap::<usize, usize>::try_with_capacity(0, budget, "cell write grouping")?;
-            for write in writes.iter().filter(|w| !w.rows.is_empty()) {
+            for (w_idx, write) in writes.iter().enumerate() {
+                if write.rows.is_empty() { continue; }
                 let idx = match col_map.get(&write.col) {
                     Some(&idx) => idx,
                     None => {
-                        let idx = staged_columns.len();
-                        try_push_exact_vec(&mut staged_columns, (write.col, self.columns[write.col].clone()), &mut res, "staged cell writes")?;
+                        let idx = groups.len();
+                        try_push_exact_vec(&mut groups, (write.col, Vec::new()), &mut group_res, "cell write grouping")?;
                         col_map.try_insert(write.col, idx)?;
                         idx
                     }
                 };
-                let target = &mut staged_columns[idx].1;
-                if write.values.dtype() == target.dtype() {
-                    target.scatter_funded(&write.rows, &write.values, budget)?;
-                } else {
-                    let conv = write.values.convert_lossless_funded(target.dtype(), budget)?;
-                    target.scatter_funded(&write.rows, &conv, budget)?;
-                }
+                try_push_exact_vec(&mut groups[idx].1, w_idx, &mut group_res, "cell write grouping")?;
             }
             drop(col_map);
+            // Upfront multi-column floor preflight before rebuilding any column.
+            if groups.len() > 1 {
+                let mut total_floor = 0u128;
+                for (col_pos, write_indices) in &groups {
+                    let target = &self.columns[*col_pos];
+                    let target_dtype = target.dtype();
+                    if target_dtype == DType::Utf8 {
+                        let mut batch_res = budget.try_reserve(0, "cell write floor")?;
+                        let mut batch = try_alloc_exact_vec::<(&[usize], &Column)>(
+                            write_indices.len(),
+                            &mut batch_res,
+                            "cell write floor",
+                        )?;
+                        for &w_idx in write_indices {
+                            batch.push((writes[w_idx].rows.as_slice(), &writes[w_idx].values));
+                        }
+                        let col_floor = target.scatter_str_batch_floor_bytes(&batch, budget)?;
+                        drop(batch);
+                        drop(batch_res);
+                        total_floor = total_floor.saturating_add(col_floor);
+                    } else {
+                        let any_missing = write_indices
+                            .iter()
+                            .any(|&w_idx| writes[w_idx].values.has_missing());
+                        if !(target.is_sole_fixed_owner() && !target.has_missing() && !any_missing) {
+                            let elem = match target_dtype {
+                                DType::F64 | DType::I64 | DType::Datetime => 8u128,
+                                DType::F32 | DType::I32 => 4u128,
+                                DType::Bool => 1u128,
+                                DType::Utf8 => unreachable!(),
+                            };
+                            total_floor = total_floor
+                                .saturating_add((self.height as u128).saturating_mul(elem));
+                        }
+                    }
+                }
+                if total_floor > 0 {
+                    let preflight = budget.try_reserve(total_floor, "cell write bytes")?;
+                    drop(preflight);
+                }
+            }
+            for (col_pos, write_indices) in &groups {
+                let target = &self.columns[*col_pos];
+                let target_dtype = target.dtype();
+                let mut conv_res = budget.try_reserve(0, "staged cell writes")?;
+                let mut converted = try_alloc_exact_vec::<Option<Column>>(write_indices.len(), &mut conv_res, "staged cell writes")?;
+                let mut any_write_missing = false;
+                for &w_idx in write_indices {
+                    let vals = &writes[w_idx].values;
+                    any_write_missing |= vals.has_missing();
+                    if vals.dtype() != target_dtype {
+                        converted.push(Some(vals.convert_lossless_funded(target_dtype, budget)?));
+                    } else {
+                        converted.push(None);
+                    }
+                }
+                if target_dtype == DType::Utf8 {
+                    let mut batch = try_alloc_exact_vec::<(&[usize], &Column)>(write_indices.len(), &mut conv_res, "staged cell writes")?;
+                    for (k, &w_idx) in write_indices.iter().enumerate() {
+                        let src = converted[k].as_ref().unwrap_or(&writes[w_idx].values);
+                        batch.push((writes[w_idx].rows.as_slice(), src));
+                    }
+                    let rebuilt = target.scatter_str_batch_funded(&batch, budget)?;
+                    drop(batch); drop(converted); drop(conv_res);
+                    try_push_exact_vec(&mut staged_columns, StagedColumn::Replace(*col_pos, rebuilt), &mut res, "staged cell writes")?;
+                } else if target.is_sole_fixed_owner() && !target.has_missing() && !any_write_missing {
+                    let mut ops = try_alloc_exact_vec::<(Vec<usize>, Column)>(write_indices.len(), &mut res, "staged cell writes")?;
+                    for (k, &w_idx) in write_indices.iter().enumerate() {
+                        let src_rows = &writes[w_idx].rows;
+                        let mut rows_copy = try_alloc_exact_vec::<usize>(src_rows.len(), &mut res, "staged cell writes")?;
+                        rows_copy.extend_from_slice(src_rows);
+                        let src_col = converted[k].take().unwrap_or_else(|| writes[w_idx].values.clone());
+                        ops.push((rows_copy, src_col));
+                    }
+                    drop(converted); drop(conv_res);
+                    try_push_exact_vec(&mut staged_columns, StagedColumn::InPlace(*col_pos, ops), &mut res, "staged cell writes")?;
+                } else {
+                    let mut batch = try_alloc_exact_vec::<(&[usize], &Column)>(write_indices.len(), &mut conv_res, "staged cell writes")?;
+                    for (k, &w_idx) in write_indices.iter().enumerate() {
+                        let src = converted[k].as_ref().unwrap_or(&writes[w_idx].values);
+                        batch.push((writes[w_idx].rows.as_slice(), src));
+                    }
+                    let rebuilt = target.scatter_fixed_batch_cow_funded(&batch, budget)?;
+                    drop(batch); drop(converted); drop(conv_res);
+                    try_push_exact_vec(&mut staged_columns, StagedColumn::Replace(*col_pos, rebuilt), &mut res, "staged cell writes")?;
+                }
+            }
+            drop(groups);
+            drop(group_res);
         }
         Ok(StagedCellWritesFunded { frame: self, staged_columns, _res: res })
     }
+}
+
+enum StagedColumn {
+    Replace(usize, Column),
+    InPlace(usize, Vec<(Vec<usize>, Column)>),
 }
 
 /// AR7 staged batch of cell writes. Dropping without `.land()` leaves `frame` unchanged.
 #[doc(hidden)]
 pub struct StagedCellWritesFunded<'a> {
     frame: &'a mut DataFrame,
-    // Declared BEFORE `_res` so staged columns drop strictly before `_res` refunds.
-    staged_columns: Vec<(usize, Column)>,
+    // Declared BEFORE `_res` so staged columns and transient write ops drop strictly before `_res` refunds.
+    staged_columns: Vec<StagedColumn>,
     _res: MemoryReservation,
 }
 
@@ -803,7 +849,18 @@ impl StagedCellWritesFunded<'_> {
     #[doc(hidden)]
     pub fn land(self) {
         let Self { frame, staged_columns, _res } = self;
-        for (pos, col) in staged_columns { frame.columns[pos] = col; }
+        for item in staged_columns {
+            match item {
+                StagedColumn::Replace(pos, col) => frame.columns[pos] = col,
+                StagedColumn::InPlace(pos, ops) => {
+                    let target = &mut frame.columns[pos];
+                    for (rows, vals) in &ops {
+                        target.scatter_data_in_place(rows, vals);
+                    }
+                    drop(ops);
+                }
+            }
+        }
         drop(_res);
         #[cfg(debug_assertions)]
         frame.debug_check();

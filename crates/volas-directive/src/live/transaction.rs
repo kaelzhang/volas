@@ -1,6 +1,6 @@
 //! Transactional cache publication (`FrameTransaction`) and atomic public refresh.
 
-use volas_core::budget::{BudgetArg, MemoryBudget};
+use volas_core::budget::MemoryBudget;
 use volas_core::PhysicalRow;
 
 use super::coords::AbsRow;
@@ -274,10 +274,9 @@ impl LiveFrame {
     pub fn refresh_cached(
         &mut self,
         only: Option<&str>,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<RefreshOutcome, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
-        self.refresh_cached_funded(only, &budget)
+        self.refresh_cached_funded(only, budget)
     }
 
     pub(super) fn refresh_cached_funded(

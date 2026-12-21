@@ -6,7 +6,7 @@ use crate::operands::Frame;
 pub(crate) use crate::operands::{operand, require_numeric};
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node, Number};
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_vec, BudgetArg, MemoryBudget, MemoryReservation,
+    capacity_overflow, try_alloc_exact_vec, MemoryBudget, MemoryReservation,
 };
 use volas_core::{Buffer, Column, DataFrame, PhysicalRow, Result, Validity, VolasError};
 use volas_compute::IndicatorOptions;
@@ -36,13 +36,12 @@ pub fn execute(
 }
 
 pub fn execute_in(
-    frame: &DataFrame, directive: &Ast, options: IndicatorOptions, budget: &mut impl BudgetArg,
+    frame: &DataFrame, directive: &Ast, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> std::result::Result<Column, ServiceError> {
-    let budget = budget.ar7_budget(); // M26 compat
     let node = crate::bind::bind_for_execution(frame, directive)?;
-    let mut values = execute_frame_in(Frame::new(frame).with_options(options), &node, &budget)
+    let mut values = execute_frame_in(Frame::new(frame).with_options(options), &node, budget)
         .map_err(ServiceError::map_missing_input)?;
-    values.admit_on(&budget, "directive output")?;
+    values.admit_on(budget, "directive output")?;
     Ok(values)
 }
 

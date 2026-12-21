@@ -81,7 +81,7 @@ fn validate_datetime_slice_funded(labels: &[i64], budget: &MemoryBudget) -> Resu
     Ok(LabelOrder::ascending(labels.len()))
 }
 
-fn validate_kind_funded(kind: &IndexKind, budget: &MemoryBudget) -> Result<LabelOrder> {
+pub(super) fn validate_kind_funded(kind: &IndexKind, budget: &MemoryBudget) -> Result<LabelOrder> {
     match kind {
         IndexKind::Datetime(labels, _) => validate_datetime_slice_funded(labels.as_slice(), budget),
         IndexKind::Int64(labels) => require_unique_labels_funded(labels.as_slice(), "int64", budget),
@@ -103,7 +103,7 @@ fn fund_index_name(name: Option<&str>, res: &mut MemoryReservation) -> Result<Op
     let cap = s.capacity() as u64;
     let carved = res.carve_retained(cap, "index name")?;
     let handle = TrackedHandle::try_new(s, carved, cap, "index name")?;
-    Ok(Some(IndexName::Held(handle)))
+    Ok(Some(IndexName::from_handle(handle)))
 }
 
 fn clone_index_name_funded(
@@ -112,8 +112,15 @@ fn clone_index_name_funded(
 ) -> Result<Option<IndexName>> {
     match name {
         None => Ok(None),
-        Some(IndexName::Held(h)) => Ok(Some(IndexName::Held(h.clone()))),
-        Some(other) => fund_index_name(Some(other.as_str()), res),
+        Some(existing)
+            if existing.ledger_id().is_some()
+                && res
+                    .budget()
+                    .is_some_and(|b| existing.ledger_id() == Some(b.ledger_id())) =>
+        {
+            Ok(Some(existing.clone()))
+        }
+        Some(existing) => fund_index_name(Some(existing.as_str()), res),
     }
 }
 
@@ -133,6 +140,7 @@ impl Index {
             name: held_name,
             kind,
             order,
+            tz_leases: LeaseBag::empty(),
         };
         idx.admit_on(budget, "index labels")?;
         Ok(idx)
@@ -149,9 +157,8 @@ impl Index {
                 let cap = s.capacity() as u64;
                 // Wrap into `TrackedHandle` via `RefHandle` preserving `MemoryHold`
                 // directly without dropping `s` before `hold`.
-                let res_dummy = hold;
-                let inner = crate::budget::RefHandle::try_new(s, (res_dummy, cap), "index name")?;
-                Some(IndexName::Held(TrackedHandle::from_raw(inner)))
+                let inner = crate::budget::RefHandle::try_new(s, (hold, cap), "index name")?;
+                Some(IndexName::from_handle(TrackedHandle::from_raw(inner)))
             }
         };
         Ok(self)
@@ -160,6 +167,7 @@ impl Index {
     /// Validate an `i64` slice as unique labels against `budget`.
     #[doc(hidden)]
     pub fn validate_i64_slice_funded(labels: &[i64], budget: &MemoryBudget) -> Result<()> {
+        crate::bounds::admit_rows(labels.len())?;
         require_unique_labels_funded(labels, "int64", budget)?;
         Ok(())
     }
@@ -167,6 +175,7 @@ impl Index {
     /// Validate a string slice as unique labels against `budget`.
     #[doc(hidden)]
     pub fn validate_str_slice_funded(labels: &[&str], budget: &MemoryBudget) -> Result<()> {
+        crate::bounds::admit_rows(labels.len())?;
         require_unique_labels_funded(labels, "str", budget)?;
         Ok(())
     }
@@ -174,6 +183,7 @@ impl Index {
     /// Validate a datetime slice as strictly increasing & non-NaT against `budget`.
     #[doc(hidden)]
     pub fn validate_datetime_slice_funded(labels: &[i64], budget: &MemoryBudget) -> Result<()> {
+        crate::bounds::admit_rows(labels.len())?;
         validate_datetime_slice_funded(labels, budget)?;
         Ok(())
     }
@@ -197,6 +207,7 @@ impl Index {
             name: None,
             kind,
             order,
+            tz_leases: LeaseBag::empty(),
         })
     }
 
@@ -207,6 +218,11 @@ impl Index {
         &self,
         res: &mut MemoryReservation,
     ) -> Result<Vec<i64>> {
+        if matches!(self.kind, IndexKind::Str(_)) {
+            return Err(VolasError::DType(
+                "string index cannot be materialized as int64 labels".into(),
+            ));
+        }
         let len = self.len();
         let mut out = try_alloc_exact_vec::<i64>(len, res, "index labels")?;
         match &self.kind {
@@ -223,21 +239,47 @@ impl Index {
             IndexKind::Int64(values) | IndexKind::Datetime(values, _) => {
                 out.extend_from_slice(values.as_slice());
             }
-            IndexKind::Str(_) => {
-                return Err(VolasError::DType(
-                    "string index cannot be materialized as int64 labels".into(),
-                ));
-            }
+            IndexKind::Str(_) => unreachable!(),
         }
         Ok(out)
     }
 
-    /// Bytes required to clone this index's name onto a reservation (`0` when absent or `Held`).
+    /// Materialize this index's labels as a [`Column`] (for `reset_index`), funded on `budget`.
+    #[doc(hidden)]
+    pub fn to_column_funded(&self, budget: &MemoryBudget) -> Result<Column> {
+        Ok(match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
+                let mut res = budget.try_reserve(0, "integer index labels")?;
+                let values = self.to_i64_labels_funded(&mut res)?;
+                let bytes = (values.capacity() as u128).saturating_mul(8).min(u64::MAX as u128) as u64;
+                let carved = res.carve_retained(bytes, "integer index labels")?;
+                Column::from_dense_i64_buffer(Buffer::try_from_vec_with_reservation(values, carved)?)
+            }
+            IndexKind::Int64(v) => {
+                let mut col = Column::from_dense_i64_buffer(v.clone());
+                col.admit_on(budget, "integer index labels")?;
+                col
+            }
+            IndexKind::Datetime(v, _) => {
+                let mut col = Column::from_dense_datetime_buffer(v.clone());
+                col.admit_on(budget, "datetime index labels")?;
+                col
+            }
+            IndexKind::Str(v) => {
+                let mut col = Column::from_dense_str_buffer(v.clone());
+                col.admit_on(budget, "string index labels")?;
+                col
+            }
+        })
+    }
+
+    /// Bytes required to clone this index's name onto a reservation (`0` when absent or tracked).
     #[inline]
     pub(crate) fn name_clone_bytes(&self) -> u128 {
         match &self.name {
-            None | Some(IndexName::Held(_)) => 0,
-            Some(other) => other.as_str().len() as u128,
+            None => 0,
+            Some(name) if name.ledger_id().is_some() => 0,
+            Some(name) => name.as_str().len() as u128,
         }
     }
 
@@ -308,11 +350,13 @@ impl Index {
         res: &mut MemoryReservation,
         role: &'static str,
     ) -> Result<Self> {
-        let len = end.saturating_sub(start);
+        let start = start.min(self.len());
+        let end = end.max(start).min(self.len());
+        let len = end - start;
         let name = clone_index_name_funded(self.name.as_ref(), res)?;
         let kind = match &self.kind {
             IndexKind::Range { start: s, .. } => IndexKind::Range {
-                start: *s + start as i64,
+                start: (*s as i128 + start as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64,
                 len,
             },
             IndexKind::IntRange(labels) => IndexKind::IntRange(labels.slice(start, end)),
@@ -335,19 +379,62 @@ impl Index {
         };
         let order = if len <= 1 {
             LabelOrder::EMPTY
-        } else {
+        } else if self.order.increasing || self.order.decreasing || (start == 0 && end == self.len()) {
             self.order
+        } else {
+            match &kind {
+                IndexKind::Int64(values) => order_of_unique_labels(values.as_slice()),
+                IndexKind::Str(values) => order_of_unique_labels(&values.cells()),
+                _ => self.order,
+            }
         };
-        Ok(Self { name, kind, order })
+        Ok(Self {
+            name,
+            kind,
+            order,
+            tz_leases: LeaseBag::empty(),
+        })
     }
 
     /// Gather `positions` from this index onto `budget`.
     #[doc(hidden)]
     pub fn take_funded(&self, positions: &[usize], budget: &MemoryBudget) -> Result<Self> {
+        crate::bounds::check_positions(
+            positions.iter().copied(),
+            self.len(),
+            "index selection position",
+        )?;
+        let kind_name = match &self.kind {
+            IndexKind::Datetime(..) => "datetime",
+            IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) => "int64",
+            IndexKind::Str(_) => "str",
+        };
+        if positions.len() > self.len() {
+            return Err(duplicate_label_error(kind_name));
+        }
+        if positions.len() > 1 {
+            let strictly_inc = positions.windows(2).all(|w| w[0] < w[1]);
+            if !strictly_inc {
+                let strictly_dec = positions.windows(2).all(|w| w[0] > w[1]);
+                if !strictly_dec {
+                    let mut seen = ReservationHashSet::<usize>::try_with_capacity(
+                        0,
+                        budget,
+                        "index selection uniqueness",
+                    )?;
+                    for &p in positions {
+                        if !seen.try_insert(p)? {
+                            return Err(duplicate_label_error(kind_name));
+                        }
+                    }
+                }
+                if matches!(self.kind, IndexKind::Datetime(..)) {
+                    return Err(datetime_order_error());
+                }
+            }
+        }
         let mut res = budget.try_reserve(0, "index take")?;
-        let (name, kind) = self.take_parts_on_res(positions, None, &mut res)?;
-        let order = validate_kind_funded(&kind, budget)?;
-        Ok(Self { name, kind, order })
+        self.take_on_res_validated(positions, None, &mut res)
     }
 
     /// Gather already-validated unique `positions` onto an existing `res`
@@ -367,7 +454,12 @@ impl Index {
             IndexKind::IntRange(labels) => labels.order(),
             IndexKind::Range { len, .. } => LabelOrder::ascending(*len),
         };
-        Ok(Self { name, kind, order })
+        Ok(Self {
+            name,
+            kind,
+            order,
+            tz_leases: LeaseBag::empty(),
+        })
     }
 
     fn take_parts_on_res(
@@ -454,10 +546,7 @@ impl Index {
             }
             None => Tz::Naive,
         };
-        let mut res = budget.try_reserve(
-            (values.len() as u128).saturating_mul(8),
-            "tz_localize index",
-        )?;
+        let mut res = budget.try_reserve(0, "tz_localize index")?;
         let shifted = target.localize_values_funded(values.as_slice(), cur, &mut res)?;
         let bytes = (shifted.capacity() as u128).saturating_mul(8);
         let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, "tz_localize index")?;
@@ -465,7 +554,12 @@ impl Index {
         let kind = IndexKind::Datetime(buffer, target);
         let order = validate_kind_funded(&kind, budget)?;
         let name = clone_index_name_funded(self.name.as_ref(), &mut res)?;
-        Ok(Self { name, kind, order })
+        Ok(Self {
+            name,
+            kind,
+            order,
+            tz_leases: LeaseBag::empty(),
+        })
     }
 
     /// Sort-order permutation of labels funded on `res`.
@@ -511,13 +605,16 @@ impl Index {
         Ok(order)
     }
 
-    /// Collect AR7 owner descriptors for label storage, held name, and named TZ rules.
+    /// Collect AR7 owner descriptors for label storage, index name, and named TZ rules.
     #[doc(hidden)]
     pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        if let Some(IndexName::Held(h)) = &self.name {
-            out.try_reserve(1)
-                .map_err(|_| VolasError::allocator_failure(1, "index owner descriptors"))?;
-            out.push(h.descriptor());
+        if let Some(name) = &self.name {
+            let desc = name.descriptor();
+            if !desc.excluded && desc.chargeable_bytes > 0 {
+                out.try_reserve(1)
+                    .map_err(|_| VolasError::allocator_failure(1, "index owner descriptors"))?;
+                out.push(desc);
+            }
         }
         match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {}
@@ -557,10 +654,13 @@ impl Index {
     }
 
     /// Visit each chargeable backing `owner_id` owned by this index (label
-    /// buffers, held name, and named TZ rules) without heap allocation.
+    /// buffers, index name, and named TZ rules) without heap allocation.
     pub(crate) fn for_each_owner_id(&self, mut f: impl FnMut(usize) -> Result<()>) -> Result<()> {
-        if let Some(IndexName::Held(h)) = &self.name {
-            f(h.owner_id())?;
+        if let Some(name) = &self.name {
+            let desc = name.descriptor();
+            if !desc.excluded && desc.chargeable_bytes > 0 {
+                f(desc.owner_id)?;
+            }
         }
         match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {}
@@ -600,9 +700,88 @@ impl Index {
         Ok(())
     }
 
-    /// Attach serving leases onto this index's backing buffers (per-owner).
+    /// Returns `true` if every chargeable backing owner of this index is already
+    /// admitted onto `serving` (either directly or via `extra`) with zero allocations.
+    pub(crate) fn is_admitted_on_with_bag(
+        &self,
+        serving: &MemoryBudget,
+        extra: &LeaseBag,
+    ) -> bool {
+        let target = serving.ledger_id();
+        let covered = |desc: OwnerDescriptor, own: &LeaseBag| -> bool {
+            desc.excluded
+                || desc.chargeable_bytes == 0
+                || desc.ledger_id == Some(target)
+                || own.has_live_owner_on_ledger(desc.owner_id, target)
+                || extra.has_live_owner_on_ledger(desc.owner_id, target)
+        };
+        if let Some(name) = &self.name {
+            if !covered(name.descriptor(), name.leases()) {
+                return false;
+            }
+        }
+        match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => true,
+            IndexKind::Int64(values) => values
+                .owner_descriptor()
+                .is_none_or(|d| covered(d, values.leases())),
+            IndexKind::Datetime(values, tz) => {
+                let vals_ok = values
+                    .owner_descriptor()
+                    .is_none_or(|d| covered(d, values.leases()));
+                let tz_ok = match tz {
+                    Tz::Named(rules) => {
+                        let bytes = rules.storage_bytes().min(u64::MAX as u128) as u64;
+                        bytes == 0
+                            || covered(
+                                OwnerDescriptor {
+                                    owner_id: Arc::as_ptr(rules).addr(),
+                                    ledger_id: None,
+                                    chargeable_bytes: bytes,
+                                    excluded: false,
+                                },
+                                &self.tz_leases,
+                            )
+                    }
+                    _ => true,
+                };
+                vals_ok && tz_ok
+            }
+            IndexKind::Str(values) => {
+                let (offsets, data) = values.buffers();
+                offsets
+                    .owner_descriptor()
+                    .is_none_or(|d| covered(d, offsets.leases()))
+                    && data
+                        .owner_descriptor()
+                        .is_none_or(|d| covered(d, data.leases()))
+            }
+        }
+    }
+
+    /// Returns `true` if every chargeable backing owner of this index is already
+    /// admitted onto `serving` without performing any heap allocations.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+        self.is_admitted_on_with_bag(serving, &LeaseBag::empty())
+    }
+
+    /// Attach serving leases onto this index's backing buffers, name, and TZ rules (per-owner).
     #[doc(hidden)]
     pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+        if leases.is_empty() {
+            return Ok(());
+        }
+        if let Some(name) = &mut self.name {
+            name.attach_leases(leases)?;
+        }
+        if let IndexKind::Datetime(_, Tz::Named(rules)) = &self.kind {
+            if rules.storage_bytes() > 0 {
+                self.tz_leases
+                    .attach_for_owner(Arc::as_ptr(rules).addr(), leases)?;
+            }
+        }
         match &mut self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => Ok(()),
             IndexKind::Int64(values) | IndexKind::Datetime(values, _) => {
@@ -612,13 +791,29 @@ impl Index {
         }
     }
 
-    /// Replace serving leases on `ledger_id` for this index's backing buffers (per-owner).
+    /// Replace serving leases on `ledger_id` for this index's backing buffers, name, and TZ rules.
     #[doc(hidden)]
     pub fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,
     ) -> Result<()> {
+        if let Some(name) = &mut self.name {
+            name.replace_leases_for_ledger(ledger_id, &replacement)?;
+        }
+        match &self.kind {
+            IndexKind::Datetime(_, Tz::Named(rules)) if rules.storage_bytes() > 0 => {
+                self.tz_leases.replace_for_ledger_owner(
+                    ledger_id,
+                    Arc::as_ptr(rules).addr(),
+                    &replacement,
+                )?;
+            }
+            _ => {
+                self.tz_leases
+                    .replace_for_ledger(ledger_id, LeaseBag::empty())?;
+            }
+        }
         match &mut self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => Ok(()),
             IndexKind::Int64(values) | IndexKind::Datetime(values, _) => {
@@ -631,6 +826,9 @@ impl Index {
     /// Admit this index's backing owners onto `serving`.
     #[doc(hidden)]
     pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {
+        if self.is_admitted_on(serving) {
+            return Ok(());
+        }
         let mut owners = Vec::new();
         self.collect_owners(&mut owners)?;
         let bag = LeaseBag::admit_owners(owners, serving, role)?;

@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::materialization::state::{try_box, RefHandle, StateShare};
+use super::refcount::{try_box, RefHandle, StateShare};
 use crate::{Result, VolasError};
 
 use super::ledger::{LedgerInner, MemoryBudget, MemoryHold, MemoryReservation};
@@ -414,6 +414,15 @@ impl LeaseBag {
             .any(ServingLeaseHandle::is_ledger_live)
     }
 
+    /// Returns `true` if `self` contains a live lease for `(owner_id, ledger_id)` in O(log N).
+    #[inline]
+    pub fn has_live_owner_on_ledger(&self, owner_id: usize, ledger_id: usize) -> bool {
+        let slice = self.as_slice();
+        slice
+            .binary_search_by_key(&(owner_id, ledger_id), |h| (h.owner_id(), h.ledger_id()))
+            .is_ok_and(|idx| slice[idx].is_ledger_live())
+    }
+
     /// Attach only live leases in `source` belonging to `owner_id` in O(log N).
     pub fn attach_for_owner(&mut self, owner_id: usize, source: &Self) -> Result<()> {
         let matching = owner_slice(source.as_slice(), owner_id);
@@ -619,6 +628,24 @@ impl<T> TrackedHandle<T> {
         match RefHandle::try_new(value, (hold, chargeable_bytes), role) {
             Ok(inner) => Ok(Self { inner }),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Publish an untracked-but-chargeable `value` whose `chargeable_bytes` will be
+    /// debited upon cross-ledger serving admission.
+    pub fn try_new_untracked(
+        value: T,
+        chargeable_bytes: u64,
+        role: &'static str,
+    ) -> Result<Self> {
+        let inner = RefHandle::try_new(value, (MemoryHold::empty(), chargeable_bytes), role)?;
+        Ok(Self { inner })
+    }
+
+    /// Infallible untracked-chargeable constructor for convenience builders.
+    pub(crate) fn new_untracked_infallible(value: T, chargeable_bytes: u64) -> Self {
+        Self {
+            inner: RefHandle::new_infallible(value, (MemoryHold::empty(), chargeable_bytes)),
         }
     }
 

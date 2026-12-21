@@ -18,7 +18,7 @@ pub use params::{
 };
 use std::collections::VecDeque;
 
-use volas_core::budget::{BudgetArg, MemoryReservation};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
 use volas_core::{Column, NanPolicy, RankMethod, ReductionOptions};
 use volas_numeric::QuantileMethod;
 use crate::{Clock, ObsCount, RowSpan, WindowSpan};
@@ -400,7 +400,7 @@ macro_rules! trailing {
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             data: &Column, window: usize, min_periods: usize, $($arg: $ty,)*
-            options: ReductionOptions, budget: &mut impl BudgetArg,
+            options: ReductionOptions, budget: &mut MemoryBudget,
         ) -> volas_core::Result<Column> {
             WindowRequest::Trailing {
                 span: window_span(window),
@@ -425,7 +425,7 @@ pub fn count(
     window: usize,
     min_periods: usize,
     center: bool,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
         span: window_span(window),
@@ -469,7 +469,7 @@ pub fn cov(
     min_periods: usize,
     ddof: usize,
     options: ReductionOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
         span: window_span(window),
@@ -493,7 +493,7 @@ pub fn corr(
     window: usize,
     min_periods: usize,
     options: ReductionOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
         span: window_span(window),
@@ -516,7 +516,7 @@ macro_rules! ewm_request {
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             $data: &Column, alpha: f64, adjust: bool, clock: Clock, $($bias: bool,)*
-            min_periods: usize, nan_policy: NanPolicy, budget: &mut impl BudgetArg,
+            min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
         ) -> volas_core::Result<Column> {
             WindowRequest::Ewm {
                 alpha,
@@ -551,7 +551,7 @@ pub fn ewm_cov(
     bias: bool,
     min_periods: usize,
     nan_policy: NanPolicy,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Ewm {
         alpha,
@@ -579,7 +579,7 @@ pub fn ewm_corr(
     clock: Clock,
     min_periods: usize,
     nan_policy: NanPolicy,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Ewm {
         alpha,
@@ -604,7 +604,7 @@ pub fn ewm_sum(
     clock: Clock,
     min_periods: usize,
     nan_policy: NanPolicy,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> volas_core::Result<Column> {
     WindowRequest::Ewm {
         alpha,

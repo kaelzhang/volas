@@ -1,281 +1,13 @@
-//! Rows entering a [`DataFrame`]: the one owner of "validate an incoming row set
-//! against this frame", and the mutations that take admitted rows — appending them,
-//! replacing the last row with one, and folding one into a time-frame forming row.
-//!
-//! Every such mutation runs in two phases. `admit_rows` checks the whole row
-//! set first — no unknown column, an index the frame's index can take
-//! ([`crate::Index::check_append`]), every value converted losslessly to the
-//! frame's dtype ([`Column::convert_lossless`]) — and [`DataFrame::append`] then
-//! decides every row's label before the first write. Only then is the frame written,
-//! by steps that cannot fail on admitted rows. So a rejected row set leaves the frame
-//! exactly as it was: columns, index, and validity.
+//! Row landing helpers for [`DataFrame`] appends, last-row replacements, and
+//! forming-row folds.
 
-use std::borrow::{Borrow, Cow};
-
-use crate::column::fold::FoldValue;
 use crate::column::Column;
-use crate::error::{Result, VolasError};
-use crate::index::{AppendMode, AppendPlan, IndexInput, RowPlan};
-use crate::MemoryBudget;
+use crate::index::{AppendPlan, RowPlan};
 
-use super::admit_prepare::{PreparedFrameIndex};
+use super::admit_prepare::PreparedFrameIndex;
 use super::DataFrame;
 
-/// Rows admitted for a frame (`DataFrame::admit_rows`), with whether they carry its
-/// leading columns in order — decided once, so the commit maps their columns
-/// positionally without comparing the names again.
-struct Admitted<'a, 'target> {
-    rows: Cow<'a, DataFrame>,
-    leads: bool,
-    index: IndexInput<'target, 'a>,
-}
-
 impl DataFrame {
-    /// Single-traversal owner visitor driving both [`Self::admit_storage_in`] and
-    /// [`Self::admit_storage_bytes`] (V-11).
-    pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
-        f(crate::buffer::OwnerVisit::StorageCharge {
-            charge: &self.columns_charge,
-            count: self.width(),
-            bytes: self.columns.capacity() as u128 * std::mem::size_of::<Column>() as u128,
-            role: "frame columns",
-        });
-        self.visit_shared_owners(f);
-    }
-
-    pub(super) fn visit_shared_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
-        self.visit_schema_owners(f);
-        self.index.visit_owners(f);
-        for col in &self.columns {
-            col.visit_owners(f);
-        }
-    }
-
-    /// Exact bytes charged when admitting this frame's storage to a fresh budget
-    /// via [`DataFrame::admit_storage_in`].
-    pub fn admit_storage_bytes(&self) -> u128 {
-        let mut seen = crate::SeededHashSet::default();
-        let mut total = 0u128;
-        self.visit_owners(&mut |visit| {
-            if seen.insert(visit.identity()) {
-                total = total.saturating_add(visit.bytes());
-            }
-        });
-        total
-    }
-
-    /// Admit `rows` (`admit_rows`) and give them exactly this frame's columns,
-    /// in this frame's order and dtypes: a column the rows lack becomes a missing
-    /// cell of its dtype, the value an append pads it with. Borrowed when the rows
-    /// already are exactly this frame's columns in order (the live bar), so the
-    /// per-bar path allocates nothing.
-    #[doc(hidden)]
-    pub fn admit_data_rows_in_budget<'a>(
-        &self,
-        rows: &'a DataFrame,
-        budget: &mut MemoryBudget,
-    ) -> Result<Cow<'a, DataFrame>> {
-        let mut scope = budget.scope();
-        let admitted = self.admit_rows(rows, scope.budget_mut())?;
-        if admitted.leads && admitted.rows.width() == self.width() {
-            scope.commit();
-            return Ok(admitted.rows);
-        }
-        let rows = admitted.rows.as_ref();
-        use crate::materialization::{AllocLayout, AllocPlan, Utf8BufferLayout, VecLayout};
-        let mut pad_bytes = VecLayout::<Column>::new(self.width()).exact_bytes()?;
-        for (name, target) in self.names.iter().zip(&self.columns) {
-            if rows.column_pos(name).is_none() {
-                let col_bytes = match target.dtype() {
-                    crate::DType::Utf8 => Utf8BufferLayout::new(rows.height, 0).exact_bytes()?,
-                    dtype => crate::column::capacity::fixed_buffer_bytes(dtype, rows.height),
-                };
-                pad_bytes = pad_bytes.saturating_add(col_bytes);
-            }
-        }
-        struct PadLayout<'a> {
-            frame: &'a DataFrame,
-            rows: &'a DataFrame,
-            pad_bytes: u128,
-        }
-        impl AllocLayout for PadLayout<'_> {
-            type Output = crate::AdmittedVec<Column>;
-            fn exact_bytes(&self) -> Result<u128> {
-                Ok(self.pad_bytes)
-            }
-            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<crate::AdmittedVec<Column>> {
-                let mut columns = sink.with_role("padded frame columns").vec(self.frame.width())?;
-                for (name, target) in self.frame.names.iter().zip(&self.frame.columns) {
-                    let column = match self.rows.column_pos(name) {
-                        Some(pos) => self.rows.columns[pos].clone(),
-                        None => Column::na_of_in(target.dtype(), self.rows.height, sink)?,
-                    };
-                    columns.push_reserved(column);
-                }
-                Ok(columns)
-            }
-        }
-        let mut plan = AllocPlan::empty();
-        let tok = plan.output(PadLayout { frame: self, rows, pad_bytes })?;
-        let funded = plan.fund(&mut scope, "padded frame bytes", rows.height)?;
-        let columns = funded.alloc(tok)?;
-        drop(funded);
-        let mut out = self.same_schema_admitted(columns, rows.index.clone(), &mut scope)?;
-        out.serving_leases.merge(scope.commit_leased()?)?;
-        Ok(Cow::Owned(out))
-    }
-
-    /// Admit `rows` for appending to (or replacing the last row of) this frame — the
-    /// one validation of an incoming row set. `rows` must carry no column this frame
-    /// lacks (a column it lacks is padded on append); its index must be one this
-    /// frame's index can take ([`crate::Index::check_append`]); and each column is
-    /// converted to this frame's dtype without changing a value ([`Column::convert_lossless`],
-    /// lossless conversion rule — a lossy value raises). Returns the rows with this frame's dtypes,
-    /// borrowed when nothing needed converting (the live single-bar path), and whether
-    /// they lead with this frame's columns.
-    fn admit_rows<'a, 't>(
-        &'t self,
-        rows: &'a DataFrame,
-        budget: &mut MemoryBudget,
-    ) -> Result<Admitted<'a, 't>> {
-        let prefix = self.leads_with(rows);
-        let (mut extra, mut convert) = (None, false);
-        for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
-            let target = if prefix {
-                Some(k)
-            } else {
-                self.name_to_idx.get().get(name).copied()
-            };
-            let Some(target) = target else {
-                extra.get_or_insert(name);
-                continue;
-            };
-            convert |= col.dtype() != self.columns[target].dtype();
-        }
-        if let Some(name) = extra {
-            return Err(VolasError::Value(format!(
-                "append: column {name:?} is not in the target frame — appended rows must \
-                 not introduce a new column (a missing column is NA-padded; an extra one \
-                 is rejected so data is never silently dropped)"
-            )));
-        }
-        let index = self.index.admit_input(&rows.index)?;
-        if !convert {
-            return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
-        }
-        let mut scope = budget.scope();
-        use crate::materialization::{AllocLayout, AllocPlan, Utf8BufferLayout, ValidityLayout, VecLayout};
-        let mut convert_bytes = VecLayout::<Column>::new(rows.width()).exact_bytes()?;
-        for (name, col) in rows.names.iter().zip(&rows.columns) {
-            let target_dtype = self.columns[self.name_to_idx[name]].dtype();
-            if col.dtype() == target_dtype {
-                continue;
-            }
-            let val_bytes = match target_dtype {
-                crate::DType::Utf8 => Utf8BufferLayout::new(rows.height, 0).exact_bytes()?,
-                dtype => crate::column::capacity::fixed_buffer_bytes(dtype, rows.height),
-            };
-            let mask_bytes = if col.has_missing() && !col.validity().has_inline_missing_prefix() {
-                ValidityLayout::new(rows.height).exact_bytes()?
-            } else {
-                0
-            };
-            convert_bytes = convert_bytes.saturating_add(val_bytes).saturating_add(mask_bytes);
-        }
-        struct ConvertRowsLayout<'a> {
-            frame: &'a DataFrame,
-            rows: &'a DataFrame,
-            convert_bytes: u128,
-        }
-        impl AllocLayout for ConvertRowsLayout<'_> {
-            type Output = crate::AdmittedVec<Column>;
-            fn exact_bytes(&self) -> Result<u128> {
-                Ok(self.convert_bytes)
-            }
-            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<crate::AdmittedVec<Column>> {
-                let mut columns = sink.vec(self.rows.width())?;
-                for (name, col) in self.rows.names.iter().zip(&self.rows.columns) {
-                    let dtype = self.frame.columns[self.frame.name_to_idx[name]].dtype();
-                    let out = col
-                        .convert_for_write_in(dtype, sink)
-                        .map_err(|e| e.with_column(name))?;
-                    columns.push_reserved(out);
-                }
-                Ok(columns)
-            }
-        }
-        let mut plan = AllocPlan::empty();
-        let tok = plan.output(ConvertRowsLayout { frame: self, rows, convert_bytes })?;
-        let funded = plan.fund(&mut scope, "converted row columns", rows.height)?;
-        let columns = funded.alloc(tok)?;
-        drop(funded);
-        let mut converted = rows.same_schema_admitted(columns, rows.index.clone(), &mut scope)?;
-        converted.serving_leases.merge(scope.commit_leased()?)?;
-        Ok(Admitted { rows: Cow::Owned(converted), leads: prefix, index })
-    }
-
-    /// Admit `other` for an in-place append with bounded-window retention bounds
-    /// `(from, shown)` without mutating `self`, returning the admitted rows, whether
-    /// they lead with this frame's columns, and the resolved [`RowPlan`].
-    #[doc(hidden)]
-    pub fn plan_append_in_window<'a>(
-        &self,
-        other: &'a DataFrame,
-        from: usize,
-        shown: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<(Cow<'a, DataFrame>, bool, RowPlan<'a>)> {
-        self.index.check_append_window(from, shown)?;
-        let mut scope = budget.scope();
-        let Admitted { rows, leads, index } = self.admit_rows(other, scope.budget_mut())?;
-        let plan = index.row_plan(from, shown)?;
-        scope.commit();
-        Ok((rows, leads, plan))
-    }
-
-    /// Append `other`'s rows in place with bounded-window retention bounds `(from, shown)`,
-    /// so label overlap diagnostics distinguish the hidden margin (`from..shown`) from
-    /// visible rows (`shown..`).
-    #[doc(hidden)]
-    pub fn append_in_window(
-        &mut self,
-        other: &DataFrame,
-        from: usize,
-        shown: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let mut scope = budget.scope();
-        let (rows, leads, plan) =
-            self.plan_append_in_window(other, from, shown, scope.budget_mut())?;
-        let compact = plan.compact_from();
-        if compact == 0 {
-            self.commit_rows(&rows, leads, plan, scope.budget_mut())?;
-        } else {
-            let mut candidate = self.slice_rows_in_budget(
-                compact,
-                self.height,
-                super::SliceMode::LiveAppend,
-                scope.budget_mut(),
-            )?;
-            candidate.commit_rows(&rows, leads, plan, scope.budget_mut())?;
-            *self = candidate;
-        }
-        drop(rows);
-        scope.commit();
-        Ok(())
-    }
-
-    pub(super) fn commit_rows(
-        &mut self,
-        rows: &DataFrame,
-        leads: bool,
-        plan: RowPlan<'_>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        self.prepare_row_append(rows, leads, plan, budget)?.land();
-        Ok(())
-    }
-
     /// Consume the Column and Index owners' capacity preparation without allocating.
     pub(super) fn land_rows(
         &mut self,
@@ -291,7 +23,8 @@ impl DataFrame {
                     if let Some(staged) = staged {
                         self.index = staged;
                     }
-                    self.index.get_mut()
+                    self.index
+                        .get_mut()
                         .expect("prepared index is unique")
                         .apply_range_step(step);
                 }
@@ -317,34 +50,6 @@ impl DataFrame {
         }
     }
 
-    /// Append strictly later rows and charge allocation to the enclosing operation.
-    #[doc(hidden)]
-    pub fn append_new_with_budget(
-        &mut self,
-        other: &DataFrame,
-        budget: &mut crate::MemoryBudget,
-    ) -> Result<()> {
-        let mut scope = budget.scope();
-        let Admitted { rows, leads, index } = self.admit_rows(other, scope.budget_mut())?;
-        let plan = index.plan(AppendMode::NewRows)?;
-        self.push_rows_with_budget(&rows, leads, plan, scope.budget_mut())?;
-        drop(rows);
-        scope.commit();
-        Ok(())
-    }
-
-    /// Append admitted rows (see `admit_rows`) at the end — prepare columns and
-    /// index labels together, then commit without allocating.
-    fn push_rows_with_budget(
-        &mut self,
-        rows: &DataFrame,
-        leads: bool,
-        plan: AppendPlan<'_>,
-        budget: &mut crate::MemoryBudget,
-    ) -> Result<()> {
-        self.commit_rows(rows, leads, crate::index::AppendTail::new_rows(plan), budget)
-    }
-
     fn commit_prepared_plan<const START: usize>(
         &mut self,
         rows: &DataFrame,
@@ -356,13 +61,15 @@ impl DataFrame {
         match index {
             PreparedFrameIndex::Unchanged => {}
             PreparedFrameIndex::InPlace(prepared) => {
-                self.index.get_mut()
+                self.index
+                    .get_mut()
                     .expect("prepared index is unique")
                     .commit_append(plan, prepared);
             }
             PreparedFrameIndex::Staged(staged, prepared) => {
                 self.index = staged;
-                self.index.get_mut()
+                self.index
+                    .get_mut()
                     .expect("staged index is unique")
                     .commit_append(plan, prepared);
             }
@@ -373,8 +80,6 @@ impl DataFrame {
 
     fn push_columns<const START: usize>(&mut self, rows: &DataFrame, leads: bool, oh: usize) {
         if leads {
-            // The rows carry the leading columns in order (the live-streaming case):
-            // append them positionally and pad the rest.
             let w = rows.width();
             for (dst, src) in self.columns.iter_mut().zip(&rows.columns) {
                 if START == 0 {
@@ -438,36 +143,6 @@ impl DataFrame {
             match source(pos, &self.names[pos]) {
                 Some((column, row)) => dst.set_last_from_admitted(last, column, row),
                 None => dst.set_last_na_admitted(last),
-            }
-        }
-    }
-
-    pub(super) fn fold_value_changed(&self, dst: usize, value: FoldValue<'_>) -> bool {
-        let Some(last) = self.height.checked_sub(1) else {
-            return false;
-        };
-        let current = self.columns[dst].fold_value_at(last);
-        !crate::column::fold::same_fold_value(current, value)
-    }
-
-    pub(super) fn commit_fold_values<'a, O>(
-        &mut self,
-        ops: O,
-        values: impl IntoIterator<Item = FoldValue<'a>>,
-    )
-    where
-        O: IntoIterator,
-        O::Item: Borrow<(usize, usize, crate::column::CombineOp)>,
-    {
-        let Some(row) = self.height.checked_sub(1) else {
-            return;
-        };
-        for (op, value) in ops.into_iter().zip(values) {
-            let &(dst, _, _) = op.borrow();
-            if self.fold_value_changed(dst, value) {
-                self.columns[dst]
-                    .write_fold_value(row, value)
-                    .expect("fold cell storage was reserved");
             }
         }
     }

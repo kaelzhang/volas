@@ -1,6 +1,6 @@
 //! Technical indicators over checked columns.
 
-use volas_core::budget::BudgetArg;
+use volas_core::budget::MemoryBudget;
 use volas_core::{Column, PhysicalRow, Result, VolasError};
 use crate::IndicatorOptions;
 
@@ -24,7 +24,7 @@ pub fn boll_upper(
     times: f64,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     boll_band(
         close,
@@ -44,7 +44,7 @@ pub fn boll_lower(
     times: f64,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     boll_band(
         close,
@@ -63,7 +63,7 @@ pub fn bbw(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     boll_band(close, period, 0.0, BollLine::Width, origin, options, budget)
 }
@@ -75,7 +75,7 @@ fn boll_band(
     line: BollLine,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
     IndicatorCodec::new(
@@ -93,7 +93,7 @@ pub fn hhv(
     data: &Column,
     period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     hhv_from(data, period, 0, options, budget)
 }
@@ -103,7 +103,7 @@ pub fn hhv_from(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::WindowReduction { period, reduction: volas_core::Reduction::Max },
@@ -115,7 +115,7 @@ pub fn llv(
     data: &Column,
     period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     llv_from(data, period, 0, options, budget)
 }
@@ -125,7 +125,7 @@ pub fn llv_from(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::WindowReduction { period, reduction: volas_core::Reduction::Min },
@@ -139,7 +139,7 @@ pub fn midprice(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     technical::project_pair(
         [high, low],
@@ -148,7 +148,7 @@ pub fn midprice(
         [WindowMetric::Max, WindowMetric::Min],
         origin,
         options,
-        &budget.ar7_budget(),
+        budget,
         volas_numeric::algebra::midpoint,
     )
 }
@@ -158,7 +158,7 @@ pub fn midpoint(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     technical::project_pair(
         [data],
@@ -167,7 +167,7 @@ pub fn midpoint(
         [WindowMetric::Max, WindowMetric::Min],
         origin,
         options,
-        &budget.ar7_budget(),
+        budget,
         volas_numeric::algebra::midpoint,
     )
 }
@@ -177,7 +177,7 @@ pub fn donchian(
     low: &Column,
     period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     midprice(high, low, period, 0, options, budget)
 }
@@ -187,9 +187,9 @@ pub fn sum(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    technical::statistic(data, period, WindowMetric::Sum, origin, options, &budget.ar7_budget())
+    technical::statistic(data, period, WindowMetric::Sum, origin, options, budget)
 }
 
 pub fn var(
@@ -197,10 +197,10 @@ pub fn var(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     technical::validate_origin(origin, data.len())?;
-    technical::statistic(data, period, WindowMetric::Var(0), origin, options, &budget.ar7_budget())
+    technical::statistic(data, period, WindowMetric::Var(0), origin, options, budget)
 }
 
 pub fn macd(
@@ -208,7 +208,7 @@ pub fn macd(
     fast: usize,
     slow: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     macd_column(close, fast, slow, None, false, options, budget)
 }
@@ -220,7 +220,7 @@ fn macd_column(
     signal: Option<usize>,
     histogram: bool,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let (fast, slow) = (fast.min(slow), fast.max(slow));
     IndicatorCodec::new(
@@ -245,7 +245,7 @@ pub fn rsi(
     close: &Column,
     period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::GainLoss(crate::resume::gain_loss::GainLossCodec::rsi(period)),
@@ -258,7 +258,7 @@ pub fn cmo(
     close: &Column,
     period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::GainLoss(crate::resume::gain_loss::GainLossCodec::cmo(period)),
@@ -272,7 +272,7 @@ pub fn t3(
     period: usize,
     vfactor: f64,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(period)?;
     require_finite(&[vfactor])?;
@@ -285,7 +285,7 @@ pub fn kama(
     period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     generic_ma(data, period, 6, origin, options, budget)
 }
@@ -295,7 +295,7 @@ fn hilbert_column(
     price: &Column,
     second: bool,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::Hilbert { line, second }, options)?
         .column(&[price], PhysicalRow(0), budget)
@@ -305,10 +305,10 @@ fn hilbert_pair(
     line: raw::HilbertLine,
     price: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<(Column, Column)> {
     IndicatorCodec::new(IndicatorKernel::Hilbert { line, second: true }, options)?;
-    line.pair(price, options, &budget.ar7_budget())
+    line.pair(price, options, budget)
 }
 
 pub fn mama(
@@ -316,7 +316,7 @@ pub fn mama(
     fast_limit: f64,
     slow_limit: f64,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<(Column, Column)> {
     hilbert_pair(raw::HilbertLine::Mama { fast_limit, slow_limit }, price, options, budget)
 }
@@ -327,7 +327,7 @@ pub fn mama_line(
     slow_limit: f64,
     want_fama: bool,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     hilbert_column(
         raw::HilbertLine::Mama { fast_limit, slow_limit },
@@ -341,7 +341,7 @@ pub fn mama_line(
 pub fn ht_dcperiod(
     price: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     hilbert_column(raw::HilbertLine::DcPeriod, price, false, options, budget)
 }
@@ -349,7 +349,7 @@ pub fn ht_dcperiod(
 pub fn ht_dcphase(
     price: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     hilbert_column(raw::HilbertLine::DcPhase, price, false, options, budget)
 }
@@ -357,7 +357,7 @@ pub fn ht_dcphase(
 pub fn ht_phasor(
     price: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<(Column, Column)> {
     hilbert_pair(raw::HilbertLine::Phasor, price, options, budget)
 }
@@ -366,7 +366,7 @@ pub fn ht_phasor_line(
     price: &Column,
     quadrature: bool,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     hilbert_column(raw::HilbertLine::Phasor, price, quadrature, options, budget)
 }
@@ -374,7 +374,7 @@ pub fn ht_phasor_line(
 pub fn ht_sine(
     price: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<(Column, Column)> {
     hilbert_pair(raw::HilbertLine::Sine, price, options, budget)
 }
@@ -382,7 +382,7 @@ pub fn ht_sine(
 pub fn ht_trendline(
     price: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     hilbert_column(raw::HilbertLine::TrendLine, price, false, options, budget)
 }
@@ -390,7 +390,7 @@ pub fn ht_trendline(
 pub fn ht_trendmode(
     price: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     hilbert_column(raw::HilbertLine::TrendMode, price, false, options, budget)
 }
@@ -399,7 +399,7 @@ fn cumulative_volume_column(
     kind: raw::CumulativeVolume,
     inputs: &[&Column],
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::CumulativeVolume(kind), options)?
         .column(inputs, PhysicalRow(0), budget)
@@ -411,7 +411,7 @@ pub fn ad(
     close: &Column,
     volume: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cumulative_volume_column(raw::CumulativeVolume::Ad, &[high, low, close, volume], options, budget)
 }
@@ -425,7 +425,7 @@ pub fn adosc(
     fast: usize,
     slow: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cumulative_volume_column(
         raw::CumulativeVolume::AdOsc { fast, slow },
@@ -439,7 +439,7 @@ pub fn obv(
     real: &Column,
     volume: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cumulative_volume_column(raw::CumulativeVolume::Obv, &[real, volume], options, budget)
 }
@@ -447,7 +447,7 @@ pub fn obv(
 macro_rules! directional_entry {
     ($name:ident, $line:ident, $($input:ident),+) => {
         pub fn $name(
-            $($input: &Column,)+ period: usize, options: IndicatorOptions, budget: &mut impl BudgetArg,
+            $($input: &Column,)+ period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
         ) -> Result<Column> {
             IndicatorCodec::new(
                 IndicatorKernel::Directional { line: raw::DirectionalLine::$line, period },
@@ -472,7 +472,7 @@ pub fn stoch_fastk(
     close: &Column,
     period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::Stochastic { period, stages: [None, None], rsi_period: None },
@@ -488,7 +488,7 @@ pub fn stoch_momentum(
     k: usize,
     d: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     stochastic_momentum([high, low, close], k, d, None, options, budget)
 }
@@ -502,7 +502,7 @@ pub fn stoch_momentum_signal(
     d: usize,
     signal: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     stochastic_momentum([high, low, close], k, d, Some(signal), options, budget)
 }
@@ -513,7 +513,7 @@ fn stochastic_momentum(
     d: usize,
     signal: Option<usize>,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let kernel = IndicatorKernel::StochasticMomentum {
         period: k,
@@ -527,7 +527,7 @@ pub fn stochrsi_from_rsi(
     rsi: &Column,
     fastk_period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::Stochastic {
@@ -545,7 +545,7 @@ pub fn stochrsi_fastk(
     rsi_period: usize,
     fastk_period: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     stochrsi(close, rsi_period, fastk_period, None, 0, options, budget)
 }
@@ -557,7 +557,7 @@ pub fn stochrsi_d_sma(
     fastd_period: usize,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let stage = moving_average(fastd_period, 0)?;
     stochrsi(
@@ -578,7 +578,7 @@ fn stochrsi(
     signal: Option<raw::MaStage>,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     let kernel = IndicatorKernel::Stochastic {
         period: fastk_period,
@@ -598,7 +598,7 @@ pub fn keltner_band(
     mult: f64,
     upper: bool,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::Volatility(raw::VolatilityCodec::keltner(ema_period, atr_period, mult, upper)),
@@ -616,7 +616,7 @@ pub fn kcw(
     atr_period: usize,
     mult: f64,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(
         IndicatorKernel::Volatility(raw::VolatilityCodec::width(ema_period, atr_period, mult)),
@@ -631,7 +631,7 @@ pub fn avgprice(
     low: &Column,
     close: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::AveragePrice, options)?.column(
         &[open, high, low, close],
@@ -646,7 +646,7 @@ pub fn bop(
     low: &Column,
     close: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::BalanceOfPower, options)?.column(
         &[open, high, low, close],
@@ -659,7 +659,7 @@ pub fn medprice(
     high: &Column,
     low: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::MedianPrice, options)?.column(&[high, low], PhysicalRow(0), budget)
 }
@@ -669,7 +669,7 @@ pub fn typprice(
     low: &Column,
     close: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::TypicalPrice, options)?.column(
         &[high, low, close],
@@ -683,7 +683,7 @@ pub fn wclprice(
     low: &Column,
     close: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::WeightedClosePrice, options)?.column(
         &[high, low, close],
@@ -710,7 +710,7 @@ pub fn pvt(
     close: &Column,
     volume: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cumulative_volume_column(raw::CumulativeVolume::Pvt, &[close, volume], options, budget)
 }
@@ -719,7 +719,7 @@ pub fn nvi(
     close: &Column,
     volume: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cumulative_volume_column(raw::CumulativeVolume::Nvi, &[close, volume], options, budget)
 }
@@ -728,7 +728,7 @@ pub fn pvi(
     close: &Column,
     volume: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cumulative_volume_column(raw::CumulativeVolume::Pvi, &[close, volume], options, budget)
 }
@@ -738,7 +738,7 @@ pub fn wad(
     low: &Column,
     close: &Column,
     options: IndicatorOptions,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> Result<Column> {
     cumulative_volume_column(raw::CumulativeVolume::Wad, &[high, low, close], options, budget)
 }

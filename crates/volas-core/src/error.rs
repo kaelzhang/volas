@@ -18,7 +18,6 @@ pub enum MemoryRefusalOrigin {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemoryFailure {
     pub message: String,
-    pub explicit_cap: bool,
     pub origin: MemoryRefusalOrigin,
     pub limit_bytes: u128,
     pub requested_bytes: u128,
@@ -71,14 +70,6 @@ pub enum VolasError {
     /// An allocation required to represent the output could not be reserved.
     Memory(Box<MemoryFailure>),
 
-    /// An operation's pre-funded allocation plan was under-quoted and could not
-    /// satisfy an internal allocation request.
-    PlanExhausted {
-        role: &'static str,
-        count: usize,
-        requested_bytes: u128,
-    },
-
     /// A duplicate index label and the physical position it collides with.
     DuplicateIndexLabel { label: String, position: usize },
 }
@@ -105,18 +96,6 @@ fn duplicate_label_detail(label: &str) -> String {
     format!("cannot append a row labelled {label}: an earlier row has that label (only the last row can be replaced)")
 }
 
-fn plan_exhausted_detail(role: &str, count: usize, requested_bytes: u128) -> String {
-    if requested_bytes > 0 {
-        format!(
-            "cannot reserve {count} {role}: {requested_bytes} bytes exceed the operation's pre-funded plan (internal accounting error)"
-        )
-    } else {
-        format!(
-            "cannot reserve {count} {role}: exceeds the operation's pre-funded plan (internal accounting error)"
-        )
-    }
-}
-
 macro_rules! impl_volas_error_tables {
     ($(($variant:ident, |$f:ident, $m:ident| $display:expr),)*) => {
         impl VolasError {
@@ -129,7 +108,6 @@ macro_rules! impl_volas_error_tables {
                         failure.message = f(std::mem::take(&mut failure.message));
                         Self::Memory(failure)
                     }
-                    error @ Self::PlanExhausted { .. } => error,
                     error @ Self::DuplicateIndexLabel { .. } => error,
                 }
             }
@@ -142,11 +120,6 @@ macro_rules! impl_volas_error_tables {
                 match self {
                     $(Self::$variant(m) => Cow::Borrowed(m.as_str()),)*
                     Self::Memory(failure) => Cow::Borrowed(failure.message.as_str()),
-                    Self::PlanExhausted {
-                        role,
-                        count,
-                        requested_bytes,
-                    } => Cow::Owned(plan_exhausted_detail(role, *count, *requested_bytes)),
                     Self::DuplicateIndexLabel { label, .. } => Cow::Owned(duplicate_label_detail(label)),
                 }
             }
@@ -160,15 +133,6 @@ macro_rules! impl_volas_error_tables {
                         $display
                     })*
                     Self::Memory(failure) => write!(f, "memory error: {}", failure.message),
-                    Self::PlanExhausted {
-                        role,
-                        count,
-                        requested_bytes,
-                    } => write!(
-                        f,
-                        "plan exhausted: {}",
-                        plan_exhausted_detail(role, *count, *requested_bytes)
-                    ),
                     Self::DuplicateIndexLabel { label, .. } => write!(f, "value error: {}", duplicate_label_detail(label)),
                 }
             }
@@ -179,32 +143,6 @@ macro_rules! impl_volas_error_tables {
 for_message_variants!(impl_volas_error_tables);
 
 impl VolasError {
-    /// Construct a structured [`VolasError::Memory`].
-    #[inline]
-    pub fn memory_failure(
-        message: impl Into<String>,
-        explicit_cap: bool,
-        limit_bytes: u128,
-        requested_bytes: u128,
-    ) -> Self {
-        let origin = if explicit_cap {
-            MemoryRefusalOrigin::ExplicitCap
-        } else if limit_bytes == 0 {
-            MemoryRefusalOrigin::Allocator
-        } else {
-            MemoryRefusalOrigin::HostCap
-        };
-        Self::Memory(Box::new(MemoryFailure {
-            message: message.into(),
-            explicit_cap,
-            origin,
-            limit_bytes,
-            requested_bytes,
-            additional_debit_bytes: requested_bytes,
-            available_bytes: 0,
-        }))
-    }
-
     /// Construct a quantized [`VolasError::Memory`] with full AR7 refusal details.
     #[inline]
     pub fn quantized_memory_failure(
@@ -217,7 +155,6 @@ impl VolasError {
     ) -> Self {
         Self::Memory(Box::new(MemoryFailure {
             message: message.into(),
-            explicit_cap: origin == MemoryRefusalOrigin::ExplicitCap,
             origin,
             limit_bytes,
             requested_bytes,
@@ -296,14 +233,16 @@ mod tests {
             (VolasError::Overflow("detail".into()), "overflow: detail"),
             (VolasError::PrecisionLoss("detail".into()), "precision loss: detail"),
             (VolasError::InvalidCastValue("detail".into()), "invalid cast value: detail"),
-            (VolasError::memory_failure("detail", false, 0, 0), "memory error: detail"),
             (
-                VolasError::PlanExhausted {
-                    role: "scratch",
-                    count: 4,
-                    requested_bytes: 32,
-                },
-                "plan exhausted: cannot reserve 4 scratch: 32 bytes exceed the operation's pre-funded plan (internal accounting error)",
+                VolasError::quantized_memory_failure(
+                    "detail",
+                    MemoryRefusalOrigin::Allocator,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                "memory error: detail",
             ),
         ] {
             assert_eq!(error.to_string(), text);

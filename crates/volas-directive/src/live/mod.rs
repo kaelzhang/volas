@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
 use volas_core::budget::{
-    try_box, BudgetArg, LeaseBag, MemoryBudget, OwnerDescriptor, ReservationHashMap,
+    try_box, LeaseBag, MemoryBudget, OwnerDescriptor, ReservationHashMap,
 };
 use volas_core::{DataFrame, PhysicalRow, Result, VolasError};
 
@@ -323,10 +323,9 @@ impl LiveFrame {
 
     pub fn new_in_budget(
         frame: DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let budget = budget.ar7_budget(); // M26 compat
-        Self::new_funded(frame, &budget)
+        Self::new_funded(frame, budget)
     }
 
     pub(super) fn new_funded(
@@ -511,15 +510,6 @@ impl LiveFrame {
         LeaseBag::admit_owners(owners, budget, role)
     }
 
-    // M26 compat: deleted in Step 10 Contract (called by unmigrated `volas-python/src/frame_io.rs`).
-    #[doc(hidden)]
-    pub fn admit_storage_in(
-        &self,
-        scope: &mut volas_core::materialization::BudgetScope<'_>,
-    ) -> Result<()> {
-        self.frame.admit_storage_in(scope)
-    }
-
     pub(super) fn clone_for_transaction(&self, budget: &MemoryBudget) -> Result<Self> {
         let frame = self.frame.try_clone_funded(budget)?;
         let mut res = budget.try_reserve(0, "transaction candidate")?;
@@ -550,11 +540,10 @@ impl LiveFrame {
     }
 
     /// Fallible clone sharing copy-on-write column buffers and continuation state within `budget`.
-    pub fn try_clone(&self, budget: &mut impl BudgetArg) -> Result<Self> {
-        let budget = budget.ar7_budget(); // M26 compat
+    pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let ledger_id = budget.ledger_id();
-        let leases = self.admit_on(&budget, "live frame clone")?;
-        let mut cloned = self.clone_for_transaction(&budget)?;
+        let leases = self.admit_on(budget, "live frame clone")?;
+        let mut cloned = self.clone_for_transaction(budget)?;
         cloned.forming = self
             .forming
             .as_ref()

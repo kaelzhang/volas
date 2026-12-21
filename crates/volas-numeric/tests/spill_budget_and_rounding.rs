@@ -16,10 +16,10 @@ use volas_numeric::window::{
     SlidingShiftedSums, SlidingWideSums, SlidingWmaState, UnanchoredVariance,
     try_repair_wide_means,
 };
-use volas_numeric::{SpillBudget, SpillExhausted};
+use volas_numeric::{SpillAccountHandle, SpillBudget, SpillExhausted};
 
 mod support;
-use support::allowance;
+use support::{allowance, SharedSpillAccount};
 
 #[test]
 fn try_wide_mean_in_charges_ordered_mean_under_tight_budget() {
@@ -612,7 +612,9 @@ fn parent_account_credits_storage_across_numeric_operations() {
     let payload = [1_u64; 4];
     let bytes = size_of::<[u64; 4]>() as u128;
     let (first, account) = allowance(bytes);
-    let second = SpillBudget::with_account(account);
+    let second = SpillBudget::with_account_handle(
+        SpillAccountHandle::try_new(SharedSpillAccount(account)).unwrap(),
+    );
     let first_allocation = RecoveryBox::try_new(payload, &first).unwrap();
     assert!(matches!(RecoveryBox::try_new(payload, &second), Err(SpillExhausted)));
     assert_eq!(first.report().live_bytes, bytes);

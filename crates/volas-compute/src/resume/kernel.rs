@@ -347,9 +347,8 @@ impl IndicatorKernel {
         rows: std::ops::Range<usize>,
         prior: usize,
         options: IndicatorOptions,
-        budget: &mut impl volas_core::budget::BudgetArg,
+        budget: &mut volas_core::budget::MemoryBudget,
     ) -> Result<usize> {
-        let mut ar7 = budget.ar7_budget(); // M26 compat
         if prior == 0 || !self.uses_observation_clock(options) {
             return Ok(rows.start.saturating_add(prior));
         }
@@ -412,12 +411,12 @@ impl IndicatorKernel {
                         options,
                     )?;
                     let prior_output = if inputs.iter().all(|input| input.len() == rows.end) {
-                        codec.column(inputs, volas_core::PhysicalRow(0), &mut ar7)?
+                        codec.column(inputs, volas_core::PhysicalRow(0), budget)?
                     } else {
-                        let high = inputs[0].slice_in_ar7_budget(0, rows.end, &ar7)?;
-                        let low = inputs[1].slice_in_ar7_budget(0, rows.end, &ar7)?;
-                        let close = inputs[2].slice_in_ar7_budget(0, rows.end, &ar7)?;
-                        codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), &mut ar7)?
+                        let high = inputs[0].slice_in_ar7_budget(0, rows.end, budget)?;
+                        let low = inputs[1].slice_in_ar7_budget(0, rows.end, budget)?;
+                        let close = inputs[2].slice_in_ar7_budget(0, rows.end, budget)?;
+                        codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), budget)?
                     };
                     first = crate::missing::observation_end(
                         &[&prior_output], first..rows.end, lb, options.nan_policy,

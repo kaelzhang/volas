@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use volas_core::budget::BudgetArg;
+use volas_core::budget::MemoryBudget;
 use volas_core::{DataFrame, PhysicalRow, Result, SliceMode};
 
 /// Absolute row coordinate across the full logical history of a [`super::LiveFrame`].
@@ -184,13 +184,12 @@ impl<'a> VisibleView<'a> {
 
     /// Materialize the visible window as a read-only [`DataFrame`] slice charged
     /// to `budget`.
-    pub fn slice_frame_in(&self, budget: &mut impl BudgetArg) -> Result<DataFrame> {
-        let budget = budget.ar7_budget(); // M26 compat
+    pub fn slice_frame_in(&self, budget: &mut MemoryBudget) -> Result<DataFrame> {
         self.frame.slice_rows_funded(
             self.phys_start.0,
             self.phys_start.0 + self.visible_len,
             SliceMode::ReadOnly,
-            &budget,
+            budget,
         )
     }
 

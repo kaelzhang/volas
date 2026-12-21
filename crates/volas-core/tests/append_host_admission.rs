@@ -2,7 +2,7 @@
 //! joint column+index growth, and forming-row fold COW.
 
 use volas_core::{
-    host_memory, BudgetLedgerHandle, CellWrite, Column, DataFrame, Index, IndexKind, VolasError,
+    host_memory, CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError,
     MAX_ROWS,
 };
 
@@ -23,11 +23,12 @@ fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let before = target.clone();
 
-    let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
+    let budget = MemoryBudget::tracked();
+    let err = target.admit_data_rows_funded(&empty_cols, &budget).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 
-    let err = target.append_in_window(&empty_cols, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
+    let err = target.append_in_window_funded(&empty_cols, 0, 0, &budget).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 }
@@ -45,7 +46,7 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
     .unwrap();
     let before = target.clone();
 
-    let err = target.append_in_window(&incoming, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
+    let err = target.append_in_window_funded(&incoming, 0, 0, &MemoryBudget::tracked()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 }
@@ -54,8 +55,7 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
 fn append_and_replace_admit_cumulative_cross_column_growth() {
     let nrows = 1024;
     let ncols = 8;
-    let budget_h = BudgetLedgerHandle::with_cap(32_000);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(32_000, 1);
 
     // 1. Empty target + shared tail of identical dtype (pad_count == 0, convert == false).
     let tail = shared_wide_frame(nrows, ncols);
@@ -67,10 +67,10 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
     )
     .unwrap();
     let before = empty_target.clone();
-    let err = empty_target.append_in_window(&tail, 0, 0, &mut budget).unwrap_err();
+    let err = empty_target.append_in_window_funded(&tail, 0, 0, &budget).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert!(empty_target.equals(&before));
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     // 2. Shared wide frame + 1-row append COW.
     let mut wide = tail.clone();
@@ -80,7 +80,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
         None,
     )
     .unwrap();
-    let err = wide.append_in_window(&one, 0, 0, &mut budget).unwrap_err();
+    let err = wide.append_in_window_funded(&one, 0, 0, &budget).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert_eq!(wide.height(), nrows);
 
@@ -91,7 +91,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
         Some(Index::new(None, IndexKind::Int64(vec![(nrows - 1) as i64].into())).unwrap()),
     )
     .unwrap();
-    let err = wide.append_in_window(&same_label, 0, 0, &mut budget).unwrap_err();
+    let err = wide.append_in_window_funded(&same_label, 0, 0, &budget).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
@@ -107,7 +107,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
     let writes: Vec<CellWrite> = (0..ncols)
         .map(|col| CellWrite { col, rows: vec![0], values: Column::i64_from_options([None]) })
         .collect();
-    let err = wide_i64.stage_cell_writes(&writes, &mut budget).unwrap_err();
+    let err = wide_i64.stage_cell_writes_funded(&writes, &budget).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("memory budget")), "{err:?}");
     assert!(wide_i64.column("i0").unwrap().is_valid(0));
 }
@@ -115,7 +115,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
 #[test]
 fn empty_scatter_leaves_cells_unchanged() {
     let mut col = Column::i64(vec![1, 2, 3]);
-    col.scatter_in_budget(&[], &Column::i64(vec![9]), &mut volas_core::MemoryBudget::tracked()).unwrap();
+    col.scatter_funded(&[], &Column::i64(vec![9]), &MemoryBudget::tracked()).unwrap();
     assert_eq!(col.as_i64().unwrap(), &[1, 2, 3]);
 
 }
@@ -128,11 +128,15 @@ fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
         None,
     )
     .unwrap();
-    df.stage_cell_writes(&[
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "str").unwrap();
+    let missing_str = Column::str_from_options_funded([None].into_iter(), &mut res).unwrap();
+    drop(res);
+    df.stage_cell_writes_funded(&[
         CellWrite { col: 0, rows: vec![2], values: Column::i64(vec![99]) },
         CellWrite { col: 0, rows: vec![0], values: Column::i64_from_options([None]) },
-        CellWrite { col: 1, rows: vec![1], values: Column::str_from_options_in_budget([None], &mut volas_core::MemoryBudget::tracked()).unwrap() },
-    ], &mut volas_core::MemoryBudget::tracked())
+        CellWrite { col: 1, rows: vec![1], values: missing_str },
+    ], &budget)
     .unwrap()
     .land();
     assert!(!df.column("i").unwrap().is_valid(0));
@@ -145,7 +149,7 @@ fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
 fn appending_empty_positional_rows_leaves_the_height_unchanged() {
     let mut range_df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let empty_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
-    range_df.append_in_window(&empty_range, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
+    range_df.append_in_window_funded(&empty_range, 0, 0, &MemoryBudget::tracked()).unwrap();
     assert_eq!(range_df.height(), 1);
 }
 
@@ -158,8 +162,8 @@ fn append_new_extends_a_negative_start_positional_index() {
     )
     .unwrap();
     let more_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    let mut budget = volas_core::MemoryBudget::tracked();
-    neg_range.append_new_with_budget(&more_range, &mut budget).unwrap();
+    let budget = MemoryBudget::tracked();
+    neg_range.append_new_funded(&more_range, &budget).unwrap();
     assert_eq!(neg_range.height(), 2);
 
 }
@@ -178,7 +182,7 @@ fn appending_empty_explicit_integer_rows_leaves_the_height_unchanged() {
         Some(Index::new(None, IndexKind::Int64(vec![].into())).unwrap()),
     )
     .unwrap();
-    int_df.append_in_window(&empty_int, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
+    int_df.append_in_window_funded(&empty_int, 0, 0, &MemoryBudget::tracked()).unwrap();
     assert_eq!(int_df.height(), 1);
 
 }
@@ -204,7 +208,8 @@ fn omitted_integer_and_boolean_cells_are_padded_with_na() {
         None,
     ).unwrap();
     let narrow = DataFrame::new(vec!["value".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    frame.append_in_window(&narrow, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
+    let budget = MemoryBudget::tracked();
+    frame.append_in_window_funded(&narrow, 0, 0, &budget).unwrap();
     assert_eq!(frame.columns()[1].dtype(), volas_core::DType::I64);
     assert_eq!(frame.columns()[2].dtype(), volas_core::DType::Bool);
     for column in [&frame.columns()[1], &frame.columns()[2]] {
@@ -213,5 +218,5 @@ fn omitted_integer_and_boolean_cells_are_padded_with_na() {
         assert_eq!(column.null_count(), 1);
     }
     let extra = DataFrame::new(vec!["extra".into()], vec![Column::bool(vec![false])], None).unwrap();
-    assert!(matches!(frame.append_in_window(&extra, 0, 0, &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Value(message)) if message.contains("NA-padded")));
+    assert!(matches!(frame.append_in_window_funded(&extra, 0, 0, &budget), Err(VolasError::Value(message)) if message.contains("NA-padded")));
 }

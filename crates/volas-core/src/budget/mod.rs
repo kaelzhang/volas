@@ -5,34 +5,18 @@ mod containers;
 mod keepalive;
 mod lease;
 mod ledger;
+mod refcount;
 mod spill;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use ledger::{
     HeldString, MemoryBudget, MemoryHold, MemoryReport, MemoryReservation, DEFAULT_QUANTUM_BYTES,
 };
 
-/// Temporary M26 Expand–Migrate bridge allowing migrated crate boundaries to
-/// accept both `&mut volas_core::budget::MemoryBudget` and unmigrated
-/// `&mut volas_core::materialization::MemoryBudget` until Step 10 Contract.
-#[doc(hidden)]
-pub trait BudgetArg {
-    fn ar7_budget(&self) -> MemoryBudget;
-}
-
-impl BudgetArg for MemoryBudget {
-    #[inline]
-    fn ar7_budget(&self) -> MemoryBudget {
-        self.clone()
-    }
-}
-
-impl BudgetArg for crate::materialization::MemoryBudget {
-    #[inline]
-    fn ar7_budget(&self) -> MemoryBudget {
-        self.ar7_mirror()
-    }
-}
-
+#[cfg(test)]
+pub(crate) use containers::fail_next_alloc_vec;
 #[doc(hidden)]
 pub use containers::{
     try_alloc_exact_deque, try_alloc_exact_string, try_alloc_exact_vec, try_extend_exact_vec,
@@ -46,18 +30,54 @@ pub use lease::{
     admit_owner_on, LeaseBag, OwnerChargeClass, OwnerDescriptor, ServingLeaseHandle, TrackedHandle,
 };
 #[doc(hidden)]
+pub use refcount::{share_bytes, try_box, RefHandle, RefSlot, StateShare};
+#[doc(hidden)]
 pub use spill::LentSpill;
 
 #[doc(hidden)]
 pub use crate::strbuf::FundedStrBuilder;
 #[doc(hidden)]
 pub use crate::validity::FundedValidityBuilder;
+
+use crate::{Result, VolasError};
+
+/// Checked array shape for export. Even an empty array must be able to
+/// represent strides across its nonzero dimensions.
 #[doc(hidden)]
-pub use crate::materialization::state::{try_box, RefHandle, RefSlot, StateShare};
+pub fn checked_array_cells(shape: &[usize], itemsize: usize, role: &str) -> Result<usize> {
+    let stride = itemsize.max(1);
+    let bytes = shape
+        .iter()
+        .filter(|&&dim| dim != 0)
+        .try_fold(stride, |bytes, &dim| bytes.checked_mul(dim))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or_else(|| capacity_overflow(role))?;
+    Ok(if shape.contains(&0) { 0 } else { bytes / stride })
+}
+
+#[cold]
+#[inline(never)]
 #[doc(hidden)]
-pub use crate::materialization::{
-    capacity_overflow, checked_array_cells, growth_capacity, reservation_error,
-};
+pub fn reservation_error(count: usize, storage: &str) -> VolasError {
+    VolasError::allocator_failure(count, storage)
+}
+
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn capacity_overflow(role: &str) -> VolasError {
+    VolasError::Overflow(format!("cannot reserve {role}: capacity overflow"))
+}
+
+#[inline]
+#[doc(hidden)]
+pub fn growth_capacity(held: usize, needed: usize) -> usize {
+    if needed > held {
+        needed.max(held.saturating_mul(2))
+    } else {
+        needed
+    }
+}
 
 #[cfg(test)]
 mod tests;

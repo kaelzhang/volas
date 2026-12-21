@@ -1,6 +1,6 @@
 //! The period grid, fine rows and running fold of a live coarse row.
 
-use volas_core::budget::{BudgetArg, LeaseBag, MemoryBudget, OwnerDescriptor};
+use volas_core::budget::{LeaseBag, MemoryBudget, OwnerDescriptor};
 use volas_core::{DataFrame, InstantNs, Result, Tz, VolasError};
 
 use crate::agg::{check_display_dtype, AggSpec};
@@ -177,10 +177,9 @@ impl FormingBar {
         &mut self,
         bar: &DataFrame,
         row: usize,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<FoldOutcome, TimeError> {
-        let budget = budget.ar7_budget();
-        self.fold_bar_checked(bar, row, &budget, &mut |_, _| Ok(()))
+        self.fold_bar_checked(bar, row, budget, &mut |_, _| Ok(()))
     }
 
     /// Fold a fine row that starts a later period, or opens an empty seed.
@@ -189,19 +188,17 @@ impl FormingBar {
         &mut self,
         bar: &DataFrame,
         row: usize,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<DataFrame, TimeError> {
-        let budget = budget.ar7_budget();
-        Ok(match self.fold_one(bar, row, true, &budget, &mut |_, _| Ok(()))? {
+        Ok(match self.fold_one(bar, row, true, budget, &mut |_, _| Ok(()))? {
             FoldOutcome::Updated { row, .. } => row,
             FoldOutcome::RolledOver { new_row, .. } => new_row,
         })
     }
 
     /// Rebuild the open aggregate and return an allocation-owned snapshot.
-    pub fn refold(&mut self, budget: &mut impl BudgetArg) -> std::result::Result<DataFrame, TimeError> {
-        let budget = budget.ar7_budget();
-        let transition = self.prepare_funded(FormingEdit::Refold, |_, _| Ok(()), &budget)?;
+    pub fn refold(&mut self, budget: &mut MemoryBudget) -> std::result::Result<DataFrame, TimeError> {
+        let transition = self.prepare_funded(FormingEdit::Refold, |_, _| Ok(()), budget)?;
         let row = transition.land_with_rows().expect("refold emits one row");
         Ok(row)
     }
@@ -259,11 +256,10 @@ impl FormingBar {
     pub fn type_empty_display(
         &self,
         frame: &mut DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<()> {
-        let budget = budget.ar7_budget();
         if let Some(seed) = self.empty_raw_seed() {
-            *frame = self.spec.retype_empty_frame(seed, frame, &budget)?;
+            *frame = self.spec.retype_empty_frame(seed, frame, budget)?;
         }
         Ok(())
     }

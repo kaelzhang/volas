@@ -560,27 +560,6 @@ impl ExplicitFailure {
         }
     }
 
-    fn finish(
-        self,
-        input: &str,
-        format: &str,
-        tz: &Tz,
-        errors: DatetimeParseErrors,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Option<i64>> {
-        let Some((parts, wrap)) = self.diagnostic_parts(input, format, tz, errors)? else {
-            return Ok(None);
-        };
-        let len = parts.iter().map(|part| part.len()).sum();
-        let mut diag_sink = sink.with_role("strptime diagnostic");
-        let mut message = diag_sink.string(len)?;
-        for part in parts {
-            message.try_push_str(part, &mut diag_sink)?;
-        }
-        drop(diag_sink);
-        Err(wrap(message.into_parts().0))
-    }
-
     fn finish_funded(
         self,
         input: &str,
@@ -610,41 +589,6 @@ trait ParseScratch<'a, 't> {
     fn mark_explored(&mut self, key: (usize, usize, Fields)) -> Result<bool>;
     fn push_alts(&mut self, fields: &Fields, tokens: &'t [Token<'t>], items: impl Iterator<Item = (&'a str, i64)>) -> Result<()>;
     fn pop_alt(&mut self) -> Option<ParseAlt<'a, 't>>;
-}
-
-struct SinkScratch<'a, 't, 's, 'b, 'r> {
-    alts: crate::materialization::AdmittedVec<ParseAlt<'a, 't>>,
-    explored: Option<crate::materialization::AdmittedHashSet<(usize, usize, Fields)>>,
-    sink: &'r mut crate::AllocSink<'s, 'b>,
-}
-
-impl<'a, 't> ParseScratch<'a, 't> for SinkScratch<'a, 't, '_, '_, '_> {
-    fn has_state(&self) -> bool { !self.alts.is_empty() || self.explored.is_some() }
-    fn mark_explored(&mut self, key: (usize, usize, Fields)) -> Result<bool> {
-        if self.explored.is_none() {
-            self.explored = Some(self.sink.hash_set::<(usize, usize, Fields), crate::SeededHashBuilder>(0)?);
-        }
-        self.explored.as_mut().unwrap().try_insert(key, self.sink)
-    }
-    fn push_alts(&mut self, fields: &Fields, tokens: &'t [Token<'t>], items: impl Iterator<Item = (&'a str, i64)>) -> Result<()> {
-        let start = self.alts.len();
-        if self.alts.capacity() == 0 { self.alts.try_reserve_exact(4, self.sink)?; }
-        for (rest, offset) in items {
-            let mut option = fields.clone();
-            option.offset = Some(offset);
-            self.alts.try_push((rest, tokens, option), self.sink)?;
-        }
-        self.alts.as_mut_slice()[start..].reverse();
-        Ok(())
-    }
-    fn pop_alt(&mut self) -> Option<ParseAlt<'a, 't>> {
-        if self.alts.is_empty() { return None; }
-        let empty = crate::materialization::AdmittedVec::from_parts(Vec::new(), crate::materialization::AllocationOwner::untracked(""));
-        let (mut vec, owner) = std::mem::replace(&mut self.alts, empty).into_parts();
-        let alt = vec.pop();
-        self.alts = crate::materialization::AdmittedVec::from_parts(vec, owner);
-        alt
-    }
 }
 
 struct FundedScratch<'a, 't, 'r> {
@@ -755,23 +699,11 @@ fn read_tokens_with<'a, 't>(
     }
 }
 
-fn read_tokens<'t>(input: &str, tokens: &'t [Token<'t>], tz: &Tz, sink: &mut crate::AllocSink<'_, '_>) -> Result<std::result::Result<i64, ExplicitFailure>> {
-    let mut role_sink = sink.with_role("strptime offset candidates");
-    let alts = role_sink.vec(0)?;
-    read_tokens_with(input, tokens, tz, &mut SinkScratch { alts, explored: None, sink: &mut role_sink })
-}
-
 fn read_tokens_funded<'t>(input: &str, tokens: &'t [Token<'t>], tz: &Tz, res: &mut crate::budget::MemoryReservation) -> Result<std::result::Result<i64, ExplicitFailure>> {
     read_tokens_with(input, tokens, tz, &mut FundedScratch { alts: Vec::new(), explored: None, res })
 }
 
 const INLINE_TOKENS: usize = 8;
-
-struct ParseTokens<'a> {
-    inline: [Token<'a>; INLINE_TOKENS],
-    len: usize,
-    heap: Option<crate::materialization::AdmittedVec<Token<'a>>>,
-}
 
 fn validate_inline_tokens<'a>(fmt: &'a str) -> Result<([Token<'a>; INLINE_TOKENS], usize)> {
     let mut inline = [Token::Literal(""); INLINE_TOKENS];
@@ -793,129 +725,22 @@ fn validate_inline_tokens<'a>(fmt: &'a str) -> Result<([Token<'a>; INLINE_TOKENS
     Ok((inline, len))
 }
 
-impl<'a> ParseTokens<'a> {
-    fn compile(fmt: &'a str, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self> {
-        let (inline, len) = validate_inline_tokens(fmt)?;
-        let heap = if len > INLINE_TOKENS {
-            let mut token_sink = sink.with_role("strptime format tokens");
-            let tokens = format::tokens_in(fmt, &mut token_sink)?;
-            drop(token_sink);
-            tokens
-        } else {
-            None
-        };
-        Ok(Self { inline, len, heap })
-    }
+/// Entry point for compiling an explicit `strptime` format on an AR7 [`crate::budget::MemoryReservation`].
+pub struct Strptime;
 
-    fn as_slice(&self) -> &[Token<'a>] {
-        match &self.heap {
-            Some(heap) => heap.as_slice(),
-            None => &self.inline[..self.len],
-        }
-    }
-}
-
-/// [`crate::materialization::AllocLayout`] for compiling a [`Strptime`] format
-/// inside an [`crate::materialization::AllocPlan`] / [`crate::materialization::FundedPlan`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StrptimeLayout<'a>(pub(crate) &'a str);
-
-impl<'a> crate::materialization::AllocLayout for StrptimeLayout<'a> {
-    type Output = Strptime<'a>;
-
-    fn exact_bytes(&self) -> Result<u128> {
-        Strptime::token_layout(self.0)?.exact_bytes()
-    }
-
-    fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self::Output> {
-        Strptime::new_in(self.0, sink)
-    }
-}
-
-/// An explicit format compiled once for a scalar or a batch of text values.
-pub struct Strptime<'a> {
-    fmt: &'a str,
-    tokens: ParseTokens<'a>,
-}
-
-impl<'a> Strptime<'a> {
-    /// Exact byte layout of the heap token storage required by [`Self::new_in`],
-    /// without allocating. Invalid formats and `%Z` are rejected by [`Self::new_in`]
-    /// before any heap token allocation, so their layout is zero bytes (deferring
-    /// format errors until a parseable cell is actually encountered).
-    pub(crate) fn token_layout(fmt: &str) -> Result<crate::materialization::VecLayout<u8>> {
+impl Strptime {
+    pub(crate) fn token_storage_bytes(fmt: &str) -> u128 {
         let mut count = 0usize;
-        let mut has_z_name = false;
-        let ok = format::tokenize(fmt, &mut |token| {
-            count += 1;
-            if matches!(token, Token::Field(Spec { code: 'Z', .. })) {
-                has_z_name = true;
-            }
-        });
-        if ok.is_none() || has_z_name || count <= INLINE_TOKENS {
-            return Ok(crate::materialization::VecLayout::new(0));
+        if format::tokenize(fmt, &mut |_| count += 1).is_some() && count > INLINE_TOKENS {
+            (count as u128).saturating_mul(std::mem::size_of::<Token<'_>>() as u128)
+        } else {
+            0
         }
-        let bytes = count
-            .checked_mul(std::mem::size_of::<Token<'static>>())
-            .ok_or_else(|| crate::materialization::capacity_overflow("strptime format tokens"))?;
-        Ok(crate::materialization::VecLayout::new(bytes))
-    }
-
-    /// Compile and validate an explicit format against `sink` at construction time.
-    /// Rejects invalid format strings and `%Z` immediately so `Coerce` never swallows format errors.
-    pub fn new_in(fmt: &'a str, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self> {
-        let tokens = ParseTokens::compile(fmt, sink)?;
-        Ok(Self { fmt, tokens })
-    }
-
-    /// Compile and validate an explicit format against `budget` at construction time.
-    pub fn new_in_budget(fmt: &'a str, budget: &mut crate::MemoryBudget) -> Result<Self> {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("strptime format tokens");
-        let out = Self::new_in(fmt, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        Ok(out)
-    }
-
-    /// Parse one value, interpreting a zone-less wall clock in `tz`, funded on `sink`.
-    #[doc(hidden)]
-    pub fn parse_in(
-        &self,
-        s: &str,
-        tz: &Tz,
-        errors: DatetimeParseErrors,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Option<i64>> {
-        let mut parse_sink = sink.with_role("strptime parse");
-        let res = match read_tokens(s, self.tokens.as_slice(), tz, &mut parse_sink)? {
-            Ok(ns) => Ok(Some(ns)),
-            Err(failure) => failure.finish(s, self.fmt, tz, errors, &mut parse_sink),
-        };
-        drop(parse_sink);
-        res
-    }
-
-    /// Parse one value, interpreting a zone-less wall clock in `tz`.
-    #[doc(hidden)]
-    pub fn parse_in_budget(
-        &self,
-        s: &str,
-        tz: &Tz,
-        errors: DatetimeParseErrors,
-        budget: &mut crate::MemoryBudget,
-    ) -> Result<Option<i64>> {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("strptime parse");
-        let res = self.parse_in(s, tz, errors, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        Ok(res)
     }
 
     /// Compile and validate an explicit format funded on an AR7 [`crate::budget::MemoryReservation`].
     #[doc(hidden)]
-    pub fn new_funded(fmt: &'a str, res: &mut crate::budget::MemoryReservation) -> Result<StrptimeFunded<'a>> {
+    pub fn new_funded<'a>(fmt: &'a str, res: &mut crate::budget::MemoryReservation) -> Result<StrptimeFunded<'a>> {
         let (inline, len) = validate_inline_tokens(fmt)?;
         let (heap, hold) = if len > INLINE_TOKENS {
             let mut vec = crate::budget::try_alloc_exact_vec::<Token<'a>>(len, res, "strptime format tokens")?;

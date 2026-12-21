@@ -2,10 +2,10 @@ use std::cmp::Ordering;
 
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::materialization::{AdmittedVec, AllocSink};
 use crate::numeric::{cmp_i64_f64, Numeric};
 #[cfg(test)]
 use crate::numeric::overflow;
+#[cfg(test)]
 use crate::stats;
 use crate::validity::Validity;
 
@@ -47,66 +47,8 @@ pub(super) fn clip_value<T: Numeric>(x: T, lo: Option<T>, hi: Option<T>) -> T {
 /// NumPy wraps. Callers route a zero divisor through the float path.
 pub(super) fn ifloordiv(a: i64, b: i64) -> Option<i64> {
     let q = a.checked_div(b)?;
-    let r = a % b; // cannot overflow: the only overflowing pair failed above
-    // a remainder of the opposite sign means `q` was truncated up: q - 1 >= i64::MIN
+    let r = a % b;
     Some(if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q })
-}
-
-/// Group `0..len` by `key(i)` (a `None` key is the single NA group), returning
-/// `(first_index, count, is_na)` per distinct value in order of first appearance.
-/// Admits hash table and group vector growth progressively against `budget`.
-pub(super) fn group_by<K: Eq + std::hash::Hash>(
-    len: usize,
-    budget: &mut crate::MemoryBudget,
-    key: impl Fn(usize) -> Option<K>,
-) -> Result<Vec<(usize, usize, bool)>> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("distinct group records");
-    let mut order = sink.vec::<(usize, usize, bool)>(0)?;
-    let mut seen = sink.with_role("distinct value table").hash_map::<K, usize, crate::SeededHashBuilder>(0)?;
-    let mut na: Option<usize> = None;
-    for i in 0..len {
-        match key(i) {
-            None => match na {
-                Some(g) => order.as_mut_slice()[g].1 += 1,
-                None => {
-                    na = Some(order.len());
-                    order.try_push((i, 1, true), &mut sink)?;
-                }
-            },
-            Some(k) => match seen.get(&k) {
-                Some(&g) => order.as_mut_slice()[g].1 += 1,
-                None => {
-                    let idx = order.len();
-                    {
-                        let mut seen_sink = sink.with_role("distinct value table");
-                        seen.try_insert(k, idx, &mut seen_sink)?;
-                        drop(seen_sink);
-                    }
-                    order.try_push((i, 1, false), &mut sink)?;
-                }
-            },
-        }
-    }
-    drop(sink);
-    scope.commit();
-    Ok(order.into_parts().0)
-}
-
-/// Running OR (`or = true`, backs bool `cummax`) / running AND (`cummin`).
-pub(super) fn bool_running(
-    v: &[bool],
-    or: bool,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<AdmittedVec<bool>> {
-    let mut acc = !or; // OR seeds false; AND seeds true
-    stats::collect_rows(
-        v.iter().map(|&b| {
-            acc = if or { acc || b } else { acc && b };
-            acc
-        }),
-        sink,
-    )
 }
 
 /// Element-wise `a ∘ b` for `Add` / `Sub` / `Mul` over the positions `valid`
@@ -119,8 +61,8 @@ pub(super) fn binary_kernel<T: Numeric>(
     pair_at: impl Fn(usize) -> (T, T),
     op: BinOp,
     valid: &Validity,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<AdmittedVec<T>> {
+    res: &mut crate::budget::MemoryReservation,
+) -> Result<Vec<T>> {
     type Op<T> = fn(T, T) -> Option<T>;
     let (f, name): (Op<T>, &str) = match op {
         BinOp::Add => (T::checked_add, "`+`"),
@@ -138,7 +80,7 @@ pub(super) fn binary_kernel<T: Numeric>(
                 Ok(T::ZERO)
             }
         }),
-        sink,
+        res,
     )
 }
 

@@ -105,6 +105,277 @@ impl Column {
         self.scatter_funded(rows, source, budget)
     }
 
+    /// Whether this column has a fixed-width (non-Str) buffer that is uniquely owned
+    /// (refcount == 1, non-borrowed, non-slab) so cells can be mutated in place.
+    #[inline]
+    pub(crate) fn is_sole_fixed_owner(&self) -> bool {
+        match &self.data {
+            ColumnValues::F64(b) => b.is_sole_owner(),
+            ColumnValues::F32(b) => b.is_sole_owner(),
+            ColumnValues::I64(b) | ColumnValues::Datetime(b) => b.is_sole_owner(),
+            ColumnValues::I32(b) => b.is_sole_owner(),
+            ColumnValues::Bool(b) => b.is_sole_owner(),
+            ColumnValues::Str(_) => false,
+        }
+    }
+
+    /// Overwrite fixed-width cells at `positions` from same-dtype `src` in place
+    /// (caller must ensure `self.is_sole_fixed_owner()`, bounds, and matching dtype).
+    pub(crate) fn scatter_data_in_place(&mut self, positions: &[usize], src: &Column) {
+        let broadcast = src.len() == 1;
+        let pick = |k: usize| if broadcast { 0 } else { k };
+        let sv = &src.validity;
+        let masked = sv.has_nulls();
+        match (&mut self.data, &src.data) {
+            (ColumnValues::F64(d), ColumnValues::F64(s)) => {
+                d.scatter(positions, |k| {
+                    let r = pick(k);
+                    if !masked || sv.is_valid_in_bounds(r) { s[r] } else { 0.0 }
+                });
+            }
+            (ColumnValues::F32(d), ColumnValues::F32(s)) => {
+                d.scatter(positions, |k| {
+                    let r = pick(k);
+                    if !masked || sv.is_valid_in_bounds(r) { s[r] } else { 0.0 }
+                });
+            }
+            (ColumnValues::Datetime(d), ColumnValues::Datetime(s)) => {
+                d.write_at(positions, |k| {
+                    let r = pick(k);
+                    if !masked || sv.is_valid_in_bounds(r) { s[r] } else { 0 }
+                });
+            }
+            (ColumnValues::I64(d), ColumnValues::I64(s)) => {
+                d.write_at(positions, |k| {
+                    let r = pick(k);
+                    if !masked || sv.is_valid_in_bounds(r) { s[r] } else { 0 }
+                });
+            }
+            (ColumnValues::I32(d), ColumnValues::I32(s)) => {
+                d.write_at(positions, |k| {
+                    let r = pick(k);
+                    if !masked || sv.is_valid_in_bounds(r) { s[r] } else { 0 }
+                });
+            }
+            (ColumnValues::Bool(d), ColumnValues::Bool(s)) => {
+                d.write_at(positions, |k| {
+                    let r = pick(k);
+                    if !masked || sv.is_valid_in_bounds(r) { s[r] } else { false }
+                });
+            }
+            _ => unreachable!("dtypes matched before in-place scatter"),
+        }
+    }
+
+    /// Coalesce one or more validated `Utf8` cell writes into a single `views`
+    /// table so later overwrites supersede earlier ones BEFORE computing final
+    /// payload bytes and allocating one `StrBuffer` + `Validity`.
+    pub(crate) fn scatter_str_batch_funded(
+        &self,
+        batch: &[(&[usize], &Column)],
+        budget: &Ar7Budget,
+    ) -> Result<Column> {
+        let ColumnValues::Str(old) = &self.data else {
+            unreachable!("scatter_str_batch_funded requires a Utf8 column");
+        };
+        let len = self.len();
+        let mut res = budget.try_reserve(0, "staged cell values")?;
+        let mut views =
+            try_alloc_exact_vec::<(&str, bool)>(len, &mut res, "text cell write views")?;
+        for row in 0..len {
+            let valid = self.is_valid_in_bounds(row);
+            views.push((if valid { old.get(row) } else { "" }, valid));
+        }
+        for &(positions, src) in batch {
+            let ColumnValues::Str(new_vals) = &src.data else {
+                drop_and_shrink_vec(views, &mut res);
+                unreachable!("scatter_str_batch_funded requires Utf8 values");
+            };
+            let broadcast = src.len() == 1;
+            for (k, &row) in positions.iter().enumerate() {
+                let i = if broadcast { 0 } else { k };
+                let valid = src.is_valid_in_bounds(i);
+                views[row] = (if valid { new_vals.get(i) } else { "" }, valid);
+            }
+        }
+        let payload = match views
+            .iter()
+            .try_fold(0usize, |total, (text, _)| total.checked_add(text.len()))
+        {
+            Some(p) => p,
+            None => {
+                drop_and_shrink_vec(views, &mut res);
+                return Err(capacity_overflow("string bytes"));
+            }
+        };
+        let off_cap = match len.checked_add(1) {
+            Some(c) => c,
+            None => {
+                drop_and_shrink_vec(views, &mut res);
+                return Err(capacity_overflow("string offsets"));
+            }
+        };
+        let mut offsets = match try_alloc_exact_vec::<i64>(off_cap, &mut res, "string offsets") {
+            Ok(v) => v,
+            Err(err) => {
+                drop_and_shrink_vec(views, &mut res);
+                return Err(err);
+            }
+        };
+        offsets.push(0);
+        let mut data = match try_alloc_exact_vec::<u8>(payload, &mut res, "string bytes") {
+            Ok(v) => v,
+            Err(err) => {
+                drop_and_shrink_vec(offsets, &mut res);
+                drop_and_shrink_vec(views, &mut res);
+                return Err(err);
+            }
+        };
+        for &(text, _) in &views {
+            data.extend_from_slice(text.as_bytes());
+            match i64::try_from(data.len()) {
+                Ok(end) => offsets.push(end),
+                Err(_) => {
+                    drop_and_shrink_vec(data, &mut res);
+                    drop_and_shrink_vec(offsets, &mut res);
+                    drop_and_shrink_vec(views, &mut res);
+                    return Err(capacity_overflow("string offsets"));
+                }
+            }
+        }
+        let strbuf =
+            match finish_str_vecs(offsets, data, &mut res, "string offsets", "string bytes") {
+                Ok(sb) => sb,
+                Err(err) => {
+                    drop_and_shrink_vec(views, &mut res);
+                    return Err(err);
+                }
+            };
+        let validity =
+            match Validity::try_from_flags_funded(views.iter().map(|&(_, v)| v), &mut res) {
+                Ok(v) => v,
+                Err(err) => {
+                    drop_and_shrink_vec(views, &mut res);
+                    return Err(err);
+                }
+            };
+        drop_and_shrink_vec(views, &mut res);
+        Ok(Column { data: ColumnValues::Str(strbuf), validity })
+    }
+
+    /// Exact minimum output bytes (`offsets + final coalesced UTF-8 payload`)
+    /// for rebuilding a `Utf8` column under `batch` without allocating the result.
+    pub(crate) fn scatter_str_batch_floor_bytes(
+        &self,
+        batch: &[(&[usize], &Column)],
+        budget: &Ar7Budget,
+    ) -> Result<u128> {
+        let ColumnValues::Str(old) = &self.data else {
+            return Ok(0);
+        };
+        let len = self.len();
+        let offsets_bytes = ((len as u128).saturating_add(1)).saturating_mul(8);
+        if batch.len() == 1 && batch[0].0.len() == 1 && !self.has_missing() {
+            let (positions, src) = batch[0];
+            let row = positions[0];
+            let ColumnValues::Str(new_vals) = &src.data else {
+                unreachable!("dtypes matched before Str floor estimate");
+            };
+            let new_len = if src.is_valid_in_bounds(0) { new_vals.get(0).len() } else { 0 };
+            let old_total = old.buffers().1.len() as u128;
+            let old_cell = old.get(row).len() as u128;
+            return Ok(offsets_bytes
+                .saturating_add(old_total.saturating_sub(old_cell))
+                .saturating_add(new_len as u128));
+        }
+        let mut res = budget.try_reserve(0, "cell write floor")?;
+        let mut cell_lens = try_alloc_exact_vec::<usize>(len, &mut res, "cell write floor")?;
+        for row in 0..len {
+            cell_lens.push(if self.is_valid_in_bounds(row) { old.get(row).len() } else { 0 });
+        }
+        for &(positions, src) in batch {
+            let ColumnValues::Str(new_vals) = &src.data else {
+                drop_and_shrink_vec(cell_lens, &mut res);
+                unreachable!("dtypes matched before Str floor estimate");
+            };
+            let broadcast = src.len() == 1;
+            for (k, &row) in positions.iter().enumerate() {
+                let i = if broadcast { 0 } else { k };
+                cell_lens[row] = if src.is_valid_in_bounds(i) { new_vals.get(i).len() } else { 0 };
+            }
+        }
+        let payload: u128 = cell_lens.iter().map(|&l| l as u128).sum();
+        drop_and_shrink_vec(cell_lens, &mut res);
+        Ok(offsets_bytes.saturating_add(payload))
+    }
+
+    /// Copy-on-write batch scatter for fixed-width columns (allocates one data
+    /// buffer and at most one validity bitmap for all writes in `batch`).
+    pub(crate) fn scatter_fixed_batch_cow_funded(
+        &self,
+        batch: &[(&[usize], &Column)],
+        budget: &Ar7Budget,
+    ) -> Result<Column> {
+        let len = self.len();
+        let mut res = budget.try_reserve(0, "staged cell values")?;
+        macro_rules! scatter_fixed {
+            ($dst:expr, $ty:ty, $variant:ident) => {{
+                let mut out = try_alloc_exact_vec::<$ty>(len, &mut res, "staged cell values")?;
+                out.extend_from_slice($dst.as_slice());
+                for &(positions, src) in batch {
+                    let ColumnValues::$variant(s) = &src.data else {
+                        drop_and_shrink_vec(out, &mut res);
+                        unreachable!("dtypes matched before fixed batch scatter");
+                    };
+                    let sv = &src.validity;
+                    let masked = sv.has_nulls();
+                    let broadcast = src.len() == 1;
+                    for (k, &p) in positions.iter().enumerate() {
+                        let row = if broadcast { 0 } else { k };
+                        out[p] = if !masked || sv.is_valid_in_bounds(row) {
+                            s[row]
+                        } else {
+                            Default::default()
+                        };
+                    }
+                }
+                ColumnValues::$variant(finish_vec_buffer(out, &mut res, "staged cell values")?)
+            }};
+        }
+        let data = match &self.data {
+            ColumnValues::F64(d) => scatter_fixed!(d, f64, F64),
+            ColumnValues::F32(d) => scatter_fixed!(d, f32, F32),
+            ColumnValues::Datetime(d) => scatter_fixed!(d, i64, Datetime),
+            ColumnValues::I64(d) => scatter_fixed!(d, i64, I64),
+            ColumnValues::I32(d) => scatter_fixed!(d, i32, I32),
+            ColumnValues::Bool(d) => scatter_fixed!(d, bool, Bool),
+            ColumnValues::Str(_) => unreachable!("Str handled by scatter_str_batch_funded"),
+        };
+        let needs_validity = self.has_missing() || batch.iter().any(|&(_, s)| s.has_missing());
+        let validity = if !needs_validity {
+            Validity::dense()
+        } else {
+            let mut words =
+                try_alloc_exact_vec::<u64>(words_for(len), &mut res, "validity words")?;
+            words.resize(words_for(len), 0);
+            for row in 0..len {
+                if self.is_valid_in_bounds(row) {
+                    set_bit(&mut words, row, true);
+                }
+            }
+            for &(positions, src) in batch {
+                let sv = &src.validity;
+                let broadcast = src.len() == 1;
+                for (k, &p) in positions.iter().enumerate() {
+                    let row = if broadcast { 0 } else { k };
+                    set_bit(&mut words, p, sv.is_valid_in_bounds(row));
+                }
+            }
+            finish_words_validity(words, len, &mut res)?
+        };
+        Ok(Column { data, validity })
+    }
+
     #[doc(hidden)]
     pub fn scatter_funded(
         &mut self,
@@ -129,116 +400,28 @@ impl Column {
         if positions.is_empty() {
             return Ok(());
         }
-        let mut res = budget.try_reserve(0, "staged cell values")?;
-        let pick = |k: usize| if src.len() == 1 { 0 } else { k };
-
-        if let (ColumnValues::Str(old), ColumnValues::Str(new_vals)) = (&self.data, &src.data) {
-            let mut views =
-                try_alloc_exact_vec::<(&str, bool)>(len, &mut res, "text cell write views")?;
-            for row in 0..len {
-                let valid = self.is_valid_in_bounds(row);
-                views.push((if valid { old.get(row) } else { "" }, valid));
-            }
-            for (k, &row) in positions.iter().enumerate() {
-                let i = pick(k);
-                let valid = src.is_valid_in_bounds(i);
-                views[row] = (if valid { new_vals.get(i) } else { "" }, valid);
-            }
-            let payload = match views
-                .iter()
-                .try_fold(0usize, |total, (text, _)| total.checked_add(text.len()))
-            {
-                Some(p) => p,
-                None => {
-                    drop_and_shrink_vec(views, &mut res);
-                    return Err(capacity_overflow("string bytes"));
-                }
-            };
-            let off_cap = match len.checked_add(1) {
-                Some(c) => c,
-                None => {
-                    drop_and_shrink_vec(views, &mut res);
-                    return Err(capacity_overflow("string offsets"));
-                }
-            };
-            let mut offsets = match try_alloc_exact_vec::<i64>(off_cap, &mut res, "string offsets") {
-                Ok(v) => v,
-                Err(err) => {
-                    drop_and_shrink_vec(views, &mut res);
-                    return Err(err);
-                }
-            };
-            offsets.push(0);
-            let mut data = match try_alloc_exact_vec::<u8>(payload, &mut res, "string bytes") {
-                Ok(v) => v,
-                Err(err) => {
-                    drop_and_shrink_vec(offsets, &mut res);
-                    drop_and_shrink_vec(views, &mut res);
-                    return Err(err);
-                }
-            };
-            for &(text, _) in &views {
-                data.extend_from_slice(text.as_bytes());
-                match i64::try_from(data.len()) {
-                    Ok(end) => offsets.push(end),
-                    Err(_) => {
-                        drop_and_shrink_vec(data, &mut res);
-                        drop_and_shrink_vec(offsets, &mut res);
-                        drop_and_shrink_vec(views, &mut res);
-                        return Err(capacity_overflow("string offsets"));
-                    }
-                }
-            }
-            let strbuf = match finish_str_vecs(offsets, data, &mut res, "string offsets", "string bytes") {
-                Ok(sb) => sb,
-                Err(err) => {
-                    drop_and_shrink_vec(views, &mut res);
-                    return Err(err);
-                }
-            };
-            let validity =
-                match Validity::try_from_flags_funded(views.iter().map(|&(_, v)| v), &mut res) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        drop_and_shrink_vec(views, &mut res);
-                        return Err(err);
-                    }
-                };
-            drop_and_shrink_vec(views, &mut res);
-            *self = Column { data: ColumnValues::Str(strbuf), validity };
+        if matches!(self.data, ColumnValues::Str(_)) {
+            *self = self.scatter_str_batch_funded(&[(positions, src)], budget)?;
             return Ok(());
         }
-
-        let sv = &src.validity;
-        macro_rules! scatter_fixed {
-            ($dst:expr, $src:expr, $ty:ty, $variant:ident, $zero_missing:expr) => {{
-                let mut out = try_alloc_exact_vec::<$ty>(len, &mut res, "staged cell values")?;
-                out.extend_from_slice($dst.as_slice());
-                for (k, &p) in positions.iter().enumerate() {
-                    let row = pick(k);
-                    out[p] = if !$zero_missing || sv.is_valid_in_bounds(row) {
-                        $src[row]
-                    } else {
-                        Default::default()
-                    };
-                }
-                ColumnValues::$variant(finish_vec_buffer(out, &mut res, "staged cell values")?)
-            }};
-        }
-        let data = match (&self.data, &src.data) {
-            (ColumnValues::F64(d), ColumnValues::F64(s)) => scatter_fixed!(d, s, f64, F64, true),
-            (ColumnValues::F32(d), ColumnValues::F32(s)) => scatter_fixed!(d, s, f32, F32, true),
-            (ColumnValues::Datetime(d), ColumnValues::Datetime(s)) => {
-                scatter_fixed!(d, s, i64, Datetime, true)
+        if self.is_sole_fixed_owner() {
+            if !self.has_missing() && !src.has_missing() {
+                self.scatter_data_in_place(positions, src);
+                return Ok(());
             }
-            (ColumnValues::I64(d), ColumnValues::I64(s)) => scatter_fixed!(d, s, i64, I64, false),
-            (ColumnValues::I32(d), ColumnValues::I32(s)) => scatter_fixed!(d, s, i32, I32, false),
-            (ColumnValues::Bool(d), ColumnValues::Bool(s)) => scatter_fixed!(d, s, bool, Bool, false),
-            _ => unreachable!("dtypes matched above"),
-        };
-        let validity = if !self.has_missing() && !src.has_missing() {
-            Validity::dense()
-        } else {
+            if self.validity.is_sole_packed() {
+                let sv = &src.validity;
+                let broadcast = src.len() == 1;
+                self.scatter_data_in_place(positions, src);
+                self.validity.scatter_in_place_packed(positions, |k| {
+                    sv.is_valid_in_bounds(if broadcast { 0 } else { k })
+                });
+                return Ok(());
+            }
+            // Unique data buffer with dense/prefix/shared validity: allocate the new
+            // validity bitmap on `budget` first so failure leaves `self` untouched,
+            // then mutate the backing buffer in place (preserving `as_ptr()`).
+            let mut res = budget.try_reserve(0, "validity words")?;
             let mut words =
                 try_alloc_exact_vec::<u64>(words_for(len), &mut res, "validity words")?;
             words.resize(words_for(len), 0);
@@ -247,12 +430,18 @@ impl Column {
                     set_bit(&mut words, row, true);
                 }
             }
+            let sv = &src.validity;
+            let broadcast = src.len() == 1;
             for (k, &p) in positions.iter().enumerate() {
-                set_bit(&mut words, p, sv.is_valid_in_bounds(pick(k)));
+                let row = if broadcast { 0 } else { k };
+                set_bit(&mut words, p, sv.is_valid_in_bounds(row));
             }
-            finish_words_validity(words, len, &mut res)?
-        };
-        *self = Column { data, validity };
+            let validity = finish_words_validity(words, len, &mut res)?;
+            self.scatter_data_in_place(positions, src);
+            self.validity = validity;
+            return Ok(());
+        }
+        *self = self.scatter_fixed_batch_cow_funded(&[(positions, src)], budget)?;
         Ok(())
     }
 

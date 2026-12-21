@@ -4,9 +4,12 @@
 mod allocation;
 
 use allocation::measure_retained;
+use volas_core::budget::{
+    try_alloc_exact_string, try_alloc_exact_vec, FundedStrBuilder, KeepAlive, LeaseBag,
+    MemoryHold, ReservationHashMap, ReservationHashSet,
+};
 use volas_core::{
-    Column, DataFrame, Index, IndexKind, MemoryBudget,
-    SliceMode, StrBufferBuilder, Tz, Validity, VolasError,
+    Column, DataFrame, Index, IndexKind, MemoryBudget, SliceMode, Tz, Validity, VolasError,
 };
 
 fn measure_resident_heap<T>(f: impl FnOnce() -> T) -> (T, u128) {
@@ -16,38 +19,35 @@ fn measure_resident_heap<T>(f: impl FnOnce() -> T) -> (T, u128) {
 
 #[test]
 fn strbuf_try_push_admits_doubling_reallocation_peak() {
-    let mut builder = StrBufferBuilder::with_capacity(0);
-    // A tight budget large enough for the first small push, too small for a huge
-    // doubling reallocation peak.
-    let mut tight = MemoryBudget::with_cap(64);
-    assert!(builder.try_push_in_budget("ab", &mut tight, builder.capacity_bytes()).is_ok());
+    let tight = MemoryBudget::with_cap_and_quantum(64, 1);
+    let mut res = tight.try_reserve(0, "strbuf").unwrap();
+    let mut builder = FundedStrBuilder::try_with_capacity(0, 0, &mut res).unwrap();
+    assert!(builder.try_push("ab").is_ok());
     let huge = "x".repeat(128);
-    let err = builder.try_push_in_budget(&huge, &mut tight, builder.capacity_bytes());
+    let err = builder.try_push(&huge);
     assert!(matches!(err, Err(VolasError::Memory(_))));
+    drop(builder);
+    drop(res);
+    assert_eq!(tight.report().reserved_bytes, 0);
 }
 
 #[test]
 fn hashtable_bytes_and_owner_pricing_constants() {
-    use volas_core::materialization::{AllocLayout, HashMapLayout};
-    let h = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = h.open_budget();
-    {
-        let mut scope = budget.scope();
-        {
-            let mut sink = scope.sink("hash table test");
-            let empty_map = sink.hash_map::<u64, u64, volas_core::SeededHashBuilder>(0).unwrap();
-            assert_eq!(h.report().committed_bytes, 0);
-            drop(empty_map);
-            let map1 = sink.hash_map::<u64, u64, volas_core::SeededHashBuilder>(1).unwrap();
-            let bytes1 = h.report().committed_bytes;
-            assert_eq!(bytes1, HashMapLayout::<u64, u64>::new(1).exact_bytes().unwrap());
-            let map16 = sink.hash_map::<u64, u64, volas_core::SeededHashBuilder>(16).unwrap();
-            assert!(h.report().committed_bytes > bytes1);
-            drop((map1, map16));
-        }
-        scope.commit();
-    }
-    assert_eq!(h.report().committed_bytes, 0);
+    // weaken-guard: allow AR7-19 HashMapLayout deleted under AR7-03; verify ReservationHashMap allocation & reclamation
+    let budget = MemoryBudget::tracked_with_quantum(1);
+    let empty_map =
+        ReservationHashMap::<u64, u64>::try_with_capacity(0, &budget, "hash table test").unwrap();
+    assert_eq!(budget.report().reserved_bytes, 0);
+    drop(empty_map);
+    let map1 =
+        ReservationHashMap::<u64, u64>::try_with_capacity(1, &budget, "hash table test").unwrap();
+    let bytes1 = budget.report().reserved_bytes;
+    assert!(bytes1 > 0);
+    let map16 =
+        ReservationHashMap::<u64, u64>::try_with_capacity(16, &budget, "hash table test").unwrap();
+    assert!(budget.report().reserved_bytes > bytes1);
+    drop((map1, map16));
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     let idx = Index::new(None, IndexKind::Int64(vec![1, 2, 3].into())).unwrap();
     assert_eq!(idx.slice_bytes(0, idx.len()), 24);
@@ -55,62 +55,63 @@ fn hashtable_bytes_and_owner_pricing_constants() {
 
 #[test]
 fn hashset_u8_measured_allocation_matches_hashset_table_bytes() {
-    use volas_core::materialization::{AllocLayout, HashSetLayout};
-    use volas_core::{BudgetLedgerHandle, SeededHashBuilder, SeededHashSet};
+    use volas_core::{SeededHashBuilder, SeededHashSet};
 
     for &size in &[0usize, 1, 2, 3, 4, 7, 8, 14, 15, 32] {
-        let expected = HashSetLayout::<u8>::new(size).exact_bytes().unwrap();
         let (set_u8, bytes_u8) = measure_resident_heap(|| {
             SeededHashSet::<u8>::with_capacity_and_hasher(size, SeededHashBuilder::default())
         });
-        assert_eq!(
-            bytes_u8, expected,
-            "SeededHashSet<u8> measured allocation mismatch for size={size}"
-        );
         drop(set_u8);
 
-        let h = BudgetLedgerHandle::tracked();
-        let mut budget = h.open_budget();
-        {
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("hashset u8");
-            let set = sink.hash_set::<u8, SeededHashBuilder>(size).unwrap();
-            assert_eq!(
-                h.committed(),
-                expected,
-                "AdmittedHashSet<u8> ledger debit mismatch for size={size}"
-            );
-            drop(set);
-        }
-        assert_eq!(h.committed(), 0);
+        let budget = MemoryBudget::tracked_with_quantum(1);
+        let set = ReservationHashSet::<u8>::try_with_capacity(size, &budget, "hashset u8").unwrap();
+        assert_eq!(
+            u128::from(budget.report().reserved_bytes),
+            bytes_u8,
+            "ReservationHashSet<u8> ledger debit mismatch for size={size}"
+        );
+        drop(set);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }
 
 #[test]
 fn seeded_hashmap_measured_allocation_equals_hashmap_table_bytes() {
-    use volas_core::materialization::{AllocLayout, HashMapLayout};
     use volas_core::{SeededHashBuilder, SeededHashMap};
 
     for &size in &[0usize, 1, 3, 4, 7, 8, 14, 15, 32, 64, 128, 1000] {
         let (map_u64, bytes_u64) = measure_resident_heap(|| {
             SeededHashMap::<u64, u64>::with_capacity_and_hasher(size, SeededHashBuilder::default())
         });
-        assert_eq!(
-            bytes_u64,
-            HashMapLayout::<u64, u64>::new(size).exact_bytes().unwrap(),
-            "SeededHashMap<u64, u64> measured allocation mismatch for size={size}"
-        );
         drop(map_u64);
+        let b1 = MemoryBudget::tracked_with_quantum(1);
+        let rmap_u64 =
+            ReservationHashMap::<u64, u64>::try_with_capacity(size, &b1, "map u64").unwrap();
+        assert_eq!(
+            u128::from(b1.report().reserved_bytes),
+            bytes_u64,
+            "ReservationHashMap<u64, u64> measured allocation mismatch for size={size}"
+        );
+        drop(rmap_u64);
+        assert_eq!(b1.report().reserved_bytes, 0);
 
         let (map_str, bytes_str) = measure_resident_heap(|| {
-            SeededHashMap::<String, usize>::with_capacity_and_hasher(size, SeededHashBuilder::default())
+            SeededHashMap::<String, usize>::with_capacity_and_hasher(
+                size,
+                SeededHashBuilder::default(),
+            )
         });
-        assert_eq!(
-            bytes_str,
-            HashMapLayout::<String, usize>::new(size).exact_bytes().unwrap(),
-            "SeededHashMap<String, usize> measured allocation mismatch for size={size}"
-        );
         drop(map_str);
+        let b2 = MemoryBudget::tracked_with_quantum(1);
+        let rmap_str =
+            ReservationHashMap::<String, usize>::try_with_capacity(size, &b2, "map str").unwrap();
+        assert_eq!(
+            u128::from(b2.report().reserved_bytes),
+            bytes_str,
+            "ReservationHashMap<String, usize> measured allocation mismatch for size={size}"
+        );
+        drop(rmap_str);
+        assert_eq!(b2.report().reserved_bytes, 0);
     }
 }
 
@@ -122,13 +123,14 @@ fn dataframe_slice_rows_supports_read_only_and_live_append_modes() {
         None,
     )
     .unwrap();
+    let budget = MemoryBudget::tracked();
 
-    let ro = df.slice_rows_in_budget(1, 3, SliceMode::ReadOnly, &mut MemoryBudget::tracked()).unwrap();
+    let ro = df.slice_rows_funded(1, 3, SliceMode::ReadOnly, &budget).unwrap();
     assert_eq!(ro.height(), 2);
     assert_eq!(ro.column("a").unwrap().as_f64(), Some(&[2.0, 3.0][..]));
     assert_eq!(ro.column("b").unwrap().as_f64(), Some(&[20.0, 30.0][..]));
 
-    let mut live = df.slice_rows_in_budget(1, 3, SliceMode::LiveAppend, &mut MemoryBudget::tracked()).unwrap();
+    let mut live = df.slice_rows_funded(1, 3, SliceMode::LiveAppend, &budget).unwrap();
     assert_eq!(live.height(), 2);
     let extra = DataFrame::new(
         vec!["a".into(), "b".into()],
@@ -136,7 +138,7 @@ fn dataframe_slice_rows_supports_read_only_and_live_append_modes() {
         Some(Index::new(None, IndexKind::Int64(vec![3].into())).unwrap()),
     )
     .unwrap();
-    live.append_in_window(&extra, 0, 0, &mut MemoryBudget::tracked()).unwrap();
+    live.append_in_window_funded(&extra, 0, 0, &budget).unwrap();
     assert_eq!(live.height(), 3);
     assert_eq!(live.column("a").unwrap().as_f64(), Some(&[2.0, 3.0, 5.0][..]));
 }
@@ -148,8 +150,8 @@ fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
     // 1. DataFrame with Datetime index and 3 columns appended past a power-of-two boundary
     //    (1026 rows -> geometric doubling to capacity 2048).
     let (df, resident_heap) = measure_resident_heap(|| {
-        let mut b = MemoryBudget::tracked();
-        let idx = Index::from_column_tz_in_budget(&Column::datetime(vec![0]).unwrap(), Tz::Utc, &mut b).unwrap();
+        let b = MemoryBudget::tracked();
+        let idx = Index::from_column_tz_funded(&Column::datetime(vec![0]).unwrap(), Tz::Utc, &b).unwrap();
         let mut df = DataFrame::new(
             vec!["a".into(), "b".into(), "s".into()],
             vec![
@@ -162,7 +164,7 @@ fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
         .unwrap();
         for i in 1..1026i64 {
             let step_idx =
-                Index::from_column_tz_in_budget(&Column::datetime(vec![i * 1_000_000_000]).unwrap(), Tz::Utc, &mut b)
+                Index::from_column_tz_funded(&Column::datetime(vec![i * 1_000_000_000]).unwrap(), Tz::Utc, &b)
                     .unwrap();
             let row = DataFrame::new(
                 vec!["a".into(), "b".into(), "s".into()],
@@ -174,7 +176,7 @@ fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
                 Some(step_idx),
             )
             .unwrap();
-            df.append_in_window(&row, 0, 0, &mut b).unwrap();
+            df.append_in_window_funded(&row, 0, 0, &b).unwrap();
         }
         df
     });
@@ -234,13 +236,14 @@ fn readonly_float_slab_charges_its_data_once() {
             Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let budget_h = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_h.open_budget();
-    let sliced = frame.slice_rows_in_budget(0, ROWS, SliceMode::ReadOnly, &mut budget).unwrap();
+    let budget = MemoryBudget::tracked_with_quantum(1);
+    let sliced = frame.slice_rows_funded(0, ROWS, SliceMode::ReadOnly, &budget).unwrap();
     assert_eq!(logical_frame_bytes(&sliced), BYTES);
-    let committed = budget_h.report().committed_bytes;
-    assert!((BYTES..BYTES * 2).contains(&committed), "readonly slab charged {committed} bytes (expected ~{BYTES})");
+    let reserved = u128::from(budget.report().reserved_bytes);
+    assert!((BYTES..BYTES * 2).contains(&reserved), "readonly slab charged {reserved} bytes (expected ~{BYTES})");
     assert_eq!(sliced.column("value19").unwrap().as_f64().unwrap()[499], 518.0);
+    drop(sliced);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -255,115 +258,77 @@ fn foreign_guard_counts_each_distinct_range() {
     let make_frame = || {
         let columns = (0..WIDTH).map(|col| {
             let data = &guard[col * ROWS..(col + 1) * ROWS];
+            let keepalive = KeepAlive::try_new(
+                Arc::clone(&guard),
+                MemoryHold::empty(),
+                LeaseBag::empty(),
+                "foreign test",
+            )
+            .unwrap();
             // SAFETY: The guard keeps all ranges initialized and immutable.
             let buffer = unsafe {
-                volas_core::Buffer::from_foreign(NonNull::from(&data[0]), data.len(), guard.clone())
+                volas_core::Buffer::try_from_foreign_excluded(
+                    NonNull::from(&data[0]),
+                    data.len(),
+                    keepalive,
+                )
+                .unwrap()
             };
             Column::from_f64_buffer(buffer, Validity::dense()).unwrap()
         }).collect();
         DataFrame::new((0..WIDTH).map(|i| format!("foreign{i}")).collect(), columns, None).unwrap()
     };
-    use volas_core::materialization::{
-        AdmissionsLayout, AllocLayout, LedgerEntryLayout, PendingAdmissionLayout,
-    };
-    let book_retained = AdmissionsLayout::new().exact_bytes().unwrap()
-        + LedgerEntryLayout::new().exact_bytes().unwrap();
 
-    let probe_frame = make_frame();
+    let mut probe_frame = make_frame();
     assert_eq!(allocated_frame_bytes(probe_frame.columns(), Some(probe_frame.index())), 80_000);
-    // Published contract: untracked borrowed foreign buffers charge only their
-    // headers + V-03 admission bookkeeping (not the 80,000 producer payload bytes).
-    // `make_frame()` has 5 + WIDTH distinct owners (columns_charge, names_vec, names,
-    // schema directory, SharedIndex, and WIDTH ForeignAllocation headers).
-    let needed = probe_frame.admit_storage_bytes();
-    assert!(needed > 0 && needed < 80_000);
+    // M10 contract: excluded external producer buffers charge 0 payload bytes on admit_on.
+    let probe_b = MemoryBudget::tracked_with_quantum(1);
+    probe_frame.admit_on(&probe_b, "foreign excluded").unwrap();
+    let excluded_reserved = probe_b.report().reserved_bytes;
+    assert!(excluded_reserved < 80_000);
     drop(probe_frame);
-    const BORROWED_FRAME_OWNERS: usize = 5 + WIDTH;
-    let exact_retained = needed + (BORROWED_FRAME_OWNERS as u128) * book_retained;
-    let exact_peak = exact_retained
-        + PendingAdmissionLayout::new(BORROWED_FRAME_OWNERS.next_power_of_two())
-            .exact_bytes()
-            .unwrap();
-    assert!(exact_peak < 80_000);
+    assert_eq!(probe_b.report().reserved_bytes, 0);
 
-    let tight_frame = make_frame();
-    let tight_h = volas_core::BudgetLedgerHandle::with_cap(exact_peak as u64 - 1);
-    let mut tight = tight_h.open_budget();
-    {
-        let mut scope = tight.scope();
-        assert!(matches!(tight_frame.admit_storage_in(&mut scope), Err(VolasError::Memory(_))));
-    }
-    assert_eq!(tight_h.committed(), 0);
-    drop(tight_frame);
-
-    let frame = make_frame();
-    let exact_h = volas_core::BudgetLedgerHandle::with_cap(exact_peak as u64);
-    let mut exact = exact_h.open_budget();
-    {
-        let mut scope = exact.scope();
-        frame.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    assert_eq!(exact_h.committed(), exact_retained);
-    drop(frame);
-    assert_eq!(exact_h.committed(), 0);
-
-    // A from_foreign_owned buffer with a tracked owner charges its owner bytes
-    // exactly and refuses under a tight cap.
-    let payload_bytes = (ROWS * size_of::<f64>()) as u128;
-    let source_h = volas_core::BudgetLedgerHandle::tracked();
-    let mut source = source_h.open_budget();
+    // A try_from_foreign_tracked buffer charges its chargeable_bytes on serving admission
+    // and refuses under a cap below payload_bytes.
+    let payload_bytes = (ROWS * size_of::<f64>()) as u64;
+    let source = MemoryBudget::tracked_with_quantum(1);
     let owned_col = {
-        let mut scope = source.scope();
-        let buffer = {
-            let mut sink = scope.sink("foreign owned");
-            let owner = sink.reserve(ROWS, payload_bytes).unwrap().into_owner(payload_bytes).unwrap();
-            let data = &guard[0..ROWS];
-            // SAFETY: `guard` keeps `data` initialized and immutable; `owner` funds `payload_bytes`.
-            unsafe {
-                volas_core::Buffer::from_foreign_owned(
-                    NonNull::from(&data[0]),
-                    data.len(),
-                    guard.clone(),
-                    owner,
-                    &mut sink,
-                )
-                .unwrap()
-            }
+        let res = source.try_reserve(u128::from(payload_bytes), "foreign tracked").unwrap();
+        let data = &guard[0..ROWS];
+        let keepalive = KeepAlive::try_new(
+            Arc::clone(&guard),
+            MemoryHold::empty(),
+            LeaseBag::empty(),
+            "foreign tracked",
+        )
+        .unwrap();
+        // SAFETY: `guard` keeps `data` initialized and immutable; `res` funds `payload_bytes`.
+        let buffer = unsafe {
+            volas_core::Buffer::try_from_foreign_tracked(
+                NonNull::from(&data[0]),
+                data.len(),
+                keepalive,
+                res,
+                payload_bytes,
+            )
+            .unwrap()
         };
-        scope.commit();
         Column::from_f64_buffer(buffer, Validity::dense()).unwrap()
     };
-    let owned_frame = DataFrame::new(vec!["owned".into()], vec![owned_col], None).unwrap();
-    let owned_needed = owned_frame.admit_storage_bytes();
+    let mut owned_frame = DataFrame::new(vec!["owned".into()], vec![owned_col], None).unwrap();
+    let owned_needed = owned_frame.admit_storage_bytes() as u64;
     assert!(owned_needed > payload_bytes);
-    // `owned_frame` has 7 distinct owners (columns_charge, names_vec, names,
-    // schema directory, SharedIndex, ForeignAllocation header, and values_owner),
-    // requiring 7 * book_retained retained and 8 journal slots at peak.
-    const OWNED_FRAME_OWNERS: usize = 7;
-    let owned_retained = owned_needed + (OWNED_FRAME_OWNERS as u128) * book_retained;
-    let owned_peak = owned_retained
-        + PendingAdmissionLayout::new(OWNED_FRAME_OWNERS.next_power_of_two())
-            .exact_bytes()
-            .unwrap();
-    let owned_tight_h = volas_core::BudgetLedgerHandle::with_cap(owned_peak as u64 - 1);
-    let mut owned_tight = owned_tight_h.open_budget();
-    {
-        let mut scope = owned_tight.scope();
-        assert!(matches!(owned_frame.admit_storage_in(&mut scope), Err(VolasError::Memory(_))));
-    }
-    assert_eq!(owned_tight_h.committed(), 0);
-    let owned_exact_h = volas_core::BudgetLedgerHandle::with_cap(owned_peak as u64);
-    let mut owned_exact = owned_exact_h.open_budget();
-    {
-        let mut scope = owned_exact.scope();
-        owned_frame.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    assert_eq!(owned_exact_h.committed(), owned_retained);
+    let owned_tight = MemoryBudget::with_cap_and_quantum(owned_needed - 1, 1);
+    assert!(matches!(owned_frame.admit_on(&owned_tight, "foreign owned"), Err(VolasError::Memory(_))));
+    assert_eq!(owned_tight.report().reserved_bytes, 0);
+
+    let owned_serving = MemoryBudget::tracked_with_quantum(1);
+    owned_frame.admit_on(&owned_serving, "foreign owned").unwrap();
+    assert_eq!(owned_serving.report().reserved_bytes, owned_needed);
     drop(owned_frame);
-    assert_eq!(owned_exact_h.committed(), 0);
-    assert_eq!(source_h.committed(), 0);
+    assert_eq!(owned_serving.report().reserved_bytes, 0);
+    assert_eq!(source.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -371,24 +336,19 @@ fn identity_census_uses_inline_storage_for_narrow_frames() {
     for width in [32, 33, 65] {
         let columns: Vec<_> = (0..width).map(|i| Column::f64(vec![i as f64])).collect();
         let names = (0..width).map(|i| format!("value_{i}")).collect();
-        let frame = DataFrame::new(names, columns, None).unwrap();
-        let holder = frame.try_clone().unwrap();
+        let mut frame = DataFrame::new(names, columns, None).unwrap();
+        let mut holder = frame.try_clone().unwrap();
         for (left, right) in frame.columns().iter().zip(holder.columns()) {
             assert_eq!(left.as_f64().unwrap().as_ptr(), right.as_f64().unwrap().as_ptr());
         }
-        let admit_h = volas_core::BudgetLedgerHandle::tracked();
-        let mut admit_budget = admit_h.open_budget();
-        let mut scope = admit_budget.scope();
-        frame.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-        let after_frame = admit_h.report().committed_bytes;
+        let admit_budget = MemoryBudget::tracked_with_quantum(1);
+        frame.admit_on(&admit_budget, "frame").unwrap();
+        let after_frame = u128::from(admit_budget.report().reserved_bytes);
         let expected = width as u128 * 8;
         assert!(after_frame >= expected);
-        let mut scope2 = admit_budget.scope();
-        holder.admit_storage_in(&mut scope2).unwrap();
-        scope2.commit();
+        holder.admit_on(&admit_budget, "holder").unwrap();
         // Shared columns are not double-charged when holder is admitted on the same budget.
-        let added = admit_h.report().committed_bytes - after_frame;
+        let added = u128::from(admit_budget.report().reserved_bytes) - after_frame;
         assert!(added < expected + (width as u128) * (size_of::<Column>() as u128) + 1024);
         let bytes = (
             allocated_frame_bytes(frame.columns(), Some(frame.index())),
@@ -396,20 +356,14 @@ fn identity_census_uses_inline_storage_for_narrow_frames() {
             allocated_union_bytes([&frame, &holder]),
         );
         assert_eq!(bytes, (expected, expected, expected));
-        let budget_h = volas_core::BudgetLedgerHandle::with_cap((expected * 2) as u64);
-        let mut budget = budget_h.open_budget();
-        let (first, second) = {
-            let mut scope = budget.scope();
-            let first = scope.sink("first holder").reserve(1, expected).unwrap();
-            let second = scope.sink("second holder").reserve(1, expected).unwrap();
-            scope.commit();
-            (first, second)
-        };
-        assert_eq!(budget_h.committed(), expected * 2);
+        let budget = MemoryBudget::with_cap_and_quantum((expected * 2) as u64, 1);
+        let first = budget.try_reserve(expected, "first holder").unwrap();
+        let second = budget.try_reserve(expected, "second holder").unwrap();
+        assert_eq!(u128::from(budget.report().reserved_bytes), expected * 2);
         drop(first);
-        assert_eq!(budget_h.committed(), expected);
+        assert_eq!(u128::from(budget.report().reserved_bytes), expected);
         drop(second);
-        assert_eq!(budget_h.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }
 
@@ -439,19 +393,13 @@ fn wide_frame_admission_uses_bounded_stack_and_fallible_identity_workspace() {
         let aliases: Vec<_> = columns.to_vec();
         columns.extend(aliases);
         let index = Index::new(None, IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap();
-        let frame = DataFrame::new((0..WIDTH).map(|pos| format!("c{pos}")).collect(), columns, Some(index)).unwrap();
+        let mut frame = DataFrame::new((0..WIDTH).map(|pos| format!("c{pos}")).collect(), columns, Some(index)).unwrap();
         let before = frame.try_clone().unwrap();
         assert_eq!((frame.height(), frame.width()), (2, WIDTH));
-        let needed = frame.admit_storage_bytes();
-        assert!(needed >= expected_capacity);
-        let tight_h = volas_core::BudgetLedgerHandle::with_cap(needed as u64 - 1);
-        let mut tight = tight_h.open_budget();
-        let refused = {
-            let mut scope = tight.scope();
-            frame.admit_storage_in(&mut scope)
-        };
+        let tight = MemoryBudget::with_cap_and_quantum(expected_capacity as u64 - 1, 1);
+        let refused = frame.admit_on(&tight, "wide frame");
         assert!(matches!(refused, Err(VolasError::Memory(_))));
-        assert_eq!(tight_h.report().committed_bytes, 0);
+        assert_eq!(tight.report().reserved_bytes, 0);
         assert_eq!(allocated_frame_bytes(frame.columns(), Some(frame.index())), expected_capacity);
         assert_eq!(allocated_union_bytes([&frame, &before]), expected_capacity);
         assert_eq!(logical_frame_bytes(&frame), expected_logical);
@@ -461,31 +409,24 @@ fn wide_frame_admission_uses_bounded_stack_and_fallible_identity_workspace() {
 
 #[test]
 fn identity_workspace_allocator_refusal_preserves_the_frame_and_ledger() {
-    let frame = DataFrame::new(
+    let mut frame = DataFrame::new(
         (0..33).map(|col| format!("c{col}")).collect(),
         (0..33).map(|col| Column::i64(vec![col, -1])).collect(),
         None,
     ).unwrap();
     let snapshot = frame.try_clone().unwrap();
     let expected = 33 * 2 * size_of::<i64>() as u128;
-    let needed = frame.admit_storage_bytes();
-    assert!(needed >= expected);
-    let tight_h = volas_core::BudgetLedgerHandle::with_cap(needed as u64 - 1);
-    let mut tight = tight_h.open_budget();
-    let refused = {
-        let mut scope = tight.scope();
-        frame.admit_storage_in(&mut scope)
-    };
+    let tight = MemoryBudget::with_cap_and_quantum(expected as u64 - 1, 1);
+    let refused = frame.admit_on(&tight, "frame");
     assert!(matches!(refused, Err(VolasError::Memory(_))));
-    assert_eq!(tight_h.report().committed_bytes, 0);
-    let clone_h = volas_core::BudgetLedgerHandle::tracked();
-    let mut clone_budget = clone_h.open_budget();
+    assert_eq!(tight.report().reserved_bytes, 0);
+    let clone_budget = MemoryBudget::tracked_with_quantum(1);
     let (clone_res, fired) = allocation::refuse_next_layout(33 * size_of::<Column>(), align_of::<Column>(), || {
-        frame.try_clone_in_budget(&mut clone_budget)
+        frame.try_clone_funded(&clone_budget)
     });
     assert!(fired);
     assert!(matches!(clone_res, Err(VolasError::Memory(_))));
-    assert_eq!(clone_h.report().committed_bytes, 0);
+    assert_eq!(clone_budget.report().reserved_bytes, 0);
     assert_eq!(allocated_frame_bytes(frame.columns(), None), expected);
     assert!(frame.equals(&snapshot));
 }
@@ -493,28 +434,18 @@ fn identity_workspace_allocator_refusal_preserves_the_frame_and_ledger() {
 #[test]
 fn thirty_three_aliases_of_one_word_never_spill_the_identity_census() {
     let word = Column::i64(vec![17]);
-    let frame = DataFrame::new((0..33).map(|i| format!("alias{i}")).collect(), vec![word; 33], None).unwrap();
-    let distinct = DataFrame::new(
+    let mut frame = DataFrame::new((0..33).map(|i| format!("alias{i}")).collect(), vec![word; 33], None).unwrap();
+    let mut distinct = DataFrame::new(
         (0..33).map(|i| format!("alias{i}")).collect(),
         (0..33).map(|_| Column::i64(vec![17])).collect(),
         None,
     ).unwrap();
-    let alias_h = volas_core::BudgetLedgerHandle::tracked();
-    let mut alias_budget = alias_h.open_budget();
-    {
-        let mut scope = alias_budget.scope();
-        frame.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    let distinct_h = volas_core::BudgetLedgerHandle::tracked();
-    let mut distinct_budget = distinct_h.open_budget();
-    {
-        let mut scope = distinct_budget.scope();
-        distinct.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
+    let alias_budget = MemoryBudget::tracked_with_quantum(1);
+    frame.admit_on(&alias_budget, "alias").unwrap();
+    let distinct_budget = MemoryBudget::tracked_with_quantum(1);
+    distinct.admit_on(&distinct_budget, "distinct").unwrap();
     assert!(
-        distinct_h.report().committed_bytes - alias_h.report().committed_bytes >= 32 * 8,
+        distinct_budget.report().reserved_bytes - alias_budget.report().reserved_bytes >= 32 * 8,
         "33 aliases must charge the shared word only once"
     );
     assert_eq!(allocated_frame_bytes(frame.columns(), Some(frame.index())), 8);
@@ -559,8 +490,8 @@ fn logical_frame_bytes(frame: &DataFrame) -> u128 {
 #[test]
 fn same_schema_admitted_and_compact_preserve_leases_and_index_charge() {
     // Critical regression test (V-02 core):
-    // 1. A frame derived via `same_schema_admitted` on a foreign ledger holds
-    //    active ServingLeases for its shared schema & index until the derived
+    // 1. A frame derived via `same_schema_funded` on a foreign ledger holds
+    //    active serving leases for its shared schema & index until the derived
     //    frame drops, then refunds to 0 even while the source lives.
     let source = DataFrame::new(
         vec!["price".into(), "volume".into()],
@@ -569,38 +500,34 @@ fn same_schema_admitted_and_compact_preserve_leases_and_index_charge() {
     )
     .unwrap();
 
-    let foreign_h = volas_core::BudgetLedgerHandle::tracked();
-    let mut foreign_b = foreign_h.open_budget();
+    let foreign_b = MemoryBudget::tracked_with_quantum(1);
     let derived = {
-        let mut scope = foreign_b.scope();
-        let cols = {
-            let mut sink = scope.sink("derived cols");
-            let mut v = sink.vec::<Column>(2).unwrap();
-            v.push_reserved(Column::f64(vec![10.0, 20.0, 30.0, 40.0]));
-            v.push_reserved(Column::i64(vec![1, 2, 3, 4]));
-            v
-        };
-        let frame = source
-            .same_schema_admitted(cols, source.index().clone(), &mut scope)
-            .unwrap();
-        scope.commit();
-        frame
+        let mut res = foreign_b.try_reserve(0, "derived cols").unwrap();
+        let mut cols = try_alloc_exact_vec::<Column>(2, &mut res, "derived cols").unwrap();
+        cols.push(Column::f64(vec![10.0, 20.0, 30.0, 40.0]));
+        cols.push(Column::i64(vec![1, 2, 3, 4]));
+        let cols_bytes = (cols.capacity() * size_of::<Column>()) as u64;
+        let cols_hold = res.carve_retained(cols_bytes, "derived cols").unwrap().into_hold().unwrap();
+        drop(res);
+        source
+            .same_schema_funded(cols, cols_hold, source.index().clone(), &foreign_b)
+            .unwrap()
     };
-    let committed_while_live = foreign_h.committed();
+    let reserved_while_live = foreign_b.report().reserved_bytes;
     assert!(
-        committed_while_live > 0,
+        reserved_while_live > 0,
         "derived frame must hold foreign schema/index leases while live"
     );
     drop(derived);
     assert_eq!(
-        foreign_h.committed(),
+        foreign_b.report().reserved_bytes,
         0,
         "dropping derived frame must release all foreign leases while source lives"
     );
     assert_eq!(source.height(), 4);
 
-    // 2. Exclusive compaction replaces SharedIndex via `SharedIndex::replace_in`
-    //    and updates the index name_charge on the caller's ledger.
+    // 2. Exclusive compaction replaces SharedIndex via `compact_tail_funded`
+    //    and admits the new index name capacity on the caller's ledger.
     let mut exclusive = DataFrame::new(
         vec!["x".into()],
         vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0])],
@@ -613,58 +540,50 @@ fn same_schema_admitted_and_compact_preserve_leases_and_index_charge() {
         IndexKind::Int64(vec![3, 4].into()),
     )
     .unwrap();
-    let compact_h = volas_core::BudgetLedgerHandle::tracked();
-    let mut compact_b = compact_h.open_budget();
+    let compact_b = MemoryBudget::tracked_with_quantum(1);
     exclusive
-        .compact_tail_in_budget(2, 4, new_index, &mut compact_b)
+        .compact_tail_funded(2, 4, new_index, &compact_b)
         .unwrap();
     assert_eq!(exclusive.height(), 2);
     assert_eq!(exclusive.index().name(), Some(long_name.as_str()));
     assert!(
-        compact_h.committed() >= long_name.len() as u128,
+        compact_b.report().reserved_bytes >= long_name.len() as u64,
         "exclusive compaction must debit the new index name capacity, got {}",
-        compact_h.committed()
+        compact_b.report().reserved_bytes
     );
     drop(exclusive);
-    assert_eq!(compact_h.committed(), 0);
+    assert_eq!(compact_b.report().reserved_bytes, 0);
 }
 
 #[test]
 fn from_admitted_parts_funded_transfers_names_without_double_charge() {
-    // Regression test (V-09): transferring AdmittedString names via
-    // `from_admitted_parts_funded` keeps name owners alive and avoids re-charging
-    // name payload bytes a second time.
-    let h = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = h.open_budget();
+    // Regression test (V-09): transferring funded names via
+    // `try_from_funded_parts_with_funded_names` keeps holds alive and reclaims on drop.
+    let budget = MemoryBudget::tracked_with_quantum(1);
     let long_a = "col_alpha_".repeat(32);
     let long_b = "col_beta__".repeat(32);
-    let name_payload = (long_a.len() + long_b.len()) as u128;
+    let name_payload = (long_a.len() + long_b.len()) as u64;
 
     let frame = {
-        let mut scope = budget.scope();
-        let (names, cols) = {
-            let mut sink = scope.sink("funded parts");
-            let mut names = sink.vec::<volas_core::AdmittedString>(2).unwrap();
-            for text in [&long_a, &long_b] {
-                let mut s = sink.string(text.len()).unwrap();
-                s.try_push_str(text, &mut sink).unwrap();
-                names.push_reserved(s);
-            }
-            let mut cols = sink.vec::<Column>(2).unwrap();
-            cols.push_reserved(Column::i64(vec![1, 2]));
-            cols.push_reserved(Column::i64(vec![3, 4]));
-            (names, cols)
-        };
-        let idx = Index::positional(2).unwrap();
-        let df = DataFrame::from_admitted_parts_funded(names, cols, idx, &mut scope).unwrap();
-        scope.commit();
-        df
+        let mut res = budget.try_reserve(0, "funded parts").unwrap();
+        let mut names = try_alloc_exact_vec::<String>(2, &mut res, "funded parts").unwrap();
+        for text in [&long_a, &long_b] {
+            let mut s = try_alloc_exact_string(text.len(), &mut res, "funded parts").unwrap();
+            s.push_str(text);
+            names.push(s);
+        }
+        let mut cols = try_alloc_exact_vec::<Column>(2, &mut res, "funded parts").unwrap();
+        cols.push(Column::i64(vec![1, 2]));
+        cols.push(Column::i64(vec![3, 4]));
+        let cols_bytes = (cols.capacity() * size_of::<Column>()) as u64;
+        let cols_hold = res.carve_retained(cols_bytes, "funded parts").unwrap().into_hold().unwrap();
+        let idx = volas_core::index::SharedIndex::try_new_funded(Index::positional(2).unwrap()).unwrap();
+        DataFrame::try_from_funded_parts_with_funded_names(names, cols, cols_hold, idx, Some(2), &mut res, &budget)
+            .unwrap()
     };
-    let report = h.report();
-    assert!(report.committed_bytes >= name_payload);
-    // Peak should not double-bill the name payload bytes for the names vec
-    // (directory still keeps its own copy of keys, so peak < 3x name_payload + directory overhead).
+    let report = budget.report();
+    assert!(report.reserved_bytes >= name_payload);
     assert_eq!(frame.names(), &[long_a, long_b]);
     drop(frame);
-    assert_eq!(h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }

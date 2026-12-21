@@ -12,8 +12,8 @@ use std::sync::{Mutex, PoisonError};
 use allocator_api2::alloc::{AllocError, Allocator};
 use hashbrown::Equivalent;
 
-use crate::materialization::capacity_overflow;
-use crate::materialization::state::StateShare;
+use super::capacity_overflow;
+use super::refcount::StateShare;
 use crate::seeded_hash::SeededHashBuilder;
 use crate::{Result, VolasError};
 
@@ -39,6 +39,11 @@ pub fn try_alloc_exact_vec<T>(
     let layout = Layout::array::<T>(cap).map_err(|_| capacity_overflow(role))?;
     let bytes = layout.size() as u128;
     res.try_grow(bytes, role)?;
+    #[cfg(test)]
+    if should_fail_alloc_vec() {
+        res.shrink(layout.size() as u64);
+        return Err(VolasError::allocator_failure(cap, role));
+    }
     // SAFETY: `layout.size() > 0` because `cap > 0` and `size_of::<T>() > 0`.
     let raw = unsafe { alloc(layout) }.cast::<T>();
     if raw.is_null() {
@@ -561,4 +566,40 @@ impl<T: Eq + Hash> ReservationHashSet<T> {
     {
         self.inner.get(value)
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_ALLOC_VEC_COUNTDOWN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn should_fail_alloc_vec() -> bool {
+    FAIL_ALLOC_VEC_COUNTDOWN.with(|cell| match cell.get() {
+        Some(0) => {
+            cell.set(None);
+            true
+        }
+        Some(n) => {
+            cell.set(Some(n - 1));
+            false
+        }
+        None => false,
+    })
+}
+
+#[cfg(test)]
+pub(crate) struct FailAllocVecGuard;
+
+#[cfg(test)]
+impl Drop for FailAllocVecGuard {
+    fn drop(&mut self) {
+        FAIL_ALLOC_VEC_COUNTDOWN.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_alloc_vec(skip: usize) -> FailAllocVecGuard {
+    FAIL_ALLOC_VEC_COUNTDOWN.with(|cell| cell.set(Some(skip)));
+    FailAllocVecGuard
 }

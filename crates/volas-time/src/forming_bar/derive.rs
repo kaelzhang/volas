@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use volas_core::budget::{BudgetArg, LeaseBag, MemoryBudget};
+use volas_core::budget::{LeaseBag, MemoryBudget};
 use volas_core::{DataFrame, IndexKind, InstantNs, Result, SliceMode};
 
 use crate::agg::AggSpec;
@@ -27,9 +27,8 @@ impl FormingBar {
     }
 
     /// Clone the current period on the serving budget, sharing backing storage.
-    pub fn try_clone(&self, budget: &mut impl BudgetArg) -> Result<Self> {
-        let budget = budget.ar7_budget();
-        self.try_clone_funded(&budget)
+    pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        self.try_clone_funded(budget)
     }
 
     pub(crate) fn try_clone_funded(&self, budget: &MemoryBudget) -> Result<Self> {
@@ -42,15 +41,14 @@ impl FormingBar {
         bars: DataFrame,
         tf: TimeFrame,
         spec: AggSpec,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, TimeError> {
-        let budget = budget.ar7_budget();
         let tz = validate_open_bars_input(&bars, &spec)?;
         let key = period_key(&bars, tf, &tz)?;
         let mut bars = bars;
-        bars.admit_on(&budget, "forming bar")?;
-        let aggregate = RunningAggregate::new_funded(&bars, &spec, tf, &tz, None, &budget)?;
-        Self::from_state(tf, spec, FormingState::open(bars, key, Some(aggregate)), &budget)
+        bars.admit_on(budget, "forming bar")?;
+        let aggregate = RunningAggregate::new_funded(&bars, &spec, tf, &tz, None, budget)?;
+        Self::from_state(tf, spec, FormingState::open(bars, key, Some(aggregate)), budget)
             .map_err(Into::into)
     }
 
@@ -69,10 +67,9 @@ impl FormingBar {
         time_frame: TimeFrame,
         spec: AggSpec,
         frame: &DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, TimeError> {
-        let budget = budget.ar7_budget();
-        Self::seed_from_display(time_frame, spec, frame, &budget, |data, budget| {
+        Self::seed_from_display(time_frame, spec, frame, budget, |data, budget| {
             data.try_clone_funded(budget)
         })
     }
@@ -108,12 +105,11 @@ impl FormingBar {
     pub fn reseeded(
         &self,
         data: &DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, TimeError> {
-        let budget = budget.ar7_budget();
         let mut spec = self.spec.clone();
         spec.retain_columns(data);
-        Self::seed_from_display(self.time_frame, spec, data, &budget, |empty, budget| {
+        Self::seed_from_display(self.time_frame, spec, data, budget, |empty, budget| {
             self.empty_seed_for(empty, budget)
         })
     }
@@ -123,7 +119,7 @@ impl FormingBar {
     pub fn relabelled(
         &self,
         data: &DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Option<Self>, TimeError> {
         if data.index().is_strict_datetime() {
             self.reseeded(data, budget).map(Some)
@@ -138,9 +134,8 @@ impl FormingBar {
     pub fn projected(
         &self,
         data: &DataFrame,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, TimeError> {
-        let budget = budget.ar7_budget();
         let mut spec = self.spec.clone();
         spec.retain_columns(data);
         let row = data
@@ -152,14 +147,14 @@ impl FormingBar {
                     last,
                     last + 1,
                     SliceMode::ReadOnly,
-                    &budget,
+                    budget,
                     "forming bar state",
                 )
             })
             .transpose()?;
         let empty_next = (data.height() == 0).then_some(data);
-        let mut projected = self.try_clone_funded(&budget)?;
-        projected.spec = spec.admitted_on(&budget)?;
+        let mut projected = self.try_clone_funded(budget)?;
+        projected.spec = spec.admitted_on(budget)?;
         projected
             .prepare_funded(
                 FormingEdit::Follow {
@@ -168,7 +163,7 @@ impl FormingBar {
                     empty_next,
                 },
                 |_, _| Ok(()),
-                &budget,
+                budget,
             )?
             .land();
         Ok(projected)
@@ -179,34 +174,33 @@ impl FormingBar {
     pub fn renamed(
         &self,
         mapping: &HashMap<String, String>,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let budget = budget.ar7_budget();
         let (state, spec) = match &self.state {
             FormingState::Unseeded => (FormingState::Unseeded, self.spec.clone()),
             FormingState::EmptySeed(raw) => {
-                let renamed = raw.rename_funded(mapping, &budget)?;
+                let renamed = raw.rename_funded(mapping, budget)?;
                 let spec = self.spec.renamed(raw.names(), renamed.names());
                 (FormingState::EmptySeed(renamed), spec)
             }
             FormingState::Open { bars, key, .. } => {
-                let renamed = bars.rename_funded(mapping, &budget)?;
+                let renamed = bars.rename_funded(mapping, budget)?;
                 let spec = self.spec.renamed(bars.names(), renamed.names());
                 (FormingState::open(renamed, *key, None), spec)
             }
         };
-        Self::from_state(self.time_frame, spec, state, &budget)
+        Self::from_state(self.time_frame, spec, state, budget)
     }
 
     /// Move the open period's bars and empty seed into `data`'s timezone using `rezone`
     /// within `budget`, reserving the resulting forming bar's retained bytes on `budget`.
     /// Returns `Ok(None)` if any label of `data` or any open bar falls off the target grid.
     #[doc(hidden)]
-    pub fn rezoned<B: BudgetArg>(
+    pub fn rezoned(
         &self,
         data: &DataFrame,
-        budget: &mut B,
-        rezone: impl Fn(&DataFrame, &mut B) -> Result<DataFrame>,
+        budget: &mut MemoryBudget,
+        rezone: impl Fn(&DataFrame, &mut MemoryBudget) -> Result<DataFrame>,
     ) -> std::result::Result<Option<Self>, TimeError> {
         let IndexKind::Datetime(labels, tz) = data.index().kind() else {
             return Ok(None);
@@ -239,8 +233,7 @@ impl FormingBar {
         let Some(state) = state else {
             return Ok(None);
         };
-        let ar7 = budget.ar7_budget();
-        Self::from_state(self.time_frame, self.spec.clone(), state, &ar7)
+        Self::from_state(self.time_frame, self.spec.clone(), state, budget)
             .map(Some)
             .map_err(Into::into)
     }

@@ -4,8 +4,8 @@ mod allocation;
 
 
 use volas_core::{
-    BoolOp, BudgetLedgerHandle, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget,
-    Operand, Series, StrBuffer, Tz, UnaryOp, Validity, VolasError,
+    BoolOp, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget, Operand, Series,
+    StrBuffer, Tz, UnaryOp, Validity, VolasError,
 };
 
 const ROWS: usize = 4096;
@@ -42,24 +42,24 @@ fn assert_cells(column: &Column, dtype: DType, pattern: [Option<i32>; 3]) {
 fn bitwise_routes() {
     use DType::{Bool, I32, I64};
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked_with_quantum(1);
     let cases = DType::ALL.map(|dtype| (dtype, operands(dtype)));
-    let untyped_missing = Column::na_of_in_budget(DType::F64, 1, &mut budget).unwrap();
+    let mut na_res = budget.try_reserve(0, "na").unwrap();
+    let untyped_missing = Column::na_of_funded(DType::F64, 1, &mut na_res).unwrap();
     for (lhs_dtype, (lhs, _)) in &cases {
-        let short_h = BudgetLedgerHandle::with_cap(0);
-        let mut short = short_h.open_budget();
+        let short = MemoryBudget::with_cap_and_quantum(0, 1);
         match lhs_dtype {
             Bool => assert_cells(&lhs.not().unwrap(), Bool, [Some(0), None, Some(1)]),
             I32 | I64 => assert_cells(&lhs.not().unwrap(), *lhs_dtype, [Some(!5), None, Some(!5)]),
             _ => {
-                let (result, _, bytes) = allocation::measure(|| lhs.unary_in_budget(UnaryOp::Not, &mut short));
+                let (result, _, bytes) = allocation::measure(|| lhs.unary_funded(UnaryOp::Not, &short));
                 assert!(matches!(result, Err(VolasError::DType(ref text)) if text == "bitwise operands require boolean or integer dtype"), "{result:?}");
                 assert!(bytes < ROWS, "a rejected dtype reserved {bytes} bytes");
-                assert_eq!(short_h.committed(), 0);
+                assert_eq!(short.report().reserved_bytes, 0);
             }
         }
         if matches!(lhs_dtype, Bool | I32 | I64) {
-            let result = lhs.logical_in_budget(Operand::Cell { cell: &untyped_missing, reflected: true }, BoolOp::Xor, &mut budget).unwrap();
+            let result = lhs.logical_funded(Operand::Cell { cell: &untyped_missing, reflected: true }, BoolOp::Xor, &budget).unwrap();
             assert_cells(&result, *lhs_dtype, [None; 3]);
         }
         for (rhs_dtype, (_, rhs)) in &cases {
@@ -69,18 +69,18 @@ fn bitwise_routes() {
                 (BoolOp::Xor, [Some(1), None, None], 3),
             ] {
                 match (*lhs_dtype, *rhs_dtype) {
-                    (Bool, Bool) => assert_cells(&lhs.logical_in_budget(rhs.into(), op, &mut budget).unwrap(), Bool, bools),
-                    (I32, I32) => assert_cells(&lhs.logical_in_budget(rhs.into(), op, &mut budget).unwrap(), I32, [Some(integer), None, None]),
-                    (I32 | I64, I32 | I64) => assert_cells(&lhs.logical_in_budget(rhs.into(), op, &mut budget).unwrap(), I64, [Some(integer), None, None]),
+                    (Bool, Bool) => assert_cells(&lhs.logical_funded(rhs.into(), op, &budget).unwrap(), Bool, bools),
+                    (I32, I32) => assert_cells(&lhs.logical_funded(rhs.into(), op, &budget).unwrap(), I32, [Some(integer), None, None]),
+                    (I32 | I64, I32 | I64) => assert_cells(&lhs.logical_funded(rhs.into(), op, &budget).unwrap(), I64, [Some(integer), None, None]),
                     pair => {
-                        let (result, _, bytes) = allocation::measure(|| lhs.logical_in_budget(rhs.into(), op, &mut short));
+                        let (result, _, bytes) = allocation::measure(|| lhs.logical_funded(rhs.into(), op, &short));
                         let error = match pair {
                             (Bool, I32 | I64) | (I32 | I64, Bool) => "cannot mix boolean and integer bitwise operands.",
                             _ => "bitwise operands require boolean or integer dtype",
                         };
                         assert!(matches!(result, Err(VolasError::DType(ref text)) if text.starts_with(error)), "{pair:?}: {result:?}");
                         assert!(bytes < ROWS, "{pair:?}: refused after allocating {bytes} bytes");
-                        assert_eq!(short_h.committed(), 0);
+                        assert_eq!(short.report().reserved_bytes, 0);
                     }
                 }
             }
@@ -104,7 +104,7 @@ fn selection_routes() {
             }
         };
         let index = Index::from_column(&values).unwrap();
-        assert_eq!(index.take_in_budget(&[1, 2], &mut MemoryBudget::tracked()).unwrap().label_at(0), index.label_at(1));
+        assert_eq!(index.take_funded(&[1, 2], &MemoryBudget::tracked()).unwrap().label_at(0), index.label_at(1));
     }
 
     let name = || Some("labels".into());
@@ -123,10 +123,10 @@ fn selection_routes() {
         let index = SharedIndex::try_new(index).unwrap();
         let series = Series::new(Some("values".into()), data.clone(), index.clone()).unwrap();
         let expected = [index.label_at(0), index.label_at(2)];
-        let mut budget = MemoryBudget::tracked();
-        let taken = index.take_in_budget(&[0, 2], &mut budget).unwrap();
-        let frame_taken = frame.take_in_budget(&[0, 2], &mut budget).unwrap();
-        let series_taken = series.drop_missing(&mut budget).unwrap();
+        let budget = MemoryBudget::tracked_with_quantum(1);
+        let taken = index.take_funded(&[0, 2], &budget).unwrap();
+        let frame_taken = frame.take_funded(&[0, 2], &budget).unwrap();
+        let series_taken = series.drop_missing_funded(&budget).unwrap();
         for out in [&taken, frame_taken.index().as_ref(), series_taken.index().as_ref()] {
             assert_eq!(out.name(), index.name());
             assert_eq!(out.len(), expected.len());
@@ -137,12 +137,12 @@ fn selection_routes() {
         }
         assert_eq!(frame_taken.columns()[0].as_i64().unwrap(), &[11, 37]);
         assert_eq!(series_taken.data().as_i64().unwrap(), &[11, 37]);
-        assert!(matches!(index.take_in_budget(&[1, 1], &mut budget), Err(VolasError::Value(message)) if message.contains("duplicate labels")));
-        assert!(matches!(frame.take_in_budget(&[3], &mut budget), Err(VolasError::Index(message)) if message.contains("out of bounds")));
+        assert!(matches!(index.take_funded(&[1, 1], &budget), Err(VolasError::Value(message)) if message.contains("duplicate labels")));
+        assert!(matches!(frame.take_funded(&[3], &budget), Err(VolasError::Index(message)) if message.contains("out of bounds")));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
-            assert!(matches!(index.take_in_budget(&[2, 0], &mut budget), Err(VolasError::Value(message)) if message.contains("strictly increasing")));
+            assert!(matches!(index.take_funded(&[2, 0], &budget), Err(VolasError::Value(message)) if message.contains("strictly increasing")));
         } else {
-            assert_eq!(index.take_in_budget(&[2, 0], &mut budget).unwrap().label_at(0), expected[1]);
+            assert_eq!(index.take_funded(&[2, 0], &budget).unwrap().label_at(0), expected[1]);
         }
         assert_eq!(index.label_at(0), expected[0]);
     }
@@ -160,27 +160,28 @@ fn bitwise_cell_broadcast_preserves_integer_width_and_missing_truth() {
     let integers = Column::i64_from_options([Some(wide), None]);
     let narrow = Column::i32(vec![-2]);
     let flags = Column::bool_from_options([Some(false), Some(true), None]);
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked_with_quantum(1);
+    let mut na_res = budget.try_reserve(0, "na").unwrap();
     for reflected in [false, true] {
-        let out = integers.logical_in_budget(Operand::Cell { cell: &narrow, reflected }, BoolOp::Xor, &mut budget).unwrap();
+        let out = integers.logical_funded(Operand::Cell { cell: &narrow, reflected }, BoolOp::Xor, &budget).unwrap();
         assert_eq!(out.dtype(), DType::I64);
         assert_eq!(out.as_i64().unwrap()[0], wide ^ -2_i64);
         assert_eq!(out.validity_mask(true).unwrap(), [true, false]);
 
         for dtype in [DType::F32, DType::F64] {
-            let missing = Column::na_of_in_budget(dtype, 1, &mut budget).unwrap();
+            let missing = Column::na_of_funded(dtype, 1, &mut na_res).unwrap();
             for (op, expected) in [
                 (BoolOp::And, [Some(false), None, None]),
                 (BoolOp::Or, [None, Some(true), None]),
                 (BoolOp::Xor, [None, None, None]),
             ] {
-                let out = flags.logical_in_budget(Operand::Cell { cell: &missing, reflected }, op, &mut budget).unwrap();
+                let out = flags.logical_funded(Operand::Cell { cell: &missing, reflected }, op, &budget).unwrap();
                 assert_eq!(out.dtype(), DType::Bool);
                 assert_eq!([out.truth_at(0), out.truth_at(1), out.truth_at(2)], expected);
             }
         }
         for nan in [Column::f32(vec![f32::NAN]), Column::f64(vec![f64::NAN])] {
-            assert!(matches!(flags.logical_in_budget(Operand::Cell { cell: &nan, reflected }, BoolOp::And, &mut budget), Err(VolasError::DType(_))));
+            assert!(matches!(flags.logical_funded(Operand::Cell { cell: &nan, reflected }, BoolOp::And, &budget), Err(VolasError::DType(_))));
         }
     }
 }
@@ -190,10 +191,11 @@ fn taking_range_labels_preserves_explicit_values_at_integer_limits() {
     let max = i64::MAX;
     let range = Index::new(None, IndexKind::Range { start: max - 2, len: 3 }).unwrap();
     let stepped = Index::integer_range(None, max, -i128::from(max), 3).unwrap();
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked_with_quantum(1);
+    let mut lbl_res = budget.try_reserve(0, "test").unwrap();
     for (index, expected) in [(range, [max - 2, max - 1, max]), (stepped, [max, 0, -max])] {
-        assert_eq!(index.to_i64_labels_in(&mut budget.scope().sink("test")).unwrap().as_slice(), &expected);
-        let taken = index.take_in_budget(&[2, 0], &mut budget).unwrap();
+        assert_eq!(index.to_i64_labels_funded(&mut lbl_res).unwrap(), &expected);
+        let taken = index.take_funded(&[2, 0], &budget).unwrap();
         assert_eq!(taken.len(), 2);
         assert_eq!([taken.label_at(0), taken.label_at(1)], [Label::I64(expected[2]), Label::I64(expected[0])]);
     }

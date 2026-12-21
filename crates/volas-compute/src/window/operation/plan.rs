@@ -3,7 +3,7 @@
 mod native;
 mod numeric;
 
-use volas_core::budget::{BudgetArg, MemoryBudget, MemoryReservation};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
 use volas_core::{Column, Reduction, Result};
 use volas_numeric::SpillBudget;
 
@@ -265,9 +265,9 @@ impl<'a> WindowPlan<'a> {
         )
     }
 
-    /// Execute this plan on any [`BudgetArg`] (AR7 or M26 compat).
-    pub fn execute_in(&self, budget: &mut impl BudgetArg) -> Result<Column> {
-        self.execute_on(&budget.ar7_budget())
+    /// Execute this plan on a [`MemoryBudget`].
+    pub fn execute_in(&self, budget: &mut MemoryBudget) -> Result<Column> {
+        self.execute_on(budget)
     }
 
     #[inline]

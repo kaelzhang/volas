@@ -26,10 +26,9 @@ pub use volas_core::missing::{CellFact, InputFact};
 pub use volas_core::tz::TzCursor;
 pub use volas_directive::LiveFrame;
 pub use volas_io::{
-    frame_to_csv_string, frame_to_csv_string_funded, read_csv, read_csv_path_in,
-    read_csv_reader_in, write_csv, write_csv_in, write_csv_path, write_csv_path_in,
-    CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, FloatFormat, IoError,
-    ReadCsvOptions, WriteCsvOptions,
+    frame_to_csv_string, read_csv, read_csv_path_in, read_csv_reader_in, write_csv, write_csv_in,
+    write_csv_path, write_csv_path_in, CsvIndexOptions, CsvIndexSelector, CsvReadSelection,
+    DateParse, FloatFormat, IoError, ReadCsvOptions, WriteCsvOptions,
 };
 pub use volas_time::TimeFrame;
 

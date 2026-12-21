@@ -732,7 +732,7 @@ fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
 #[test]
 fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
     use volas_core::Column;
-    use volas_io::{frame_to_csv_string_funded, FloatFormat, WriteCsvOptions};
+    use volas_io::{frame_to_csv_string, FloatFormat, WriteCsvOptions};
 
     let frame =
         DataFrame::from_columns(vec!["x".into()], vec![Column::f64(vec![1.25])], 1).unwrap();
@@ -749,7 +749,7 @@ fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
     let peak = scratch + (expected.len() - 1) as u128 + expected.len() as u128;
     let short = ar7_capped_budget_with_quantum((peak - 1) as u64, 1);
     assert!(matches!(
-        frame_to_csv_string_funded(&frame, &opts, &short),
+        frame_to_csv_string(&frame, &opts, &short),
         Err(VolasError::Memory(_))
     ));
     assert_ar7_cap_bounded(&short);
@@ -757,7 +757,7 @@ fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
     assert!(short.report().refusal_count >= 1);
 
     let exact = ar7_capped_budget_with_quantum(peak as u64, 1);
-    let output = frame_to_csv_string_funded(&frame, &opts, &exact).unwrap();
+    let output = frame_to_csv_string(&frame, &opts, &exact).unwrap();
     assert_eq!(output.as_str().as_bytes(), expected.as_bytes());
     assert_eq!(exact.report().reserved_bytes, expected.len() as u64);
     assert_ar7_cap_bounded(&exact);
@@ -768,7 +768,7 @@ fn csv_string_holds_maximum_precision_scratch_beside_output_growth() {
 #[test]
 fn held_string_csv_ownership_and_drop_refund_contract() {
     use volas_core::Column;
-    use volas_io::{frame_to_csv_string_funded, HeldString, WriteCsvOptions};
+    use volas_io::{frame_to_csv_string, HeldString, WriteCsvOptions};
 
     let frame = DataFrame::from_columns(
         vec!["a".into(), "b".into()],
@@ -785,7 +785,7 @@ fn held_string_csv_ownership_and_drop_refund_contract() {
     // 1. Fine quantum: verify exact ownership, Deref<Target = str>, competing refusal, and drop refund.
     let q = 64u64;
     let budget = ar7_capped_budget_with_quantum(256, q);
-    let held: HeldString = frame_to_csv_string_funded(&frame, &opts, &budget).unwrap();
+    let held: HeldString = frame_to_csv_string(&frame, &opts, &budget).unwrap();
     assert_eq!(held.as_str(), expected);
     assert_eq!(&*held, expected);
     assert_eq!(held.len(), expected.len());
@@ -814,7 +814,7 @@ fn held_string_csv_ownership_and_drop_refund_contract() {
 
     // 2. Default quantum (64 KiB): verify debit live while HeldString lives and 0 after drop.
     let default_budget = ar7_tracked_budget();
-    let held_default = frame_to_csv_string_funded(&frame, &opts, &default_budget).unwrap();
+    let held_default = frame_to_csv_string(&frame, &opts, &default_budget).unwrap();
     assert_eq!(held_default.as_str(), expected);
     let default_live = default_budget.report().reserved_bytes;
     assert!(default_live >= held_default.capacity() as u64);
@@ -826,7 +826,7 @@ fn held_string_csv_ownership_and_drop_refund_contract() {
 #[test]
 fn frame_to_csv_string_releases_budget_on_drop_and_float_try_format_handles_oom() {
     use volas_core::Column;
-    use volas_io::{frame_to_csv_string_funded, FloatFormat, WriteCsvOptions};
+    use volas_io::{frame_to_csv_string, FloatFormat, WriteCsvOptions};
 
     let frame = DataFrame::from_columns(
         vec!["x".into()],
@@ -835,11 +835,11 @@ fn frame_to_csv_string_releases_budget_on_drop_and_float_try_format_handles_oom(
     )
     .unwrap();
     let opts = WriteCsvOptions::default();
-    let probe = frame_to_csv_string_funded(&frame, &opts, &ar7_tracked_budget()).unwrap();
+    let probe = frame_to_csv_string(&frame, &opts, &ar7_tracked_budget()).unwrap();
     let tight_cap = (opts.scratch_bytes(&frame) + probe.capacity() as u128 * 2 + 64) as u64;
     let budget = ar7_capped_budget_with_quantum(tight_cap, 1);
     for _ in 0..8 {
-        let output = frame_to_csv_string_funded(&frame, &opts, &budget).unwrap();
+        let output = frame_to_csv_string(&frame, &opts, &budget).unwrap();
         assert_eq!(output.as_str(), probe.as_str());
         assert_eq!(budget.report().reserved_bytes, output.capacity() as u64);
         drop(output);
@@ -878,7 +878,7 @@ fn frame_to_csv_string_releases_budget_on_drop_and_float_try_format_handles_oom(
 #[test]
 fn frame_to_csv_string_refuses_height_times_fields_floor_before_workspace_prepare() {
     use volas_core::Column;
-    use volas_io::{frame_to_csv_string_funded, WriteCsvOptions};
+    use volas_io::{frame_to_csv_string, WriteCsvOptions};
 
     let rows = 512;
     let frame = DataFrame::from_columns(
@@ -897,7 +897,7 @@ fn frame_to_csv_string_refuses_height_times_fields_floor_before_workspace_prepar
     // Floor is height * fields = 512 * 2 = 1024 bytes; cap below floor must refuse
     // on "CSV bytes" before scanning datetime precisions.
     let budget = ar7_capped_budget(1023);
-    let err = frame_to_csv_string_funded(&frame, &opts, &budget).unwrap_err();
+    let err = frame_to_csv_string(&frame, &opts, &budget).unwrap_err();
     assert!(
         matches!(&err, VolasError::Memory(failure) if failure.message.contains("CSV bytes")),
         "expected CSV bytes floor refusal, got {err:?}"

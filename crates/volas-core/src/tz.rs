@@ -119,16 +119,6 @@ impl Tz {
         rules::ZoneRules::load(key, bytes, source, version).map(Tz::Named)
     }
 
-    pub(crate) fn from_record_rules(
-        key: &str, bytes: &[u8], source: &str, release: Option<&str>, scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<Tz> {
-        if !database::valid_key(key) {
-            return Err(VolasError::Value(format!("invalid timezone key {key:?}")));
-        }
-        ZoneRules::load_in_budget(key, bytes, source, release, scope).map(Tz::Named)
-    }
-
-
     /// Construct a fixed zone; zero is UTC and offsets must be under a day.
     ///
     /// # Errors
@@ -218,31 +208,6 @@ impl Tz {
 
     #[doc(hidden)]
     pub fn localize_from(&self, ns: i64, from: &Tz) -> Result<i64> { self.localize(from.wall(ns)) }
-
-    /// Localize an array using interval cursors, keeping fractions and NaT,
-    /// funding the output vector from `sink`.
-    #[doc(hidden)]
-    pub fn localize_values_in(
-        &self,
-        values: &[i64],
-        from: &Tz,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<crate::AdmittedVec<i64>> {
-        let (mut source, mut target) = (from.cursor(), self.cursor());
-        let mut val_sink = sink.with_role("localized datetime values");
-        let mut out = val_sink.vec::<i64>(values.len())?;
-        for &ns in values {
-            let localized = if ns == datetime::NAT {
-                ns
-            } else {
-                let wall = ns as i128 + source.offset_secs_at(ns) as i128 * 1_000_000_000;
-                target.localize_wall_ns(wall)?
-            };
-            out.try_push(localized, &mut val_sink)?;
-        }
-        drop(val_sink);
-        Ok(out)
-    }
 
     /// Localize an array using interval cursors, keeping fractions and NaT,
     /// funding the output vector on `res`.

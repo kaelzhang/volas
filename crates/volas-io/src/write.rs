@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, BudgetArg, HeldString,
-    MemoryBudget, MemoryHold, MemoryReservation,
+    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, HeldString, MemoryBudget,
+    MemoryHold, MemoryReservation,
 };
 use volas_core::datetime::{self, FractionalSeconds, StrftimeFunded};
 use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Result, VolasError};
@@ -96,10 +96,9 @@ pub fn write_csv_in(
     frame: &DataFrame,
     writer: impl std::io::Write,
     opts: &WriteCsvOptions<'_>,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> std::result::Result<(), IoError> {
-    let ar7 = budget.ar7_budget();
-    let mut res = ar7.try_reserve(0, "CSV workspace")?;
+    let mut res = budget.try_reserve(0, "CSV workspace")?;
     let mut workspace = CsvWorkspace::prepare(frame, opts, &mut res, false)?;
     let mut out = IoOutput { writer, path: None };
     write_csv_rows(frame, &mut out, opts, &mut workspace, &mut res)?;
@@ -126,10 +125,9 @@ pub fn write_csv_path_in(
     frame: &DataFrame,
     path: &std::path::Path,
     opts: &WriteCsvOptions<'_>,
-    budget: &mut impl BudgetArg,
+    budget: &mut MemoryBudget,
 ) -> std::result::Result<(), IoError> {
-    let ar7 = budget.ar7_budget();
-    let mut res = ar7.try_reserve(0, "CSV workspace")?;
+    let mut res = budget.try_reserve(0, "CSV workspace")?;
     // AR7 §6.3: fund and allocate ALL fallible writer preparation (workspace
     // precisions/buffers AND the FILE_BUFFER_BYTES writer buffer) strictly
     // BEFORE calling `File::create(path)` so destinations remain untouched on
@@ -160,7 +158,7 @@ pub fn write_csv_path_in(
 
 /// Serialize `frame` into an AR7 budget-backed [`HeldString`] whose storage
 /// drops strictly before its [`MemoryHold`] refunds the ledger (AR7 §6.3).
-pub fn frame_to_csv_string_funded(
+pub fn frame_to_csv_string(
     frame: &DataFrame,
     opts: &WriteCsvOptions<'_>,
     budget: &MemoryBudget,
@@ -206,24 +204,6 @@ pub fn frame_to_csv_string_funded(
     };
     drop(res);
     HeldString::try_from_reservation(output, out_res)
-}
-
-// M26 compat: replaced by frame_to_csv_string_funded / try_format_funded in Step 10 Contract
-/// Serialize `frame` into a budget-admitted CSV string whose charge is released when dropped.
-pub fn frame_to_csv_string(
-    frame: &DataFrame,
-    opts: &WriteCsvOptions<'_>,
-    budget: &mut volas_core::materialization::MemoryBudget,
-) -> Result<volas_core::materialization::AdmittedString> {
-    let ar7 = budget.ar7_mirror();
-    let held = frame_to_csv_string_funded(frame, opts, &ar7)?;
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("CSV bytes");
-    let mut out = sink.string(held.len())?;
-    out.try_push_str(held.as_str(), &mut sink)?;
-    drop(sink);
-    scope.commit();
-    Ok(out)
 }
 
 const FILE_BUFFER_BYTES: usize = 8 * 1024;
@@ -735,7 +715,7 @@ mod tests {
         let preexisting = budget.try_reserve(800, "preexisting").unwrap();
         assert_eq!(budget.limit() - budget.report().reserved_bytes, 300);
 
-        let csv = frame_to_csv_string_funded(&df, &opts, &budget).unwrap();
+        let csv = frame_to_csv_string(&df, &opts, &budget).unwrap();
         assert!(
             csv.len() > 160 && csv.len() <= 200,
             "unexpected csv len {}",
@@ -744,14 +724,14 @@ mod tests {
         assert_eq!(
             budget.report().reserved_bytes,
             800 + csv.capacity() as u64,
-            "frame_to_csv_string_funded must hold the returned CSV buffer capacity on the caller budget",
+            "frame_to_csv_string must hold the returned CSV buffer capacity on the caller budget",
         );
         assert!(
             csv.capacity() <= 300,
             "CSV buffer capacity {} exceeded initial remaining budget 300",
             csv.capacity(),
         );
-        let second = frame_to_csv_string_funded(&df, &opts, &budget);
+        let second = frame_to_csv_string(&df, &opts, &budget);
         assert!(
             matches!(second, Err(VolasError::Memory(_))),
             "second CSV string must be refused once the first is held: {second:?}",
@@ -780,7 +760,7 @@ mod tests {
         .unwrap();
         let budget = MemoryBudget::tracked();
 
-        let repeated = frame_to_csv_string_funded(
+        let repeated = frame_to_csv_string(
             &df,
             &WriteCsvOptions {
                 index: false,
@@ -793,7 +773,7 @@ mod tests {
         assert_eq!(repeated.as_str(), "a,b,a\n1,x,1\n2,y,2\n");
         drop(repeated);
 
-        let with_index = frame_to_csv_string_funded(
+        let with_index = frame_to_csv_string(
             &df,
             &WriteCsvOptions {
                 columns: Some(&[0, 0]),
@@ -805,7 +785,7 @@ mod tests {
         assert_eq!(with_index.as_str(), ",a,a\n0,1,1\n1,2,2\n");
         drop(with_index);
 
-        let empty_err = frame_to_csv_string_funded(
+        let empty_err = frame_to_csv_string(
             &df,
             &WriteCsvOptions {
                 index: false,
@@ -817,7 +797,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(empty_err, VolasError::Value(_)), "{empty_err:?}");
 
-        let oob_err = frame_to_csv_string_funded(
+        let oob_err = frame_to_csv_string(
             &df,
             &WriteCsvOptions {
                 columns: Some(&[2]),
@@ -845,11 +825,11 @@ mod tests {
             ..Default::default()
         };
         let tight = MemoryBudget::with_cap_and_quantum(100, 1);
-        let failure = frame_to_csv_string_funded(&frame, &options, &tight);
+        let failure = frame_to_csv_string(&frame, &options, &tight);
         assert!(matches!(failure, Err(VolasError::Memory(_))));
         assert_eq!(tight.report().reserved_bytes, 0);
         let exact = MemoryBudget::with_cap_and_quantum(128, 1);
-        let output = frame_to_csv_string_funded(&frame, &options, &exact).unwrap();
+        let output = frame_to_csv_string(&frame, &options, &exact).unwrap();
         assert_eq!(output.as_str(), format!("{text}\n"));
         assert!(exact.report().reserved_bytes >= output.capacity() as u64);
         drop(output);

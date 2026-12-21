@@ -2,7 +2,6 @@
 //! 0 payload bytes under M10) or convert into owned storage funded directly through
 //! AR7 quantized [`volas_core::budget::MemoryBudget`] reservations.
 
-use std::any::TypeId;
 use std::ptr::NonNull;
 
 use arrow_array::cast::AsArray;
@@ -12,8 +11,8 @@ use arrow_array::{Array, ArrayRef};
 use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_schema::{DataType, TimeUnit};
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_vec, try_grow_exact_vec, BudgetArg, KeepAlive, LeaseBag,
-    MemoryBudget, MemoryHold, MemoryReservation,
+    capacity_overflow, try_alloc_exact_vec, try_grow_exact_vec, KeepAlive, LeaseBag, MemoryBudget,
+    MemoryHold, MemoryReservation,
 };
 use volas_core::{
     Buffer, Column, DType, FloatNaNMode, MembershipInput, MembershipValue, MemoryRefusalOrigin,
@@ -273,9 +272,9 @@ impl ArrowColumnImport {
         }
     }
 
-    /// Create a staged column import from any [`BudgetArg`] (AR7 or M26 compat).
-    pub fn new_in(options: BudgetImportOptions, budget: &impl BudgetArg) -> Self {
-        Self::new_funded(options, &budget.ar7_budget())
+    /// Create a staged column import bound to a [`MemoryBudget`].
+    pub fn new_in(options: BudgetImportOptions, budget: &MemoryBudget) -> Self {
+        Self::new_funded(options, budget)
     }
 
     pub fn push(&mut self, input: ArrowInput) -> Result<()> {
@@ -312,7 +311,7 @@ impl ArrowColumnImport {
         Ok(())
     }
 
-    pub fn push_standalone(&mut self, input: ArrowInput, _budget: &impl BudgetArg) -> Result<()> {
+    pub fn push_standalone(&mut self, input: ArrowInput, _budget: &MemoryBudget) -> Result<()> {
         self.push(input)
             .map_err(|err| map_standalone_cap(true, err))
     }
@@ -369,22 +368,6 @@ impl ArrowColumnImport {
         self.finish_with_role(true, "Arrow import")
     }
 
-    // M26 compat: deleted in Step 10 Contract
-    pub fn finish(
-        self,
-        _scope: &mut volas_core::materialization::BudgetScope<'_>,
-    ) -> Result<Column> {
-        self.finish_with_role(false, "Arrow import")
-    }
-
-    // M26 compat: deleted in Step 10 Contract
-    pub fn finish_standalone(
-        self,
-        _scope: &mut volas_core::materialization::BudgetScope<'_>,
-    ) -> Result<Column> {
-        self.finish_with_role(true, "Arrow import")
-    }
-
     fn finish_with_role(self, standalone: bool, role: &'static str) -> Result<Column> {
         let Self {
             options,
@@ -413,14 +396,12 @@ impl ArrowColumnImport {
         Ok(column)
     }
 
-    pub fn with_membership<B: BudgetArg + 'static, R>(
+    pub fn with_membership<R>(
         self,
-        budget: &mut B,
-        use_input: impl FnOnce(&[MembershipInput<'_>], &mut B) -> Result<R>,
+        budget: &mut MemoryBudget,
+        use_input: impl FnOnce(&[MembershipInput<'_>], &mut MemoryBudget) -> Result<R>,
     ) -> Result<R> {
-        if TypeId::of::<B>() == TypeId::of::<MemoryBudget>() {
-            self.check_budget(&budget.ar7_budget())?;
-        }
+        self.check_budget(budget)?;
         let is_empty = self.inputs.is_empty();
         let is_null = self
             .inputs

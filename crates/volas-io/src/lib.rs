@@ -17,6 +17,6 @@ pub use read::{
 };
 pub use volas_core::budget::HeldString;
 pub use write::{
-    datetime_precision, frame_to_csv_string, frame_to_csv_string_funded, index_label_csv,
-    write_csv, write_csv_in, write_csv_path, write_csv_path_in, WriteCsvOptions,
+    datetime_precision, frame_to_csv_string, index_label_csv, write_csv, write_csv_in,
+    write_csv_path, write_csv_path_in, WriteCsvOptions,
 };

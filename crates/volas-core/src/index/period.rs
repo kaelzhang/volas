@@ -38,14 +38,14 @@ pub enum PeriodRows {
 impl Index {
     /// Resolve rows within `rows` (a half-open range into `self`) whose datetime
     /// label falls in the partial-string period `text` up to `granularity`,
-    /// funding any non-contiguous position buffer from `budget`.
+    /// funding any non-contiguous position buffer from `res`.
     #[doc(hidden)]
-    pub fn period_rows_in_budget(
+    pub fn period_rows_funded(
         &self,
         text: &str,
         granularity: PeriodGranularity,
         rows: Range<usize>,
-        budget: &mut crate::MemoryBudget,
+        res: &mut crate::budget::MemoryReservation,
     ) -> Result<Option<PeriodRows>> {
         crate::bounds::check_range(rows.start, rows.end, self.len(), "period_rows range")?;
         let IndexKind::Datetime(labels, tz) = self.kind() else {
@@ -74,17 +74,14 @@ impl Index {
             if count == 0 {
                 return Err(VolasError::Key(format!("label {text:?} not found")));
             }
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("datetime label positions");
-            let mut positions = sink.vec::<usize>(count)?;
+            let mut positions =
+                crate::budget::try_alloc_exact_vec::<usize>(count, res, "datetime label positions")?;
             for (i, &ns) in slice.iter().enumerate() {
                 if ns >= lo && ns < hi {
-                    positions.try_push(i, &mut sink)?;
+                    positions.push(i);
                 }
             }
-            drop(sink);
-            scope.commit();
-            Ok(Some(PeriodRows::Positions(positions.into_parts().0)))
+            Ok(Some(PeriodRows::Positions(positions)))
         }
     }
 }
@@ -103,30 +100,31 @@ mod tests {
             parse_ns("2024-02-01 00:00:00").unwrap(),
         ];
         let idx = Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap();
-        let mut budget = crate::MemoryBudget::tracked();
+        let budget = crate::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "period_rows").unwrap();
         assert_eq!(
-            idx.period_rows_in_budget("2024-01", PeriodGranularity::YearMonth, 0..4, &mut budget).unwrap(),
+            idx.period_rows_funded("2024-01", PeriodGranularity::YearMonth, 0..4, &mut res).unwrap(),
             Some(PeriodRows::Range(1..3))
         );
         assert_eq!(
-            idx.period_rows_in_budget("2024-01", PeriodGranularity::YearMonth, 1..4, &mut budget).unwrap(),
+            idx.period_rows_funded("2024-01", PeriodGranularity::YearMonth, 1..4, &mut res).unwrap(),
             Some(PeriodRows::Range(0..2))
         );
         assert_eq!(
-            idx.period_rows_in_budget("2024-01-15", PeriodGranularity::YearMonth, 0..4, &mut budget).unwrap(),
+            idx.period_rows_funded("2024-01-15", PeriodGranularity::YearMonth, 0..4, &mut res).unwrap(),
             None
         );
         assert_eq!(
-            idx.period_rows_in_budget("2024-01-15", PeriodGranularity::Second, 0..4, &mut budget).unwrap(),
+            idx.period_rows_funded("2024-01-15", PeriodGranularity::Second, 0..4, &mut res).unwrap(),
             Some(PeriodRows::Range(2..3))
         );
         assert!(matches!(
-            idx.period_rows_in_budget("2025", PeriodGranularity::YearMonth, 0..4, &mut budget),
+            idx.period_rows_funded("2025", PeriodGranularity::YearMonth, 0..4, &mut res),
             Err(VolasError::Key(_))
         ));
         let int_idx = Index::new(None, IndexKind::Range { start: 0, len: 3 }).unwrap();
         assert_eq!(
-            int_idx.period_rows_in_budget("2024", PeriodGranularity::YearMonth, 0..3, &mut budget).unwrap(),
+            int_idx.period_rows_funded("2024", PeriodGranularity::YearMonth, 0..3, &mut res).unwrap(),
             None
         );
     }

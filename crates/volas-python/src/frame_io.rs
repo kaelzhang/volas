@@ -389,7 +389,7 @@ impl PyDataFrame {
                 }
                 None => {
                     let out =
-                        volas_io::frame_to_csv_string_funded(df, &opts, &budget).map_err(pyerr)?;
+                        volas_io::frame_to_csv_string(df, &opts, &budget).map_err(pyerr)?;
                     Ok(Some(out))
                 }
             }

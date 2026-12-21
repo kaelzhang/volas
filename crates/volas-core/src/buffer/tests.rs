@@ -135,12 +135,10 @@ fn owned_basics() {
     assert_eq!(b.as_slice(), &[1.0, 2.0, 3.0]);
     assert_eq!(&*b, &[1.0, 2.0, 3.0]); // Deref
     assert!(Buffer::<f64>::from_vec(vec![]).is_empty());
-    let mut budget = crate::MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("owned_basics");
-    assert_eq!(Buffer::from(vec![1.0]).into_admitted_vec(&mut sink).unwrap().as_slice(), &[1.0]);
-    drop(sink);
-    scope.commit();
+    let budget = crate::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "owned_basics").unwrap();
+    assert_eq!(Buffer::from(vec![1.0]).try_into_vec_funded(&mut res, "owned_basics").unwrap().0.as_slice(), &[1.0]);
+    drop(res);
     assert_eq!(format!("{:?}", b), "[1.0, 2.0, 3.0]"); // Debug
     assert_eq!(b, b.clone()); // Clone + PartialEq (Owned)
 }
@@ -177,19 +175,16 @@ fn borrowed_write_materialises_cow() {
 
 #[test]
 fn borrowed_into_admitted_vec_copies() {
-    let mut budget = crate::MemoryBudget::tracked();
+    let budget = crate::MemoryBudget::tracked();
     {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("borrowed_copy");
-        assert_eq!(borrowed(vec![7.0, 8.0]).into_admitted_vec(&mut sink).unwrap().as_slice(), &[7.0, 8.0]);
-        // owned-but-shared into_admitted_vec clones (try_unwrap fails)
+        let mut res = budget.try_reserve(0, "borrowed_copy").unwrap();
+        assert_eq!(borrowed(vec![7.0, 8.0]).try_into_vec_funded(&mut res, "borrowed_copy").unwrap().0.as_slice(), &[7.0, 8.0]);
+        // owned-but-shared try_into_vec_funded clones (try_unwrap fails)
         let a = Buffer::from_vec(vec![5.0]);
         let _alias = a.clone();
-        assert_eq!(a.into_admitted_vec(&mut sink).unwrap().as_slice(), &[5.0]);
-        drop(sink);
-        scope.commit();
+        assert_eq!(a.try_into_vec_funded(&mut res, "borrowed_copy").unwrap().0.as_slice(), &[5.0]);
     }
-    assert_eq!(budget.ledger().report().committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 // --- the NaN fact: a stale `false` would hide a missing row, so every write

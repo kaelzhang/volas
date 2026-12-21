@@ -2,7 +2,7 @@
 
 //! Shared support for `IndicatorCodec::decode_state` decoder-boundary tests.
 //!
-//! Encodes real states through [`IndicatorCodec::encode_state`], exposes the
+//! Encodes real states through [`IndicatorCodec::encode_state_funded`], exposes the
 //! `VOLASIS1` payload words for targeted single-invariant mutation, and re-packs
 //! a structurally valid `VOLASIS1` envelope (valid magic, word count, and
 //! 24-word binding) so every test exercises semantic validation inside

@@ -7,7 +7,7 @@ use super::{
 use crate::buf::{drop_vec, f64_column_from_vec, finish_vec_buffer};
 use crate::missing::{classify_row, scatter_f64_column, KernelRow};
 use crate::{Clock, IndicatorOptions};
-use volas_core::budget::{try_alloc_exact_vec, BudgetArg, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
 use volas_core::Validity;
 
 struct ObservationPlanSummary {
@@ -110,14 +110,13 @@ impl WindowRequest {
         other: Option<&Column>,
         origin: usize,
         options: IndicatorOptions,
-        budget: &mut impl BudgetArg,
+        budget: &mut MemoryBudget,
     ) -> Result<Column> {
-        let budget = budget.ar7_budget();
         let request = self.with_indicator_options(options);
         if options.window_clock == Clock::Positions || matches!(request, Self::Ewm { .. }) {
-            return request.run_in_budget(source, other, origin, &budget);
+            return request.run_in_budget(source, other, origin, budget);
         }
-        request.run_observation_trailing(source, other, origin, &budget)
+        request.run_observation_trailing(source, other, origin, budget)
     }
 
     fn run_observation_trailing(

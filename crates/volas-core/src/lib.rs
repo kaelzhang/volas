@@ -15,14 +15,9 @@ pub use coords::{ColPos, InstantNs, PhysicalRow};
 extern crate self as volas_core;
 
 pub mod budget;
-pub mod materialization;
 #[cfg(feature = "test-support")]
-pub use materialization::test_support;
-pub use materialization::{
-    AdmittedArc, AdmittedDeque, AdmittedHashMap, AdmittedHashSet, AdmittedString, AdmittedVec,
-    AllocSink, AllocationOwner, BudgetLedgerHandle, BudgetScope, MemoryBudget, MemoryReport,
-    MemoryReservation, ServingLeases,
-};
+pub use budget::test_support;
+pub use budget::{HeldString, MemoryBudget, MemoryHold, MemoryReport, MemoryReservation};
 pub mod column;
 pub mod dataframe;
 pub mod datetime;
@@ -62,7 +57,7 @@ pub use volas_numeric::QuantileMethod;
 pub use column::selection::Replacement;
 pub use missing::{FloatFacts, FloatNaNMode, NanPolicy};
 pub use numeric::{binary_supertype, fits, Numeric};
-pub use validity::{AdmittedValidityBuilder, Bitmap, BitmapView, Validity, ValidityBuilder};
+pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
 pub use dataframe::{CellWrite, DataFrame, DuplicateKeep, SliceMode, StagedCellWrites};
 pub use dtype::DType;
 pub use error::{MemoryFailure, MemoryRefusalOrigin, Result, VolasError};

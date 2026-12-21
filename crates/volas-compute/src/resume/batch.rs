@@ -8,7 +8,7 @@ use super::{
     activity::RowInput, invalid_state, mavp,
     pipeline::{Pipeline, PipelineSpec, Projection},
     Activity, Body, IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState,
-    ReservationArg, StageSpecs,
+    StageSpecs,
 };
 use crate::buf::{
     alloc_filled, bool_column_from_vec, contiguous_input, dense_batch_output,
@@ -17,7 +17,7 @@ use crate::buf::{
 };
 use crate::missing::{validate_inputs_at, KernelClock};
 use crate::raw::indicators::MaStage;
-use volas_core::budget::{try_alloc_exact_vec, BudgetArg, MemoryBudget, MemoryReservation};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
 use volas_core::{Column, DType, NanPolicy, PhysicalRow, Reduction, Result, VolasError};
 use crate::Clock;
 
@@ -50,8 +50,8 @@ pub struct CapturePlan<'a> {
 }
 
 impl CapturePlan<'_> {
-    pub fn capture(self, res: &mut impl ReservationArg) -> Result<IndicatorCapture> {
-        res.with_ar7_reservation("indicator capture", |res| self.capture_in(res))
+    pub fn capture(self, res: &mut MemoryReservation) -> Result<IndicatorCapture> {
+        self.capture_in(res)
     }
 
     fn capture_in(self, res: &mut MemoryReservation) -> Result<IndicatorCapture> {
@@ -429,20 +429,18 @@ impl IndicatorCodec {
     }
 
     pub fn capture(&self, inputs: &[&Column], origin: usize, rows: Range<usize>,
-        res: &mut impl ReservationArg) -> Result<IndicatorState> {
-        res.with_ar7_reservation("indicator capture", |res| {
-            self.validate_inputs(inputs, origin, &rows)?;
-            if let Some(mut dense) = self.dense_mavp(inputs, origin, rows.clone(), res)? {
-                for _ in rows { dense.step(); }
-                let cursor = dense.cursor();
-                return Ok(self.assemble(cursor, dense.into_bank(res)?));
-            }
-            let mut state = self.start_prefix(origin + rows.start, rows.len(), res)?;
-            for row in rows {
-                state.step_columns(inputs, origin, row, res)?;
-            }
-            Ok(state)
-        })
+        res: &mut MemoryReservation) -> Result<IndicatorState> {
+        self.validate_inputs(inputs, origin, &rows)?;
+        if let Some(mut dense) = self.dense_mavp(inputs, origin, rows.clone(), res)? {
+            for _ in rows { dense.step(); }
+            let cursor = dense.cursor();
+            return Ok(self.assemble(cursor, dense.into_bank(res)?));
+        }
+        let mut state = self.start_prefix(origin + rows.start, rows.len(), res)?;
+        for row in rows {
+            state.step_columns(inputs, origin, row, res)?;
+        }
+        Ok(state)
     }
 
     fn dense_mavp<'a>(&self, inputs: &[&'a Column], origin: usize, rows: Range<usize>,
@@ -454,8 +452,7 @@ impl IndicatorCodec {
         Ok(None)
     }
 
-    pub fn column(&self, inputs: &[&Column], origin: PhysicalRow, budget: &mut impl BudgetArg) -> Result<Column> {
-        let budget = budget.ar7_budget(); // M26 compat
+    pub fn column(&self, inputs: &[&Column], origin: PhysicalRow, budget: &mut MemoryBudget) -> Result<Column> {
         let origin = origin.0;
         if let IndicatorKernel::TtmSqueeze { period, bb_mult, kc_mult, on } = self.kernel {
             if inputs.len() != 3 {
@@ -480,7 +477,7 @@ impl IndicatorCodec {
                 let period = codec.parameters().1;
                 if crate::missing::is_dense_within_band(column)
                     && dense_seed_admitted(data, period) {
-                    return dense_batch_output(len, period - 1, &budget, |res| {
+                    return dense_batch_output(len, period - 1, budget, |res| {
                         let mut values = alloc_filled(res, len, 0.0, "indicator column bytes")?;
                         codec.dense_values(data, values.as_mut_slice());
                         Ok(values)
@@ -489,11 +486,11 @@ impl IndicatorCodec {
             }
         }
         if crate::missing::is_dense_float(inputs[0]) {
-            if let Some(column) = self.contiguous_column(inputs, origin, &budget)? {
+            if let Some(column) = self.contiguous_column(inputs, origin, budget)? {
                 return Ok(column);
             }
         }
-        self.staged_column(inputs, origin, len, &budget)
+        self.staged_column(inputs, origin, len, budget)
     }
 
     fn staged_column(&self, inputs: &[&Column], origin: usize, len: usize, budget: &MemoryBudget) -> Result<Column> {

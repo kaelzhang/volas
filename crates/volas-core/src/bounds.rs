@@ -48,15 +48,6 @@ pub fn check_pos(pos: usize, len: usize, role: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate an inclusive start cursor `pos <= len`.
-#[inline]
-pub(crate) fn check_start(pos: usize, len: usize, what: &str) -> Result<()> {
-    if pos > len {
-        return Err(VolasError::Index(format!("{what} {pos} out of bounds for length {len}")));
-    }
-    Ok(())
-}
-
 /// Validate every position in `positions` is `< len`.
 #[inline]
 pub(crate) fn check_positions(

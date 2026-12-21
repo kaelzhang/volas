@@ -1,12 +1,12 @@
 //! Bound indicator state records. The layout is interpreted by the bound kernel.
 
-use volas_core::budget::{try_grow_exact_vec, MemoryBudget, MemoryReservation};
+use volas_core::budget::{try_grow_exact_vec, MemoryReservation};
 use volas_core::Result;
 
 use crate::buf::{alloc_filled, drop_vec};
 
 use super::{
-    BINDING, IndicatorCodec, IndicatorState, ReservationArg, Words, capacity_error, invalid_state,
+    BINDING, IndicatorCodec, IndicatorState, Words, capacity_error, invalid_state,
 };
 
 const MAGIC: &[u8; 8] = b"VOLASIS1";
@@ -46,29 +46,10 @@ impl IndicatorCodec {
         result
     }
 
-    // M26 compat: deleted in Step 10 Contract
-    pub fn encode_state(
-        &self,
-        state: &IndicatorState,
-        out: &mut volas_core::materialization::AdmittedVec<u8>,
-        sink: &mut volas_core::materialization::AllocSink<'_, '_>,
-    ) -> Result<()> {
-        let budget = MemoryBudget::try_tracked_with_quantum(1)?;
-        let mut res = budget.try_reserve(0, "indicator state record")?;
-        let mut buf = Vec::new();
-        let encoded = self.encode_state_funded(state, &mut buf, &mut res);
-        let result = encoded.and_then(|()| {
-            out.try_reserve_exact(buf.len(), sink)?;
-            out.try_extend_from_slice(&buf, sink)
-        });
-        drop_vec(buf, &mut res);
-        result
-    }
-
     pub fn decode_state(
         &self,
         bytes: &[u8],
-        res: &mut impl ReservationArg,
+        res: &mut MemoryReservation,
     ) -> Result<IndicatorState> {
         self.decode_state_with_mavp_source(bytes, None, res)
     }
@@ -77,34 +58,32 @@ impl IndicatorCodec {
         &self,
         bytes: &[u8],
         source: Option<&super::MavpSource>,
-        res: &mut impl ReservationArg,
+        res: &mut MemoryReservation,
     ) -> Result<IndicatorState> {
-        res.with_ar7_reservation("indicator state", |res| {
-            let (header, payload) = bytes.split_at_checked(RECORD_HEADER).ok_or_else(invalid_state)?;
-            if &header[..MAGIC.len()] != MAGIC {
-                return Err(invalid_state());
-            }
-            let header = &header[MAGIC.len()..];
-            let count = usize::try_from(read_word(header, 0)).map_err(|_| invalid_state())?;
-            if count.checked_mul(WORD_BYTES) != Some(payload.len())
-                || self.binding.iter().enumerate().any(|(i, value)| value.to_bits() != read_word(header, i + 1))
-            {
-                return Err(invalid_state());
-            }
-            let at = |i| f64::from_bits(read_word(payload, i));
-            self.inspect_words(count, at)?;
-            let reader = Words { at: &at, start: 0, len: count };
-            if let Some(source) = source {
-                if let Some(specs @ super::StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
-                    if super::mavp::covered::Covered::is_record(reader) {
-                        let (cursor, state) =
-                            super::mavp::covered::Covered::decode(self, specs, reader, Some(source), res)?;
-                        return Ok(self.assemble(cursor, super::Body::MavpCovered(state)));
-                    }
+        let (header, payload) = bytes.split_at_checked(RECORD_HEADER).ok_or_else(invalid_state)?;
+        if &header[..MAGIC.len()] != MAGIC {
+            return Err(invalid_state());
+        }
+        let header = &header[MAGIC.len()..];
+        let count = usize::try_from(read_word(header, 0)).map_err(|_| invalid_state())?;
+        if count.checked_mul(WORD_BYTES) != Some(payload.len())
+            || self.binding.iter().enumerate().any(|(i, value)| value.to_bits() != read_word(header, i + 1))
+        {
+            return Err(invalid_state());
+        }
+        let at = |i| f64::from_bits(read_word(payload, i));
+        self.inspect_words(count, at)?;
+        let reader = Words { at: &at, start: 0, len: count };
+        if let Some(source) = source {
+            if let Some(specs @ super::StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
+                if super::mavp::covered::Covered::is_record(reader) {
+                    let (cursor, state) =
+                        super::mavp::covered::Covered::decode(self, specs, reader, Some(source), res)?;
+                    return Ok(self.assemble(cursor, super::Body::MavpCovered(state)));
                 }
             }
-            self.decode_words(reader, res)
-        })
+        }
+        self.decode_words(reader, res)
     }
 }
 
@@ -113,8 +92,8 @@ impl IndicatorState {
         self.cursor.next_row
     }
 
-    pub fn fork(&self, res: &mut impl ReservationArg) -> Result<Self> {
-        res.with_ar7_reservation("indicator state", |res| self.fork_in(res))
+    pub fn fork(&self, res: &mut MemoryReservation) -> Result<Self> {
+        self.fork_in(res)
     }
 
     pub(super) fn fork_in(&self, res: &mut MemoryReservation) -> Result<Self> {

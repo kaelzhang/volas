@@ -231,6 +231,109 @@ impl Column {
     }
 
     #[doc(hidden)]
+    pub fn paired_reduce_funded(
+        &self,
+        other: &Column,
+        operation: Reduction,
+        options: ReductionOptions,
+        budget: &Ar7Budget,
+    ) -> Result<Scalar> {
+        self.require_numeric()?;
+        other.require_numeric()?;
+        if !matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
+            return Err(VolasError::Shape("incorrect number of reduction operands".into()));
+        }
+        if self.len() != other.len() {
+            return Err(VolasError::Shape(format!(
+                "operands have unequal lengths: {} vs {}",
+                self.len(),
+                other.len()
+            )));
+        }
+        let classify = |row: usize| {
+            crate::missing::joint_cell_fact([
+                self.cell_fact_in_bounds(row),
+                other.cell_fact_in_bounds(row),
+            ])
+        };
+        let is_val = |f: crate::missing::JointCellFact| {
+            matches!(
+                f,
+                crate::missing::JointCellFact::Finite
+                    | crate::missing::JointCellFact::PositiveInfinity
+                    | crate::missing::JointCellFact::NegativeInfinity
+                    | crate::missing::JointCellFact::MixedInfinity
+            )
+        };
+        let (mut count, mut has_na, mut has_nan, mut has_inf) = (0usize, false, false, false);
+        for row in 0..self.len() {
+            match classify(row) {
+                crate::missing::JointCellFact::Na => has_na = true,
+                crate::missing::JointCellFact::Nan
+                    if options.nan_policy == crate::missing::NanPolicy::Omit => {}
+                crate::missing::JointCellFact::Nan => {
+                    has_nan = true;
+                    count += 1;
+                }
+                crate::missing::JointCellFact::Finite => count += 1,
+                _ => {
+                    has_inf = true;
+                    count += 1;
+                }
+            }
+        }
+        if let Some(special) = super::reduce::reduction_special(
+            DType::F64,
+            count,
+            has_na,
+            has_nan,
+            options,
+            operation.minimum_observations(),
+        )? {
+            if matches!(special, Scalar::NA(_))
+                && (self.dtype() == DType::I64 || other.dtype() == DType::I64)
+            {
+                for row in 0..self.len() {
+                    if is_val(classify(row)) {
+                        as_f64(self.numeric_scalar_at(row)?)?;
+                        as_f64(other.numeric_scalar_at(row)?)?;
+                    }
+                }
+            }
+            return Ok(special);
+        }
+        let mut scratch = budget.try_reserve(0, "paired reduction values")?;
+        let mut l_vals =
+            try_alloc_exact_vec::<f64>(count, &mut scratch, "paired reduction values")?;
+        let mut r_vals =
+            try_alloc_exact_vec::<f64>(count, &mut scratch, "paired reduction values")?;
+        for row in 0..self.len() {
+            if is_val(classify(row)) {
+                l_vals.push(as_f64(self.numeric_scalar_at(row)?)?);
+                r_vals.push(as_f64(other.numeric_scalar_at(row)?)?);
+            }
+        }
+        let spill = budget.try_spill_budget("paired reduction spill")?;
+        let spill_err = |_| budget.spill_refusal_error("paired reduction spill");
+        let value = if has_inf {
+            f64::NAN
+        } else {
+            match operation {
+                Reduction::Corr => moments::try_corr(&l_vals, &r_vals, &spill).map_err(spill_err)?,
+                Reduction::Cov { ddof } => {
+                    moments::try_cov(&l_vals, &r_vals, ddof, &spill).map_err(spill_err)?
+                }
+                _ => unreachable!("paired_reduce only supports Corr and Cov"),
+            }
+        };
+        drop(spill);
+        drop(l_vals);
+        drop(r_vals);
+        drop(scratch);
+        Ok(Scalar::F64(value))
+    }
+
+    #[doc(hidden)]
     pub fn reduce_extreme_funded(
         &self,
         max: bool,
@@ -355,10 +458,6 @@ impl Column {
         if rows == 0 {
             return Column::na_of_funded(dtype, 0, &mut res);
         }
-        let _acc_guard = budget.try_reserve(
-            sum_workspace(self.dtype(), reduction),
-            "exact reduction accumulator",
-        )?;
         let mut sum = SliceSum::default();
         let mut fold = FoldAccumulator::temporary(self.dtype(), reduction, options, &mut sum)?;
         fold.dtype = dtype;

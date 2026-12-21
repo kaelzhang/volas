@@ -2,23 +2,25 @@ use super::*;
 
 pub(crate) fn try_alloc_host_vec<T>(capacity: usize, role: &str) -> crate::Result<Vec<T>> {
     let bytes = std::alloc::Layout::array::<T>(capacity)
-        .map_err(|_| crate::materialization::capacity_overflow(role))?
+        .map_err(|_| crate::budget::capacity_overflow(role))?
         .size() as u128;
     let host = crate::host_memory();
     if bytes > u128::from(host) {
-        return Err(crate::VolasError::memory_failure(
+        return Err(crate::VolasError::quantized_memory_failure(
             format!(
                 "cannot reserve {capacity} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
             ),
-            false,
-            u128::from(host),
+            crate::MemoryRefusalOrigin::HostCap,
             bytes,
+            bytes,
+            0,
+            u128::from(host),
         ));
     }
     let mut values = Vec::new();
     values
         .try_reserve_exact(capacity)
-        .map_err(|_| crate::materialization::reservation_error(capacity, role))?;
+        .map_err(|_| crate::budget::reservation_error(capacity, role))?;
     Ok(values)
 }
 
@@ -43,15 +45,17 @@ impl BufferGrowth {
             Self::Reset => 0,
             Self::Grow(capacity) | Self::Copy(capacity) => capacity,
         };
-        use crate::materialization::AllocLayout as _;
-        match crate::materialization::BufferLayout::<T>::new(capacity).exact_bytes() {
-            Ok(bytes) => Ok(bytes),
-            Err(crate::VolasError::Overflow(_)) if capacity <= crate::bounds::MAX_ROWS + 1 => {
-                Ok((capacity as u128)
-                    .saturating_mul(std::mem::size_of::<T>() as u128)
-                    .saturating_add(Buffer::<T>::VEC_OWNER_BYTES as u128))
+        let payload = match std::alloc::Layout::array::<T>(capacity) {
+            Ok(layout) => layout.size() as u128,
+            Err(_) if capacity <= crate::bounds::MAX_ROWS + 1 => {
+                (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128)
             }
-            Err(err) => Err(err),
+            Err(_) => return Err(crate::budget::capacity_overflow("column growth")),
+        };
+        if capacity == 0 {
+            Ok(0)
+        } else {
+            Ok(payload.saturating_add(Buffer::<T>::VEC_OWNER_BYTES as u128))
         }
     }
 }
@@ -99,31 +103,6 @@ impl<T: Element + Clone> Buffer<T> {
     #[inline]
     pub(crate) fn is_reserved_from(&self, from: usize, additional: usize) -> bool {
         self.has_tail(additional) && (self.is_exclusive_from(from) || self.is_sole_owner())
-    }
-
-    pub(crate) fn try_reserve_from_in(
-        &mut self, from: usize, additional: usize, sink: &mut crate::materialization::AllocSink<'_, '_>,
-    ) -> crate::Result<()> {
-        if self.is_reserved_from(from, additional) {
-            return Ok(());
-        }
-        let capacity = match self.plan_growth(additional)? {
-            BufferGrowth::Reset => {
-                self.with_sole_vec(|_| ()).expect("reset requires the sole buffer owner");
-                return Ok(());
-            }
-            BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
-        };
-        let mut growth_sink = sink.with_role("column growth");
-        let mut values = growth_sink.vec(capacity)?;
-        values.try_extend_from_slice(self.as_slice(), &mut growth_sink)?;
-        let output = growth_sink.buffer(values)?;
-        drop(growth_sink);
-        output.facts.update(u64::MAX, self.facts.load());
-        if output.nan_state() == IMMUTABLE_UNKNOWN { output.set_nan_state(UNKNOWN); }
-        if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN { output.set_input_state(UNKNOWN); }
-        *self = output;
-        Ok(())
     }
 
     pub(crate) fn try_reserve_from_funded(
@@ -174,33 +153,6 @@ impl<T: Element + Clone> Buffer<T> {
         let mut values = try_alloc_host_vec::<T>(source.len(), "buffer slice values")?;
         values.extend_from_slice(source);
         let out = Buffer::from_vec(values);
-        out.set_nan_state(nan);
-        out.set_input_state(self.subrange_input_state());
-        Ok(out)
-    }
-
-    /// Copy `[start, end)` into its own mutable owner with room for `spare` future
-    /// appends, funded from `sink` and preserving NaN/input facts.
-    pub(crate) fn try_slice_with_spare_in(
-        &self,
-        start: usize,
-        end: usize,
-        spare: usize,
-        sink: &mut crate::materialization::AllocSink<'_, '_>,
-    ) -> crate::Result<Buffer<T>> {
-        let source = &self.as_slice()[start..end];
-        let total = source
-            .len()
-            .checked_add(spare)
-            .ok_or_else(|| crate::materialization::capacity_overflow("buffer slice values"))?;
-        let nan = if self.nan_state() == NO_NAN {
-            NO_NAN
-        } else {
-            UNKNOWN
-        };
-        let mut values = sink.vec::<T>(total)?;
-        values.try_extend_from_slice(source, sink)?;
-        let out = sink.buffer(values)?;
         out.set_nan_state(nan);
         out.set_input_state(self.subrange_input_state());
         Ok(out)
@@ -293,12 +245,12 @@ impl<T: Element + Clone> Buffer<T> {
         let needed = self
             .len
             .checked_add(additional)
-            .ok_or_else(|| crate::materialization::capacity_overflow("column growth"))?;
+            .ok_or_else(|| crate::budget::capacity_overflow("column growth"))?;
         // Preserve the spare of the amortized Vec growth policy while making the
         // requested allocation size explicit, including its initial capacity.
         let grow = |capacity, needed| {
             let initial = if std::mem::size_of::<T>() == 1 { 8 } else { 4 };
-            crate::materialization::growth_capacity(capacity, needed).max(initial)
+            crate::budget::growth_capacity(capacity, needed).max(initial)
         };
         Ok(if sole_owner {
             let capacity = self.capacity();
@@ -306,7 +258,7 @@ impl<T: Element + Clone> Buffer<T> {
                 BufferGrowth::Reset
             } else {
                 let capacity = grow(capacity, needed);
-                if self.owner.allocation().is_some_and(|owner| owner.values_owner.is_tracked()) {
+                if self.owner.allocation().is_some_and(|owner| !owner.ar7_hold.is_empty()) {
                     BufferGrowth::Copy(capacity)
                 } else {
                     BufferGrowth::Grow(capacity)

@@ -94,7 +94,12 @@ fn float64_column_exports_keep_missing_and_float_bits() {
         Column::i64_from_options([Some(1 << 53), None, Some(-2)]),
         Column::bool_from_options([None, Some(false), Some(true)]),
         { let values = vec![1, i64::MIN, 3]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
-        Column::str_from_options_in_budget([Some("text".into()), None, Some("".into())], &mut volas_core::MemoryBudget::tracked()).unwrap(),
+        {
+            let budget = volas_core::MemoryBudget::tracked_with_quantum(1);
+            let mut res = budget.try_reserve(0, "str").unwrap();
+            Column::str_from_options_funded([Some("text"), None, Some("")].into_iter(), &mut res)
+                .unwrap()
+        },
     ];
     let names = (0..cols.len()).map(|i| format!("c{i}")).collect();
     let df = DataFrame::new(names, cols.clone(), None).unwrap();

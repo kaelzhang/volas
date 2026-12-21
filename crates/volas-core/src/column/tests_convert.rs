@@ -75,45 +75,45 @@ fn exact_int_float_ordering() {
 #[test]
 fn convert_lossless_to_floats() {
     use DType::{F32, F64};
-    let mut b = MemoryBudget::tracked();
+    let b = MemoryBudget::tracked();
     let ints = Column::i64_masked(vec![1, 0], Validity::from_valid_iter(2, [true, false]).unwrap());
-    let f = ints.convert_lossless(F64, &mut b).unwrap();
+    let f = ints.convert_lossless_funded(F64, &b).unwrap();
     assert!(f.equals(&nullable_f64([Some(1.0), None])));
-    assert!(precision_err(Column::i64(vec![B]).convert_lossless(F64, &mut b)));
-    assert!(precision_err(Column::i64(vec![(1 << 24) + 1]).convert_lossless(F32, &mut b)));
-    assert!(Column::bool(vec![true]).convert_lossless(F32, &mut b).unwrap().equals(&Column::f32(vec![1.0])));
+    assert!(precision_err(Column::i64(vec![B]).convert_lossless_funded(F64, &b)));
+    assert!(precision_err(Column::i64(vec![(1 << 24) + 1]).convert_lossless_funded(F32, &b)));
+    assert!(Column::bool(vec![true]).convert_lossless_funded(F32, &b).unwrap().equals(&Column::f32(vec![1.0])));
     // float64 -> float32 rounds precision but never overflows to inf
-    assert!(overflow_err(Column::f64(vec![1e300]).convert_lossless(F32, &mut b)));
-    assert!(Column::f64(vec![f64::NAN]).convert_lossless(F32, &mut b).unwrap().equals(&Column::f32(vec![f32::NAN])));
-    assert_eq!(Column::f32(vec![0.5]).convert_lossless(F64, &mut b).unwrap(), Column::f64(vec![0.5]));
+    assert!(overflow_err(Column::f64(vec![1e300]).convert_lossless_funded(F32, &b)));
+    assert!(Column::f64(vec![f64::NAN]).convert_lossless_funded(F32, &b).unwrap().equals(&Column::f32(vec![f32::NAN])));
+    assert_eq!(Column::f32(vec![0.5]).convert_lossless_funded(F64, &b).unwrap(), Column::f64(vec![0.5]));
     // same dtype: shared as-is
-    assert_eq!(Column::f64(vec![2.0]).convert_lossless(F64, &mut b).unwrap(), Column::f64(vec![2.0]));
+    assert_eq!(Column::f64(vec![2.0]).convert_lossless_funded(F64, &b).unwrap(), Column::f64(vec![2.0]));
 }
 
 #[test]
 fn convert_lossless_to_ints() {
     use DType::{I32, I64};
-    let mut b = MemoryBudget::tracked();
+    let b = MemoryBudget::tracked();
     let f = nullable_f64([Some(2.0), None]);
-    assert!(invalid_cast_err(Column::f64(vec![f64::NAN]).convert_lossless(I64, &mut b)));
-    let i = f.convert_lossless(I64, &mut b).unwrap();
+    assert!(invalid_cast_err(Column::f64(vec![f64::NAN]).convert_lossless_funded(I64, &b)));
+    let i = f.convert_lossless_funded(I64, &b).unwrap();
     assert_eq!(i.as_i64().unwrap()[0], 2);
     assert!(!i.is_valid(1));
-    assert!(precision_err(Column::f64(vec![2.5]).convert_lossless(I64, &mut b)));
-    assert!(overflow_err(Column::f64(vec![1e20]).convert_lossless(I64, &mut b)));
-    assert!(overflow_err(Column::i64(vec![1 << 40]).convert_lossless(I32, &mut b)));
-    assert!(overflow_err(Column::f32(vec![3e9]).convert_lossless(I32, &mut b)));
-    assert_eq!(Column::i64(vec![7]).convert_lossless(I32, &mut b).unwrap(), Column::i32(vec![7]));
-    assert_eq!(Column::bool(vec![true]).convert_lossless(I64, &mut b).unwrap(), Column::i64(vec![1]));
+    assert!(precision_err(Column::f64(vec![2.5]).convert_lossless_funded(I64, &b)));
+    assert!(overflow_err(Column::f64(vec![1e20]).convert_lossless_funded(I64, &b)));
+    assert!(overflow_err(Column::i64(vec![1 << 40]).convert_lossless_funded(I32, &b)));
+    assert!(overflow_err(Column::f32(vec![3e9]).convert_lossless_funded(I32, &b)));
+    assert_eq!(Column::i64(vec![7]).convert_lossless_funded(I32, &b).unwrap(), Column::i32(vec![7]));
+    assert_eq!(Column::bool(vec![true]).convert_lossless_funded(I64, &b).unwrap(), Column::i64(vec![1]));
 }
 
 #[test]
 fn convert_lossless_rejects_other_kinds() {
-    let mut b = MemoryBudget::tracked();
-    assert!(dtype_err(Column::str(vec!["1".into()]).convert_lossless(DType::F64, &mut b)));
-    assert!(dtype_err(Column::i64(vec![1]).convert_lossless(DType::Bool, &mut b)));
-    assert!(dtype_err(Column::datetime(vec![1]).unwrap().convert_lossless(DType::I32, &mut b)));
-    assert!(dtype_err(Column::f64(vec![1.0]).convert_lossless(DType::Utf8, &mut b)));
+    let b = MemoryBudget::tracked();
+    assert!(dtype_err(Column::str(vec!["1".into()]).convert_lossless_funded(DType::F64, &b)));
+    assert!(dtype_err(Column::i64(vec![1]).convert_lossless_funded(DType::Bool, &b)));
+    assert!(dtype_err(Column::datetime(vec![1]).unwrap().convert_lossless_funded(DType::I32, &b)));
+    assert!(dtype_err(Column::f64(vec![1.0]).convert_lossless_funded(DType::Utf8, &b)));
 }
 
 #[test]
@@ -136,21 +136,21 @@ fn astype_never_saturates() {
 #[test]
 fn convert_lossless_infinities_to_ints_raise_overflow() {
     use DType::{I32, I64};
-    let mut b = MemoryBudget::tracked();
+    let b = MemoryBudget::tracked();
     assert!(matches!(
-        Column::f64(vec![f64::INFINITY]).convert_lossless(I64, &mut b),
+        Column::f64(vec![f64::INFINITY]).convert_lossless_funded(I64, &b),
         Err(VolasError::Overflow(ref msg)) if msg == "inf is out of the int64 range"
     ));
     assert!(matches!(
-        Column::f64(vec![f64::NEG_INFINITY]).convert_lossless(I64, &mut b),
+        Column::f64(vec![f64::NEG_INFINITY]).convert_lossless_funded(I64, &b),
         Err(VolasError::Overflow(ref msg)) if msg == "-inf is out of the int64 range"
     ));
     assert!(matches!(
-        Column::f64(vec![f64::INFINITY]).convert_lossless(I32, &mut b),
+        Column::f64(vec![f64::INFINITY]).convert_lossless_funded(I32, &b),
         Err(VolasError::Overflow(ref msg)) if msg == "inf is out of the int32 range"
     ));
     assert!(matches!(
-        Column::f32(vec![f32::NEG_INFINITY]).convert_lossless(I32, &mut b),
+        Column::f32(vec![f32::NEG_INFINITY]).convert_lossless_funded(I32, &b),
         Err(VolasError::Overflow(ref msg)) if msg == "-inf is out of the int32 range"
     ));
 }
@@ -159,31 +159,31 @@ fn convert_lossless_infinities_to_ints_raise_overflow() {
 fn convert_lossless_and_assignable_enforce_caller_budget() {
     let source = Column::i64(vec![1; 1024]);
     let target = Column::f64(vec![0.0; 1024]);
-    let mut tiny = MemoryBudget::with_cap(128);
+    let tiny = MemoryBudget::with_cap_and_quantum(128, 1);
     let err = source
-        .convert_lossless(DType::F64, &mut tiny)
+        .convert_lossless_funded(DType::F64, &tiny)
         .expect_err("convert_lossless must refuse output past caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
-    assert_eq!(tiny.ledger().committed(), 0, "refused conversion must not charge budget");
+    assert_eq!(tiny.report().reserved_bytes, 0, "refused conversion must not charge budget");
 
-    let mut tiny = MemoryBudget::with_cap(128);
-    let err = target
-        .assignable(&source, &mut tiny)
+    let tiny = MemoryBudget::with_cap_and_quantum(128, 1);
+    let err = source
+        .convert_lossless_funded(target.dtype(), &tiny)
         .expect_err("assignable must refuse conversion past caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
-    assert_eq!(tiny.ledger().committed(), 0, "refused assignable conversion must not charge budget");
+    assert_eq!(tiny.report().reserved_bytes, 0, "refused assignable conversion must not charge budget");
 }
 
 #[test]
 fn convert_lossless_and_plan_append_roll_back_budget_on_error() {
-    let mut budget = MemoryBudget::with_cap(64 * 1024);
+    let budget = MemoryBudget::with_cap_and_quantum(64 * 1024, 1);
     let err = Column::f64(vec![1.5; 256])
-        .convert_lossless(DType::I64, &mut budget)
+        .convert_lossless_funded(DType::I64, &budget)
         .unwrap_err();
     assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err}");
-    assert_eq!(budget.ledger().committed(), 0, "failed convert_lossless must roll back budget");
+    assert_eq!(budget.report().reserved_bytes, 0, "failed convert_lossless must roll back budget");
 
-    let target_i64 = crate::DataFrame::new(
+    let mut target_i64 = crate::DataFrame::new(
         vec!["x".into()],
         vec![Column::i64(vec![1])],
         Some(crate::Index::new(None, crate::IndexKind::Datetime(vec![100].into(), crate::Tz::Utc)).unwrap()),
@@ -196,11 +196,11 @@ fn convert_lossless_and_plan_append_roll_back_budget_on_error() {
             crate::IndexKind::Datetime((200..328).collect::<Vec<_>>().into(), crate::Tz::Utc),
         ).unwrap()),
     ).unwrap();
-    let err = target_i64.plan_append_in_window(&bad_cast, 0, 0, &mut budget).err().expect("cast must fail");
+    let err = target_i64.append_in_window_funded(&bad_cast, 0, 0, &budget).expect_err("cast must fail");
     assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err}");
-    assert_eq!(budget.ledger().committed(), 0, "failed admit_rows cast must roll back budget");
+    assert_eq!(budget.report().reserved_bytes, 0, "failed admit_rows cast must roll back budget");
 
-    let target_f64 = crate::DataFrame::new(
+    let mut target_f64 = crate::DataFrame::new(
         vec!["x".into()],
         vec![Column::f64(vec![1.0, 2.0])],
         Some(crate::Index::new(None, crate::IndexKind::Datetime(vec![100, 200].into(), crate::Tz::Utc)).unwrap()),
@@ -213,7 +213,7 @@ fn convert_lossless_and_plan_append_roll_back_budget_on_error() {
             crate::IndexKind::Datetime((1..129).collect::<Vec<_>>().into(), crate::Tz::Utc),
         ).unwrap()),
     ).unwrap();
-    let err = target_f64.plan_append_in_window(&out_of_order, 0, 0, &mut budget).err().expect("row_plan must fail");
+    let err = target_f64.append_in_window_funded(&out_of_order, 0, 0, &budget).expect_err("row_plan must fail");
     assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err}");
-    assert_eq!(budget.ledger().committed(), 0, "failed row_plan must roll back admit_rows budget");
+    assert_eq!(budget.report().reserved_bytes, 0, "failed row_plan must roll back admit_rows budget");
 }

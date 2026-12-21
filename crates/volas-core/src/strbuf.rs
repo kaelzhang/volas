@@ -35,51 +35,6 @@ pub struct StrBuffer {
 }
 
 impl StrBuffer {
-    pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
-        let (offsets, data) = self.buffers();
-        offsets.admit_storage_in(scope)?;
-        data.admit_storage_in(scope)
-    }
-
-    pub(crate) fn build_in<'a>(
-        rows: usize,
-        bytes: usize,
-        cells: impl Iterator<Item = Result<&'a str>>,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Self> {
-        let count = rows
-            .checked_add(1)
-            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-        let mut off_sink = sink.with_role("string record offsets");
-        let mut offsets = off_sink.vec(count)?;
-        offsets.try_push(0, &mut off_sink)?;
-        drop(off_sink);
-        let mut data_sink = sink.with_role("string bytes");
-        let mut data = data_sink.vec(bytes)?;
-        for cell in cells {
-            data.try_extend_from_slice(cell?.as_bytes(), &mut data_sink)?;
-            let offset = i64::try_from(data.len())
-                .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-            let mut off_sink = data_sink.with_role("string record offsets");
-            offsets.try_push(offset, &mut off_sink)?;
-            drop(off_sink);
-        }
-        drop(data_sink);
-        Self::from_admitted_parts_in(offsets, data, sink)
-    }
-
-    pub(crate) fn from_admitted_parts_in(
-        offsets: crate::materialization::AdmittedVec<i64>,
-        data: crate::materialization::AdmittedVec<u8>,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Self> {
-        let mut hdr_sink = sink.with_role("buffer owner");
-        let offsets = hdr_sink.buffer(offsets)?;
-        let data = hdr_sink.buffer(data)?;
-        drop(hdr_sink);
-        Ok(Self { offsets, data })
-    }
-
     /// Build from borrowed slices after admitting total offset + UTF-8 bytes
     /// against the host's physical memory and reserving storage fallibly.
     #[doc(hidden)]
@@ -91,29 +46,6 @@ impl StrBuffer {
             builder.push(s);
         }
         Ok(builder.finish())
-    }
-
-    /// `count` empty string cells with zero payload bytes (used for all-NA columns),
-    /// funded on `sink`.
-    #[cfg(test)]
-    pub(crate) fn empty_cells_in(
-        count: usize,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<Self> {
-        let offsets_len = count
-            .checked_add(1)
-            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-        let mut off_sink = sink.with_role("string offsets");
-        let mut offsets = off_sink.vec(offsets_len)?;
-        for _ in 0..offsets_len {
-            offsets.try_push(0i64, &mut off_sink)?;
-        }
-        let offsets = off_sink.buffer(offsets)?;
-        drop(off_sink);
-        Ok(StrBuffer {
-            offsets,
-            data: Buffer::empty(),
-        })
     }
 
     /// Build from owned `String`s.
@@ -336,34 +268,7 @@ impl StrBuffer {
         })
     }
 
-    /// A contiguous sub-range `[start, end)` funded on `sink`.
-    pub(crate) fn slice_in(
-        &self,
-        start: usize,
-        end: usize,
-        sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<StrBuffer> {
-        let off = self.offsets.as_slice();
-        let count = end - start;
-        let base = off[start];
-        let byte_start = base as usize;
-        let byte_end = off[end] as usize;
-        let byte_len = byte_end - byte_start;
-        let mut off_sink = sink.with_role("string offsets");
-        let mut offsets = off_sink.vec(count + 1)?;
-        offsets.try_push(0, &mut off_sink)?;
-        for &o in &off[start + 1..=end] {
-            offsets.try_push(o - base, &mut off_sink)?;
-        }
-        drop(off_sink);
-        let mut data_sink = sink.with_role("string bytes");
-        let mut data = data_sink.vec(byte_len)?;
-        data.try_extend_from_slice(&self.data.as_slice()[byte_start..byte_end], &mut data_sink)?;
-        drop(data_sink);
-        Self::from_admitted_parts_in(offsets, data, sink)
-    }
-
-    /// Whether [`prepare_growth`](Self::prepare_growth) has nothing to reserve.
+    /// Whether [`prepare_growth_ar7`](Self::prepare_growth_ar7) has nothing to reserve.
     #[inline]
     pub(crate) fn is_growth_prepared(&self, rows: usize, bytes: usize, replaces: bool) -> bool {
         let cells = self.len();
@@ -380,34 +285,9 @@ impl StrBuffer {
 
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
-        let mut budget = crate::MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        self.prepare_growth_funded(rows, bytes, replaces, &mut scope)?;
-        scope.commit();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_growth_funded(
-        &mut self, rows: usize, bytes: usize, replaces: bool, scope: &mut crate::BudgetScope<'_>,
-    ) -> Result<()> {
-        let mut sink = scope.sink("string growth");
-        self.prepare_growth_in(rows, bytes, replaces, &mut sink)?;
-        Ok(())
-    }
-
-    pub(crate) fn prepare_growth_in(
-        &mut self, rows: usize, bytes: usize, replaces: bool, sink: &mut crate::AllocSink<'_, '_>,
-    ) -> Result<()> {
-        let cells = self.len();
-        let last = if replaces && cells > 0 { cells - 1 } else { cells };
-        crate::column::capacity::reserve_buffer_in(&mut self.offsets, last + 1, rows, sink)?;
-        if self.releases_empty_payload(rows, bytes, replaces) {
-            self.data = Buffer::empty();
-            return Ok(());
-        }
-        let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
-        crate::column::capacity::reserve_buffer_in(&mut self.data, start, bytes, sink)
+        let budget = crate::budget::MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "string growth")?;
+        self.prepare_growth_ar7(rows, bytes, replaces, &mut res)
     }
 
     /// Append the cells of `items` **in place** — the offset and data buffers grow past
@@ -570,24 +450,26 @@ impl StrBufferBuilder {
     pub fn try_with_total(n: usize, data_bytes: u128) -> Result<Self> {
         let offsets_len = n
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+            .ok_or_else(|| crate::budget::capacity_overflow("string offsets"))?;
         let data_len = usize::try_from(data_bytes)
-            .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
+            .map_err(|_| crate::budget::capacity_overflow("string bytes"))?;
         let offsets_bytes = std::alloc::Layout::array::<i64>(offsets_len)
-            .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?
+            .map_err(|_| crate::budget::capacity_overflow("string offsets"))?
             .size() as u128;
         let total = offsets_bytes
             .checked_add(data_bytes)
-            .ok_or_else(|| crate::materialization::capacity_overflow("string bytes"))?;
+            .ok_or_else(|| crate::budget::capacity_overflow("string bytes"))?;
         let host = crate::host_memory();
         if total > u128::from(host) {
-            return Err(VolasError::memory_failure(
+            return Err(VolasError::quantized_memory_failure(
                 format!(
                     "cannot reserve {n} string bytes: {total} bytes exceed the host's physical memory of {host} bytes"
                 ),
-                false,
-                u128::from(host),
+                crate::MemoryRefusalOrigin::HostCap,
                 total,
+                total,
+                0,
+                u128::from(host),
             ));
         }
         Self::try_with_capacities_admitted(n, data_len)
@@ -596,15 +478,15 @@ impl StrBufferBuilder {
     pub(crate) fn try_with_capacities_admitted(n: usize, data_len: usize) -> Result<Self> {
         let offsets_len = n
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+            .ok_or_else(|| crate::budget::capacity_overflow("string offsets"))?;
         let mut offsets = Vec::new();
         offsets
             .try_reserve_exact(offsets_len)
-            .map_err(|_| crate::materialization::reservation_error(offsets_len, "string offsets"))?;
+            .map_err(|_| crate::budget::reservation_error(offsets_len, "string offsets"))?;
         offsets.push(0);
         let mut data = Vec::new();
         data.try_reserve_exact(data_len)
-            .map_err(|_| crate::materialization::reservation_error(data_len, "string bytes"))?;
+            .map_err(|_| crate::budget::reservation_error(data_len, "string bytes"))?;
         Ok(StrBufferBuilder { offsets, data })
     }
     /// Reserve exactly `n` cells of `bytes` UTF-8 bytes, or fail — never abort — when
@@ -637,22 +519,6 @@ impl StrBufferBuilder {
             + self.data.capacity() as u128
     }
 
-    /// Grow into a caller's streaming budget. `live_bytes` includes the
-    /// builder's current capacities and all other live working buffers.
-    pub fn try_push_in_budget(
-        &mut self,
-        s: &str,
-        budget: &mut crate::MemoryBudget,
-        live_bytes: u128,
-    ) -> Result<()> {
-        let before = self.capacity_bytes();
-        reserve_streaming(&mut self.offsets, 1, budget, live_bytes, "string offsets")?;
-        let live_bytes = live_bytes + (self.capacity_bytes() - before);
-        reserve_streaming(&mut self.data, s.len(), budget, live_bytes, "string bytes")?;
-        self.push(s);
-        Ok(())
-    }
-
     pub fn finish(self) -> StrBuffer {
         StrBuffer {
             offsets: Buffer::from_vec(self.offsets),
@@ -670,53 +536,27 @@ fn reserve_streaming_host<T>(
     let len = values.len();
     let required = len
         .checked_add(additional)
-        .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
+        .ok_or_else(|| crate::budget::capacity_overflow(role))?;
     if required > values.capacity() {
-        let target = crate::materialization::growth_capacity(values.capacity(), required);
+        let target = crate::budget::growth_capacity(values.capacity(), required);
         let total = live_bytes
             .saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128));
         let host = crate::host_memory();
         if total > u128::from(host) {
-            return Err(VolasError::memory_failure(
+            return Err(VolasError::quantized_memory_failure(
                 format!(
                     "cannot reserve {target} {role}: {total} bytes exceed the host's physical memory of {host} bytes"
                 ),
-                false,
-                u128::from(host),
+                crate::MemoryRefusalOrigin::HostCap,
                 total,
+                total,
+                0,
+                u128::from(host),
             ));
         }
         values
             .try_reserve_exact(target - len)
-            .map_err(|_| crate::materialization::reservation_error(target - len, role))?;
-    }
-    Ok(())
-}
-
-fn reserve_streaming<T>(
-    values: &mut Vec<T>,
-    additional: usize,
-    budget: &mut crate::MemoryBudget,
-    live_bytes: u128,
-    role: &'static str,
-) -> Result<()> {
-    let len = values.len();
-    let required = len
-        .checked_add(additional)
-        .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
-    if required > values.capacity() {
-        let target = crate::materialization::growth_capacity(values.capacity(), required);
-        let peak = live_bytes
-            .saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128));
-        let mut scope = budget.scope();
-        let mut sink = scope.sink(role);
-        let _guard = sink.reserve(target, peak)?;
-        values
-            .try_reserve_exact(target - len)
-            .map_err(|_| crate::materialization::reservation_error(target - len, role))?;
-        drop(_guard);
-        drop(sink);
-        scope.commit();
+            .map_err(|_| crate::budget::reservation_error(target - len, role))?;
     }
     Ok(())
 }
@@ -847,13 +687,9 @@ mod tests {
     #[test]
     fn empty_cells_past_host_memory_and_usize_max_are_refused() {
         let empty_cells = |count: usize| -> Result<StrBuffer> {
-            let mut budget = crate::MemoryBudget::tracked();
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("string offsets");
-            let out = StrBuffer::empty_cells_in(count, &mut sink)?;
-            drop(sink);
-            scope.commit();
-            Ok(out)
+            let budget = crate::MemoryBudget::tracked();
+            let mut res = budget.try_reserve(0, "string offsets")?;
+            StrBuffer::try_empty_cells_funded(count, &mut res)
         };
         let host = crate::host_memory();
         let host_bytes = u128::from(host);
@@ -861,7 +697,7 @@ mod tests {
         assert!(matches!(
             empty_cells(over),
             Err(VolasError::Memory(failure))
-                if !failure.explicit_cap
+                if failure.origin == crate::MemoryRefusalOrigin::HostCap
                     && failure.limit_bytes == host_bytes
                     && failure.requested_bytes > host_bytes
         ));

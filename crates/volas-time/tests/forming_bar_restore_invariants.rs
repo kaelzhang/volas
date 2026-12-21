@@ -1,6 +1,6 @@
 //! Decoder-boundary invariant tests for `FormingBar::restore`.
 //!
-//! Each test encodes a valid `FormingBar` through `FormingBar::encode_state`,
+//! Each test encodes a valid `FormingBar` through `FormingBar::encode_state_funded`,
 //! mutates a single invariant in the decoded binary record, and verifies that
 //! `FormingBar::restore` returns the expected `TimeError` without leaking budget.
 

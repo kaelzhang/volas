@@ -3,7 +3,6 @@
 use std::ops::DerefMut;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
-use std::sync::Arc;
 
 /// A small inline lock for state owners whose cold path has a zero-allocation
 /// bound.
@@ -197,25 +196,9 @@ impl Drop for SpillAccountHandle {
     }
 }
 
-enum AccountRef {
-    Handle(SpillAccountHandle),
-    // Retained temporarily during M26 Expand–Migrate until AR7 Contract deletes it.
-    Arc(Arc<dyn SpillAccount>),
-}
-
-impl AccountRef {
-    #[inline]
-    fn as_account(&self) -> &dyn SpillAccount {
-        match self {
-            Self::Handle(handle) => handle.as_account(),
-            Self::Arc(arc) => arc.as_ref(),
-        }
-    }
-}
-
 /// The allowance shared by expansions within one request.
 pub struct SpillBudget {
-    account: Option<AccountRef>,
+    account: Option<SpillAccountHandle>,
     usage: StateLock<Usage>,
 }
 
@@ -325,18 +308,11 @@ impl SpillBudget {
         }
     }
 
-    pub fn with_account(account: std::sync::Arc<dyn SpillAccount>) -> Self {
-        Self {
-            account: Some(AccountRef::Arc(account)),
-            ..Self::new(u128::MAX)
-        }
-    }
-
     /// Construct a [`SpillBudget`] backed by a fallibly allocated
     /// [`SpillAccountHandle`].
     pub fn with_account_handle(account: SpillAccountHandle) -> Self {
         Self {
-            account: Some(AccountRef::Handle(account)),
+            account: Some(account),
             ..Self::new(u128::MAX)
         }
     }

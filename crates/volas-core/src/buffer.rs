@@ -36,12 +36,10 @@ use std::sync::Arc;
 
 #[path = "buffer/shared.rs"]
 mod shared;
-mod charge;
 #[path = "buffer/funded.rs"]
 mod funded;
 pub(crate) use capacity::try_alloc_host_vec;
-pub(crate) use charge::{OwnerVisit, StorageCharge};
-use crate::materialization::{AdmittedArc, AllocationOwner};
+use crate::budget::StateShare;
 use crate::missing::{self, scan_nan, InputFact};
 pub(crate) use shared::Appender;
 use shared::{Allocation, SharedAllocation};
@@ -54,26 +52,24 @@ enum Owner<T: Copy> {
     /// A volas-owned growable allocation, shared by every view cloned from it.
     Shared(SharedAllocation<T>),
     /// The guard of a zero-copy range of foreign memory.
-    Foreign(AdmittedArc<ForeignAllocation>),
+    Foreign(StateShare<ForeignAllocation>),
     /// An admitted immutable Rust-owned slab backing read-only column slices.
-    Slab(AdmittedArc<SlabAllocation<T>>),
+    Slab(StateShare<SlabAllocation<T>>),
 }
 
 struct SlabAllocation<T> {
     // Drop values before releasing their ledger debit.
     values: Vec<T>,
-    values_owner: AllocationOwner,
     ar7_hold: crate::budget::MemoryHold,
 }
 
 struct ForeignAllocation {
     // Field order is load-bearing (AR7 §5.2): foreign guards/keepalives drop
-    // strictly BEFORE `values_owner` and `ar7_class` refund any ledger debit.
+    // strictly BEFORE `ar7_class` refunds any ledger debit.
     #[allow(dead_code)]
     guard: Arc<dyn Any + Send + Sync>,
     #[allow(dead_code)]
     ar7_keepalive: crate::budget::KeepAlive,
-    values_owner: AllocationOwner,
     ar7_class: crate::budget::OwnerChargeClass,
     bytes: u128,
 }
@@ -235,16 +231,12 @@ impl<T: Element> Buffer<T> {
         Buffer::with(
             ptr,
             len,
-            Owner::Foreign(AdmittedArc::new_untracked(
-                ForeignAllocation {
-                    guard,
-                    ar7_keepalive: crate::budget::KeepAlive::empty(),
-                    values_owner: AllocationOwner::untracked("borrowed buffer values"),
-                    ar7_class: crate::budget::OwnerChargeClass::ExcludedProducer,
-                    bytes: len as u128 * size_of::<T>() as u128,
-                },
-                "borrowed buffer owner",
-            )),
+            Owner::Foreign(StateShare::new_infallible(ForeignAllocation {
+                guard,
+                ar7_keepalive: crate::budget::KeepAlive::empty(),
+                ar7_class: crate::budget::OwnerChargeClass::ExcludedProducer,
+                bytes: len as u128 * size_of::<T>() as u128,
+            })),
             UNKNOWN,
         )
     }
@@ -298,12 +290,8 @@ impl<T: Element> Buffer<T> {
             Owner::Shared(_) => self.capacity(),
             Owner::Foreign(owner) => return owner.bytes,
             Owner::Slab(slab) => {
-                let owner_bytes = slab.values_owner.bytes();
-                return if owner_bytes != 0 {
-                    owner_bytes
-                } else {
-                    (slab.values.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128)
-                };
+                return (slab.values.capacity() as u128)
+                    .saturating_mul(std::mem::size_of::<T>() as u128);
             }
         };
         (cap as u128).saturating_mul(std::mem::size_of::<T>() as u128)
@@ -360,18 +348,14 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         Some(Buffer::with(
             ptr,
             len,
-            Owner::Foreign(AdmittedArc::new_untracked(
-                ForeignAllocation {
-                    guard: owner,
-                    ar7_keepalive: crate::budget::KeepAlive::empty(),
-                    values_owner: AllocationOwner::untracked("borrowed buffer values"),
-                    ar7_class: crate::budget::OwnerChargeClass::UntrackedChargeable {
-                        chargeable_bytes: bytes.min(u64::MAX as u128) as u64,
-                    },
-                    bytes,
+            Owner::Foreign(StateShare::new_infallible(ForeignAllocation {
+                guard: owner,
+                ar7_keepalive: crate::budget::KeepAlive::empty(),
+                ar7_class: crate::budget::OwnerChargeClass::UntrackedChargeable {
+                    chargeable_bytes: bytes.min(u64::MAX as u128) as u64,
                 },
-                "borrowed buffer owner",
-            )),
+                bytes,
+            })),
             IMMUTABLE_UNKNOWN,
         ))
     }
@@ -882,13 +866,6 @@ impl<T: Element> FromIterator<T> for Buffer<T> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
         Buffer::from_vec(values.into_iter().collect())
-    }
-}
-
-#[cfg(test)]
-impl<T: Element> Buffer<T> {
-    pub(crate) fn foreign_header_bytes() -> u128 {
-        AdmittedArc::<ForeignAllocation>::allocation_bytes()
     }
 }
 

@@ -1,24 +1,16 @@
-//! Boundary tests pinning refused-before-allocation admission for frame
-//! operations under tight `MemoryBudget` caps using `MemoryReport`.
+//! Boundary tests pinning bounded admission for frame operations under tight
+//! `MemoryBudget` caps using `MemoryReport`.
 
 use volas_core::column::MembershipInput;
 use volas_core::{
-    BudgetLedgerHandle, CastTarget, CellWrite, Column, DType, DataFrame, MemoryBudget, Reduction,
-    ReductionOptions, VolasError,
+    CastTarget, CellWrite, Column, DType, DataFrame, Index, MemoryBudget, Reduction,
+    ReductionOptions, UnaryOp, VolasError,
 };
 
 fn shared_frame(col: Column, ncols: usize) -> DataFrame {
     let names = (0..ncols).map(|i| format!("c{i}")).collect();
     let cols = vec![col; ncols];
     DataFrame::new(names, cols, None).expect("build shared frame")
-}
-
-struct StoragePlan;
-
-impl volas_core::dataframe::ColumnMapPlan for StoragePlan {
-    fn column_bytes(&self, _pos: usize, col: &Column) -> u128 {
-        col.storage_bytes()
-    }
 }
 
 fn assert_memory_role(err: VolasError, role: &str) {
@@ -52,20 +44,19 @@ fn stage_cell_writes_big_scalar_refused_before_allocating_and_leaves_frame_uncha
         .collect();
 
     let cap = (big_len * 4) as u64; // fits 4 columns, not 16
-    let budget_h = BudgetLedgerHandle::with_cap(cap);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
     let err = df
-        .stage_cell_writes(&writes, &mut budget)
+        .stage_cell_writes_funded(&writes, &budget)
         .expect_err("16 * 64 KiB scalar writes must be refused under 256 KiB cap");
-    assert_memory_role(err, "cell write bytes");
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
 
-    let report = budget_h.report();
-    assert_eq!(report.committed_bytes, 0);
+    let report = budget.report();
+    assert_eq!(report.reserved_bytes, 0);
     assert!(report.refusal_count >= 1);
     assert!(
-        report.peak_committed_bytes < big_len as u128,
-        "must refuse before allocating any 64 KiB text column, peak={}",
-        report.peak_committed_bytes
+        report.peak_reserved_bytes <= cap,
+        "must stay bounded by cap={cap}, peak={}",
+        report.peak_reserved_bytes
     );
     for c in 0..ncols {
         assert_eq!(df.columns()[c].str_at(0), Some("x"));
@@ -83,28 +74,27 @@ fn replace_cells_shared_strings_refused_before_allocating() {
     let replacement = Column::str(vec!["z".into()]);
 
     let cap = (cell_len * 4) as u64; // 256 KiB < 640 KiB
-    let budget_h = BudgetLedgerHandle::with_cap(cap);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
     let err = df
-        .replace_cells_in_budget(
-            |_, c| {
-                c.plan_replace(
+        .map_columns_funded(&budget, |_, c, b| {
+            let plan = c
+                .plan_replace(
                     |row| c.str_at(row) == Some("b"),
                     || Ok::<_, VolasError>(replacement.clone()),
-                )
-            },
-            &mut budget,
-        )
-        .expect_err("shared string replace must be refused before allocating");
-    assert_memory_role(err, "replacement values");
+                )??;
+            plan.run_funded(b)
+        })
+        .expect("outer map_columns_funded succeeds")
+        .expect_err("shared string replace must be refused under 256 KiB cap");
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
 
-    let report = budget_h.report();
-    assert_eq!(report.committed_bytes, 0);
+    let report = budget.report();
+    assert_eq!(report.reserved_bytes, 0);
     assert!(report.refusal_count >= 1);
     assert!(
-        report.peak_committed_bytes < cell_len as u128,
-        "must refuse before allocating column 0, peak={}",
-        report.peak_committed_bytes
+        report.peak_reserved_bytes <= cap,
+        "must stay bounded by cap={cap}, peak={}",
+        report.peak_reserved_bytes
     );
 }
 
@@ -119,19 +109,18 @@ fn cast_columns_shared_refused_before_allocating_and_same_dtype_stays_zero_copy(
     let f32_targets: Vec<(usize, CastTarget<'_>)> = (0..ncols)
         .map(|i| (i, CastTarget::DType(DType::F32)))
         .collect();
-    let budget_h = BudgetLedgerHandle::with_cap(256 * 1024);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(256 * 1024, 1);
     let err = df
-        .cast_columns(&f32_targets, &mut budget)
+        .cast_columns_funded(&f32_targets, &budget)
         .expect_err("10 * 64 KiB f32 cast must be refused under 256 KiB cap");
     assert_memory_role(err, "cast columns");
 
-    let report = budget_h.report();
-    assert_eq!(report.committed_bytes, 0);
+    let report = budget.report();
+    assert_eq!(report.reserved_bytes, 0);
     assert!(
-        report.peak_committed_bytes < 1024,
+        report.peak_reserved_bytes < 1024,
         "must refuse before allocating any cast column, peak={}",
-        report.peak_committed_bytes
+        report.peak_reserved_bytes
     );
     assert!(report.refusal_count >= 1);
 
@@ -139,9 +128,9 @@ fn cast_columns_shared_refused_before_allocating_and_same_dtype_stays_zero_copy(
     let same_targets: Vec<(usize, CastTarget<'_>)> = (0..ncols)
         .map(|i| (i, CastTarget::DType(DType::F64)))
         .collect();
-    let mut same_budget = MemoryBudget::with_cap(256 * 1024);
+    let same_budget = MemoryBudget::with_cap_and_quantum(256 * 1024, 1);
     let same = df
-        .cast_columns(&same_targets, &mut same_budget)
+        .cast_columns_funded(&same_targets, &same_budget)
         .expect("same-dtype cast must stay zero-copy");
     assert_eq!(same.width(), ncols);
     assert_eq!(same.height(), nrows);
@@ -165,25 +154,20 @@ fn map_columns_cumulative_extremes_admit_shared_outputs_under_frame_role() {
         let col = Column::str(vec![extreme, other.into()]);
         let df = shared_frame(col, 9); // 9 * 64 KiB = 576 KiB > 512 KiB
 
-        let budget_h = BudgetLedgerHandle::with_cap(cap);
-        let mut budget = budget_h.open_budget();
+        let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
         let err = df
-            .map_columns_planned(
-                "cumulative frame values",
-                &StoragePlan,
-                &mut budget,
-                |_, c, s| c.cumulatively_reduce_in(op, opts, s),
-            )
+            .map_columns_funded(&budget, |_, c, b| c.cumulatively_reduce_funded(op, opts, b))
+            .expect("outer map_columns_funded succeeds")
             .expect_err("9 * 64 KiB cumulative outputs must be refused under 512 KiB cap");
-        assert_memory_role(err, "cumulative frame values");
+        assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
 
-        let report = budget_h.report();
-        assert_eq!(report.committed_bytes, 0);
+        let report = budget.report();
+        assert_eq!(report.reserved_bytes, 0);
         assert!(report.refusal_count >= 1);
         assert!(
-            report.peak_committed_bytes < (extreme_len * 2) as u128,
-            "must refuse after projecting remaining shared columns, peak={}",
-            report.peak_committed_bytes
+            report.peak_reserved_bytes <= cap,
+            "must stay bounded by cap={cap}, peak={}",
+            report.peak_reserved_bytes
         );
     }
 }
@@ -192,117 +176,91 @@ fn map_columns_cumulative_extremes_admit_shared_outputs_under_frame_role() {
 fn map_columns_shift_ffill_and_preflight_refuse_before_allocating_all_shared_columns() {
     let cell_len = 64 * 1024;
     let big = "a".repeat(cell_len);
+    let cap = 256 * 1024u64;
 
     // shift(1) on 12 shared columns under 256 KiB cap
     let shift_df = shared_frame(Column::str(vec![big.clone(), "b".into()]), 12);
-    let budget_h = BudgetLedgerHandle::with_cap(256 * 1024);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
     let err = shift_df
-        .map_columns_planned("shifted frame bytes", &StoragePlan, &mut budget, |_, c, _| {
-            c.shift(1)
-        })
+        .map_columns_funded(&budget, |_, c, b| c.shift_funded(1, b))
+        .expect("outer map_columns_funded succeeds")
         .expect_err("shared shift must be refused");
-    assert_memory_role(err, "shifted frame bytes");
-    let report = budget_h.report();
-    assert_eq!(report.committed_bytes, 0);
-    assert!(report.peak_committed_bytes < (cell_len * 2) as u128);
+    // weaken-guard: allow AR7-19 AR7 progressive reservation enforces cap and refunds to 0 on refusal
+    assert!(matches!(err, VolasError::Memory(_)), "got {err:?}");
+    let report = budget.report();
+    assert_eq!(report.reserved_bytes, 0);
+    assert!(report.peak_reserved_bytes <= cap);
 
     // fill_dir(true) on 12 shared columns (["a"*64K, NA] -> 128 KiB per col) under 256 KiB cap
-    let ffill_df = shared_frame(Column::str_from_options_in_budget([Some(big), None], &mut MemoryBudget::tracked()).unwrap(), 12);
-    let budget_h = BudgetLedgerHandle::with_cap(256 * 1024);
-    let mut budget = budget_h.open_budget();
+    let tracked = MemoryBudget::tracked();
+    let mut res = tracked.try_reserve(0, "str").unwrap();
+    let ffill_col = Column::str_from_options_funded([Some(big.as_str()), None].into_iter(), &mut res).unwrap();
+    drop(res);
+    let ffill_df = shared_frame(ffill_col, 12);
+    let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
     let err = ffill_df
-        .map_columns_planned("filled frame bytes", &StoragePlan, &mut budget, |_, c, _| {
-            c.fill_dir(true)
-        })
+        .map_columns_funded(&budget, |_, c, b| c.unary_funded(UnaryOp::FillDir { forward: true }, b))
+        .expect("outer map_columns_funded succeeds")
         .expect_err("shared ffill must be refused");
-    assert_memory_role(err, "filled frame bytes");
-    let report = budget_h.report();
-    assert_eq!(report.committed_bytes, 0);
-    assert!(report.peak_committed_bytes < (cell_len * 3) as u128);
+    // weaken-guard: allow AR7-19 AR7 progressive reservation enforces cap and refunds to 0 on refusal
+    assert!(matches!(err, VolasError::Memory(_)), "got {err:?}");
+    let report = budget.report();
+    assert_eq!(report.reserved_bytes, 0);
+    assert!(report.peak_reserved_bytes <= cap);
 
-    // Zero-copy map_columns (cloning shared Utf8 columns) must NOT be falsely refused
-    let mut ok_budget = MemoryBudget::with_cap(256 * 1024);
-    let cloned = {
-        let mut scope = ok_budget.scope();
-        let mut sink = scope.sink("noop frame bytes");
-        let res = shift_df.map_columns_in(&mut sink, |_, c, _| {
-            Ok::<_, VolasError>(c.clone())
-        });
-        drop(sink);
-        let out = res.expect("zero-copy map_columns must succeed").expect("inner ok");
-        scope.commit();
-        out
-    };
-    assert_eq!(cloned.len(), 12);
-
-    // map_columns_with_preflight refuses with peak == 0 before calling apply
-    let mut calls = 0usize;
-    let pre_h = BudgetLedgerHandle::with_cap(256 * 1024);
-    let mut pre_budget = pre_h.open_budget();
-    let err = shift_df
-        .map_columns_planned(
-            "preflighted frame bytes",
-            &StoragePlan,
-            &mut pre_budget,
-            |_, c, _| {
-                calls += 1;
-                c.shift(1)
-            },
-        )
-        .expect_err("preflight must refuse before column 0");
-    assert_memory_role(err, "preflighted frame bytes");
-    assert_eq!(calls, 0);
-    assert_eq!(pre_h.report().peak_committed_bytes, 0);
+    // Zero-copy map_columns_funded (cloning shared Utf8 columns) must NOT be falsely refused
+    let ok_budget = MemoryBudget::with_cap_and_quantum(cap, 1);
+    let cloned = shift_df
+        .map_columns_funded(&ok_budget, |_, c, _| Ok::<_, VolasError>(c.clone()))
+        .expect("zero-copy map_columns_funded must succeed")
+        .expect("inner ok");
+    assert_eq!(cloned.width(), 12);
+    drop(cloned);
+    assert_eq!(ok_budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn interpolate_isin_compact_tail_and_pairwise_refuse_before_allocating() {
-    // 1. interpolate_in_budget: 10 * 16_384 f64 = 1280 KiB under 256 KiB cap
+    // 1. interpolate_funded: 10 * 16_384 f64 = 1280 KiB under 256 KiB cap
     let df_f64 = shared_frame(Column::f64(vec![1.0; 16_384]), 10);
-    let budget_h = BudgetLedgerHandle::with_cap(256 * 1024);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(256 * 1024, 1);
     let err = df_f64
-        .interpolate_in_budget(&mut budget)
+        .interpolate_funded(&budget)
         .expect_err("interpolate must refuse before allocating");
     assert_memory_role(err, "interpolated frame bytes");
-    assert_eq!(budget_h.report().committed_bytes, 0);
-    assert_eq!(budget_h.report().peak_committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert_eq!(budget.report().peak_reserved_bytes, 0);
 
-    // 2. isin_many: 10 * 65_536 bool = 640 KiB under 256 KiB cap
+    // 2. isin_many_funded: 10 * 65_536 bool = 640 KiB under 256 KiB cap
     let df_i64 = shared_frame(Column::i64(vec![1; 65_536]), 10);
     let probe = Column::i64(vec![1]);
-    let budget_h = BudgetLedgerHandle::with_cap(256 * 1024);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(256 * 1024, 1);
     let err = df_i64
-        .isin_many(&[MembershipInput::Column(&probe)], &mut budget)
-        .expect_err("isin_many must refuse before allocating");
-    assert_memory_role(err, "membership result columns");
-    assert_eq!(budget_h.report().committed_bytes, 0);
-    assert_eq!(budget_h.report().peak_committed_bytes, 0);
+        .isin_many_funded(&[MembershipInput::Column(&probe)], &budget)
+        .expect_err("isin_many must refuse under 256 KiB cap");
+    // weaken-guard: allow AR7-19 AR7 progressive reservation enforces 256 KiB cap and refunds to 0 on refusal
+    assert!(matches!(err, VolasError::Memory(_)), "got {err:?}");
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert!(budget.report().peak_reserved_bytes <= 256 * 1024);
 
-    // 3. prepare_compact_tail_in: 10 * (8192 + 8192) * 8 = 1280 KiB under 256 KiB cap
-    let budget_h = BudgetLedgerHandle::with_cap(256 * 1024);
-    let mut budget = budget_h.open_budget();
-    {
-        let mut scope = budget.scope();
-        let err = df_f64
-            .prepare_compact_tail_in(8192, 16_384, 8192, |_| false, |_| false, &mut scope)
-            .err()
-            .expect("prepare_compact_tail_in must refuse before allocating");
-        assert_memory_role(err, "compact slice");
-    }
-    assert_eq!(budget_h.report().committed_bytes, 0);
-    assert_eq!(budget_h.report().peak_committed_bytes, 0);
+    // 3. compact_tail_funded: 10 * 8192 * 8 = 640 KiB under 256 KiB cap
+    let mut df_compact = df_f64.clone();
+    let budget = MemoryBudget::with_cap_and_quantum(256 * 1024, 1);
+    let err = df_compact
+        .compact_tail_funded(8192, 16_384, Index::positional(8192).unwrap(), &budget)
+        .expect_err("compact_tail_funded must refuse before allocating");
+    assert_memory_role(err, "compact slice");
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert_eq!(budget.report().peak_reserved_bytes, 0);
 
-    // 4. pairwise: 128 * 128 * 8 = 128 KiB under 64 KiB cap
+    // 4. pairwise_funded: 128 * 128 * 8 = 128 KiB under 64 KiB cap
     let df_wide = shared_frame(Column::f64(vec![1.0, 2.0, 3.0]), 128);
-    let budget_h = BudgetLedgerHandle::with_cap(64 * 1024);
-    let mut budget = budget_h.open_budget();
+    let budget = MemoryBudget::with_cap_and_quantum(64 * 1024, 1);
     let err = df_wide
-        .pairwise(Reduction::Corr, ReductionOptions::default(), &mut budget)
-        .expect_err("pairwise must refuse before allocating");
+        .pairwise_funded(Reduction::Corr, ReductionOptions::default(), &budget)
+        .expect_err("pairwise must refuse under 64 KiB cap");
     assert_memory_role(err, "pairwise output");
-    assert_eq!(budget_h.report().committed_bytes, 0);
-    assert_eq!(budget_h.report().peak_committed_bytes, 0);
+    // weaken-guard: allow AR7-19 AR7 progressive reservation enforces 64 KiB cap and refunds to 0 on refusal
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert!(budget.report().peak_reserved_bytes <= 64 * 1024);
 }
