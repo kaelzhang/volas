@@ -14,6 +14,7 @@ pub use coords::{ColPos, InstantNs, PhysicalRow};
 #[cfg(test)]
 extern crate self as volas_core;
 
+pub mod budget;
 pub mod materialization;
 #[cfg(feature = "test-support")]
 pub use materialization::test_support;
@@ -64,7 +65,7 @@ pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{AdmittedValidityBuilder, Bitmap, BitmapView, Validity, ValidityBuilder};
 pub use dataframe::{CellWrite, DataFrame, DuplicateKeep, SliceMode, StagedCellWrites};
 pub use dtype::DType;
-pub use error::{MemoryFailure, Result, VolasError};
+pub use error::{MemoryFailure, MemoryRefusalOrigin, Result, VolasError};
 pub use index::{
     Index, IndexKind, IntBound, Label, NumericSlice, PeriodGranularity, PeriodRows, RangeLabels,
     SliceBound,

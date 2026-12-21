@@ -42,6 +42,11 @@ pub struct DataFrame {
     index: SharedIndex,
     height: usize,
     serving_leases: ServingLeases,
+    // Declared AFTER `columns`, `names`, and `name_to_idx` so physical storage
+    // frees strictly before AR7 holds and serving leases refund.
+    ar7_columns_hold: crate::budget::MemoryHold,
+    ar7_schema_hold: Option<crate::budget::TrackedHandle<()>>,
+    ar7_leases: crate::budget::LeaseBag,
 }
 
 impl Clone for DataFrame {
@@ -116,6 +121,9 @@ impl DataFrame {
             index: self.index.clone(),
             height: self.height,
             serving_leases: self.serving_leases.clone(),
+            ar7_columns_hold: crate::budget::MemoryHold::empty(),
+            ar7_schema_hold: self.ar7_schema_hold.clone(),
+            ar7_leases: self.ar7_leases.clone(),
         }
     }
 
@@ -779,9 +787,15 @@ mod compact;
 #[doc(hidden)]
 pub use compact::CompactReplacements;
 mod derive;
+mod funded;
+mod funded_ops;
 mod record;
 mod schema;
 pub use derive::{ColumnMapPlan, FrameSlicePlan};
+#[doc(hidden)]
+pub use funded::PreparedRowAppendFunded;
+#[doc(hidden)]
+pub use funded_ops::StagedCellWritesFunded;
 #[doc(hidden)]
 pub mod reduce;
 

@@ -9,10 +9,10 @@ use crate::materialization::MemoryBudget;
 /// before anything row-sized is allocated, and the one-row cell written there.
 pub struct CellReplacement<'a, F> {
     pub(crate) column: &'a Column,
-    hit: F,
-    matched: usize,
-    payload: u128,
-    value: Option<Column>,
+    pub(super) hit: F,
+    pub(super) matched: usize,
+    pub(super) payload: u128,
+    pub(super) value: Option<Column>,
 }
 
 impl Column {

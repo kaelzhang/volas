@@ -353,41 +353,7 @@ impl<'a> Strftime<'a> {
 
     /// Exact UTF-8 byte length emitted for `(ns, tz)`, validating the offset before any allocation.
     pub fn output_bytes(&self, ns: i64, tz: &Tz) -> Result<u128> {
-        if ns == NAT {
-            return Ok(3);
-        }
-        let invalid = || VolasError::Value(format!("invalid strftime format {:?}", self.fmt));
-        let off = tz.offset_secs_at(ns);
-        if off.unsigned_abs() > crate::tz::MAX_ABS_OFFSET_SECS as u32 {
-            return Err(invalid());
-        }
-        let mut total = self.width.fixed_bytes;
-        let mut mask = self.width.var_mask;
-        if mask == 0 {
-            return Ok(total);
-        }
-        let mut cached_wall: Option<Civil> = None;
-        let mut wall = || *cached_wall.get_or_insert_with(|| tz.wall(ns));
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let each: usize = match idx {
-                0 => 19 + fraction_len(ns.rem_euclid(1_000_000_000) as u32) + offset_len(off, 1),
-                1 => WEEKDAYS[wall().weekday() as usize].len(),
-                2 => MONTHS[wall().month() as usize - 1].len(),
-                3 => fraction_len(ns.rem_euclid(1_000_000_000) as u32),
-                4 => signed_digits_len(ns.rem_euclid(1_000_000_000)),
-                5..=8 => if tz.is_aware() { offset_len(off, idx - 5) } else { 0 },
-                9 => tz.zone_name_len_at(ns),
-                10 => signed_digits_len(ns.div_euclid(1_000_000_000)),
-                _ => {
-                    let (n, _, _) = number(wall(), UNPADDED_CODES[idx - 11], 0).unwrap();
-                    signed_digits_len(n)
-                }
-            };
-            total = total.saturating_add((self.width.counts[idx] as u128).saturating_mul(each as u128));
-        }
-        Ok(total)
+        output_bytes_for(self.fmt, &self.width, ns, tz)
     }
 
     /// Format one value with the shared compiled vocabulary.
@@ -433,64 +399,188 @@ impl<'a> Strftime<'a> {
     }
 
     pub(crate) fn write_prepared_to(&self, ns: i64, tz: &Tz, out: &mut impl Write) {
-        if ns == NAT {
-            let _ = out.write_str("NaT");
-            return;
+        write_tokens_to(self.tokens.as_slice(), ns, tz, out);
+    }
+
+    /// Compile and validate `fmt` funded on an AR7 [`crate::budget::MemoryReservation`].
+    #[doc(hidden)]
+    pub fn new_funded(
+        fmt: &'a str,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> Result<StrftimeFunded<'a>> {
+        let mut count = 0usize;
+        let mut has_alternate = false;
+        let ok = tokenize(fmt, &mut |token| {
+            count += 1;
+            if let Token::Field(spec) = token {
+                if spec.alternate {
+                    has_alternate = true;
+                }
+            }
+        });
+        if ok.is_none() || has_alternate {
+            return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
         }
-        let off = tz.offset_secs_at(ns);
-        let wall = tz.wall(ns);
-        for token in self.tokens.as_slice() {
-            match token {
-                Token::Literal(s) | Token::Space(s) => { let _ = out.write_str(s); }
-                Token::Field(spec) => {
-                    if let Some((n, width, default_pad)) =
-                        number(wall, spec.code, ns.div_euclid(1_000_000_000)).or_else(|| {
-                            (spec.code == 'f' && spec.pad.is_some()).then_some((
-                                wall.nanosecond() as i64,
-                                9,
-                                '0',
-                            ))
-                        })
-                    {
-                        let pad = match spec.pad {
-                            Some('-') => None,
-                            Some('_') => Some(' '),
-                            Some('0') => Some('0'),
-                            _ => Some(default_pad),
-                        };
-                        push_number(out, n, width, pad);
-                        continue;
+        let mut tokens =
+            crate::budget::try_alloc_exact_vec::<Token<'a>>(count, res, "strftime format tokens")?;
+        tokenize(fmt, &mut |token| tokens.push(token)).expect("validated datetime format");
+        let bytes = (tokens.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Token<'a>>() as u128);
+        let carved = res.carve_retained(
+            bytes.min(u64::MAX as u128) as u64,
+            "strftime format tokens",
+        )?;
+        let width = OutputWidth::from_tokens(&tokens);
+        Ok(StrftimeFunded {
+            fmt,
+            tokens,
+            _hold: carved.into_hold_infallible(),
+            width,
+        })
+    }
+}
+
+/// AR7 reservation-funded compiled `strftime` formatter.
+pub struct StrftimeFunded<'a> {
+    fmt: &'a str,
+    // Field order is load-bearing (AR7 §5.2): `tokens` drops strictly before `_hold`.
+    tokens: Vec<Token<'a>>,
+    _hold: crate::budget::MemoryHold,
+    width: OutputWidth,
+}
+
+impl<'a> StrftimeFunded<'a> {
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_fixed_width(&self) -> bool {
+        !self.width.has_alternate && self.width.var_mask == 0
+    }
+
+    #[doc(hidden)]
+    pub fn output_bytes(&self, ns: i64, tz: &Tz) -> Result<u128> {
+        output_bytes_for(self.fmt, &self.width, ns, tz)
+    }
+
+    pub(crate) fn write_prepared_to(&self, ns: i64, tz: &Tz, out: &mut impl Write) {
+        write_tokens_to(&self.tokens, ns, tz, out);
+    }
+
+    /// Format one instant into `out` (cleared first), reserving its exact byte length on `res`.
+    #[doc(hidden)]
+    pub fn format_into_funded(
+        &self,
+        ns: i64,
+        tz: &Tz,
+        out: &mut String,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> Result<()> {
+        out.clear();
+        let exact = self.output_bytes(ns, tz)?;
+        let need = usize::try_from(exact)
+            .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
+        crate::budget::try_grow_exact_string(out, need, res, "strftime bytes")?;
+        self.write_prepared_to(ns, tz, out);
+        debug_assert_eq!(out.len() as u128, exact);
+        Ok(())
+    }
+}
+
+fn output_bytes_for(fmt: &str, width: &OutputWidth, ns: i64, tz: &Tz) -> Result<u128> {
+    if ns == NAT {
+        return Ok(3);
+    }
+    let invalid = || VolasError::Value(format!("invalid strftime format {fmt:?}"));
+    let off = tz.offset_secs_at(ns);
+    if off.unsigned_abs() > crate::tz::MAX_ABS_OFFSET_SECS as u32 {
+        return Err(invalid());
+    }
+    let mut total = width.fixed_bytes;
+    let mut mask = width.var_mask;
+    if mask == 0 {
+        return Ok(total);
+    }
+    let mut cached_wall: Option<Civil> = None;
+    let mut wall = || *cached_wall.get_or_insert_with(|| tz.wall(ns));
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let each: usize = match idx {
+            0 => 19 + fraction_len(ns.rem_euclid(1_000_000_000) as u32) + offset_len(off, 1),
+            1 => WEEKDAYS[wall().weekday() as usize].len(),
+            2 => MONTHS[wall().month() as usize - 1].len(),
+            3 => fraction_len(ns.rem_euclid(1_000_000_000) as u32),
+            4 => signed_digits_len(ns.rem_euclid(1_000_000_000)),
+            5..=8 => if tz.is_aware() { offset_len(off, idx - 5) } else { 0 },
+            9 => tz.zone_name_len_at(ns),
+            10 => signed_digits_len(ns.div_euclid(1_000_000_000)),
+            _ => {
+                let (n, _, _) = number(wall(), UNPADDED_CODES[idx - 11], 0).unwrap();
+                signed_digits_len(n)
+            }
+        };
+        total = total.saturating_add((width.counts[idx] as u128).saturating_mul(each as u128));
+    }
+    Ok(total)
+}
+
+fn write_tokens_to(tokens: &[Token<'_>], ns: i64, tz: &Tz, out: &mut impl Write) {
+    if ns == NAT {
+        let _ = out.write_str("NaT");
+        return;
+    }
+    let off = tz.offset_secs_at(ns);
+    let wall = tz.wall(ns);
+    for token in tokens {
+        match token {
+            Token::Literal(s) | Token::Space(s) => { let _ = out.write_str(s); }
+            Token::Field(spec) => {
+                if let Some((n, width, default_pad)) =
+                    number(wall, spec.code, ns.div_euclid(1_000_000_000)).or_else(|| {
+                        (spec.code == 'f' && spec.pad.is_some()).then_some((
+                            wall.nanosecond() as i64,
+                            9,
+                            '0',
+                        ))
+                    })
+                {
+                    let pad = match spec.pad {
+                        Some('-') => None,
+                        Some('_') => Some(' '),
+                        Some('0') => Some('0'),
+                        _ => Some(default_pad),
+                    };
+                    push_number(out, n, width, pad);
+                    continue;
+                }
+                match spec.code {
+                    '+' => {
+                        let _ = write!(out, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                            wall.year(), wall.month(), wall.day(), wall.hour(), wall.minute(), wall.second());
+                        push_fraction(out, wall.nanosecond());
+                        push_offset(out, off, 1);
                     }
-                    match spec.code {
-                        '+' => {
-                            let _ = write!(out, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                                wall.year(), wall.month(), wall.day(), wall.hour(), wall.minute(), wall.second());
-                            push_fraction(out, wall.nanosecond());
-                            push_offset(out, off, 1);
-                        }
-                        'a' => { let _ = out.write_str(&WEEKDAYS[wall.weekday() as usize][..3]); }
-                        'A' => { let _ = out.write_str(WEEKDAYS[wall.weekday() as usize]); }
-                        'b' | 'h' => { let _ = out.write_str(&MONTHS[wall.month() as usize - 1][..3]); }
-                        'B' => { let _ = out.write_str(MONTHS[wall.month() as usize - 1]); }
-                        'p' => { let _ = out.write_str(if wall.hour() < 12 { "AM" } else { "PM" }); }
-                        'P' => { let _ = out.write_str(if wall.hour() < 12 { "am" } else { "pm" }); }
-                        'f' => {
-                            let n = wall.nanosecond();
-                            if spec.dot && spec.digits == 0 {
-                                push_fraction(out, n);
-                            } else {
-                                if spec.dot {
-                                    let _ = out.write_char('.');
-                                }
-                                let width = if spec.digits == 0 { 6 } else { spec.digits };
-                                push_number(out, (n / 10u32.pow((9 - width) as u32)) as i64, width, Some('0'));
+                    'a' => { let _ = out.write_str(&WEEKDAYS[wall.weekday() as usize][..3]); }
+                    'A' => { let _ = out.write_str(WEEKDAYS[wall.weekday() as usize]); }
+                    'b' | 'h' => { let _ = out.write_str(&MONTHS[wall.month() as usize - 1][..3]); }
+                    'B' => { let _ = out.write_str(MONTHS[wall.month() as usize - 1]); }
+                    'p' => { let _ = out.write_str(if wall.hour() < 12 { "AM" } else { "PM" }); }
+                    'P' => { let _ = out.write_str(if wall.hour() < 12 { "am" } else { "pm" }); }
+                    'f' => {
+                        let n = wall.nanosecond();
+                        if spec.dot && spec.digits == 0 {
+                            push_fraction(out, n);
+                        } else {
+                            if spec.dot {
+                                let _ = out.write_char('.');
                             }
+                            let width = if spec.digits == 0 { 6 } else { spec.digits };
+                            push_number(out, (n / 10u32.pow((9 - width) as u32)) as i64, width, Some('0'));
                         }
-                        'z' if tz.is_aware() => push_offset(out, off, spec.colons),
-                        'Z' if tz.is_aware() => tz.write_zone_name(ns, out),
-                        'z' | 'Z' => {}
-                        _ => unreachable!("the tokenizer admits only supported fields"), // LCOV_EXCL_LINE
                     }
+                    'z' if tz.is_aware() => push_offset(out, off, spec.colons),
+                    'Z' if tz.is_aware() => tz.write_zone_name(ns, out),
+                    'z' | 'Z' => {}
+                    _ => unreachable!("the tokenizer admits only supported fields"), // LCOV_EXCL_LINE
                 }
             }
         }

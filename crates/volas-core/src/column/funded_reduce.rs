@@ -1,0 +1,705 @@
+//! AR7 quantized-reservation reduction, cumulative reduction, selection
+//! aggregation, and grouped [`FoldPlan`] execution kernels.
+
+use std::cmp::Ordering;
+
+use volas_numeric::{
+    exact::SliceSum,
+    moments::{self, Dispersion},
+    product::ScaledProduct,
+};
+
+use crate::budget::{
+    capacity_overflow, try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec,
+    FundedStrBuilder, FundedValidityBuilder, MemoryBudget as Ar7Budget, MemoryReservation,
+};
+use crate::dtype::DType;
+use crate::error::{Result, VolasError};
+use crate::strbuf::StrBuffer;
+use crate::validity::Validity;
+use crate::{CmpOp, Reduction, ReductionOptions, Scalar};
+
+use super::fold::{add_valid_count, numeric_result, numeric_value, ColumnFold, CombineOp, FoldValue};
+use super::funded::{drop_and_shrink_vec, finish_str_vecs, finish_vec_buffer};
+use super::groups::FoldPlan;
+use super::kernels::compare_numeric;
+use super::reduce::{
+    as_f64, check_operation, classify, classify_row, result_dtype, sum_workspace, FoldAccumulator,
+    Participation, Row,
+};
+use super::{Column, ColumnValues};
+
+impl Column {
+    #[doc(hidden)]
+    pub fn reduce_funded(
+        &self,
+        reduction: Reduction,
+        options: ReductionOptions,
+        budget: &Ar7Budget,
+    ) -> Result<Scalar> {
+        self.require_numeric()?;
+        if matches!(reduction, Reduction::Corr | Reduction::Cov { .. }) {
+            return Err(VolasError::Shape("incorrect number of reduction operands".into()));
+        }
+        check_operation(reduction)?;
+        let dtype = result_dtype(self.dtype(), reduction);
+        let policy = options.nan_policy;
+        let mut participation = Participation::default();
+        for row in 0..self.len() {
+            participation.add(classify_row(self, None, row, policy));
+        }
+        if let Some(result) = participation.special(dtype, reduction, options)? {
+            if matches!(result, Scalar::NA(_))
+                && dtype == DType::F64
+                && !matches!(reduction, Reduction::Min | Reduction::Max)
+            {
+                for row in 0..self.len() {
+                    let value = self.numeric_scalar_at(row)?;
+                    if matches!(value, Scalar::I64(_)) {
+                        as_f64(value)?;
+                    }
+                }
+            }
+            return Ok(result);
+        }
+        if participation.undefined_moment(reduction) {
+            return Ok(if dtype == DType::F32 {
+                Scalar::F32(f32::NAN)
+            } else {
+                Scalar::F64(f64::NAN)
+            });
+        }
+        match reduction {
+            Reduction::Sum if dtype.is_float() => {
+                let _acc = budget.try_reserve(
+                    sum_workspace(self.dtype(), reduction),
+                    "exact reduction accumulator",
+                )?;
+                let mut sum = SliceSum::default();
+                for row in 0..self.len() {
+                    let v = self.numeric_scalar_at(row)?;
+                    if matches!(classify(v, policy), Row::Value | Row::Infinite) {
+                        sum.add(as_f64(v)?);
+                    }
+                }
+                Ok(if dtype == DType::F32 {
+                    Scalar::F32(sum.total_f32())
+                } else {
+                    Scalar::F64(sum.total())
+                })
+            }
+            Reduction::Prod if dtype.is_float() => {
+                let mut product = ScaledProduct::default();
+                for row in 0..self.len() {
+                    let v = self.numeric_scalar_at(row)?;
+                    if matches!(classify(v, policy), Row::Value | Row::Infinite) {
+                        product.multiply(as_f64(v)?);
+                    }
+                }
+                Ok(if dtype == DType::F32 {
+                    Scalar::F32(product.total_f32())
+                } else {
+                    Scalar::F64(product.total())
+                })
+            }
+            Reduction::Sum | Reduction::Prod => {
+                let mut acc: Option<i128> = Some(if reduction == Reduction::Sum { 0 } else { 1 });
+                let mut zero = false;
+                for row in 0..self.len() {
+                    let v = self.numeric_scalar_at(row)?;
+                    if matches!(classify(v, policy), Row::Value | Row::Infinite) {
+                        let term = match v {
+                            Scalar::I64(x) => i128::from(x),
+                            Scalar::I32(x) => i128::from(x),
+                            Scalar::Bool(x) => i128::from(x),
+                            _ => unreachable!(),
+                        };
+                        if reduction == Reduction::Sum {
+                            acc = acc.and_then(|c| c.checked_add(term));
+                        } else if term == 0 {
+                            zero = true;
+                        } else if !zero {
+                            acc = acc.and_then(|c| c.checked_mul(term));
+                        }
+                    }
+                }
+                let wide = if reduction == Reduction::Prod && zero {
+                    0i128
+                } else {
+                    acc.ok_or_else(|| crate::numeric::overflow(dtype, "reduction"))?
+                };
+                if dtype == DType::I32 {
+                    Ok(Scalar::I32(
+                        i32::try_from(wide)
+                            .map_err(|_| crate::numeric::overflow(dtype, "reduction"))?,
+                    ))
+                } else {
+                    Ok(Scalar::I64(
+                        i64::try_from(wide)
+                            .map_err(|_| crate::numeric::overflow(dtype, "reduction"))?,
+                    ))
+                }
+            }
+            Reduction::Min | Reduction::Max => {
+                let op = if reduction == Reduction::Max { CmpOp::Gt } else { CmpOp::Lt };
+                let mut best: Option<Scalar> = None;
+                for row in 0..self.len() {
+                    let v = self.numeric_scalar_at(row)?;
+                    if matches!(classify(v, policy), Row::Value | Row::Infinite)
+                        && best.is_none_or(|cur| compare_numeric(v, cur, op) == Ok(Some(true)))
+                    {
+                        best = Some(v);
+                    }
+                }
+                Ok(best.unwrap_or(Scalar::NA(dtype)))
+            }
+            _ => {
+                let count = participation.count;
+                let mut res = budget.try_reserve(0, "reduction values")?;
+                let mut values = try_alloc_exact_vec::<f64>(count, &mut res, "reduction values")?;
+                for row in 0..self.len() {
+                    let v = self.numeric_scalar_at(row)?;
+                    if matches!(classify(v, policy), Row::Value | Row::Infinite) {
+                        match as_f64(v) {
+                            Ok(x) => values.push(x),
+                            Err(err) => {
+                                drop_and_shrink_vec(values, &mut res);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                let stat_res: Result<f64> = (|| {
+                    Ok(match reduction {
+                        Reduction::Mean => moments::mean(&values),
+                        Reduction::Var { ddof } => {
+                            let spill = budget.try_spill_budget("reduction moment spill")?;
+                            moments::try_dispersion(&values, ddof, Dispersion::Variance, &spill)
+                                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+                        }
+                        Reduction::Std { ddof } => {
+                            let spill = budget.try_spill_budget("reduction moment spill")?;
+                            moments::try_dispersion(
+                                &values,
+                                ddof,
+                                Dispersion::StandardDeviation,
+                                &spill,
+                            )
+                            .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+                        }
+                        Reduction::Sem { ddof } => {
+                            let spill = budget.try_spill_budget("reduction moment spill")?;
+                            moments::try_dispersion(
+                                &values,
+                                ddof,
+                                Dispersion::StandardError,
+                                &spill,
+                            )
+                            .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+                        }
+                        Reduction::Skew => {
+                            let spill = budget.try_spill_budget("reduction moment spill")?;
+                            moments::try_skew(&values, &spill)
+                                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+                        }
+                        Reduction::Kurt => {
+                            let spill = budget.try_spill_budget("reduction moment spill")?;
+                            moments::try_kurt(&values, &spill)
+                                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+                        }
+                        Reduction::Quantile { q, interpolation } => {
+                            values.sort_unstable_by(f64::total_cmp);
+                            interpolation.project_sorted(count, q, |rank| values[rank])
+                        }
+                        Reduction::Median => {
+                            values
+                                .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                            moments::sorted_median(&values)
+                        }
+                        _ => unreachable!(),
+                    })
+                })();
+                drop_and_shrink_vec(values, &mut res);
+                let stat = stat_res?;
+                Ok(if dtype == DType::F32 {
+                    Scalar::F32(stat as f32)
+                } else {
+                    Scalar::F64(stat)
+                })
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn reduce_extreme_funded(
+        &self,
+        max: bool,
+        options: ReductionOptions,
+        _budget: &Ar7Budget,
+    ) -> Result<Option<usize>> {
+        self.arg_extreme_with_options(max, options)
+    }
+
+    #[doc(hidden)]
+    pub fn cumulatively_reduce_funded(
+        &self,
+        reduction: Reduction,
+        options: ReductionOptions,
+        budget: &Ar7Budget,
+    ) -> Result<Column> {
+        const ROLE: &str = "cumulative reduction values";
+        let rows = self.len();
+        if matches!(self.dtype(), DType::Utf8 | DType::Datetime)
+            && matches!(reduction, Reduction::Min | Reduction::Max)
+        {
+            let mut res = budget.try_reserve(0, ROLE)?;
+            let positions = self.cumulative_extreme_positions(reduction == Reduction::Max, options);
+            match &self.data {
+                ColumnValues::Datetime(v) => {
+                    let mut out = try_alloc_exact_vec::<i64>(rows, &mut res, ROLE)?;
+                    let mut vb = FundedValidityBuilder::new(rows, &mut res);
+                    for pos in positions {
+                        out.push(pos.map_or(0, |i| v[i]));
+                        if let Err(err) = vb.push(pos.is_some()) {
+                            drop(vb);
+                            drop_and_shrink_vec(out, &mut res);
+                            return Err(err);
+                        }
+                    }
+                    let validity = match vb.finish() {
+                        Ok(v) => v,
+                        Err(err) => {
+                            drop_and_shrink_vec(out, &mut res);
+                            return Err(err);
+                        }
+                    };
+                    return Column::from_datetime_buffer(
+                        finish_vec_buffer(out, &mut res, ROLE)?,
+                        validity,
+                    );
+                }
+                ColumnValues::Str(v) => {
+                    // M16(b): reserve offsets floor before scanning values.
+                    let off_count = rows
+                        .checked_add(1)
+                        .ok_or_else(|| capacity_overflow("string offsets"))?;
+                    let mut offsets =
+                        try_alloc_exact_vec::<i64>(off_count, &mut res, "string offsets")?;
+                    offsets.push(0);
+                    let mut payload = 0usize;
+                    for i in positions.clone().flatten() {
+                        match payload.checked_add(v.get(i).len()) {
+                            Some(sum) => payload = sum,
+                            None => {
+                                drop_and_shrink_vec(offsets, &mut res);
+                                return Err(capacity_overflow(ROLE));
+                            }
+                        }
+                    }
+                    let mut data = match try_alloc_exact_vec::<u8>(payload, &mut res, "string bytes")
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            drop_and_shrink_vec(offsets, &mut res);
+                            return Err(err);
+                        }
+                    };
+                    let mut vb = FundedValidityBuilder::new(rows, &mut res);
+                    for pos in positions {
+                        if let Some(i) = pos {
+                            data.extend_from_slice(v.get(i).as_bytes());
+                        }
+                        match i64::try_from(data.len()) {
+                            Ok(end) => offsets.push(end),
+                            Err(_) => {
+                                drop(vb);
+                                drop_and_shrink_vec(data, &mut res);
+                                drop_and_shrink_vec(offsets, &mut res);
+                                return Err(capacity_overflow("string offsets"));
+                            }
+                        }
+                        if let Err(err) = vb.push(pos.is_some()) {
+                            drop(vb);
+                            drop_and_shrink_vec(data, &mut res);
+                            drop_and_shrink_vec(offsets, &mut res);
+                            return Err(err);
+                        }
+                    }
+                    let validity = match vb.finish() {
+                        Ok(val) => val,
+                        Err(err) => {
+                            drop_and_shrink_vec(data, &mut res);
+                            drop_and_shrink_vec(offsets, &mut res);
+                            return Err(err);
+                        }
+                    };
+                    let strbuf =
+                        finish_str_vecs(offsets, data, &mut res, "string offsets", "string bytes")?;
+                    return Column::from_str_buffer(strbuf, validity);
+                }
+                _ => unreachable!(),
+            }
+        }
+        self.require_numeric()?;
+        if !matches!(
+            reduction,
+            Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max
+        ) {
+            return Err(VolasError::Value("operation has no cumulative reduction".into()));
+        }
+        let dtype = match (self.dtype(), reduction) {
+            (DType::Bool, Reduction::Sum | Reduction::Prod) => DType::I64,
+            (dtype, _) => dtype,
+        };
+        let mut res = budget.try_reserve(0, ROLE)?;
+        if rows == 0 {
+            return Column::na_of_funded(dtype, 0, &mut res);
+        }
+        let _acc_guard = budget.try_reserve(
+            sum_workspace(self.dtype(), reduction),
+            "exact reduction accumulator",
+        )?;
+        let mut sum = SliceSum::default();
+        let mut fold = FoldAccumulator::temporary(self.dtype(), reduction, options, &mut sum)?;
+        fold.dtype = dtype;
+        macro_rules! build_cum {
+            ($ty:ty, $variant:ident, $col_variant:ident) => {{
+                let mut out = try_alloc_exact_vec::<$ty>(rows, &mut res, ROLE)?;
+                let mut vb = FundedValidityBuilder::new(rows, &mut res);
+                for row in 0..rows {
+                    let value = self.numeric_scalar_at(row)?;
+                    let class = classify(value, options.nan_policy);
+                    if let Err(err) = fold.push_funded(value, budget) {
+                        drop(vb);
+                        drop_and_shrink_vec(out, &mut res);
+                        return Err(err);
+                    }
+                    let result = if matches!(class, Row::NA | Row::Omitted) {
+                        Scalar::NA(dtype)
+                    } else {
+                        match fold.finish_funded(budget) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                drop(vb);
+                                drop_and_shrink_vec(out, &mut res);
+                                return Err(err);
+                            }
+                        }
+                    };
+                    let (cell, valid) = match result {
+                        Scalar::$variant(v) => (v, true),
+                        Scalar::NA(_) => (<$ty>::default(), false),
+                        _ => unreachable!("cumulative result dtype"),
+                    };
+                    out.push(cell);
+                    if let Err(err) = vb.push(valid) {
+                        drop(vb);
+                        drop_and_shrink_vec(out, &mut res);
+                        return Err(err);
+                    }
+                }
+                let validity = match vb.finish() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop_and_shrink_vec(out, &mut res);
+                        return Err(err);
+                    }
+                };
+                Column {
+                    data: ColumnValues::$col_variant(finish_vec_buffer(out, &mut res, ROLE)?),
+                    validity,
+                }
+            }};
+        }
+        Ok(match dtype {
+            DType::F32 => build_cum!(f32, F32, F32),
+            DType::F64 => build_cum!(f64, F64, F64),
+            DType::I32 => build_cum!(i32, I32, I32),
+            DType::I64 => build_cum!(i64, I64, I64),
+            DType::Bool => build_cum!(bool, Bool, Bool),
+            _ => unreachable!("numeric input checked above"),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn reduce_selection_funded(
+        &self,
+        op: CombineOp,
+        kept: &[usize],
+        options: ReductionOptions,
+        budget: &Ar7Budget,
+    ) -> Result<Column> {
+        let dtype = self.dtype();
+        if !op.supports(dtype) {
+            return Err(op.unsupported(dtype));
+        }
+        crate::bounds::check_positions(kept.iter().copied(), self.len(), "aggregation row")?;
+        let mut sum = SliceSum::default();
+        let value = reduce_rows_funded(self, op, kept, options, &mut sum, budget)?;
+        let out_dtype = op.result_dtype(dtype);
+        let mut res = budget.try_reserve(0, "fold output")?;
+        materialize_fold_value_funded(value, out_dtype, &mut res)
+    }
+}
+
+impl FoldPlan<'_, '_> {
+    /// Execute this grouped fold funded on an AR7 [`Ar7Budget`].
+    #[doc(hidden)]
+    pub fn execute_funded(&self, budget: &Ar7Budget) -> Result<Column> {
+        let dtype = self.source.dtype();
+        let out_dtype = self.op.result_dtype(dtype);
+        let len = self.groups.len();
+        let numeric_op = self.op.numeric_reduction().filter(|_| dtype.is_numeric());
+        let _acc_guard = if len > 0 {
+            if let Some(operation) = numeric_op {
+                let bytes = sum_workspace(dtype, operation);
+                if bytes > 0 {
+                    Some(budget.try_reserve(bytes, "exact reduction accumulator")?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut sum = SliceSum::default();
+        let mut res = budget.try_reserve(0, "fold output")?;
+        let mut groups = self.groups.selections();
+        macro_rules! write_fixed {
+            ($ty:ty, $pattern:pat => $val:expr, $variant:ident) => {{
+                let mut values =
+                    try_alloc_exact_vec::<$ty>(self.capacity.rows, &mut res, "column values")?;
+                let mut vb = FundedValidityBuilder::new(len, &mut res);
+                for _ in 0..len {
+                    let rows = groups.next().expect("exact group count");
+                    let cell = match reduce_rows_funded(
+                        self.source,
+                        self.op,
+                        rows,
+                        self.options,
+                        &mut sum,
+                        budget,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            drop(vb);
+                            drop_and_shrink_vec(values, &mut res);
+                            return Err(err);
+                        }
+                    };
+                    let (v, valid) = match cell {
+                        $pattern => ($val, true),
+                        FoldValue::Missing => (<$ty>::default(), false),
+                        _ => unreachable!("fold result has planned dtype"),
+                    };
+                    values.push(v);
+                    if let Err(err) = vb.push(valid) {
+                        drop(vb);
+                        drop_and_shrink_vec(values, &mut res);
+                        return Err(err);
+                    }
+                }
+                let validity = match vb.finish() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop_and_shrink_vec(values, &mut res);
+                        return Err(err);
+                    }
+                };
+                Column {
+                    data: ColumnValues::$variant(finish_vec_buffer(
+                        values,
+                        &mut res,
+                        "column values",
+                    )?),
+                    validity,
+                }
+            }};
+        }
+        Ok(match out_dtype {
+            DType::F64 => write_fixed!(f64, FoldValue::Number(Scalar::F64(v)) => v, F64),
+            DType::F32 => write_fixed!(f32, FoldValue::Number(Scalar::F32(v)) => v, F32),
+            DType::I64 => write_fixed!(i64, FoldValue::Number(Scalar::I64(v)) => v, I64),
+            DType::I32 => write_fixed!(i32, FoldValue::Number(Scalar::I32(v)) => v, I32),
+            DType::Bool => write_fixed!(bool, FoldValue::Number(Scalar::Bool(v)) => v, Bool),
+            DType::Datetime => write_fixed!(i64, FoldValue::Datetime(v) => v, Datetime),
+            DType::Utf8 => {
+                let total_rows = self
+                    .capacity
+                    .rows
+                    .checked_add(self.capacity.spare_rows)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| capacity_overflow("string offsets"))?;
+                let total_bytes = self
+                    .capacity
+                    .payload_bytes
+                    .checked_add(self.capacity.spare_bytes)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| capacity_overflow("string bytes"))?;
+                let mut offsets =
+                    try_alloc_exact_vec::<i64>(total_rows, &mut res, "string offsets")?;
+                offsets.push(0);
+                let mut data = match try_alloc_exact_vec::<u8>(total_bytes, &mut res, "string bytes")
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop_and_shrink_vec(offsets, &mut res);
+                        return Err(err);
+                    }
+                };
+                // Use a sibling reservation on the same budget so `vb` does not alias `&mut res`
+                // while `data` / `offsets` grow dynamically.
+                let mut val_res = match budget.try_reserve(0, "validity words") {
+                    Ok(r) => r,
+                    Err(err) => {
+                        drop_and_shrink_vec(data, &mut res);
+                        drop_and_shrink_vec(offsets, &mut res);
+                        return Err(err);
+                    }
+                };
+                let mut vb = FundedValidityBuilder::new(len, &mut val_res);
+                for _ in 0..len {
+                    let rows = groups.next().expect("exact group count");
+                    let value = match reduce_rows_funded(
+                        self.source,
+                        self.op,
+                        rows,
+                        self.options,
+                        &mut sum,
+                        budget,
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            drop(vb);
+                            drop_and_shrink_vec(data, &mut res);
+                            drop_and_shrink_vec(offsets, &mut res);
+                            return Err(err);
+                        }
+                    };
+                    let text = match value {
+                        FoldValue::Text(t) => t,
+                        FoldValue::Missing => "",
+                        _ => unreachable!("string fold result has planned dtype"),
+                    };
+                    if let Err(err) =
+                        try_extend_exact_vec(&mut data, text.as_bytes(), &mut res, "string bytes")
+                    {
+                        drop(vb);
+                        drop_and_shrink_vec(data, &mut res);
+                        drop_and_shrink_vec(offsets, &mut res);
+                        return Err(err);
+                    }
+                    let off = match i64::try_from(data.len()) {
+                        Ok(o) => o,
+                        Err(_) => {
+                            drop(vb);
+                            drop_and_shrink_vec(data, &mut res);
+                            drop_and_shrink_vec(offsets, &mut res);
+                            return Err(capacity_overflow("string offsets"));
+                        }
+                    };
+                    if let Err(err) = try_push_exact_vec(&mut offsets, off, &mut res, "string offsets")
+                    {
+                        drop(vb);
+                        drop_and_shrink_vec(data, &mut res);
+                        drop_and_shrink_vec(offsets, &mut res);
+                        return Err(err);
+                    }
+                    if let Err(err) = vb.push(value.is_valid()) {
+                        drop(vb);
+                        drop_and_shrink_vec(data, &mut res);
+                        drop_and_shrink_vec(offsets, &mut res);
+                        return Err(err);
+                    }
+                }
+                let validity = match vb.finish() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop_and_shrink_vec(data, &mut res);
+                        drop_and_shrink_vec(offsets, &mut res);
+                        return Err(err);
+                    }
+                };
+                let strbuf =
+                    finish_str_vecs(offsets, data, &mut res, "string offsets", "string bytes")?;
+                Column { data: ColumnValues::Str(strbuf), validity }
+            }
+        })
+    }
+}
+
+fn reduce_rows_funded<'a>(
+    source: &'a Column,
+    op: CombineOp,
+    rows: &[usize],
+    options: ReductionOptions,
+    sum: &mut SliceSum,
+    budget: &Ar7Budget,
+) -> Result<FoldValue<'a>> {
+    if op == CombineOp::Count {
+        let count = rows.iter().filter(|&&r| source.is_valid_in_bounds(r)).count();
+        return add_valid_count(0, count).map(|c| FoldValue::Number(Scalar::I64(c)));
+    }
+    let dtype = source.dtype();
+    if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
+        *sum = SliceSum::default();
+        let mut fold = FoldAccumulator::temporary(dtype, operation, options, sum)?;
+        for &row in rows {
+            fold.push_funded(numeric_value(dtype, source.fold_value_at(row)), budget)?;
+        }
+        return numeric_result(dtype, fold.finish_funded(budget)?);
+    }
+    let mut fold = ColumnFold::<&'a str>::new_funded(dtype, op, options, budget)?;
+    for &row in rows {
+        fold.push_funded(source.fold_value_at(row), budget, |text, _| Ok(text))?;
+    }
+    fold.finish_funded(budget)
+}
+
+fn materialize_fold_value_funded(
+    value: FoldValue<'_>,
+    dtype: DType,
+    res: &mut MemoryReservation,
+) -> Result<Column> {
+    let validity = if value.is_valid() {
+        Validity::dense()
+    } else {
+        Validity::missing_prefix(1, 1)
+    };
+    macro_rules! one {
+        ($ty:ty, $val:expr, $variant:ident) => {{
+            let mut out = try_alloc_exact_vec::<$ty>(1, res, "fold output")?;
+            out.push($val);
+            Column {
+                data: ColumnValues::$variant(finish_vec_buffer(out, res, "fold output")?),
+                validity,
+            }
+        }};
+    }
+    Ok(match (dtype, value) {
+        (DType::F64, FoldValue::Number(Scalar::F64(v))) => one!(f64, v, F64),
+        (DType::F64, FoldValue::Missing) => one!(f64, 0.0, F64),
+        (DType::F32, FoldValue::Number(Scalar::F32(v))) => one!(f32, v, F32),
+        (DType::F32, FoldValue::Missing) => one!(f32, 0.0, F32),
+        (DType::I64, FoldValue::Number(Scalar::I64(v))) => one!(i64, v, I64),
+        (DType::I64, FoldValue::Missing) => one!(i64, 0, I64),
+        (DType::I32, FoldValue::Number(Scalar::I32(v))) => one!(i32, v, I32),
+        (DType::I32, FoldValue::Missing) => one!(i32, 0, I32),
+        (DType::Bool, FoldValue::Number(Scalar::Bool(v))) => one!(bool, v, Bool),
+        (DType::Bool, FoldValue::Missing) => one!(bool, false, Bool),
+        (DType::Datetime, FoldValue::Datetime(v)) => one!(i64, v, Datetime),
+        (DType::Datetime, FoldValue::Missing) => one!(i64, 0, Datetime),
+        (DType::Utf8, FoldValue::Text(t)) => {
+            let mut b = FundedStrBuilder::try_with_capacity(1, t.len(), res)?;
+            b.try_push(t)?;
+            Column { data: ColumnValues::Str(b.finish()?), validity }
+        }
+        (DType::Utf8, FoldValue::Missing) => Column {
+            data: ColumnValues::Str(StrBuffer::try_empty_cells_funded(1, res)?),
+            validity,
+        },
+        _ => unreachable!("fold value matches output dtype"),
+    })
+}

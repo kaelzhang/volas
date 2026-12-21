@@ -711,8 +711,8 @@ mod tests {
 
 pub mod civil;
 mod format;
-pub use format::Strftime;
-pub use parse::{DatetimeParseErrors, Strptime};
+pub use format::{Strftime, StrftimeFunded};
+pub use parse::{DatetimeParseErrors, Strptime, StrptimeFunded};
 pub(crate) use parse::StrptimeLayout;
 mod parse;
 pub use civil::Civil;

@@ -620,7 +620,7 @@ impl Column {
         self.cumulative_known_mask(options) || (options.nan_policy == NanPolicy::Omit && self.has_nan())
     }
 
-    fn cumulative_extreme_positions(
+    pub(super) fn cumulative_extreme_positions(
         &self,
         want_max: bool,
         options: ReductionOptions,
@@ -649,9 +649,9 @@ fn reduction_values_bytes(count: usize) -> u128 {
 mod participation;
 pub(super) use participation::{classify, Row};
 pub use participation::reduction_special;
-use participation::{classify_row, Participation};
+pub(super) use participation::{classify_row, Participation};
 
-fn check_operation(operation: Reduction) -> Result<()> {
+pub(super) fn check_operation(operation: Reduction) -> Result<()> {
     if let Reduction::Quantile { q, .. } = operation {
         volas_numeric::validate_quantile(q)
             .map_err(|_| VolasError::Value("q must be in [0, 1]".into()))?;
@@ -659,7 +659,7 @@ fn check_operation(operation: Reduction) -> Result<()> {
     Ok(())
 }
 
-fn result_dtype(source: DType, operation: Reduction) -> DType {
+pub(super) fn result_dtype(source: DType, operation: Reduction) -> DType {
     match operation {
         Reduction::Sum | Reduction::Prod if matches!(source, DType::I32 | DType::Bool) => {
             DType::I64
@@ -671,7 +671,7 @@ fn result_dtype(source: DType, operation: Reduction) -> DType {
     }
 }
 
-fn as_f64(value: Scalar) -> Result<f64> {
+pub(super) fn as_f64(value: Scalar) -> Result<f64> {
     Ok(match value {
         Scalar::F64(x) => x,
         Scalar::F32(x) => f64::from(x),

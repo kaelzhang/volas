@@ -240,6 +240,129 @@ impl Series {
         scope.commit();
         Ok(df)
     }
+
+    // --- AR7 quantized-reservation hooks & operators ---------------------------------------
+
+    /// Scatter `values` at `positions` in place under an AR7 `budget`.
+    #[doc(hidden)]
+    pub fn scatter_funded(
+        &mut self,
+        positions: &[usize],
+        values: &Column,
+        budget: &crate::budget::MemoryBudget,
+    ) -> Result<()> {
+        self.data.scatter_funded(positions, values, budget)
+    }
+
+    /// Drop missing values and preserve the labels at the retained positions under an AR7 `budget`.
+    #[doc(hidden)]
+    pub fn drop_missing_funded(&self, budget: &crate::budget::MemoryBudget) -> Result<Self> {
+        let count = self.len() - self.data.null_count();
+        if count == self.len() {
+            let mut out = self.clone();
+            out.admit_on(budget, "drop missing series")?;
+            return Ok(out);
+        }
+        let mut res = budget.try_reserve(0, "drop missing series")?;
+        let mut retained =
+            crate::budget::try_alloc_exact_vec::<usize>(count, &mut res, "drop missing series")?;
+        for i in 0..self.len() {
+            if self.data.is_valid(i) {
+                retained.push(i);
+            }
+        }
+        let index = self.index.take_funded(&retained, budget)?;
+        let data = self.data.gather_funded(&retained, &mut res)?;
+        drop(retained);
+        drop(res);
+        let shared = SharedIndex::try_new_funded(index)?;
+        Self::new(self.name.clone(), data, shared)
+    }
+
+    /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
+    /// timezone when `tz` is `None`), returning a new Series funded on `budget`.
+    #[doc(hidden)]
+    pub fn tz_localize_funded(
+        &self,
+        tz: Option<crate::Tz>,
+        budget: &crate::budget::MemoryBudget,
+    ) -> Result<Self> {
+        let index = self.index.tz_localize_funded(tz, budget)?;
+        let shared = SharedIndex::try_new_funded(index)?;
+        let mut data = self.data.clone();
+        data.admit_on(budget, "tz_localize series")?;
+        Self::new(self.name.clone(), data, shared)
+    }
+
+    /// Decompose a `datetime64[ns]` Series into an ISO calendar `DataFrame`
+    /// with `year`, `week`, and `day` `int64` columns sharing this Series's index,
+    /// funded on an AR7 `budget`.
+    #[doc(hidden)]
+    pub fn dt_isocalendar_funded(
+        &self,
+        budget: &crate::budget::MemoryBudget,
+    ) -> Result<crate::DataFrame> {
+        let [year, week, day] = self
+            .data
+            .dt_isocalendar_funded(&crate::Tz::DATETIME_COLUMN, budget)?;
+        let mut res = budget.try_reserve(0, "isocalendar frame")?;
+        let mut names =
+            crate::budget::try_alloc_exact_vec::<String>(3, &mut res, "frame column names")?;
+        for label in ["year", "week", "day"] {
+            let mut s =
+                crate::budget::try_alloc_exact_string(label.len(), &mut res, "frame column names")?;
+            s.push_str(label);
+            names.push(s);
+        }
+        let mut cols =
+            crate::budget::try_alloc_exact_vec::<Column>(3, &mut res, "frame columns")?;
+        cols.push(year);
+        cols.push(week);
+        cols.push(day);
+        let cols_bytes = (cols.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Column>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let cols_hold = res.carve_retained(cols_bytes, "frame columns")?.into_hold()?;
+        crate::DataFrame::assemble_schema_funded(
+            names,
+            cols,
+            cols_hold,
+            self.index.clone(),
+            self.len(),
+            Some(&mut res),
+            budget,
+        )
+    }
+
+    /// Collect AR7 backing-owner descriptors for this series's column and index.
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<crate::budget::OwnerDescriptor>) -> Result<()> {
+        self.data.collect_owners(out)?;
+        self.index.collect_owners(out)
+    }
+
+    /// Attach cross-ledger serving leases onto this series's column and index.
+    #[doc(hidden)]
+    pub fn attach_leases(&mut self, leases: &crate::budget::LeaseBag) -> Result<()> {
+        if leases.is_empty() {
+            return Ok(());
+        }
+        self.data.attach_leases(leases)?;
+        self.index.attach_leases(leases)
+    }
+
+    /// Admit this series's backing owners onto `serving`.
+    #[doc(hidden)]
+    pub fn admit_on(
+        &mut self,
+        serving: &crate::budget::MemoryBudget,
+        role: &'static str,
+    ) -> Result<()> {
+        let mut owners = Vec::new();
+        self.collect_owners(&mut owners)?;
+        let bag = crate::budget::LeaseBag::admit_owners(owners, serving, role)?;
+        self.attach_leases(&bag)
+    }
 }
 
 /// Formatting an invalid shape must not enlarge the successful constructor path.

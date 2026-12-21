@@ -43,6 +43,7 @@ pub(super) struct Allocation<T: Copy> {
     ptr: NonNull<T>,
     cap: usize,
     pub(super) values_owner: AllocationOwner,
+    pub(super) ar7_hold: crate::budget::MemoryHold,
     /// Where the unwritten end starts: no view or export holds more rows.
     tail: AtomicUsize,
     /// The largest length a clone or an export was created with.
@@ -63,6 +64,7 @@ impl<T: Copy> Allocation<T> {
             ptr: unsafe { NonNull::new_unchecked(values.as_mut_ptr()) },
             cap: values.capacity(),
             values_owner: AllocationOwner::untracked("buffer values"),
+            ar7_hold: crate::budget::MemoryHold::empty(),
             tail: AtomicUsize::new(values.len()),
             published: AtomicUsize::new(0),
         }
@@ -126,6 +128,13 @@ impl<T: Copy> SharedAllocation<T> {
     #[inline]
     pub(super) fn from_admitted_arc(arc: AdmittedArc<Allocation<T>>) -> Self {
         Self(Some(arc))
+    }
+
+    #[inline]
+    pub(super) fn from_ref_handle(
+        handle: crate::materialization::state::RefHandle<Allocation<T>, AllocationOwner>,
+    ) -> Self {
+        Self(Some(AdmittedArc::from_ref_handle(handle)))
     }
 
     #[inline]

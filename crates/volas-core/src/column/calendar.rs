@@ -48,7 +48,7 @@ pub enum DatetimeName {
 }
 
 impl Column {
-    fn datetime_ns(&self) -> Result<&[i64]> {
+    pub(super) fn datetime_ns(&self) -> Result<&[i64]> {
         match &self.data {
             ColumnValues::Datetime(buf) => Ok(buf.as_slice()),
             _ => Err(VolasError::DType(format!("expected a datetime column, got {}", self.dtype()))),

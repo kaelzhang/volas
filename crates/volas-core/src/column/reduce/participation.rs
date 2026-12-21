@@ -34,7 +34,7 @@ fn classify_joint(fact: JointCellFact, policy: NanPolicy) -> Row {
     }
 }
 
-pub(super) fn classify_row(source: &Column, other: Option<&Column>, row: usize, policy: NanPolicy) -> Row {
+pub(in crate::column) fn classify_row(source: &Column, other: Option<&Column>, row: usize, policy: NanPolicy) -> Row {
     let facts = std::iter::once(source.cell_fact_in_bounds(row))
         .chain(other.map(|col| col.cell_fact_in_bounds(row)));
     classify_joint(joint_cell_fact(facts), policy)
@@ -63,28 +63,28 @@ pub fn reduction_special(
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Participation {
-    pub(super) count: usize,
-    pub(super) na: bool,
-    pub(super) nan: bool,
-    pub(super) infinity: bool,
+pub(in crate::column) struct Participation {
+    pub(in crate::column) count: usize,
+    pub(in crate::column) na: bool,
+    pub(in crate::column) nan: bool,
+    pub(in crate::column) infinity: bool,
 }
 
 impl Participation {
-    pub(super) fn add(&mut self, row: Row) {
+    pub(in crate::column) fn add(&mut self, row: Row) {
         self.na |= row == Row::NA;
         self.nan |= row == Row::NaN;
         self.infinity |= row == Row::Infinite;
         self.count += usize::from(matches!(row, Row::Value | Row::NaN | Row::Infinite));
     }
 
-    pub(super) fn special(
+    pub(in crate::column) fn special(
         &self, dtype: DType, operation: Reduction, options: ReductionOptions,
     ) -> Result<Option<Scalar>> {
         reduction_special(dtype, self.count, self.na, self.nan, options, operation.minimum_observations())
     }
 
-    pub(super) fn undefined_moment(&self, operation: Reduction) -> bool {
+    pub(in crate::column) fn undefined_moment(&self, operation: Reduction) -> bool {
         self.infinity && matches!(
             operation,
             Reduction::Var { .. } | Reduction::Std { .. } | Reduction::Sem { .. }
@@ -100,14 +100,16 @@ pub type NumericFold = FoldAccumulator<Box<SliceSum>>;
 #[doc(hidden)]
 pub struct FoldAccumulator<S> {
     source: DType,
-    pub(super) dtype: DType,
+    pub(in crate::column) dtype: DType,
     operation: Reduction,
     options: ReductionOptions,
-    pub(super) participation: Participation,
+    pub(in crate::column) participation: Participation,
     state: FoldState<S>,
     _owner: Option<crate::materialization::AllocationOwner>,
     _copy_owner: Option<crate::materialization::AllocationOwner>,
     _values_owner: Option<crate::materialization::AllocationOwner>,
+    _ar7_hold: crate::budget::MemoryHold,
+    _ar7_values_hold: crate::budget::MemoryHold,
 }
 
 enum FoldState<S> {
@@ -230,6 +232,67 @@ impl NumericFold {
             _owner: sum_owner,
             _copy_owner: None,
             _values_owner: values_owner,
+            _ar7_hold: crate::budget::MemoryHold::empty(),
+            _ar7_values_hold: crate::budget::MemoryHold::empty(),
+        })
+    }
+
+    /// Construct a `NumericFold` funded on an AR7 [`crate::budget::MemoryBudget`].
+    #[doc(hidden)]
+    pub fn new_funded(
+        source_dtype: DType,
+        operation: Reduction,
+        options: ReductionOptions,
+        budget: &crate::budget::MemoryBudget,
+    ) -> Result<Self> {
+        let mut hold = crate::budget::MemoryHold::empty();
+        let mut fold = Self::new_with_sum(source_dtype, operation, options, || {
+            const ROLE: &str = "exact reduction accumulator";
+            let res = budget.try_reserve(size_of::<SliceSum>() as u128, ROLE)?;
+            let sum = crate::budget::try_box(SliceSum::default(), ROLE)?;
+            hold = res.into_hold_infallible();
+            Ok(sum)
+        })?;
+        fold._ar7_hold = hold;
+        Ok(fold)
+    }
+
+    /// Clone this `NumericFold` funded on an AR7 [`crate::budget::MemoryBudget`].
+    #[doc(hidden)]
+    pub fn try_clone_funded(&self, budget: &crate::budget::MemoryBudget) -> Result<Self> {
+        const ROLE: &str = "reduction state copy";
+        let mut ar7_hold = crate::budget::MemoryHold::empty();
+        let mut ar7_values_hold = crate::budget::MemoryHold::empty();
+        let state = match &self.state {
+            FoldState::Sum(sum) => {
+                let res = budget.try_reserve(size_of::<SliceSum>() as u128, ROLE)?;
+                let boxed = crate::budget::try_box((**sum).clone(), ROLE)?;
+                ar7_hold = res.into_hold_infallible();
+                FoldState::Sum(boxed)
+            }
+            FoldState::Product(product) => FoldState::Product(product.clone()),
+            FoldState::Integer { value, zero } => FoldState::Integer { value: *value, zero: *zero },
+            FoldState::Extreme(best) => FoldState::Extreme(*best),
+            FoldState::Values(values) => {
+                let mut res = budget.try_reserve(0, ROLE)?;
+                let mut copy = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, ROLE)?;
+                copy.extend_from_slice(values);
+                ar7_values_hold = res.into_hold_infallible();
+                FoldState::Values(copy)
+            }
+        };
+        Ok(Self {
+            source: self.source,
+            dtype: self.dtype,
+            operation: self.operation,
+            options: self.options,
+            participation: self.participation,
+            state,
+            _owner: None,
+            _copy_owner: None,
+            _values_owner: None,
+            _ar7_hold: ar7_hold,
+            _ar7_values_hold: ar7_values_hold,
         })
     }
 }
@@ -277,7 +340,148 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             _owner: None,
             _copy_owner: None,
             _values_owner: None,
+            _ar7_hold: crate::budget::MemoryHold::empty(),
+            _ar7_values_hold: crate::budget::MemoryHold::empty(),
         })
+    }
+
+    #[doc(hidden)]
+    pub fn push_funded(&mut self, value: Scalar, budget: &crate::budget::MemoryBudget) -> Result<()> {
+        let dtype = value.dtype();
+        if dtype != self.source {
+            return Err(VolasError::DType(format!("expected a {} reduction value, got {dtype}", self.source)));
+        }
+        let class = classify(value, self.options.nan_policy);
+        if matches!(class, Row::Value | Row::Infinite) && !self.participation.nan {
+            self.accumulate_funded(value, budget)?;
+        }
+        self.participation.add(class);
+        Ok(())
+    }
+
+    fn accumulate_funded(&mut self, value: Scalar, budget: &crate::budget::MemoryBudget) -> Result<()> {
+        match &mut self.state {
+            FoldState::Sum(sum) => sum.add(as_f64(value)?),
+            FoldState::Product(product) => product.multiply(as_f64(value)?),
+            FoldState::Integer { value: acc, zero } => {
+                let term = match value {
+                    Scalar::I64(x) => i128::from(x),
+                    Scalar::I32(x) => i128::from(x),
+                    Scalar::Bool(x) => i128::from(x),
+                    _ => unreachable!(),
+                };
+                if self.operation == Reduction::Sum {
+                    *acc = acc.and_then(|cur| cur.checked_add(term));
+                } else if term == 0 {
+                    *zero = true;
+                } else if !*zero {
+                    *acc = acc.and_then(|cur| cur.checked_mul(term));
+                }
+            }
+            FoldState::Extreme(best) => {
+                let op = if self.operation == Reduction::Max { CmpOp::Gt } else { CmpOp::Lt };
+                if best.is_none_or(|current| compare_numeric(value, current, op) == Ok(Some(true))) {
+                    *best = Some(value);
+                }
+            }
+            FoldState::Values(values) => {
+                let value = as_f64(value)?;
+                if values.len() == values.capacity() {
+                    let next_cap = values.capacity().saturating_add(values.capacity().max(4));
+                    let mut res = budget.try_reserve(0, "reduction values")?;
+                    let mut replacement = crate::budget::try_alloc_exact_vec::<f64>(next_cap, &mut res, "reduction values")?;
+                    replacement.extend_from_slice(values);
+                    let old = std::mem::replace(values, replacement);
+                    drop(old);
+                    self._ar7_values_hold = res.into_hold_infallible();
+                }
+                values.push(value);
+            }
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn finish_funded(&self, budget: &crate::budget::MemoryBudget) -> Result<Scalar> {
+        if let Some(result) = self.participation.special(self.dtype, self.operation, self.options)? {
+            return Ok(result);
+        }
+        Ok(match &self.state {
+            FoldState::Sum(sum) if self.dtype == DType::F32 => Scalar::F32(sum.total_f32()),
+            FoldState::Sum(sum) => Scalar::F64(sum.total()),
+            FoldState::Product(product) if self.dtype == DType::F32 => Scalar::F32(product.total_f32()),
+            FoldState::Product(product) => Scalar::F64(product.total()),
+            FoldState::Integer { value: acc, zero } => {
+                let wide = if self.operation == Reduction::Prod && *zero {
+                    0i128
+                } else {
+                    acc.ok_or_else(|| crate::numeric::overflow(self.dtype, "reduction"))?
+                };
+                if self.dtype == DType::I32 {
+                    Scalar::I32(i32::try_from(wide).map_err(|_| crate::numeric::overflow(self.dtype, "reduction"))?)
+                } else {
+                    Scalar::I64(i64::try_from(wide).map_err(|_| crate::numeric::overflow(self.dtype, "reduction"))?)
+                }
+            }
+            FoldState::Extreme(best) => best.unwrap_or(Scalar::NA(self.dtype)),
+            FoldState::Values(values) => {
+                let stat = self.statistic_funded(values, budget)?;
+                if self.dtype == DType::F32 { Scalar::F32(stat as f32) } else { Scalar::F64(stat) }
+            }
+        })
+    }
+
+    fn statistic_funded(&self, values: &[f64], budget: &crate::budget::MemoryBudget) -> Result<f64> {
+        if self.participation.undefined_moment(self.operation) {
+            return Ok(f64::NAN);
+        }
+        let n = values.len();
+        match self.operation {
+            Reduction::Mean => Ok(moments::mean(values)),
+            Reduction::Var { ddof } => {
+                let spill = budget.try_spill_budget("reduction moment spill")?;
+                moments::try_dispersion(values, ddof, Dispersion::Variance, &spill)
+                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
+            }
+            Reduction::Std { ddof } => {
+                let spill = budget.try_spill_budget("reduction moment spill")?;
+                moments::try_dispersion(values, ddof, Dispersion::StandardDeviation, &spill)
+                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
+            }
+            Reduction::Sem { ddof } => {
+                let spill = budget.try_spill_budget("reduction moment spill")?;
+                moments::try_dispersion(values, ddof, Dispersion::StandardError, &spill)
+                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
+            }
+            Reduction::Skew => {
+                let spill = budget.try_spill_budget("reduction moment spill")?;
+                moments::try_skew(values, &spill)
+                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
+            }
+            Reduction::Kurt => {
+                let spill = budget.try_spill_budget("reduction moment spill")?;
+                moments::try_kurt(values, &spill)
+                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
+            }
+            Reduction::Median | Reduction::Quantile { .. } => {
+                let mut res = budget.try_reserve(0, "quantile values")?;
+                let mut sorted = crate::budget::try_alloc_exact_vec::<f64>(n, &mut res, "quantile values")?;
+                sorted.extend_from_slice(values);
+                let out = match self.operation {
+                    Reduction::Quantile { q, interpolation } => {
+                        sorted.sort_unstable_by(f64::total_cmp);
+                        interpolation.project_sorted(n, q, |rank| sorted[rank])
+                    }
+                    _ => {
+                        sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                        moments::sorted_median(&sorted)
+                    }
+                };
+                drop(sorted);
+                Ok(out)
+            }
+            _ => unreachable!("buffered statistic"),
+        }
     }
 
     pub(in crate::column) fn push_in(

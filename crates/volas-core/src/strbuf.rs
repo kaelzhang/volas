@@ -14,6 +14,11 @@ use crate::buffer::{try_alloc_host_vec, Appender, Buffer};
 use crate::error::{Result, VolasError};
 use crate::validity::Validity;
 
+#[path = "strbuf_funded.rs"]
+mod funded;
+#[doc(hidden)]
+pub use funded::FundedStrBuilder;
+
 /// A contiguous UTF-8 string column buffer (Arrow `LargeUtf8`: i64 offsets).
 #[derive(Clone)]
 pub struct StrBuffer {

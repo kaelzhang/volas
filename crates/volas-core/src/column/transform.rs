@@ -55,7 +55,7 @@ pub fn neg_numeric(value: Scalar) -> Result<Scalar> {
 }
 
 #[inline]
-fn checked_negation<T: Numeric>(value: Option<T>) -> Result<T> {
+pub(super) fn checked_negation<T: Numeric>(value: Option<T>) -> Result<T> {
     value.ok_or_else(|| overflow(T::DTYPE, "neg"))
 }
 
@@ -123,7 +123,7 @@ impl ClipBound {
         }
     }
 
-    fn integer(self) -> Option<i64> {
+    pub(super) fn integer(self) -> Option<i64> {
         match self {
             Self::Integer(i) => Some(i),
             Self::Float(x) if fits(DType::I64, x) => Some(x as i64),
@@ -131,7 +131,7 @@ impl ClipBound {
         }
     }
 
-    fn float(self) -> Result<f64> {
+    pub(super) fn float(self) -> Result<f64> {
         match self {
             Self::Integer(i) => {
                 exact_into(ExactValue::Int(i128::from(i)), ExactTarget::F64).map(ExactConverted::as_f64)

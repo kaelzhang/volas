@@ -90,7 +90,7 @@ impl CombineOp {
     }
 }
 
-fn add_valid_count(count: i64, valid: usize) -> Result<i64> {
+pub(super) fn add_valid_count(count: i64, valid: usize) -> Result<i64> {
     i64::try_from(valid).ok().and_then(|valid| count.checked_add(valid))
         .ok_or_else(|| crate::numeric::overflow(DType::I64, "a time-frame count"))
 }
@@ -566,6 +566,99 @@ impl<T> ColumnFold<T> {
         };
         scope.commit();
         Ok(result)
+    }
+
+    /// Construct a `ColumnFold` funded on an AR7 [`crate::budget::MemoryBudget`].
+    #[doc(hidden)]
+    pub fn new_funded(
+        dtype: DType,
+        op: CombineOp,
+        options: ReductionOptions,
+        budget: &crate::budget::MemoryBudget,
+    ) -> Result<Self> {
+        Ok(if op == CombineOp::Count {
+            Self::Count(0)
+        } else if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
+            Self::Numeric {
+                dtype,
+                fold: NumericFold::new_funded(dtype, operation, options, budget)?,
+            }
+        } else {
+            Self::Selection(Selection {
+                op,
+                options,
+                dtype,
+                observed: 0,
+                missing: false,
+                nan: None,
+                selected: FoldCellValue::Missing,
+            })
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn push_funded<U>(
+        &mut self,
+        value: FoldCellValue<U>,
+        budget: &crate::budget::MemoryBudget,
+        convert: impl FnOnce(U, &crate::budget::MemoryBudget) -> Result<T>,
+    ) -> Result<()> {
+        match self {
+            Self::Count(count) => {
+                *count = add_valid_count(*count, usize::from(value.is_valid()))?;
+                Ok(())
+            }
+            Self::Numeric { dtype, fold } => fold.push_funded(numeric_value(*dtype, value), budget),
+            Self::Selection(state) => state.push(value, |text| convert(text, budget)),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn try_clone_funded(&self, budget: &crate::budget::MemoryBudget) -> Result<Self>
+    where
+        T: Clone,
+    {
+        Ok(match self {
+            Self::Count(count) => Self::Count(*count),
+            Self::Numeric { dtype, fold } => Self::Numeric {
+                dtype: *dtype,
+                fold: fold.try_clone_funded(budget)?,
+            },
+            Self::Selection(state) => Self::Selection(Selection {
+                op: state.op,
+                options: state.options,
+                dtype: state.dtype,
+                observed: state.observed,
+                missing: state.missing,
+                nan: state.nan,
+                selected: state.selected.clone(),
+            }),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn finish_funded(&self, budget: &crate::budget::MemoryBudget) -> Result<FoldCellValue<T>>
+    where
+        T: Clone,
+    {
+        Ok(match self {
+            Self::Count(count) => FoldCellValue::Number(Scalar::I64(*count)),
+            Self::Numeric { dtype, fold } => numeric_result(*dtype, fold.finish_funded(budget)?)?,
+            Self::Selection(state) => {
+                match reduction_special(
+                    state.dtype,
+                    state.observed,
+                    state.missing,
+                    state.nan.is_some(),
+                    state.options,
+                    1,
+                )? {
+                    Some(Scalar::NA(_)) => FoldCellValue::Missing,
+                    Some(nan) => FoldCellValue::Number(state.nan.unwrap_or(nan)),
+                    None => state.selected.clone(),
+                }
+            }
+        })
     }
 
     /// Retain the selected text even when the visible value is below threshold.

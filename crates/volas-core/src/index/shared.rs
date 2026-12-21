@@ -1,9 +1,10 @@
 use std::ops::Deref;
 
 use super::Index;
+use crate::budget::{LeaseBag, MemoryBudget as Ar7Budget, OwnerDescriptor, RefSlot};
 use crate::buffer::{OwnerVisit, StorageCharge};
-use crate::materialization::{AdmittedArc, AllocSink};
-use crate::{MemoryBudget, Result};
+use crate::materialization::{AdmittedArc, AllocSink, AllocationOwner};
+use crate::{MemoryBudget, Result, VolasError};
 
 struct IndexCell {
     index: Index,
@@ -12,7 +13,10 @@ struct IndexCell {
 
 /// A shared index backed by [`AdmittedArc`] with fallible allocation.
 #[derive(Clone)]
-pub struct SharedIndex(AdmittedArc<IndexCell>);
+pub struct SharedIndex {
+    cell: AdmittedArc<IndexCell>,
+    leases: LeaseBag,
+}
 
 impl SharedIndex {
     #[doc(hidden)]
@@ -24,10 +28,80 @@ impl SharedIndex {
             index,
             name_charge: StorageCharge::default(),
         };
-        Ok(Self(AdmittedArc::try_new_untracked(
-            cell,
+        Ok(Self {
+            cell: AdmittedArc::try_new_untracked(cell, "frame shared index")?,
+            leases: LeaseBag::empty(),
+        })
+    }
+
+    /// Fallibly wrap `index` in a [`SharedIndex`] for AR7 paths (zero extra
+    /// bookkeeping charge under M20; name is carried by `IndexName::Held`).
+    #[doc(hidden)]
+    pub fn try_new_funded(index: Index) -> Result<Self> {
+        let cell = IndexCell {
+            index,
+            name_charge: StorageCharge::default(),
+        };
+        let slot = RefSlot::try_alloc(
+            AllocationOwner::untracked_with_bytes(Self::BYTES, "frame shared index"),
             "frame shared index",
-        )?))
+        )
+        .map_err(|_| VolasError::allocator_failure(1, "frame shared index"))?;
+        Ok(Self {
+            cell: AdmittedArc::from_ref_handle(slot.init(cell)),
+            leases: LeaseBag::empty(),
+        })
+    }
+
+    /// Replace the inner [`Index`] in place when exclusive, or fallibly allocate
+    /// a fresh shared cell when other views hold a clone.
+    #[doc(hidden)]
+    pub fn replace_funded(&mut self, new_index: Index) -> Result<()> {
+        if let Some(cell) = AdmittedArc::get_mut(&mut self.cell) {
+            cell.index = new_index;
+            cell.name_charge = StorageCharge::default();
+            self.leases = LeaseBag::empty();
+        } else {
+            *self = Self::try_new_funded(new_index)?;
+        }
+        Ok(())
+    }
+
+    /// Collect AR7 owner descriptors for this shared index.
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.cell.index.collect_owners(out)
+    }
+
+    /// Attach cross-ledger serving leases onto this shared index handle.
+    #[doc(hidden)]
+    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+        self.leases.merge_from(leases)
+    }
+
+    /// Admit this shared index's backing owners onto `serving`.
+    #[doc(hidden)]
+    pub fn admit_on(&mut self, serving: &Ar7Budget, role: &'static str) -> Result<()> {
+        let mut owners = Vec::new();
+        self.collect_owners(&mut owners)?;
+        let bag = LeaseBag::admit_owners(owners, serving, role)?;
+        self.leases.merge_from(&bag)
+    }
+
+    /// Replace serving leases on `ledger_id` with `replacement`.
+    #[doc(hidden)]
+    pub fn replace_leases_for_ledger(
+        &mut self,
+        ledger_id: usize,
+        replacement: LeaseBag,
+    ) -> Result<()> {
+        self.leases.replace_for_ledger(ledger_id, replacement)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn leases(&self) -> &LeaseBag {
+        &self.leases
     }
 
     pub(crate) fn try_new_in(index: Index, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
@@ -40,7 +114,10 @@ impl SharedIndex {
             StorageCharge::default()
         };
         let cell = IndexCell { index, name_charge };
-        Ok(Self(idx_sink.arc(cell)?))
+        Ok(Self {
+            cell: idx_sink.arc(cell)?,
+            leases: LeaseBag::empty(),
+        })
     }
 
     /// Replace the inner [`Index`] while updating its `name_charge` on `sink`
@@ -56,7 +133,7 @@ impl SharedIndex {
         } else {
             StorageCharge::default()
         };
-        if let Some(cell) = AdmittedArc::get_mut(&mut self.0) {
+        if let Some(cell) = AdmittedArc::get_mut(&mut self.cell) {
             cell.index = new_index;
             cell.name_charge = name_charge;
         } else {
@@ -64,7 +141,7 @@ impl SharedIndex {
                 index: new_index,
                 name_charge,
             };
-            self.0 = idx_sink.arc(cell)?;
+            self.cell = idx_sink.arc(cell)?;
         }
         Ok(())
     }
@@ -81,19 +158,19 @@ impl SharedIndex {
 
     pub(crate) fn visit_owners(&self, f: &mut impl FnMut(OwnerVisit<'_>)) {
         f(OwnerVisit::Owner {
-            owner: self.0.owner(),
+            owner: self.cell.owner(),
             count: 1,
             fallback_bytes: 0,
             role: "frame shared index",
         });
-        let name_bytes = self.0.index.plain_name_capacity();
+        let name_bytes = self.cell.index.plain_name_capacity();
         f(OwnerVisit::StorageCharge {
-            charge: &self.0.name_charge,
+            charge: &self.cell.name_charge,
             count: 1,
             bytes: name_bytes,
             role: "frame shared index",
         });
-        self.0.index.visit_owners(f);
+        self.cell.index.visit_owners(f);
     }
 
     pub(crate) fn admit_storage_in(&self, scope: &mut crate::BudgetScope<'_>) -> Result<()> {
@@ -107,15 +184,15 @@ impl SharedIndex {
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        AdmittedArc::ptr_eq(&self.0, &other.0)
+        AdmittedArc::ptr_eq(&self.cell, &other.cell)
     }
 
     pub(crate) fn is_exclusive(&self) -> bool {
-        AdmittedArc::strong_count(&self.0) == 1
+        AdmittedArc::strong_count(&self.cell) == 1
     }
 
     pub(crate) fn get_mut(&mut self) -> Option<&mut Index> {
-        AdmittedArc::get_mut(&mut self.0).map(|cell| &mut cell.index)
+        AdmittedArc::get_mut(&mut self.cell).map(|cell| &mut cell.index)
     }
 }
 
@@ -133,7 +210,7 @@ impl PartialEq for SharedIndex {
 
 impl AsRef<Index> for SharedIndex {
     fn as_ref(&self) -> &Index {
-        &self.0.index
+        &self.cell.index
     }
 }
 

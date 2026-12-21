@@ -6,7 +6,7 @@ pub use crate::datetime::DatetimeParseErrors;
 
 mod exec;
 
-fn parse_cell_errors(errors: DatetimeParseErrors, parsed: Result<i64>) -> Result<Option<i64>> {
+pub(super) fn parse_cell_errors(errors: DatetimeParseErrors, parsed: Result<i64>) -> Result<Option<i64>> {
     match parsed {
         Err(VolasError::Value(_) | VolasError::InvalidCastValue(_) | VolasError::PrecisionLoss(_))
             if errors == DatetimeParseErrors::Coerce =>
@@ -68,7 +68,7 @@ impl CastTarget<'_> {
         }
     }
 
-    fn metadata_may_introduce_missing(self, source: DType, len: usize) -> bool {
+    pub(super) fn metadata_may_introduce_missing(self, source: DType, len: usize) -> bool {
         if len == 0 {
             return false;
         }
@@ -280,6 +280,59 @@ impl<'a> CastPlan<'a> {
         }
     }
 
+    /// Single AR7 cast-sizing rule for Python `PeakEnvelope` / M12: validate
+    /// eligibility and compute the worst-case byte demand for casting a column
+    /// of `(source, len, has_nulls)` to `target`.
+    ///
+    /// Returns `0` for zero-copy casts (same dtype or `Datetime -> I64`).
+    #[doc(hidden)]
+    pub fn for_layout_bytes(
+        source: DType,
+        len: usize,
+        has_nulls: bool,
+        target: CastTarget<'_>,
+    ) -> Result<u128> {
+        target.check(source)?;
+        let dst = target.dtype();
+        if source == dst
+            || matches!((target, source), (CastTarget::DType(DType::I64), DType::Datetime))
+        {
+            return Ok(0);
+        }
+        let val_bytes = |needed: bool| -> u128 {
+            if needed && len > 0 {
+                (crate::validity::words_for(len) as u128).saturating_mul(8)
+            } else {
+                0
+            }
+        };
+        let total = match dst {
+            DType::Utf8 => {
+                let offsets = (len as u128).saturating_add(1).saturating_mul(8);
+                let payload = (len as u128).saturating_mul(utf8_cast_cell_max_bytes(source));
+                offsets.saturating_add(payload).saturating_add(val_bytes(has_nulls))
+            }
+            DType::Datetime => {
+                let mut bytes = (len as u128).saturating_mul(8);
+                if source == DType::Utf8 && len > 0 {
+                    if let CastTarget::Ingest { format: Some(fmt), .. } = target {
+                        use crate::materialization::AllocLayout as _;
+                        let tok = datetime::StrptimeLayout(fmt).exact_bytes().unwrap_or(u128::MAX);
+                        bytes = bytes.saturating_add(tok);
+                    }
+                }
+                bytes.saturating_add(val_bytes(
+                    has_nulls || target.metadata_may_introduce_missing(source, len),
+                ))
+            }
+            dtype => {
+                let elem = super::capacity::fixed_elem_bytes(dtype) as u128;
+                (len as u128).saturating_mul(elem).saturating_add(val_bytes(has_nulls))
+            }
+        };
+        Ok(total)
+    }
+
     /// Validate eligibility and compute the exact peak byte footprint for
     /// casting `col` to `target`.
     pub fn for_column(col: &'a Column, target: DType) -> Result<Self> {
@@ -448,7 +501,7 @@ impl<'a> CastPlan<'a> {
     }
 }
 
-fn utf8_cast_cell_max_bytes(dtype: DType) -> u128 {
+pub(super) fn utf8_cast_cell_max_bytes(dtype: DType) -> u128 {
     match dtype {
         DType::F64 => 1 + 2 + 324,
         DType::F32 => 1 + 2 + 45,
@@ -460,7 +513,7 @@ fn utf8_cast_cell_max_bytes(dtype: DType) -> u128 {
     }
 }
 
-fn utf8_cast_payload_bytes(col: &Column) -> usize {
+pub(super) fn utf8_cast_payload_bytes(col: &Column) -> usize {
     use std::fmt::Write;
     struct ByteCounter(usize);
     impl Write for ByteCounter {
@@ -747,6 +800,6 @@ impl DType {
     }
 }
 
-fn can_cast_fixed_numeric(from: DType, to: DType) -> bool {
+pub(super) fn can_cast_fixed_numeric(from: DType, to: DType) -> bool {
     (from.is_numeric() || from == DType::Bool) && (to.is_numeric() || to == DType::Bool)
 }

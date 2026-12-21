@@ -37,6 +37,8 @@ use std::sync::Arc;
 #[path = "buffer/shared.rs"]
 mod shared;
 mod charge;
+#[path = "buffer/funded.rs"]
+mod funded;
 pub(crate) use capacity::try_alloc_host_vec;
 pub(crate) use charge::{OwnerVisit, StorageCharge};
 use crate::materialization::{AdmittedArc, AllocationOwner};
@@ -61,12 +63,18 @@ struct SlabAllocation<T> {
     // Drop values before releasing their ledger debit.
     values: Vec<T>,
     values_owner: AllocationOwner,
+    ar7_hold: crate::budget::MemoryHold,
 }
 
 struct ForeignAllocation {
+    // Field order is load-bearing (AR7 §5.2): foreign guards/keepalives drop
+    // strictly BEFORE `values_owner` and `ar7_class` refund any ledger debit.
     #[allow(dead_code)]
     guard: Arc<dyn Any + Send + Sync>,
+    #[allow(dead_code)]
+    ar7_keepalive: crate::budget::KeepAlive,
     values_owner: AllocationOwner,
+    ar7_class: crate::budget::OwnerChargeClass,
     bytes: u128,
 }
 
@@ -158,6 +166,7 @@ pub struct Buffer<T: Element> {
     ptr: NonNull<T>,
     len: usize,
     owner: Owner<T>,
+    leases: crate::budget::LeaseBag,
     /// The memoized NaN fact (`UNKNOWN` / `NO_NAN` / `SOME_NAN`) of a float buffer.
     facts: T::Nan,
 }
@@ -175,6 +184,7 @@ impl<T: Element> Buffer<T> {
             ptr,
             len,
             owner,
+            leases: crate::budget::LeaseBag::empty(),
             facts: T::Nan::new(
                 u64::from(nan)
                     | (u64::from(if nan == IMMUTABLE_UNKNOWN {
@@ -228,7 +238,9 @@ impl<T: Element> Buffer<T> {
             Owner::Foreign(AdmittedArc::new_untracked(
                 ForeignAllocation {
                     guard,
+                    ar7_keepalive: crate::budget::KeepAlive::empty(),
                     values_owner: AllocationOwner::untracked("borrowed buffer values"),
+                    ar7_class: crate::budget::OwnerChargeClass::ExcludedProducer,
                     bytes: len as u128 * size_of::<T>() as u128,
                 },
                 "borrowed buffer owner",
@@ -351,7 +363,11 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
             Owner::Foreign(AdmittedArc::new_untracked(
                 ForeignAllocation {
                     guard: owner,
+                    ar7_keepalive: crate::budget::KeepAlive::empty(),
                     values_owner: AllocationOwner::untracked("borrowed buffer values"),
+                    ar7_class: crate::budget::OwnerChargeClass::UntrackedChargeable {
+                        chargeable_bytes: bytes.min(u64::MAX as u128) as u64,
+                    },
                     bytes,
                 },
                 "borrowed buffer owner",
@@ -836,6 +852,7 @@ impl<T: Element + Clone> Clone for Buffer<T> {
             ptr: self.ptr,
             len: self.len,
             owner,
+            leases: self.leases.clone(),
             facts: T::Nan::new(self.facts.load()),
         }
     }

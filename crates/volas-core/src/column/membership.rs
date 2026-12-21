@@ -127,13 +127,13 @@ impl<'a> Membership<'a> {
     }
 }
 
-enum Probe<'a> {
+pub(super) enum Probe<'a> {
     Na,
     Key(CellKey<'a>),
     Inexact,
 }
 
-fn probe_value<'a>(dtype: DType, value: &MembershipValue<'a>) -> Result<Probe<'a>> {
+pub(super) fn probe_value<'a>(dtype: DType, value: &MembershipValue<'a>) -> Result<Probe<'a>> {
     use crate::missing::float_key;
     let key = match *value {
         MembershipValue::Scalar(Scalar::NA(_)) => return Ok(Probe::Na),
@@ -172,7 +172,7 @@ fn probe_value<'a>(dtype: DType, value: &MembershipValue<'a>) -> Result<Probe<'a
     Ok(Probe::Key(key.comparable()))
 }
 
-fn datetime_text(text: &str) -> Result<Probe<'_>> {
+pub(super) fn datetime_text(text: &str) -> Result<Probe<'_>> {
     use crate::datetime::{is_nat_text, locate_ns_in_tz};
     if is_nat_text(text) {
         return Ok(Probe::Na);

@@ -1,0 +1,348 @@
+//! AR7 quantized-reservation validity builders, slicers, and serving lease hooks.
+
+use std::sync::OnceLock;
+
+use crate::budget::{
+    try_alloc_exact_vec, KeepAlive, LeaseBag, MemoryBudget, MemoryReservation, OwnerDescriptor,
+    RefSlot,
+};
+use crate::buffer::Buffer;
+use crate::materialization::{AdmittedArc, AllocationOwner};
+use crate::{Result, VolasError};
+
+use super::{present_bits, words_for, Bitmap, Validity, ValidityStorage};
+
+enum FundedValidityState {
+    Dense,
+    Prefix { missing: usize, seen_valid: bool },
+    Packed(Vec<u64>),
+}
+
+/// Lazy validity mask builder (`Dense` / `Prefix` / `Packed`) funded on a
+/// [`MemoryReservation`], allocating zero bytes for all-valid or prefix-missing masks.
+#[doc(hidden)]
+pub struct FundedValidityBuilder<'r> {
+    len: usize,
+    written: usize,
+    state: FundedValidityState,
+    res: &'r mut MemoryReservation,
+}
+
+impl<'r> FundedValidityBuilder<'r> {
+    #[inline]
+    pub fn new(len: usize, res: &'r mut MemoryReservation) -> Self {
+        Self {
+            len,
+            written: 0,
+            state: FundedValidityState::Dense,
+            res,
+        }
+    }
+
+    fn alloc_packed(&mut self, valid_start: usize, valid_end: usize) -> Result<()> {
+        let count = words_for(self.len);
+        let mut words = try_alloc_exact_vec::<u64>(count, self.res, "validity words")?;
+        words.resize(count, 0);
+        set_bit_range(words.as_mut_slice(), valid_start, valid_end);
+        self.state = FundedValidityState::Packed(words);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push(&mut self, valid: bool) -> Result<()> {
+        if self.written >= self.len {
+            return Ok(());
+        }
+        let i = self.written;
+        match &mut self.state {
+            FundedValidityState::Dense if !valid => {
+                if i == 0 {
+                    self.state = FundedValidityState::Prefix {
+                        missing: 1,
+                        seen_valid: false,
+                    };
+                } else {
+                    self.alloc_packed(0, i)?;
+                }
+            }
+            FundedValidityState::Dense => {}
+            FundedValidityState::Prefix {
+                missing,
+                seen_valid,
+            } => {
+                if valid {
+                    *seen_valid = true;
+                } else if !*seen_valid {
+                    *missing += 1;
+                } else {
+                    let start = *missing;
+                    self.alloc_packed(start, i)?;
+                }
+            }
+            FundedValidityState::Packed(words) => {
+                if valid {
+                    words[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+        }
+        self.written = i + 1;
+        Ok(())
+    }
+
+    pub fn extend(&mut self, iter: impl IntoIterator<Item = bool>) -> Result<()> {
+        for valid in iter {
+            if self.written >= self.len {
+                break;
+            }
+            self.push(valid)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Validity> {
+        if self.written < self.len {
+            match self.state {
+                FundedValidityState::Dense if self.written == 0 => {
+                    return Ok(Validity::missing_prefix(self.len, self.len));
+                }
+                FundedValidityState::Dense => {
+                    let end = self.written;
+                    self.alloc_packed(0, end)?;
+                }
+                FundedValidityState::Prefix {
+                    seen_valid: false, ..
+                } => return Ok(Validity::missing_prefix(self.len, self.len)),
+                FundedValidityState::Prefix {
+                    missing,
+                    seen_valid: true,
+                } => {
+                    let end = self.written;
+                    self.alloc_packed(missing, end)?;
+                }
+                FundedValidityState::Packed(_) => {}
+            }
+        }
+        match self.state {
+            FundedValidityState::Dense => Ok(Validity::dense()),
+            FundedValidityState::Prefix { missing, .. } => {
+                Ok(Validity::missing_prefix(self.len, missing))
+            }
+            FundedValidityState::Packed(words) => {
+                let bytes = (words.capacity() as u128)
+                    .saturating_mul(std::mem::size_of::<u64>() as u128);
+                let carved = self
+                    .res
+                    .carve_retained(bytes.min(u64::MAX as u128) as u64, "validity words")?;
+                Validity::from_words_funded(words, self.len, carved)
+            }
+        }
+    }
+}
+
+fn set_bit_range(words: &mut [u64], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let (first, last) = (start / 64, (end - 1) / 64);
+    let start_mask = u64::MAX << (start % 64);
+    let end_mask = if end.is_multiple_of(64) {
+        u64::MAX
+    } else {
+        (1u64 << (end % 64)) - 1
+    };
+    if first == last {
+        words[first] |= start_mask & end_mask;
+    } else {
+        words[first] |= start_mask;
+        words[first + 1..last].fill(u64::MAX);
+        words[last] |= end_mask;
+    }
+}
+
+impl Validity {
+    /// Atomically publish a `Vec<u64>` of validity words and its backing
+    /// [`MemoryReservation`] into a [`Validity`] (AR7 §5.1).
+    ///
+    /// Collapses all-valid masks to `Dense` (dropping `words` before refunding
+    /// `res`) and all-missing masks to `Prefix`. On allocator OOM while
+    /// allocating the `Bitmap` control block, drops `words` strictly before
+    /// refunding `res`.
+    #[doc(hidden)]
+    pub fn from_words_funded(
+        mut words: Vec<u64>,
+        len: usize,
+        res: MemoryReservation,
+    ) -> Result<Self> {
+        let needed = words_for(len);
+        if words.len() > needed {
+            words.truncate(needed);
+        }
+        if let Some(last) = words.last_mut() {
+            let rem = len % 64;
+            if rem != 0 {
+                *last &= (1u64 << rem) - 1;
+            }
+        }
+        let present = present_bits(&words);
+        let nulls = len - present;
+        if nulls == 0 {
+            drop(words);
+            drop(res);
+            return Ok(Self::dense());
+        }
+        if nulls == len {
+            drop(words);
+            drop(res);
+            return Ok(Self::missing_prefix(len, nulls));
+        }
+        let full = Buffer::try_from_vec_with_reservation(words, res)?;
+        Self::from_funded_buffer(full, len, nulls, false)
+    }
+
+    pub(crate) fn from_funded_buffer(
+        full: Buffer<u64>,
+        len: usize,
+        nulls: usize,
+        prepared: bool,
+    ) -> Result<Self> {
+        let slot = match RefSlot::try_alloc(
+            AllocationOwner::untracked_with_bytes(Bitmap::SHARED_BYTES as u128, "validity owner"),
+            "validity owner",
+        ) {
+            Ok(slot) => slot,
+            Err(_) => {
+                drop(full);
+                return Err(VolasError::allocator_failure(1, "validity owner"));
+            }
+        };
+        let bitmap = AdmittedArc::from_ref_handle(slot.init(Bitmap {
+            full,
+            last: 0,
+            len,
+            nulls,
+            fact_version: OnceLock::new(),
+            prepared,
+            keep_capacity: false,
+        }));
+        Ok(Self(ValidityStorage::Packed(bitmap)))
+    }
+
+    /// Build a [`Validity`] from `flags` on `res`.
+    #[doc(hidden)]
+    pub fn try_from_flags_funded(
+        flags: impl ExactSizeIterator<Item = bool>,
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        let mut builder = FundedValidityBuilder::new(flags.len(), res);
+        for v in flags {
+            builder.push(v)?;
+        }
+        builder.finish()
+    }
+
+    /// Slice `[start, end)` of `self`, allocating packed words on `res` only
+    /// when the sliced range contains mixed valid/missing cells.
+    #[doc(hidden)]
+    pub fn try_slice_funded(
+        &self,
+        start: usize,
+        end: usize,
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        let len = end.saturating_sub(start);
+        match &self.0 {
+            ValidityStorage::Dense => Ok(Self::dense()),
+            ValidityStorage::Prefix(prefix) => {
+                assert!(start <= end && end <= prefix.len, "validity slice out of bounds");
+                Ok(Self::missing_prefix(len, prefix.missing.saturating_sub(start)))
+            }
+            ValidityStorage::Packed(bitmap) => {
+                assert!(start <= end && end <= bitmap.len, "validity slice out of bounds");
+                if len == 0 {
+                    return Ok(Self::dense());
+                }
+                let mut builder = FundedValidityBuilder::new(len, res);
+                for row in start..end {
+                    builder.push(bitmap.get(row))?;
+                }
+                builder.finish()
+            }
+        }
+    }
+
+    /// Gather `positions` from `self` on `res`.
+    #[doc(hidden)]
+    pub fn try_gather_funded(
+        &self,
+        positions: &[usize],
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        match &self.0 {
+            ValidityStorage::Dense => Ok(Self::dense()),
+            _ => {
+                let mut builder = FundedValidityBuilder::new(positions.len(), res);
+                for &pos in positions {
+                    builder.push(self.is_valid(pos))?;
+                }
+                builder.finish()
+            }
+        }
+    }
+
+    /// Collect AR7 owner descriptors for packed validity storage.
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        if let ValidityStorage::Packed(bitmap) = &self.0 {
+            if let Some(desc) = bitmap.full.owner_descriptor() {
+                out.try_reserve(1)
+                    .map_err(|_| VolasError::allocator_failure(1, "validity owner descriptors"))?;
+                out.push(desc);
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach serving leases onto packed validity storage.
+    #[doc(hidden)]
+    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+        if leases.is_empty() {
+            return Ok(());
+        }
+        if let ValidityStorage::Packed(bitmap) = &mut self.0 {
+            if let Some(bm) = AdmittedArc::get_mut(bitmap) {
+                bm.full.attach_leases(leases)?;
+            } else {
+                let mut cloned = (**bitmap).clone();
+                cloned.full.attach_leases(leases)?;
+                let slot = RefSlot::try_alloc(
+                    AllocationOwner::untracked_with_bytes(
+                        Bitmap::SHARED_BYTES as u128,
+                        "validity owner",
+                    ),
+                    "validity owner",
+                )
+                .map_err(|_| VolasError::allocator_failure(1, "validity owner"))?;
+                *bitmap = AdmittedArc::from_ref_handle(slot.init(cloned));
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit packed validity storage onto `serving`.
+    #[doc(hidden)]
+    pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {
+        let mut owners = Vec::new();
+        self.collect_owners(&mut owners)?;
+        let bag = LeaseBag::admit_owners(owners, serving, role)?;
+        self.attach_leases(&bag)
+    }
+
+    /// Fallibly create a [`KeepAlive`] for packed validity storage.
+    #[doc(hidden)]
+    pub fn try_keepalive(&self) -> Result<KeepAlive> {
+        match &self.0 {
+            ValidityStorage::Packed(bitmap) => bitmap.full.try_keepalive(),
+            ValidityStorage::Dense | ValidityStorage::Prefix(_) => Ok(KeepAlive::empty()),
+        }
+    }
+}

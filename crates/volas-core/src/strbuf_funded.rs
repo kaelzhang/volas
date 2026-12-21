@@ -1,0 +1,221 @@
+//! AR7 quantized-reservation UTF-8 column builders and ownership hooks for [`StrBuffer`].
+
+use crate::budget::{
+    try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, KeepAlive, LeaseBag,
+    MemoryBudget, MemoryHold, MemoryReservation, OwnerDescriptor,
+};
+use crate::buffer::Buffer;
+use crate::materialization::capacity_overflow;
+use crate::{Result, VolasError};
+
+use super::StrBuffer;
+
+/// Exact-capacity incremental UTF-8 builder funded on a [`MemoryReservation`].
+#[doc(hidden)]
+pub struct FundedStrBuilder<'r> {
+    offsets: Vec<i64>,
+    data: Vec<u8>,
+    res: &'r mut MemoryReservation,
+}
+
+impl<'r> FundedStrBuilder<'r> {
+    /// Allocate exact-capacity offset (`rows_hint + 1`) and UTF-8 data buffers
+    /// on `res`, charging before allocating.
+    pub fn try_with_capacity(
+        rows_hint: usize,
+        data_bytes_hint: usize,
+        res: &'r mut MemoryReservation,
+    ) -> Result<Self> {
+        let off_cap = rows_hint
+            .checked_add(1)
+            .ok_or_else(|| capacity_overflow("string offsets"))?;
+        let mut offsets = try_alloc_exact_vec::<i64>(off_cap, res, "string offsets")?;
+        offsets.push(0);
+        let data = try_alloc_exact_vec::<u8>(data_bytes_hint, res, "string bytes")?;
+        Ok(Self { offsets, data, res })
+    }
+
+    /// Push one UTF-8 cell, growing exact capacities on `res` before reallocating.
+    #[inline]
+    pub fn try_push(&mut self, cell: &str) -> Result<()> {
+        if !cell.is_empty() {
+            try_extend_exact_vec(&mut self.data, cell.as_bytes(), self.res, "string bytes")?;
+        }
+        let end = i64::try_from(self.data.len())
+            .map_err(|_| capacity_overflow("string offsets"))?;
+        try_push_exact_vec(&mut self.offsets, end, self.res, "string offsets")
+    }
+
+    /// Push `count` empty string cells (used for NA/padding).
+    pub fn try_push_empty(&mut self, count: usize) -> Result<()> {
+        let end = i64::try_from(self.data.len())
+            .map_err(|_| capacity_overflow("string offsets"))?;
+        for _ in 0..count {
+            try_push_exact_vec(&mut self.offsets, end, self.res, "string offsets")?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Publish into a [`StrBuffer`], carving exact retained holds for `offsets`
+    /// and `data` from `self.res` without releasing credit while storage is live.
+    pub fn finish(self) -> Result<StrBuffer> {
+        let Self { offsets, data, res } = self;
+        let off_bytes = (offsets.capacity() as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
+        let data_bytes = data.capacity() as u128;
+        let off_res = res.carve_retained(off_bytes.min(u64::MAX as u128) as u64, "string offsets")?;
+        let data_res = res.carve_retained(data_bytes.min(u64::MAX as u128) as u64, "string bytes")?;
+        StrBuffer::try_from_vecs_with_reservations(offsets, off_res, data, data_res)
+    }
+}
+
+impl StrBuffer {
+    /// Atomically publish `(offsets, data)` vectors with their backing
+    /// reservations into a [`StrBuffer`] (AR7 §5.1).
+    #[doc(hidden)]
+    pub fn try_from_vecs_with_reservations(
+        offsets: Vec<i64>,
+        off_res: MemoryReservation,
+        data: Vec<u8>,
+        data_res: MemoryReservation,
+    ) -> Result<Self> {
+        let offsets = match Buffer::try_from_vec_with_reservation(offsets, off_res) {
+            Ok(b) => b,
+            Err(err) => {
+                drop(data);
+                drop(data_res);
+                return Err(err);
+            }
+        };
+        let data = Buffer::try_from_vec_with_reservation(data, data_res)?;
+        Ok(Self { offsets, data })
+    }
+
+    /// Build a [`StrBuffer`] from an iterator of `Result<&str>` cells on `res`.
+    #[doc(hidden)]
+    pub fn try_build_funded<'a>(
+        rows_hint: usize,
+        data_bytes_hint: usize,
+        cells: impl Iterator<Item = Result<&'a str>>,
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        let mut builder = FundedStrBuilder::try_with_capacity(rows_hint, data_bytes_hint, res)?;
+        for cell in cells {
+            builder.try_push(cell?)?;
+        }
+        builder.finish()
+    }
+
+    /// Build `count` empty string cells with zero UTF-8 payload bytes on `res`.
+    #[doc(hidden)]
+    pub fn try_empty_cells_funded(
+        count: usize,
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        let off_len = count
+            .checked_add(1)
+            .ok_or_else(|| capacity_overflow("string offsets"))?;
+        let mut offsets = try_alloc_exact_vec::<i64>(off_len, res, "string offsets")?;
+        offsets.resize(off_len, 0);
+        let off_bytes = (offsets.capacity() as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
+        let off_res = res.carve_retained(off_bytes.min(u64::MAX as u128) as u64, "string offsets")?;
+        let offsets = Buffer::try_from_vec_with_reservation(offsets, off_res)?;
+        Ok(Self {
+            offsets,
+            data: Buffer::empty(),
+        })
+    }
+
+    /// Copy `[start, end)` into a fresh owned [`StrBuffer`] with optional
+    /// trailing row/byte spare capacity funded on `res`.
+    #[doc(hidden)]
+    pub fn try_slice_funded(
+        &self,
+        start: usize,
+        end: usize,
+        spare_rows: usize,
+        spare_bytes: usize,
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        let rows = end.saturating_sub(start);
+        let base = self.offsets[start];
+        let tail = self.offsets[end];
+        let payload = usize::try_from(tail - base)
+            .map_err(|_| capacity_overflow("string bytes"))?;
+        let off_cap = rows
+            .checked_add(1)
+            .and_then(|n| n.checked_add(spare_rows))
+            .ok_or_else(|| capacity_overflow("string offsets"))?;
+        let data_cap = payload
+            .checked_add(spare_bytes)
+            .ok_or_else(|| capacity_overflow("string bytes"))?;
+        let mut offsets = try_alloc_exact_vec::<i64>(off_cap, res, "string offsets")?;
+        let mut data = try_alloc_exact_vec::<u8>(data_cap, res, "string bytes")?;
+        let start_u = usize::try_from(base).map_err(|_| capacity_overflow("string bytes"))?;
+        let end_u = usize::try_from(tail).map_err(|_| capacity_overflow("string bytes"))?;
+        data.extend_from_slice(&self.data.as_slice()[start_u..end_u]);
+        for &off in &self.offsets.as_slice()[start..=end] {
+            offsets.push(off - base);
+        }
+        let off_bytes = (offsets.capacity() as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
+        let data_bytes = data.capacity() as u128;
+        let off_res = res.carve_retained(off_bytes.min(u64::MAX as u128) as u64, "string offsets")?;
+        let data_res = res.carve_retained(data_bytes.min(u64::MAX as u128) as u64, "string bytes")?;
+        Self::try_from_vecs_with_reservations(offsets, off_res, data, data_res)
+    }
+
+    /// Collect AR7 owner descriptors for `offsets` and `data`.
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        for desc in [self.offsets.owner_descriptor(), self.data.owner_descriptor()]
+            .into_iter()
+            .flatten()
+        {
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "string owner descriptors"))?;
+            out.push(desc);
+        }
+        Ok(())
+    }
+
+    /// Attach serving leases onto both `offsets` and `data` buffers.
+    #[doc(hidden)]
+    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+        self.offsets.attach_leases(leases)?;
+        self.data.attach_leases(leases)
+    }
+
+    /// Admit both backing buffers onto `serving`.
+    #[doc(hidden)]
+    pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {
+        let mut owners = Vec::new();
+        self.collect_owners(&mut owners)?;
+        let bag = LeaseBag::admit_owners(owners, serving, role)?;
+        self.attach_leases(&bag)
+    }
+
+    /// Fallibly create an export [`KeepAlive`] retaining both `offsets` and `data`.
+    #[doc(hidden)]
+    pub fn try_keepalive(&self) -> Result<KeepAlive> {
+        let off_ka = self.offsets.try_keepalive()?;
+        let data_ka = self.data.try_keepalive()?;
+        if off_ka.is_empty() && data_ka.is_empty() {
+            return Ok(KeepAlive::empty());
+        }
+        KeepAlive::try_new(
+            (off_ka, data_ka),
+            MemoryHold::empty(),
+            LeaseBag::empty(),
+            "string export keepalive",
+        )
+    }
+}

@@ -1,0 +1,909 @@
+//! AR7 quantized-reservation `DataFrame` constructors, ownership/lease hooks,
+//! duplicate detection, physical record codec, row appends, and staged cell writes.
+
+use std::borrow::Cow;
+use std::hash::{BuildHasher, Hash, Hasher};
+
+use crate::budget::{
+    capacity_overflow, reservation_error, try_alloc_exact_string, try_alloc_exact_vec,
+    try_extend_exact_vec, try_push_exact_vec, FundedStrBuilder, HeldString, LeaseBag,
+    MemoryBudget as Ar7Budget, MemoryHold, MemoryReservation, OwnerDescriptor,
+    ReservationHashSet, StateShare, TrackedHandle,
+};
+use crate::buffer::{Buffer, Element, StorageCharge};
+use crate::column::record::invalid_record;
+use crate::column::{Column, DuplicateKeep};
+use crate::error::{Result, VolasError};
+use crate::index::{AppendMode, Index, IndexKind, RangeLabels, RowPlan, SharedIndex};
+use crate::tz::Tz;
+use crate::{SeededHashMap, Validity};
+
+use super::{admit_layout, schema, DataFrame, SliceMode};
+
+pub(super) fn carve_vec_cols_hold(
+    cols: &Vec<Column>, res: &mut MemoryReservation, role: &'static str,
+) -> Result<MemoryHold> {
+    let bytes = (cols.capacity() as u128).saturating_mul(std::mem::size_of::<Column>() as u128);
+    res.carve_retained(bytes.min(u64::MAX as u128) as u64, role)?.into_hold()
+}
+
+pub(super) fn carve_buffer<T: Element>(
+    vec: Vec<T>, res: &mut MemoryReservation, role: &'static str,
+) -> Result<Buffer<T>> {
+    let bytes = (vec.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+    let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, role)?;
+    Buffer::try_from_vec_with_reservation(vec, carved)
+}
+
+pub(super) fn clone_columns_funded(
+    src: &[Column], res: &mut MemoryReservation, role: &'static str,
+) -> Result<(Vec<Column>, MemoryHold)> {
+    let mut cols = try_alloc_exact_vec::<Column>(src.len(), res, role)?;
+    for col in src { cols.push(col.clone()); }
+    let hold = carve_vec_cols_hold(&cols, res, role)?;
+    Ok((cols, hold))
+}
+
+pub(super) fn held_string_funded(
+    text: &str, res: &mut MemoryReservation, role: &'static str,
+) -> Result<HeldString> {
+    let mut s = try_alloc_exact_string(text.len(), res, role)?;
+    s.push_str(text);
+    let cap = s.capacity() as u64;
+    HeldString::try_from_reservation(s, res.carve_retained(cap, role)?)
+}
+
+fn push_owner(out: &mut Vec<OwnerDescriptor>, desc: OwnerDescriptor) -> Result<()> {
+    out.try_reserve(1).map_err(|_| VolasError::allocator_failure(1, "frame owner descriptors"))?;
+    out.push(desc);
+    Ok(())
+}
+
+fn schema_map_table_bytes(cap: usize) -> u128 {
+    if cap == 0 { return 0; }
+    let buckets = if cap < 8 {
+        ((cap + 1) as u128).next_power_of_two().max(4)
+    } else {
+        ((cap as u128).saturating_mul(8) / 7 + 1).next_power_of_two()
+    };
+    buckets.saturating_mul((std::mem::size_of::<(String, usize)>() + 1) as u128)
+}
+
+fn compute_schema_bytes(names: &Vec<String>, directory: &SeededHashMap<String, usize>) -> u64 {
+    if names.is_empty() { return 0; }
+    let names_vec = (names.capacity() as u128).saturating_mul(std::mem::size_of::<String>() as u128);
+    let names_text: u128 = names.iter().map(|s| s.capacity() as u128).sum();
+    let map_table = schema_map_table_bytes(directory.capacity());
+    let map_keys: u128 = directory.keys().map(|s| s.capacity() as u128).sum();
+    names_vec.saturating_add(names_text).saturating_add(map_table).saturating_add(map_keys)
+        .min(u64::MAX as u128) as u64
+}
+
+pub(super) fn validate_schema_names_funded<'a>(
+    names: impl Iterator<Item = &'a str>, mut check: impl FnMut(&str) -> Result<()>, budget: &Ar7Budget,
+) -> Result<()> {
+    let mut seen = ReservationHashSet::<&str>::try_with_capacity(0, budget, "frame schema names")?;
+    for name in names {
+        check(name)?;
+        if !seen.try_insert(name)? {
+            return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn clone_names_funded<'a>(
+    width: usize, names: impl Iterator<Item = &'a str>, res: &mut MemoryReservation,
+) -> Result<Vec<String>> {
+    let mut out = try_alloc_exact_vec::<String>(width, res, "frame column names")?;
+    for name in names {
+        let mut s = try_alloc_exact_string(name.len(), res, "frame column names")?;
+        s.push_str(name);
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn validate_columns_layout(names: &[String], columns: &[Column], height: usize) -> Result<()> {
+    let mut last_dt = None;
+    for (n, c) in names.iter().zip(columns) {
+        if c.len() != height {
+            return Err(VolasError::Shape(format!("column \"{n}\" has length {} but frame height is {height}", c.len())));
+        }
+        let dt = c.as_datetime().and_then(|vals| {
+            let v = c.validity();
+            v.covers(vals.len()).then(|| v.fact_version().map(|fv| (vals.as_ptr(), vals.len(), fv)))?
+        });
+        if dt.is_some() && dt == last_dt { continue; }
+        admit_layout(n, c)?;
+        if dt.is_some() { last_dt = dt; }
+    }
+    Ok(())
+}
+
+impl DataFrame {
+    /// Construct a `DataFrame` on an AR7 `budget`, validating shape, layout, and
+    /// unique names, charging column directory + schema, and admitting columns & index.
+    #[doc(hidden)]
+    pub fn try_new_funded(
+        names: Vec<String>, columns: Vec<Column>, index: Option<Index>,
+        nominal_height: Option<usize>, budget: &Ar7Budget,
+    ) -> Result<Self> {
+        if names.len() != columns.len() {
+            return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
+        }
+        let extent = columns.first().map(Column::extent);
+        let height = nominal_height
+            .or_else(|| extent.map(|e| e.len()))
+            .or_else(|| index.as_ref().map(Index::len))
+            .unwrap_or(0);
+        validate_columns_layout(&names, &columns, height)?;
+        let index = match index {
+            Some(ix) => {
+                ix.validate()?;
+                if ix.len() != height {
+                    return Err(VolasError::Shape(format!("index length {} != frame height {height}", ix.len())));
+                }
+                ix
+            }
+            None => extent.map_or_else(|| Index::positional(height), |e| Ok(Index::for_extent(e)))?,
+        };
+        let shared_index = SharedIndex::try_new_funded(index)?;
+        let cols_bytes = (columns.capacity() as u128).saturating_mul(std::mem::size_of::<Column>() as u128);
+        let cols_hold = budget.try_reserve(cols_bytes, "frame columns")?.into_hold()?;
+        let mut res = budget.try_reserve(0, "frame schema")?;
+        Self::try_from_funded_parts(names, columns, cols_hold, shared_index, Some(height), &mut res, budget)
+    }
+
+    /// Assemble a `DataFrame` from already-funded `columns` + `columns_hold` and `index`.
+    #[doc(hidden)]
+    pub fn try_from_funded_parts(
+        names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
+        nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &Ar7Budget,
+    ) -> Result<Self> {
+        if names.len() != columns.len() {
+            return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
+        }
+        let height = nominal_height.or_else(|| columns.first().map(Column::len)).unwrap_or_else(|| index.len());
+        validate_columns_layout(&names, &columns, height)?;
+        index.validate()?;
+        if index.len() != height {
+            return Err(VolasError::Shape(format!("index length {} != frame height {height}", index.len())));
+        }
+        Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, res, false, budget)
+    }
+
+    pub(crate) fn assemble_schema_funded(
+        names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
+        height: usize, names_on_res: Option<&mut MemoryReservation>, budget: &Ar7Budget,
+    ) -> Result<Self> {
+        match names_on_res {
+            Some(res) => Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, res, true, budget),
+            None => {
+                let mut res = budget.try_reserve(0, "frame schema")?;
+                Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, &mut res, false, budget)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_schema_funded_with_res(
+        names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
+        height: usize, res: &mut MemoryReservation, names_already_charged: bool, budget: &Ar7Budget,
+    ) -> Result<Self> {
+        if names.is_empty() && columns.is_empty() {
+            let (empty_names, empty_dir, empty_charge) = schema::empty_schema_parts();
+            let mut frame = Self {
+                names: empty_names, columns, columns_charge: StorageCharge::default(),
+                name_to_idx: empty_dir, schema_charge: empty_charge, index, height,
+                serving_leases: crate::ServingLeases::default(),
+                ar7_columns_hold: columns_hold, ar7_schema_hold: None, ar7_leases: LeaseBag::empty(),
+            };
+            frame.admit_on(budget, "frame storage")?;
+            #[cfg(debug_assertions)]
+            frame.debug_check();
+            return Ok(frame);
+        }
+        validate_schema_names_funded(names.iter().map(String::as_str), |_| Ok(()), budget)?;
+        let names_bytes = (names.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<String>() as u128)
+            .saturating_add(names.iter().map(|s| s.capacity() as u128).sum::<u128>());
+        let map_est = schema_map_table_bytes(names.len())
+            .saturating_add(names.iter().map(|s| s.len() as u128).sum::<u128>());
+        let total_est = names_bytes.saturating_add(map_est);
+        let mut schema_res = if res.ledger_id() == Some(budget.ledger_id()) {
+            res.try_grow(if names_already_charged { map_est } else { total_est }, "frame schema")?;
+            res.carve_retained(total_est.min(u64::MAX as u128) as u64, "frame schema")?
+        } else {
+            budget.try_reserve(total_est, "frame schema")?
+        };
+        let mut directory = SeededHashMap::default();
+        directory.try_reserve(names.len()).map_err(|_| reservation_error(names.len(), "frame schema directory"))?;
+        for (i, name) in names.iter().enumerate() {
+            let mut key = String::new();
+            key.try_reserve_exact(name.len()).map_err(|_| reservation_error(name.len(), "frame schema key bytes"))?;
+            key.push_str(name);
+            directory.insert(key, i);
+        }
+        let actual_bytes = compute_schema_bytes(&names, &directory);
+        schema_res.try_resize(u128::from(actual_bytes), "frame schema")?;
+        let names_share = StateShare::try_new(names, "frame shared names")?;
+        let dir_share = StateShare::try_new(directory, "frame shared name directory")?;
+        let schema_hold = TrackedHandle::try_new((), schema_res, actual_bytes, "frame schema")?;
+        let mut frame = Self {
+            names: names_share, columns, columns_charge: StorageCharge::default(),
+            name_to_idx: dir_share, schema_charge: schema::empty_schema_charge(), index, height,
+            serving_leases: crate::ServingLeases::default(),
+            ar7_columns_hold: columns_hold, ar7_schema_hold: Some(schema_hold), ar7_leases: LeaseBag::empty(),
+        };
+        frame.admit_on(budget, "frame storage")?;
+        #[cfg(debug_assertions)]
+        frame.debug_check();
+        Ok(frame)
+    }
+
+    /// Share this frame's schema with zero schema copy; admit schema/index/columns onto `budget`.
+    #[doc(hidden)]
+    pub fn same_schema_funded(
+        &self, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex, budget: &Ar7Budget,
+    ) -> Result<Self> {
+        if columns.len() != self.names.len() {
+            return Err(VolasError::Shape(format!("{} names but {} columns", self.names.len(), columns.len())));
+        }
+        index.validate()?;
+        let height = index.len();
+        for (name, col) in self.names.iter().zip(&columns) {
+            if col.len() != height {
+                return Err(VolasError::Shape(format!("column \"{name}\" has length {} but index length is {height}", col.len())));
+            }
+            admit_layout(name, col)?;
+        }
+        let mut frame = Self {
+            names: self.names.clone(), columns, columns_charge: StorageCharge::default(),
+            name_to_idx: self.name_to_idx.clone(), schema_charge: self.schema_charge.clone(),
+            index, height, serving_leases: crate::ServingLeases::default(),
+            ar7_columns_hold: columns_hold, ar7_schema_hold: self.ar7_schema_hold.clone(),
+            ar7_leases: LeaseBag::empty(),
+        };
+        frame.admit_on(budget, "frame storage")?;
+        #[cfg(debug_assertions)]
+        frame.debug_check();
+        Ok(frame)
+    }
+
+    /// Clone this frame onto an AR7 `budget`, sharing schema and COW column/index storage.
+    #[doc(hidden)]
+    pub fn try_clone_funded(&self, budget: &Ar7Budget) -> Result<Self> {
+        let mut res = budget.try_reserve(0, "frame columns")?;
+        let (columns, cols_hold) = clone_columns_funded(&self.columns, &mut res, "frame columns")?;
+        self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)
+    }
+
+    /// Layout-free byte sum of `names` and `name_to_idx` storage capacity.
+    #[doc(hidden)]
+    pub fn schema_storage_bytes_ar7(&self) -> u64 {
+        compute_schema_bytes(self.names.get(), self.name_to_idx.get())
+    }
+
+    /// Collect AR7 owner descriptors for `columns` capacity, schema, index, and every column.
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        let cols_bytes = (self.columns.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Column>() as u128)
+            .min(u64::MAX as u128) as u64;
+        if cols_bytes > 0 {
+            push_owner(out, OwnerDescriptor::from_hold(self.columns.as_ptr().addr(), &self.ar7_columns_hold, cols_bytes))?;
+        }
+        if let Some(handle) = &self.ar7_schema_hold {
+            push_owner(out, handle.descriptor())?;
+        } else {
+            let schema_bytes = self.schema_storage_bytes_ar7();
+            if schema_bytes > 0 {
+                push_owner(out, OwnerDescriptor {
+                    owner_id: self.names.identity(), ledger_id: None,
+                    chargeable_bytes: schema_bytes, excluded: false,
+                })?;
+            }
+        }
+        self.index.collect_owners(out)?;
+        for col in &self.columns { col.collect_owners(out)?; }
+        Ok(())
+    }
+
+    /// Attach cross-ledger serving leases onto frame, index, and every column (AR7 §4.3).
+    #[doc(hidden)]
+    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+        if leases.is_empty() { return Ok(()); }
+        self.ar7_leases.merge_from(leases)?;
+        self.index.attach_leases(leases)?;
+        for col in &mut self.columns { col.attach_leases(leases)?; }
+        Ok(())
+    }
+
+    /// Admit all backing owners of this frame onto `serving`.
+    #[doc(hidden)]
+    pub fn admit_on(&mut self, serving: &Ar7Budget, role: &'static str) -> Result<()> {
+        let mut owners = Vec::new();
+        self.collect_owners(&mut owners)?;
+        let bag = LeaseBag::admit_owners(owners, serving, role)?;
+        self.attach_leases(&bag)
+    }
+
+    /// Replace serving leases on `ledger_id` across frame, index, and columns.
+    #[doc(hidden)]
+    pub fn replace_leases_for_ledger(&mut self, ledger_id: usize, replacement: LeaseBag) -> Result<()> {
+        self.ar7_leases.replace_for_ledger(ledger_id, replacement.clone())?;
+        self.index.replace_leases_for_ledger(ledger_id, replacement.clone())?;
+        for col in &mut self.columns { col.replace_leases_for_ledger(ledger_id, replacement.clone())?; }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn ar7_leases(&self) -> &LeaseBag { &self.ar7_leases }
+
+    /// Dense boolean mask marking duplicate rows across `subset` (or all columns
+    /// when `None`), charging every temporary allocation on `budget` (AR7 §7).
+    #[doc(hidden)]
+    pub fn row_duplicated_funded(
+        &self, subset: Option<&[&str]>, keep: DuplicateKeep, budget: &Ar7Budget,
+    ) -> Result<Column> {
+        if let Some(names) = subset {
+            for &name in names { self.require_column_pos(name)?; }
+        }
+        let n = self.height;
+        if n == 0 { return Ok(Column::bool(Vec::new())); }
+        let mut out_res = budget.try_reserve(0, "row_duplicated result")?;
+        let mut out = try_alloc_exact_vec::<bool>(n, &mut out_res, "row_duplicated result")?;
+        if subset.map_or(self.columns.is_empty(), <[&str]>::is_empty) {
+            match keep {
+                DuplicateKeep::First => { out.push(false); out.resize(n, true); }
+                DuplicateKeep::Last => { out.resize(n - 1, true); out.push(false); }
+                DuplicateKeep::None => out.resize(n, n > 1),
+            }
+            return Column::from_bool_buffer(Buffer::try_from_vec_with_reservation(out, out_res)?, Validity::dense());
+        }
+        out.resize(n, false);
+
+        // 1. Key column deduplication (`key_cols` + `seen` ReservationHashSet).
+        let total_cols = subset.map_or(self.columns.len(), <[&str]>::len);
+        let mut key_res = budget.try_reserve(0, "row_duplicated key columns")?;
+        let mut key_cols = try_alloc_exact_vec::<&Column>(total_cols, &mut key_res, "row_duplicated key columns")?;
+        {
+            let mut seen = ReservationHashSet::<crate::ColumnIdentity>::try_with_capacity(
+                0, budget, "row_duplicated column set",
+            )?;
+            if let Some(names) = subset {
+                for &name in names {
+                    let col = &self.columns[self.require_column_pos(name)?];
+                    if seen.try_insert(col.storage_identity())? { key_cols.push(col); }
+                }
+            } else {
+                for col in &self.columns {
+                    if seen.try_insert(col.storage_identity())? { key_cols.push(col); }
+                }
+            }
+            drop(seen);
+        }
+
+        // 2. Open-addressed row hash table: initial 16 slots + simultaneous old & new on 2x rehash.
+        const EMPTY: usize = usize::MAX;
+        let hasher = foldhash::fast::RandomState::default();
+        let key_slice = key_cols.as_slice();
+        let hash_row = |row: usize| -> u64 {
+            let mut state = hasher.build_hasher();
+            for col in key_slice { col.cell_key(row).hash(&mut state); }
+            state.finish()
+        };
+        let rows_eq = |a: usize, b: usize| key_slice.iter().all(|c| c.cell_key(a) == c.cell_key(b));
+        {
+            let mut table_res = budget.try_reserve(0, "row_duplicated hash table")?;
+            let mut table = try_alloc_exact_vec::<usize>(16, &mut table_res, "row_duplicated hash table")?;
+            table.resize(16, EMPTY);
+            let mut used = 0usize;
+            let mut insert_or_mark = |row: usize, out_slice: &mut [bool]| -> Result<()> {
+                if used * 10 >= table.len() * 7 {
+                    let old_bytes = (table.capacity() as u128)
+                        .saturating_mul(std::mem::size_of::<usize>() as u128)
+                        .min(u64::MAX as u128) as u64;
+                    let next_cap = table.len().checked_mul(2)
+                        .ok_or_else(|| capacity_overflow("row_duplicated hash table"))?;
+                    let mut next = try_alloc_exact_vec::<usize>(next_cap, &mut table_res, "row_duplicated hash table")?;
+                    next.resize(next_cap, EMPTY);
+                    let mask = next_cap - 1;
+                    for &existing in &table {
+                        if existing != EMPTY {
+                            let mut slot = (hash_row(existing) as usize) & mask;
+                            while next[slot] != EMPTY { slot = (slot + 1) & mask; }
+                            next[slot] = existing;
+                        }
+                    }
+                    let old = std::mem::replace(&mut table, next);
+                    drop(old);
+                    table_res.shrink(old_bytes);
+                }
+                let mask = table.len() - 1;
+                let mut slot = (hash_row(row) as usize) & mask;
+                loop {
+                    let entry = table[slot];
+                    if entry == EMPTY { table[slot] = row; used += 1; return Ok(()); }
+                    if rows_eq(entry, row) {
+                        out_slice[row] = true;
+                        if matches!(keep, DuplicateKeep::None) { out_slice[entry] = true; }
+                        return Ok(());
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            };
+            match keep {
+                DuplicateKeep::Last => for row in (0..n).rev() { insert_or_mark(row, out.as_mut_slice())?; },
+                DuplicateKeep::First | DuplicateKeep::None => for row in 0..n { insert_or_mark(row, out.as_mut_slice())?; },
+            }
+            drop(table);
+            drop(table_res);
+        }
+        drop(key_cols);
+        drop(key_res);
+        Column::from_bool_buffer(Buffer::try_from_vec_with_reservation(out, out_res)?, Validity::dense())
+    }
+
+    // --- Physical record codec (AR7) -------------------------------------------------------
+
+    /// Encode this frame into the exact little-endian physical record format on `res`.
+    #[doc(hidden)]
+    pub fn encode_record_funded(&self, out: &mut Vec<u8>, res: &mut MemoryReservation) -> Result<()> {
+        let mut record: Vec<u8> = Vec::new();
+        let write_result = (|| -> Result<()> {
+            write_index_funded(self.index(), &mut record, res)?;
+            write_record_len(self.width(), &mut record, res)?;
+            for name in self.names() { write_record_text(name, &mut record, res)?; }
+            for column in self.columns() { column.encode_record_funded(&mut record, res)?; }
+            try_extend_exact_vec(out, &record, res, "frame record")
+        })();
+        let cap = record.capacity() as u64;
+        drop(record);
+        res.shrink(cap);
+        write_result
+    }
+
+    /// Decode a physical frame record funded against an AR7 `budget`.
+    #[doc(hidden)]
+    pub fn decode_record_funded(bytes: &[u8], budget: &Ar7Budget) -> Result<Self> {
+        let mut reader = FundedRecordReader::new(bytes);
+        let index = read_index_funded(&mut reader, budget)?;
+        let width = reader.len()?;
+        reader.require_items(width, 17)?;
+        let mut names_reader = reader;
+        for _ in 0..width { reader.text()?; }
+        let mut res = budget.try_reserve(0, "record frame columns")?;
+        let mut names = try_alloc_exact_vec::<String>(width, &mut res, "frame column names")?;
+        for _ in 0..width {
+            let text = names_reader.text().expect("checked record name");
+            let mut s = try_alloc_exact_string(text.len(), &mut res, "frame column names")?;
+            s.push_str(text);
+            names.push(s);
+        }
+        validate_schema_names_funded(names.iter().map(String::as_str), |_| Ok(()), budget)?;
+        let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "record frame columns")?;
+        for _ in 0..width {
+            let col = Column::decode_record_funded(reader.take_column_slice()?, budget)?;
+            if col.len() != index.len() {
+                return Err(invalid_record("column length does not match the index"));
+            }
+            columns.push(col);
+        }
+        reader.finish()?;
+        let height = index.len();
+        let shared_index = SharedIndex::try_new_funded(index)?;
+        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+        Self::assemble_schema_funded(names, columns, cols_hold, shared_index, height, Some(&mut res), budget)
+    }
+
+    // --- Row admission, appends, and cell writes (AR7) -------------------------------------
+
+    /// Admit `rows` against this frame's schema and dtypes, NA-padding omitted columns.
+    #[doc(hidden)]
+    pub fn admit_data_rows_funded<'a>(&self, rows: &'a DataFrame, budget: &Ar7Budget) -> Result<Cow<'a, DataFrame>> {
+        let admitted = self.admit_rows_funded(rows, budget)?;
+        if admitted.leads && admitted.rows.width() == self.width() { return Ok(admitted.rows); }
+        let rows = admitted.rows.as_ref();
+        let mut res = budget.try_reserve(0, "padded frame bytes")?;
+        let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "padded frame columns")?;
+        for (name, target) in self.names.iter().zip(&self.columns) {
+            columns.push(match rows.column_pos(name) {
+                Some(pos) => rows.columns[pos].clone(),
+                None => Column::na_of_funded(target.dtype(), rows.height, &mut res)?,
+            });
+        }
+        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "padded frame columns")?;
+        Ok(Cow::Owned(self.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)?))
+    }
+
+    fn admit_rows_funded<'a, 't>(&'t self, rows: &'a DataFrame, budget: &Ar7Budget) -> Result<AdmittedFunded<'a, 't>> {
+        let prefix = self.leads_with(rows);
+        let (mut extra, mut convert) = (None, false);
+        for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
+            let target = if prefix { Some(k) } else { self.name_to_idx.get().get(name).copied() };
+            let Some(target) = target else { extra.get_or_insert(name); continue; };
+            convert |= col.dtype() != self.columns[target].dtype();
+        }
+        if let Some(name) = extra {
+            return Err(VolasError::Value(format!(
+                "append: column {name:?} is not in the target frame — appended rows must \
+                 not introduce a new column (a missing column is NA-padded; an extra one \
+                 is rejected so data is never silently dropped)"
+            )));
+        }
+        let index = self.index.admit_input(&rows.index)?;
+        if !convert { return Ok(AdmittedFunded { rows: Cow::Borrowed(rows), leads: prefix, index }); }
+        let mut res = budget.try_reserve(0, "converted row columns")?;
+        let mut columns = try_alloc_exact_vec::<Column>(rows.width(), &mut res, "converted row columns")?;
+        for (name, col) in rows.names.iter().zip(&rows.columns) {
+            let target_dtype = self.columns[self.name_to_idx[name]].dtype();
+            columns.push(if col.dtype() == target_dtype {
+                col.clone()
+            } else {
+                col.convert_lossless_funded(target_dtype, budget).map_err(|e| e.with_column(name))?
+            });
+        }
+        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "converted row columns")?;
+        let converted = rows.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)?;
+        Ok(AdmittedFunded { rows: Cow::Owned(converted), leads: prefix, index })
+    }
+
+    /// Append `other`'s rows in place with bounded-window retention `(from, shown)` on `budget`.
+    #[doc(hidden)]
+    pub fn append_in_window_funded(
+        &mut self, other: &DataFrame, from: usize, shown: usize, budget: &Ar7Budget,
+    ) -> Result<()> {
+        self.index.check_append_window(from, shown)?;
+        let (rows, leads, plan) = {
+            let AdmittedFunded { rows, leads, index } = self.admit_rows_funded(other, budget)?;
+            (rows, leads, index.row_plan(from, shown)?)
+        };
+        let compact = plan.compact_from();
+        if compact == 0 {
+            self.prepare_row_append_funded(&rows, leads, plan, budget)?.land();
+        } else {
+            let mut candidate = self.slice_rows_funded(compact, self.height, SliceMode::LiveAppend, budget)?;
+            candidate.prepare_row_append_funded(&rows, leads, plan, budget)?.land();
+            *self = candidate;
+        }
+        Ok(())
+    }
+
+    /// Append strictly later rows funded on `budget`.
+    #[doc(hidden)]
+    pub fn append_new_funded(&mut self, other: &DataFrame, budget: &Ar7Budget) -> Result<()> {
+        let (rows, leads, row_plan) = {
+            let AdmittedFunded { rows, leads, index } = self.admit_rows_funded(other, budget)?;
+            (rows, leads, crate::index::AppendTail::new_rows(index.plan(AppendMode::NewRows)?))
+        };
+        self.prepare_row_append_funded(&rows, leads, row_plan, budget)?.land();
+        Ok(())
+    }
+
+    /// Stage a row append/replacement transaction funded on `budget`.
+    #[doc(hidden)]
+    pub fn prepare_row_append_funded<'frame>(
+        &'frame mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>, budget: &Ar7Budget,
+    ) -> Result<PreparedRowAppendFunded<'frame>> {
+        plan.validate_target(&self.index, &rows.index)?;
+        if leads != self.leads_with(rows)
+            || rows.names.iter().zip(&rows.columns).enumerate().any(|(pos, (name, col))| {
+                let dst = if leads { Some(pos) } else { self.column_pos(name) };
+                dst.is_none_or(|dst| self.columns[dst].dtype() != col.dtype())
+            })
+        {
+            return Err(VolasError::Shape("row append plan does not match the frame schema".into()));
+        }
+        let (added, replaces) = (plan.appended(), plan.replaces());
+        let mut res = budget.try_reserve(0, "staged frame columns")?;
+        let mut staged_columns = if added != 0 || replaces {
+            try_alloc_exact_vec::<Column>(self.width(), &mut res, "staged frame columns")?
+        } else {
+            Vec::new()
+        };
+        if added != 0 || replaces {
+            let start_row = usize::from(replaces);
+            for (pos, col) in self.columns.iter().enumerate() {
+                let mut next = col.clone();
+                let src = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
+                if replaces {
+                    match src {
+                        Some(c) => next.set_last_from_funded(c, 0, budget)?,
+                        None => next.set_last_from_funded(&Column::na_of_funded(col.dtype(), 1, &mut res)?, 0, budget)?,
+                    }
+                }
+                if added > 0 {
+                    match src {
+                        Some(c) if start_row == 0 => next.append_funded(c, budget)?,
+                        Some(c) => next.append_funded(&c.slice_funded(start_row, rows.height, 0, &mut res)?, budget)?,
+                        None => next.append_funded(&Column::na_of_funded(col.dtype(), added, &mut res)?, budget)?,
+                    }
+                }
+                staged_columns.push(next);
+            }
+        }
+        let staged_index = stage_index_append_funded(&self.index, &rows.index, plan, &mut res, budget)?;
+        let new_height = self.height + added;
+        Ok(PreparedRowAppendFunded {
+            frame: self, staged_columns, staged_index, new_height, _res: res,
+        })
+    }
+}
+
+struct AdmittedFunded<'a, 'target> {
+    rows: Cow<'a, DataFrame>,
+    leads: bool,
+    index: crate::index::IndexInput<'target, 'a>,
+}
+
+/// AR7 staged row append/replacement transaction. Dropping without `.land()` leaves `frame` unchanged.
+#[doc(hidden)]
+pub struct PreparedRowAppendFunded<'frame> {
+    frame: &'frame mut DataFrame,
+    staged_columns: Vec<Column>,
+    staged_index: Option<SharedIndex>,
+    new_height: usize,
+    _res: MemoryReservation,
+}
+
+impl PreparedRowAppendFunded<'_> {
+    #[doc(hidden)]
+    pub fn land(self) {
+        let Self { frame, staged_columns, staged_index, new_height, _res } = self;
+        for (dst, col) in frame.columns.iter_mut().zip(staged_columns) { *dst = col; }
+        if let Some(index) = staged_index { frame.index = index; }
+        frame.height = new_height;
+        drop(_res);
+        #[cfg(debug_assertions)]
+        frame.debug_check();
+    }
+}
+
+fn stage_index_append_funded(
+    target: &Index, rows: &Index, plan: RowPlan<'_>, res: &mut MemoryReservation, budget: &Ar7Budget,
+) -> Result<Option<SharedIndex>> {
+    match plan {
+        RowPlan::Replacement(_) => Ok(None),
+        RowPlan::Range(step) => {
+            let mut next = target.clone();
+            next.apply_range_step(step);
+            Ok(Some(SharedIndex::try_new_funded(next)?))
+        }
+        RowPlan::Append(tail) => {
+            let append_plan = tail.as_plan();
+            if !target.append_mutates(append_plan) { return Ok(None); }
+            let (added, replaces) = (append_plan.appended(), append_plan.replaces());
+            let start_row = usize::from(replaces);
+            let held_name = target.name().map(|t| held_string_funded(t, res, "index name")).transpose()?;
+            let next_kind = match (target.kind(), rows.kind()) {
+                (IndexKind::Range { start, len }, IndexKind::Range { start: 0, .. }) if !replaces => {
+                    IndexKind::Range { start: *start, len: *len + added }
+                }
+                (IndexKind::Datetime(a, tz), IndexKind::Datetime(b, _)) => {
+                    let mut vals = try_alloc_exact_vec::<i64>(a.len() + added, res, "datetime index labels")?;
+                    vals.extend_from_slice(a.as_slice());
+                    vals.extend_from_slice(&b.as_slice()[start_row..]);
+                    IndexKind::Datetime(carve_buffer(vals, res, "datetime index labels")?, tz.clone())
+                }
+                (IndexKind::Str(a), IndexKind::Str(b)) => {
+                    let mut total_bytes = a.buffers().1.len();
+                    for row in start_row..b.len() {
+                        total_bytes = total_bytes.checked_add(b.get(row).len())
+                            .ok_or_else(|| capacity_overflow("string index labels"))?;
+                    }
+                    let mut builder = FundedStrBuilder::try_with_capacity(a.len() + added, total_bytes, res)?;
+                    for cell in a.iter() { builder.try_push(cell)?; }
+                    for row in start_row..b.len() { builder.try_push(b.get(row))?; }
+                    IndexKind::Str(builder.finish()?)
+                }
+                _ => {
+                    let mut vals = try_alloc_exact_vec::<i64>(target.len() + added, res, "integer index labels")?;
+                    push_i64_index_range(target, 0, &mut vals);
+                    if rows.is_unlabelled() && !replaces {
+                        let next_start = vals.last().map_or(0, |&last| last + 1);
+                        for i in 0..added { vals.push(next_start + i as i64); }
+                    } else {
+                        push_i64_index_range(rows, start_row, &mut vals);
+                    }
+                    IndexKind::Int64(carve_buffer(vals, res, "integer index labels")?)
+                }
+            };
+            let next_index = Index::new_funded(None, next_kind, budget)?.with_held_name(held_name)?;
+            Ok(Some(SharedIndex::try_new_funded(next_index)?))
+        }
+    }
+}
+
+fn push_i64_index_range(index: &Index, start_row: usize, out: &mut Vec<i64>) {
+    match index.kind() {
+        IndexKind::Range { start, len } => for i in start_row..*len { out.push(*start + i as i64); },
+        IndexKind::IntRange(labels) => for label in labels.iter().skip(start_row) { out.push(label); },
+        IndexKind::Int64(v) | IndexKind::Datetime(v, _) => out.extend_from_slice(&v.as_slice()[start_row..]),
+        IndexKind::Str(_) => unreachable!("integer index expected"),
+    }
+}
+
+// --- Wire-format record helpers (exact match with `dataframe/record.rs`) ---------------
+
+fn write_record_len(len: usize, out: &mut Vec<u8>, res: &mut MemoryReservation) -> Result<()> {
+    let len = u64::try_from(len).map_err(|_| capacity_overflow("record length"))?;
+    try_extend_exact_vec(out, &len.to_le_bytes(), res, "frame record")
+}
+
+fn write_record_text(text: &str, out: &mut Vec<u8>, res: &mut MemoryReservation) -> Result<()> {
+    write_record_len(text.len(), out, res)?;
+    try_extend_exact_vec(out, text.as_bytes(), res, "frame record")
+}
+
+fn write_record_opt_text(text: Option<&str>, out: &mut Vec<u8>, res: &mut MemoryReservation) -> Result<()> {
+    try_push_exact_vec(out, u8::from(text.is_some()), res, "frame record")?;
+    if let Some(text) = text { write_record_text(text, out, res)?; }
+    Ok(())
+}
+
+fn write_index_funded(index: &Index, out: &mut Vec<u8>, res: &mut MemoryReservation) -> Result<()> {
+    write_record_opt_text(index.name(), out, res)?;
+    write_record_len(index.len(), out, res)?;
+    match index.kind() {
+        IndexKind::Range { start, .. } => {
+            try_push_exact_vec(out, 0, res, "frame record")?;
+            try_extend_exact_vec(out, &start.to_le_bytes(), res, "frame record")
+        }
+        IndexKind::IntRange(labels) => {
+            let (first, step, _) = labels.parts();
+            try_push_exact_vec(out, 1, res, "frame record")?;
+            try_extend_exact_vec(out, &first.to_le_bytes(), res, "frame record")?;
+            try_extend_exact_vec(out, &step.to_le_bytes(), res, "frame record")
+        }
+        IndexKind::Int64(labels) => {
+            try_push_exact_vec(out, 2, res, "frame record")?;
+            for &v in labels.iter() { try_extend_exact_vec(out, &v.to_le_bytes(), res, "frame record")?; }
+            Ok(())
+        }
+        IndexKind::Str(labels) => {
+            try_push_exact_vec(out, 3, res, "frame record")?;
+            for v in labels.iter() { write_record_text(v, out, res)?; }
+            Ok(())
+        }
+        IndexKind::Datetime(labels, tz) => {
+            try_push_exact_vec(out, 4, res, "frame record")?;
+            match tz {
+                Tz::Naive => try_push_exact_vec(out, 0, res, "frame record")?,
+                Tz::Utc => try_push_exact_vec(out, 1, res, "frame record")?,
+                Tz::Offset(s) => {
+                    try_push_exact_vec(out, 2, res, "frame record")?;
+                    try_extend_exact_vec(out, &s.to_le_bytes(), res, "frame record")?;
+                }
+                Tz::Named(rules) => {
+                    try_push_exact_vec(out, 3, res, "frame record")?;
+                    write_record_text(rules.key(), out, res)?;
+                    write_record_text(rules.source(), out, res)?;
+                    write_record_opt_text(rules.version(), out, res)?;
+                    write_record_len(rules.bytes().len(), out, res)?;
+                    try_extend_exact_vec(out, rules.bytes(), res, "frame record")?;
+                }
+            }
+            for &v in labels.iter() { try_extend_exact_vec(out, &v.to_le_bytes(), res, "frame record")?; }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FundedRecordReader<'a> { tail: &'a [u8] }
+
+impl<'a> FundedRecordReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { tail: bytes } }
+    fn finish(self) -> Result<()> {
+        if self.tail.is_empty() { Ok(()) } else { Err(invalid_record("trailing bytes")) }
+    }
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let (bytes, tail) = self.tail.split_at_checked(len).ok_or_else(|| invalid_record("truncated record"))?;
+        self.tail = tail;
+        Ok(bytes)
+    }
+    fn byte(&mut self) -> Result<u8> { Ok(self.word::<1>()?[0]) }
+    fn word<const N: usize>(&mut self) -> Result<[u8; N]> { Ok(self.take(N)?.try_into().expect("checked word")) }
+    fn len(&mut self) -> Result<usize> {
+        usize::try_from(u64::from_le_bytes(self.word()?)).map_err(|_| invalid_record("length out of range"))
+    }
+    fn fragment(&mut self) -> Result<&'a [u8]> { let size = self.len()?; self.take(size) }
+    fn text(&mut self) -> Result<&'a str> {
+        std::str::from_utf8(self.fragment()?).map_err(|_| invalid_record("invalid UTF-8"))
+    }
+    fn optional_text(&mut self) -> Result<Option<&'a str>> {
+        match self.byte()? { 0 => Ok(None), 1 => self.text().map(Some), _ => Err(invalid_record("invalid optional text tag")) }
+    }
+    fn require_items(&self, count: usize, min_bytes: usize) -> Result<()> {
+        if count <= self.tail.len() / min_bytes { Ok(()) } else { Err(invalid_record("truncated item list")) }
+    }
+    fn i64_buffer(&mut self, rows: usize, budget: &Ar7Budget) -> Result<Buffer<i64>> {
+        self.require_items(rows, 8)?;
+        let bytes = self.take(rows * 8)?;
+        let mut res = budget.try_reserve(0, "record values")?;
+        let mut values = try_alloc_exact_vec::<i64>(rows, &mut res, "record values")?;
+        for chunk in bytes.chunks_exact(8) { values.push(i64::from_le_bytes(chunk.try_into().expect("8B"))); }
+        Buffer::try_from_vec_with_reservation(values, res)
+    }
+    fn strings(&mut self, rows: usize, budget: &Ar7Budget) -> Result<crate::StrBuffer> {
+        self.require_items(rows, 8)?;
+        let mut scan = *self;
+        let mut total = 0usize;
+        for _ in 0..rows { total += scan.text()?.len(); }
+        let mut res = budget.try_reserve(0, "record strings")?;
+        let mut builder = FundedStrBuilder::try_with_capacity(rows, total, &mut res)?;
+        for _ in 0..rows { builder.try_push(self.text()?)?; }
+        builder.finish()
+    }
+    fn take_column_slice(&mut self) -> Result<&'a [u8]> {
+        let start = self.tail;
+        let tag = self.byte()?;
+        let rows = self.len()?;
+        crate::bounds::admit_rows(rows)?;
+        self.take(rows)?;
+        match tag {
+            0 | 2 | 5 => { self.require_items(rows, 8)?; self.take(rows * 8)?; }
+            1 | 3 => { self.require_items(rows, 4)?; self.take(rows * 4)?; }
+            4 => { self.require_items(rows, 1)?; self.take(rows)?; }
+            6 => { self.require_items(rows, 8)?; for _ in 0..rows { let _ = self.fragment()?; } }
+            _ => return Err(invalid_record("unknown column dtype")),
+        }
+        Ok(&start[..start.len() - self.tail.len()])
+    }
+}
+
+fn read_index_funded(reader: &mut FundedRecordReader<'_>, budget: &Ar7Budget) -> Result<Index> {
+    let name = reader.optional_text()?;
+    let rows = reader.len()?;
+    crate::bounds::admit_rows(rows)?;
+    let kind = match reader.byte()? {
+        0 => IndexKind::Range { start: i64::from_le_bytes(reader.word()?), len: rows },
+        1 => IndexKind::IntRange(RangeLabels::checked(
+            i64::from_le_bytes(reader.word()?), i64::from_le_bytes(reader.word()?), rows,
+        )?),
+        2 => IndexKind::Int64(reader.i64_buffer(rows, budget)?),
+        3 => IndexKind::Str(reader.strings(rows, budget)?),
+        4 => {
+            let tz = read_tz_funded(reader, budget)?;
+            IndexKind::Datetime(reader.i64_buffer(rows, budget)?, tz)
+        }
+        _ => return Err(invalid_record("unknown index kind")),
+    };
+    let mut res = budget.try_reserve(0, "record index name")?;
+    let held_name = name.map(|t| held_string_funded(t, &mut res, "record index name")).transpose()?;
+    Index::new_funded(None, kind, budget)?.with_held_name(held_name)
+}
+
+fn read_tz_funded(reader: &mut FundedRecordReader<'_>, budget: &Ar7Budget) -> Result<Tz> {
+    match reader.byte()? {
+        0 => Ok(Tz::Naive),
+        1 => Ok(Tz::Utc),
+        2 => {
+            let offset = i32::from_le_bytes(reader.word()?);
+            if offset.unsigned_abs() > crate::tz::MAX_ABS_OFFSET_SECS as u32 {
+                return Err(invalid_record("invalid timezone offset"));
+            }
+            Ok(Tz::Offset(offset))
+        }
+        3 => {
+            let (key, source, release, raw) = (reader.text()?, reader.text()?, reader.optional_text()?, reader.fragment()?);
+            let peak = (key.len() + source.len() + release.map_or(0, str::len)) as u128
+                + (raw.len() as u128).saturating_mul(512) + 512 * 1024;
+            let mut tz_res = budget.try_reserve(peak, "record timezone rules")?;
+            let mut raw_vec = try_alloc_exact_vec::<u8>(raw.len(), &mut tz_res, "record timezone rules")?;
+            raw_vec.extend_from_slice(raw);
+            let mut src_str = try_alloc_exact_string(source.len(), &mut tz_res, "record timezone rules")?;
+            src_str.push_str(source);
+            let rel_str = release.map(|r| -> Result<String> {
+                let mut s = try_alloc_exact_string(r.len(), &mut tz_res, "record timezone rules")?;
+                s.push_str(r);
+                Ok(s)
+            }).transpose()?;
+            Tz::from_tzif(key, raw_vec, src_str, rel_str)
+        }
+        _ => Err(invalid_record("unknown timezone kind")),
+    }
+}

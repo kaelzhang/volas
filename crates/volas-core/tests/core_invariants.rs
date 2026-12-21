@@ -733,15 +733,13 @@ fn mapping_error_detail_preserves_structured_payloads() {
     let conflict = VolasError::DuplicateIndexLabel { label: "10".into(), position: 2 };
     assert_eq!(conflict.clone().with_column("close"), conflict);
 
-    let error = VolasError::Memory(Box::new(volas_core::MemoryFailure {
-        message: "out of cap".into(),
-        explicit_cap: true,
-        limit_bytes: 64,
-        requested_bytes: 128,
-    }));
+    let error = VolasError::memory_failure("out of cap", true, 64, 128);
     let mapped = error.map_message(|message| format!("opening: {message}"));
     assert!(matches!(mapped, VolasError::Memory(failure)
-        if failure.explicit_cap && failure.limit_bytes == 64 && failure.requested_bytes == 128
+        if failure.explicit_cap
+            && failure.origin == volas_core::MemoryRefusalOrigin::ExplicitCap
+            && failure.limit_bytes == 64
+            && failure.requested_bytes == 128
             && failure.message == "opening: out of cap"));
 }
 

@@ -39,6 +39,25 @@ fn empty_schema() -> &'static EmptySchema {
     })
 }
 
+pub(super) type EmptySchemaParts = (
+    StateShare<Vec<String>>,
+    StateShare<SeededHashMap<String, usize>>,
+    Arc<SchemaCharges>,
+);
+
+pub(super) fn empty_schema_parts() -> EmptySchemaParts {
+    let empty = empty_schema();
+    (
+        empty.names.clone(),
+        empty.directory.clone(),
+        Arc::clone(&empty.charge),
+    )
+}
+
+pub(super) fn empty_schema_charge() -> Arc<SchemaCharges> {
+    Arc::clone(&empty_schema().charge)
+}
+
 #[derive(Debug)]
 pub(super) struct SchemaCharges {
     names_vec: StorageCharge,
@@ -259,6 +278,9 @@ impl DataFrame {
                 columns_charge: StorageCharge::default(),
                 schema_charge: Arc::clone(&empty.charge),
                 serving_leases: crate::ServingLeases::default(),
+                ar7_columns_hold: crate::budget::MemoryHold::empty(),
+                ar7_schema_hold: None,
+                ar7_leases: crate::budget::LeaseBag::empty(),
             };
             result.admit_storage_in(scope)?;
             return Ok(result);
@@ -309,6 +331,9 @@ impl DataFrame {
                 directory: StorageCharge::owned(owner),
             }),
             serving_leases: crate::ServingLeases::default(),
+            ar7_columns_hold: crate::budget::MemoryHold::empty(),
+            ar7_schema_hold: None,
+            ar7_leases: crate::budget::LeaseBag::empty(),
         };
         #[cfg(debug_assertions)]
         result.debug_check();

@@ -131,7 +131,7 @@ impl<'a> RowGroups<'a> {
         self.plan_fold_inner(source, op, options, FoldCapacity { spare, bytes, headroom: false })
     }
 
-    fn selections(self) -> impl ExactSizeIterator<Item = &'a [usize]> {
+    pub(super) fn selections(self) -> impl ExactSizeIterator<Item = &'a [usize]> {
         (0..self.len()).map(move |i| match self.rows {
             Groups::Nested(rows) => rows[i].as_slice(),
             Groups::Flat(rows, offsets) => &rows[offsets[i]..offsets[i + 1]],
@@ -219,11 +219,11 @@ impl FoldStorage {
 
 /// The immutable input, operation and output capacity of one grouped fold.
 pub struct FoldPlan<'g, 'c> {
-    groups: RowGroups<'g>,
-    source: &'c Column,
-    op: CombineOp,
-    options: ReductionOptions,
-    capacity: FoldStorage,
+    pub(super) groups: RowGroups<'g>,
+    pub(super) source: &'c Column,
+    pub(super) op: CombineOp,
+    pub(super) options: ReductionOptions,
+    pub(super) capacity: FoldStorage,
 }
 
 impl FoldPlan<'_, '_> {

@@ -113,6 +113,48 @@ impl Column {
         })
     }
 
+    pub(crate) fn to_index_kind_funded(
+        &self,
+        tz: crate::Tz,
+        budget: &crate::budget::MemoryBudget,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> Result<crate::IndexKind> {
+        Ok(match &self.data {
+            ColumnValues::Datetime(v) => {
+                let mut buf = v.clone();
+                buf.admit_on(budget, "datetime index labels")?;
+                crate::IndexKind::Datetime(buf, tz)
+            }
+            ColumnValues::I64(v) => {
+                let mut buf = v.clone();
+                buf.admit_on(budget, "integer index labels")?;
+                crate::IndexKind::Int64(buf)
+            }
+            ColumnValues::I32(v) => {
+                let mut labels = crate::budget::try_alloc_exact_vec::<i64>(
+                    v.len(),
+                    res,
+                    "integer index labels",
+                )?;
+                for &x in v.iter() {
+                    labels.push(i64::from(x));
+                }
+                let bytes = (labels.capacity() as u128).saturating_mul(8);
+                let carved =
+                    res.carve_retained(bytes.min(u64::MAX as u128) as u64, "integer index labels")?;
+                crate::IndexKind::Int64(crate::Buffer::try_from_vec_with_reservation(
+                    labels, carved,
+                )?)
+            }
+            ColumnValues::Str(v) => {
+                let mut sb = v.clone();
+                sb.admit_on(budget, "string index labels")?;
+                crate::IndexKind::Str(sb)
+            }
+            _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
+        })
+    }
+
     /// Whether an input column has a valid NaN or infinity.
     #[doc(hidden)]
     pub fn has_nonfinite(&self) -> bool { self.input_fact() == crate::missing::InputFact::NonFinite }

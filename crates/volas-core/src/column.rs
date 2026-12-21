@@ -688,3 +688,10 @@ impl Column {
 }
 
 mod storage;
+mod funded;
+mod funded_cast;
+mod funded_ops;
+mod funded_binary;
+mod funded_mutate;
+mod funded_extra;
+mod funded_reduce;

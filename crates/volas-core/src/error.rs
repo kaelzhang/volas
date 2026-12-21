@@ -3,13 +3,27 @@
 use std::borrow::Cow;
 use std::fmt;
 
+/// Origin of a [`VolasError::Memory`] refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryRefusalOrigin {
+    /// Refused by a caller-specified cap (`MemoryBudget::with_cap`).
+    ExplicitCap,
+    /// Refused by the host's physical memory ceiling.
+    HostCap,
+    /// Refused by the OS / global allocator (OOM).
+    Allocator,
+}
+
 /// Structured details for a [`VolasError::Memory`] refusal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemoryFailure {
     pub message: String,
     pub explicit_cap: bool,
+    pub origin: MemoryRefusalOrigin,
     pub limit_bytes: u128,
     pub requested_bytes: u128,
+    pub additional_debit_bytes: u128,
+    pub available_bytes: u64,
 }
 
 /// Errors raised by the volas core. The Python binding maps each variant to a
@@ -173,12 +187,57 @@ impl VolasError {
         limit_bytes: u128,
         requested_bytes: u128,
     ) -> Self {
+        let origin = if explicit_cap {
+            MemoryRefusalOrigin::ExplicitCap
+        } else if limit_bytes == 0 {
+            MemoryRefusalOrigin::Allocator
+        } else {
+            MemoryRefusalOrigin::HostCap
+        };
         Self::Memory(Box::new(MemoryFailure {
             message: message.into(),
             explicit_cap,
+            origin,
             limit_bytes,
             requested_bytes,
+            additional_debit_bytes: requested_bytes,
+            available_bytes: 0,
         }))
+    }
+
+    /// Construct a quantized [`VolasError::Memory`] with full AR7 refusal details.
+    #[inline]
+    pub fn quantized_memory_failure(
+        message: impl Into<String>,
+        origin: MemoryRefusalOrigin,
+        requested_bytes: u128,
+        additional_debit_bytes: u128,
+        available_bytes: u64,
+        limit_bytes: u128,
+    ) -> Self {
+        Self::Memory(Box::new(MemoryFailure {
+            message: message.into(),
+            explicit_cap: origin == MemoryRefusalOrigin::ExplicitCap,
+            origin,
+            limit_bytes,
+            requested_bytes,
+            additional_debit_bytes,
+            available_bytes,
+        }))
+    }
+
+    /// Construct an allocator-origin [`VolasError::Memory`] without panicking on OOM.
+    #[cold]
+    #[inline(never)]
+    pub fn allocator_failure(count: usize, role: &str) -> Self {
+        Self::quantized_memory_failure(
+            format!("cannot reserve {count} {role}"),
+            MemoryRefusalOrigin::Allocator,
+            0,
+            0,
+            0,
+            0,
+        )
     }
 
     /// Replace free-form detail while preserving the variant and structured fields.

@@ -244,6 +244,33 @@ impl Tz {
         Ok(out)
     }
 
+    /// Localize an array using interval cursors, keeping fractions and NaT,
+    /// funding the output vector on `res`.
+    #[doc(hidden)]
+    pub fn localize_values_funded(
+        &self,
+        values: &[i64],
+        from: &Tz,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> Result<Vec<i64>> {
+        let (mut source, mut target) = (from.cursor(), self.cursor());
+        let mut out = crate::budget::try_alloc_exact_vec::<i64>(
+            values.len(),
+            res,
+            "localized datetime values",
+        )?;
+        for &ns in values {
+            let localized = if ns == datetime::NAT {
+                ns
+            } else {
+                let wall = ns as i128 + source.offset_secs_at(ns) as i128 * 1_000_000_000;
+                target.localize_wall_ns(wall)?
+            };
+            out.push(localized);
+        }
+        Ok(out)
+    }
+
     /// Replace civil fields, keeping the side of a fold when the destination
     /// repeats. A gap still has no instant.
     #[doc(hidden)]

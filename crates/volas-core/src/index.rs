@@ -47,6 +47,7 @@ pub use range::{RangeLabels, RowSelection, RowStride};
 pub(super) enum IndexName {
     Plain(String),
     Admitted(crate::AdmittedArc<(String, crate::AllocationOwner)>),
+    Held(crate::budget::TrackedHandle<String>),
 }
 
 impl IndexName {
@@ -55,6 +56,7 @@ impl IndexName {
         match self {
             Self::Plain(s) => s.as_str(),
             Self::Admitted(s) => s.0.as_str(),
+            Self::Held(s) => s.as_str(),
         }
     }
 
@@ -62,7 +64,7 @@ impl IndexName {
     fn plain_capacity(&self) -> u128 {
         match self {
             Self::Plain(s) => s.capacity() as u128,
-            Self::Admitted(_) => 0,
+            Self::Admitted(_) | Self::Held(_) => 0,
         }
     }
 
@@ -71,6 +73,7 @@ impl IndexName {
         match self {
             Self::Plain(s) => s.capacity() as u128,
             Self::Admitted(s) => s.0.capacity() as u128,
+            Self::Held(s) => s.capacity() as u128,
         }
     }
 }
@@ -914,5 +917,6 @@ impl Index {
 #[cfg(test)] mod tests_invariants;
 #[cfg(test)] mod tests_cost;
 
+mod funded;
 mod shared;
 pub use shared::SharedIndex;

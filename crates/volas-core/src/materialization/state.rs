@@ -194,7 +194,8 @@ pub(super) struct RefBlock<T, C> {
 /// Pre-allocated, uninitialized [`RefBlock`] slot that can be initialized
 /// infallibly via [`Self::init`]. Dropping before `init` frees the physical
 /// block before dropping `meta`.
-pub(super) struct RefSlot<T, C> {
+#[doc(hidden)]
+pub struct RefSlot<T, C> {
     ptr: NonNull<RefBlock<T, C>>,
     meta: ManuallyDrop<C>,
 }
@@ -203,7 +204,8 @@ pub(super) struct RefSlot<T, C> {
 unsafe impl<T: Send, C: Send> Send for RefSlot<T, C> {}
 
 impl<T, C> RefSlot<T, C> {
-    pub(super) fn try_alloc(meta: C, role: &'static str) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn try_alloc(meta: C, role: &'static str) -> Result<Self> {
         let layout = Layout::new::<RefBlock<T, C>>();
         debug_assert!(layout.size() > 0, "RefBlock always contains AtomicUsize");
         // SAFETY: `layout` has non-zero size (`AtomicUsize`).
@@ -215,7 +217,8 @@ impl<T, C> RefSlot<T, C> {
         })
     }
 
-    pub(super) fn init(mut self, value: T) -> RefHandle<T, C> {
+    #[doc(hidden)]
+    pub fn init(mut self, value: T) -> RefHandle<T, C> {
         let ptr = self.ptr;
         // SAFETY: `self` is forgotten immediately after taking `meta`, so `Drop`
         // will not double-drop `meta` or free `ptr`.
@@ -246,8 +249,10 @@ impl<T, C> Drop for RefSlot<T, C> {
 }
 
 /// Sole `unsafe` strong-only reference-counted handle backing [`StateShare`]
-/// (`C = ()`) and [`super::AdmittedArc`] (`C = AllocationOwner`).
-pub(super) struct RefHandle<T, C>(NonNull<RefBlock<T, C>>);
+/// (`C = ()`), [`super::AdmittedArc`] (`C = AllocationOwner`), and AR7
+/// `TrackedHandle` (`C = MemoryHold`).
+#[doc(hidden)]
+pub struct RefHandle<T, C>(NonNull<RefBlock<T, C>>);
 
 // SAFETY: shared access requires `T: Sync` and `C: Sync`; the last release may
 // drop both `value` and `meta` from any owning thread, requiring `Send`.
@@ -256,11 +261,12 @@ unsafe impl<T: Send + Sync, C: Send + Sync> Sync for RefHandle<T, C> {}
 
 impl<T, C> RefHandle<T, C> {
     #[inline]
-    pub(super) const fn allocation_bytes() -> u128 {
+    pub(crate) const fn allocation_bytes() -> u128 {
         std::mem::size_of::<RefBlock<T, C>>() as u128
     }
 
-    pub(super) fn try_new(value: T, meta: C, role: &'static str) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn try_new(value: T, meta: C, role: &'static str) -> Result<Self> {
         let boxed = try_box(
             RefBlock {
                 refs: AtomicUsize::new(1),
@@ -272,7 +278,7 @@ impl<T, C> RefHandle<T, C> {
         Ok(Self(NonNull::from(Box::leak(boxed))))
     }
 
-    pub(super) fn new_infallible(value: T, meta: C) -> Self {
+    pub(crate) fn new_infallible(value: T, meta: C) -> Self {
         let boxed = Box::new(RefBlock {
             refs: AtomicUsize::new(1),
             value,
@@ -288,22 +294,26 @@ impl<T, C> RefHandle<T, C> {
     }
 
     #[inline]
-    pub(super) fn get(&self) -> &T {
+    #[doc(hidden)]
+    pub fn get(&self) -> &T {
         &self.block().value
     }
 
     #[inline]
-    pub(super) fn meta(&self) -> &C {
+    #[doc(hidden)]
+    pub fn meta(&self) -> &C {
         &self.block().meta
     }
 
     #[inline]
-    pub(super) fn strong_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn strong_count(&self) -> usize {
         self.block().refs.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub(super) fn get_mut(&mut self) -> Option<&mut T> {
+    #[doc(hidden)]
+    pub fn get_mut(&mut self) -> Option<&mut T> {
         if self.block().refs.load(Ordering::Acquire) == 1 {
             // SAFETY: sole strong reference and exclusive borrow of `self`.
             Some(unsafe { &mut self.0.as_mut().value })
@@ -313,7 +323,8 @@ impl<T, C> RefHandle<T, C> {
     }
 
     #[inline]
-    pub(super) fn try_unwrap(self) -> std::result::Result<T, Self> {
+    #[doc(hidden)]
+    pub fn try_unwrap(self) -> std::result::Result<T, Self> {
         if self.block().refs.load(Ordering::Acquire) != 1 {
             return Err(self);
         }
@@ -325,12 +336,14 @@ impl<T, C> RefHandle<T, C> {
     }
 
     #[inline]
-    pub(super) fn identity(&self) -> usize {
+    #[doc(hidden)]
+    pub fn identity(&self) -> usize {
         self.0.as_ptr().addr()
     }
 
     #[inline]
-    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+    #[doc(hidden)]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
@@ -373,7 +386,7 @@ impl<T> StateShare<T> {
         Ok(Self(RefHandle::try_new(value, (), role)?))
     }
 
-    pub(super) fn new_infallible(value: T) -> Self {
+    pub(crate) fn new_infallible(value: T) -> Self {
         Self(RefHandle::new_infallible(value, ()))
     }
 

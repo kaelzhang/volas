@@ -172,7 +172,11 @@ impl<T: Element> Buffer<T> {
         let bytes = owner.bytes();
         let foreign = sink.with_role("borrowed buffer owner").arc(ForeignAllocation {
             guard: keepalive,
+            ar7_keepalive: crate::budget::KeepAlive::empty(),
             values_owner: owner,
+            ar7_class: crate::budget::OwnerChargeClass::UntrackedChargeable {
+                chargeable_bytes: bytes.min(u64::MAX as u128) as u64,
+            },
             bytes,
         })?;
         Ok(Buffer::with(ptr, len, Owner::Foreign(foreign), UNKNOWN))
@@ -303,6 +307,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         let slab = sink.with_role("float slab owner").arc(SlabAllocation {
             values,
             values_owner,
+            ar7_hold: crate::budget::MemoryHold::empty(),
         })?;
         Ok(
             move |range: std::ops::Range<usize>, nan_free: bool, input: Option<InputFact>| {

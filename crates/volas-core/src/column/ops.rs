@@ -323,12 +323,12 @@ impl Scalar {
 }
 
 pub(super) struct BitwiseSlice<'a, T> {
-    values: &'a [T],
-    valid: &'a Validity,
+    pub(super) values: &'a [T],
+    pub(super) valid: &'a Validity,
 }
 
 impl<T: Copy> BitwiseSlice<'_, T> {
-    fn cell(&self, i: usize) -> Option<T> {
+    pub(super) fn cell(&self, i: usize) -> Option<T> {
         self.valid.is_valid(i).then(|| self.values[i])
     }
 }
@@ -520,7 +520,7 @@ fn bitwise_cells<'a, L: Copy + 'a, R: Copy + 'a, T: 'a>(
     })
 }
 
-fn integer_bitwise<T>(op: BoolOp, a: Option<T>, b: Option<T>) -> Option<T>
+pub(super) fn integer_bitwise<T>(op: BoolOp, a: Option<T>, b: Option<T>) -> Option<T>
 where
     T: std::ops::BitAnd<Output = T> + std::ops::BitOr<Output = T> + std::ops::BitXor<Output = T>,
 {

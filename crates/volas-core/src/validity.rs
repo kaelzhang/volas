@@ -16,8 +16,11 @@ use crate::error::{Result, VolasError};
 use crate::materialization::{AdmittedArc, AllocSink};
 
 mod builder;
+mod funded;
 mod selection;
 pub use builder::AdmittedValidityBuilder;
+#[doc(hidden)]
+pub use funded::FundedValidityBuilder;
 
 /// A packed validity mask: 1 bit per element, **set = present (valid)**, clear =
 /// missing (`volas.NA`). Bits are stored LSB-first in `u64` words; bits beyond

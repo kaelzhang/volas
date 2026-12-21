@@ -153,6 +153,16 @@ impl<T> AdmittedArc<T> {
     }
 
     #[inline]
+    pub(crate) fn from_ref_handle(inner: RefHandle<T, AllocationOwner>) -> Self {
+        Self { inner }
+    }
+
+    #[inline]
+    pub(crate) fn allocation_id(this: &Self) -> usize {
+        this.inner.identity()
+    }
+
+    #[inline]
     pub(crate) fn try_unwrap(this: Self) -> std::result::Result<T, Self> {
         this.inner.try_unwrap().map_err(|inner| Self { inner })
     }

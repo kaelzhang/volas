@@ -266,3 +266,54 @@ pub fn measure_layout<T>(size: usize, align: usize, f: impl FnOnce() -> T) -> (T
     let (_, _, calls) = LAYOUT_COUNT.with(|state| state.replace(None)).unwrap();
     (out, calls, calls * size)
 }
+
+/// Create an AR7 host-bounded tracked [`crate::budget::MemoryBudget`].
+pub fn ar7_tracked_budget() -> crate::budget::MemoryBudget {
+    crate::budget::MemoryBudget::tracked()
+}
+
+/// Create an AR7 explicitly capped [`crate::budget::MemoryBudget`] with the default quantum.
+pub fn ar7_capped_budget(max_bytes: u64) -> crate::budget::MemoryBudget {
+    crate::budget::MemoryBudget::with_cap(max_bytes)
+}
+
+/// Create an AR7 explicitly capped [`crate::budget::MemoryBudget`] with a custom positive quantum.
+pub fn ar7_capped_budget_with_quantum(
+    max_bytes: u64,
+    quantum_bytes: u64,
+) -> crate::budget::MemoryBudget {
+    crate::budget::MemoryBudget::with_cap_and_quantum(max_bytes, quantum_bytes)
+}
+
+/// Assert that all reserved bytes on an AR7 [`crate::budget::MemoryBudget`] have been
+/// reclaimed (`reserved_bytes == 0`) and that its recorded peak reached at least `min_peak`.
+pub fn assert_ar7_reclaimed(budget: &crate::budget::MemoryBudget, min_peak: u64) {
+    let report = budget.report();
+    assert_eq!(
+        report.reserved_bytes, 0,
+        "expected all AR7 reserved bytes to be reclaimed, still live: {}",
+        report.reserved_bytes
+    );
+    assert!(
+        report.peak_reserved_bytes >= min_peak,
+        "expected AR7 peak reserved bytes >= {min_peak}, observed {}",
+        report.peak_reserved_bytes
+    );
+}
+
+/// Assert that an AR7 [`crate::budget::MemoryBudget`] satisfies `reserved <= peak <= limit`.
+pub fn assert_ar7_cap_bounded(budget: &crate::budget::MemoryBudget) {
+    let report = budget.report();
+    assert!(
+        report.reserved_bytes <= report.peak_reserved_bytes,
+        "AR7 invariant violated: reserved ({}) > peak ({})",
+        report.reserved_bytes,
+        report.peak_reserved_bytes
+    );
+    assert!(
+        u128::from(report.peak_reserved_bytes) <= report.limit_bytes,
+        "AR7 invariant violated: peak ({}) > limit ({})",
+        report.peak_reserved_bytes,
+        report.limit_bytes
+    );
+}

@@ -101,6 +101,9 @@ impl DataFrame {
             index,
             height,
             serving_leases: crate::ServingLeases::default(),
+            ar7_columns_hold: crate::budget::MemoryHold::empty(),
+            ar7_schema_hold: self.ar7_schema_hold.clone(),
+            ar7_leases: crate::budget::LeaseBag::empty(),
         })
     }
 
@@ -250,7 +253,7 @@ impl DataFrame {
 
     // If the selected step does not fit i64, the label buffer must be
     // materialized inside the same budgeted gather as the columns.
-    fn strided_index_without_label_storage(&self, stride: crate::index::RowStride) -> Result<Option<Index>> {
+    pub(super) fn strided_index_without_label_storage(&self, stride: crate::index::RowStride) -> Result<Option<Index>> {
         let Some((_, step, _)) = self.index.range_parameters() else {
             return Ok(None);
         };
