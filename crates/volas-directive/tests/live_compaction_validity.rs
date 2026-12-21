@@ -1,6 +1,7 @@
 //! Fixed-width validity after live head compaction.
 
-use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame};
 use volas_directive::{LiveFrame, parse};
 
 fn prices(rows: usize) -> DataFrame {

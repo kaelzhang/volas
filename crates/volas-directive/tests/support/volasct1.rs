@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use volas_core::materialization::AdmittedVec;
-use volas_core::{Column, DataFrame, IndexKind, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, IndexKind};
 
 const MAGIC: &[u8; 8] = b"VOLASCT1";
 
@@ -224,15 +224,10 @@ impl Volasct1Record {
 }
 
 pub fn encode_column(col: &Column, budget: &mut MemoryBudget) -> Vec<u8> {
-    let mut scope = budget.scope();
-    let out = {
-        let mut sink = scope.sink("test column record");
-        let mut out: AdmittedVec<u8> = sink.vec(64).expect("admit vec");
-        col.encode_record(&mut out, &mut sink).expect("encode column");
-        out
-    };
-    scope.commit();
-    out.as_slice().to_vec()
+    let mut res = budget.try_reserve(0, "test column record").expect("reserve");
+    let mut out = Vec::new();
+    col.encode_record_funded(&mut out, &mut res).expect("encode column");
+    out
 }
 
 pub fn column_digest(col: &Column, budget: &mut MemoryBudget) -> u64 {

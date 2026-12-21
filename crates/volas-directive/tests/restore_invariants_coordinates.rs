@@ -8,7 +8,8 @@ mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Validity, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind, Validity, VolasError};
 use volas_directive::{parse, ContinuationError, LiveFrame, RowSelection, ServiceError};
 use volasct1::{
     encode_column, CheckpointBindingRecord, CheckpointPayloadRecord, CheckpointRecord,
@@ -39,14 +40,13 @@ fn assert_restore_refused_budget_neutral(
     check: impl FnOnce(&ServiceError),
 ) {
     let cloned = data.clone();
-    let handle = budget.ledger();
-    let committed = handle.committed();
+    let committed = budget.report().reserved_bytes;
     let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        handle.committed(),
+        budget.report().reserved_bytes,
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -55,7 +55,7 @@ fn assert_restore_refused_budget_neutral(
 
 #[test]
 fn origin_overflow_and_float_limit_for_cached_directives_are_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let prices: Vec<f64> = (1..=10).map(f64::from).collect();
     let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
@@ -65,7 +65,7 @@ fn origin_overflow_and_float_limit_for_cached_directives_are_refused() {
         &mut budget,
     )
     .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let encoded = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(encoded.as_bytes());
 
@@ -94,7 +94,7 @@ fn origin_overflow_and_float_limit_for_cached_directives_are_refused() {
 
     // Data-only frame with origin = usize::MAX and 2 rows has unrepresentable end.
     let data_only_live = LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0]), &mut budget).unwrap();
-    let data_only = data_only_live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data_only = data_only_live.frame().try_clone_funded(&budget).unwrap();
     let enc_plain = data_only_live.encode_continuation(&mut budget).unwrap();
     let mut plain_rec = Volasct1Record::decode(enc_plain.as_bytes());
     plain_rec.coords.origin = u64::MAX;
@@ -108,10 +108,10 @@ fn origin_overflow_and_float_limit_for_cached_directives_are_refused() {
 
 #[test]
 fn data_only_origin_past_float_limit_roundtrips_exactly() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let start: u64 = (1_u64 << 53) + 1;
     let live = LiveFrame::new_in_budget(close_frame(start as i64, &[10.0, 20.0]), &mut budget).unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let mut rec = Volasct1Record::decode(enc.as_bytes());
     rec.coords.origin = start;
@@ -127,7 +127,7 @@ fn data_only_origin_past_float_limit_roundtrips_exactly() {
 
 #[test]
 fn origin_zero_with_lead_before_source_history_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let prices: Vec<f64> = (1..=10).map(f64::from).collect();
     let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
@@ -138,7 +138,7 @@ fn origin_zero_with_lead_before_source_history_is_refused() {
     )
     .unwrap();
     let sliced = live.select_rows(RowSelection::Contiguous(4..10), &mut budget).unwrap();
-    let data = sliced.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = sliced.frame().try_clone_funded(&budget).unwrap();
     let enc = sliced.encode_continuation(&mut budget).unwrap();
     let mut rec = Volasct1Record::decode(enc.as_bytes());
     assert!(rec.coords.lead_rows > 0 && rec.coords.origin == 4);
@@ -155,7 +155,7 @@ fn origin_zero_with_lead_before_source_history_is_refused() {
 
 #[test]
 fn valid_rows_exceeding_height_or_usize_max_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let prices = vec![3.0_f64; 2_000];
     let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
@@ -165,7 +165,7 @@ fn valid_rows_exceeding_height_or_usize_max_is_refused() {
         &mut budget,
     )
     .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(enc.as_bytes());
 
@@ -189,7 +189,7 @@ fn valid_rows_exceeding_height_or_usize_max_is_refused() {
 
 #[test]
 fn checkpoint_covered_bounds_overflow_empty_and_exact_boundaries() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let series: Vec<f64> = (1..=60).map(f64::from).collect();
     let mut whole = LiveFrame::new_in_budget(close_frame(0, &series), &mut budget).unwrap();
     whole
@@ -211,7 +211,7 @@ fn checkpoint_covered_bounds_overflow_empty_and_exact_boundaries() {
     let sliced = whole
         .select_rows(RowSelection::Contiguous(40..43), &mut budget)
         .unwrap();
-    let data = sliced.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = sliced.frame().try_clone_funded(&budget).unwrap();
     let slice_rec = Volasct1Record::decode(sliced.encode_continuation(&mut budget).unwrap().as_bytes());
     let origin = slice_rec.coords.origin; // 40
     let end = origin + 3; // 43
@@ -278,7 +278,7 @@ fn checkpoint_covered_bounds_overflow_empty_and_exact_boundaries() {
 
 #[test]
 fn first_present_outside_history_and_rows_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let prices: Vec<f64> = (1..=30).map(f64::from).collect();
     let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
@@ -288,7 +288,7 @@ fn first_present_outside_history_and_rows_is_refused() {
         &mut budget,
     )
     .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(enc.as_bytes());
 
@@ -311,7 +311,7 @@ fn first_present_outside_history_and_rows_is_refused() {
     let sliced = live
         .select_rows(RowSelection::Contiguous(10..20), &mut budget)
         .unwrap();
-    let slice_data = sliced.frame().try_clone_in_budget(&mut budget).unwrap();
+    let slice_data = sliced.frame().try_clone_funded(&budget).unwrap();
     let mut slice_rec =
         Volasct1Record::decode(sliced.encode_continuation(&mut budget).unwrap().as_bytes());
     slice_rec.computed[0].since = 10;
@@ -333,7 +333,7 @@ fn first_present_outside_history_and_rows_is_refused() {
 
 #[test]
 fn packed_observation_coordinate_outside_checkpoint_span_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let name = "ma:4";
     let init = DataFrame::new(
         vec!["close".into()],
@@ -358,7 +358,7 @@ fn packed_observation_coordinate_outside_checkpoint_span_is_refused() {
         live.refresh_cached(Some(name), &mut budget).unwrap();
     }
 
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(enc.as_bytes());
 
@@ -424,7 +424,7 @@ fn unheld_huge_lead_rows_under_tight_budget_is_refused() {
         &mut setup_budget,
     )
     .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut setup_budget).unwrap();
+    let data = live.frame().try_clone_funded(&setup_budget).unwrap();
     let enc = live.encode_continuation(&mut setup_budget).unwrap();
     let mut rec = Volasct1Record::decode(enc.as_bytes());
     let huge: u64 = (1_u64 << 53) - 10;
@@ -440,14 +440,13 @@ fn unheld_huge_lead_rows_under_tight_budget_is_refused() {
     rec.computed[0].checkpoint = None;
     rec.computed[0].lost = None;
 
-    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(1 << 20);
-    let mut tight = tight_handle.open_budget();
-    let committed = tight_handle.committed();
+    let mut tight = MemoryBudget::with_cap(1 << 20);
+    let committed = tight.report().reserved_bytes;
     let res = LiveFrame::restore(data, &rec.encode(), &mut tight);
     match res {
         Err(ServiceError::Core(VolasError::Memory(_)) | ServiceError::Continuation(_)) => {}
         Err(other) => panic!("expected MemoryError or Continuation refusal, got {other:?}"),
         Ok(_) => panic!("expected MemoryError or Continuation refusal for huge unheld lead_rows, got Ok"),
     }
-    assert_eq!(tight_handle.committed(), committed);
+    assert_eq!(tight.report().reserved_bytes, committed);
 }

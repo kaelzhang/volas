@@ -5,7 +5,8 @@ mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind};
 use volas_directive::{parse, ContinuationError, LiveFrame, RowSelection, ServiceError};
 use volasct1::{
     append_single_state_bytes, encode_column, flip_single_state_byte, truncate_single_state_bytes,
@@ -36,14 +37,13 @@ fn assert_restore_refused_budget_neutral(
     check: impl FnOnce(&ServiceError),
 ) {
     let cloned = data.clone();
-    let handle = budget.ledger();
-    let committed = handle.committed();
+    let committed = budget.report().reserved_bytes;
     let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        handle.committed(),
+        budget.report().reserved_bytes,
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -63,7 +63,7 @@ fn windowed_ema5(budget: &mut MemoryBudget) -> LiveFrame {
 
 #[test]
 fn cached_column_dtype_disagreeing_with_directive_output_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let prices: Vec<f64> = (1..=10).map(|i| 95.0 + f64::from(i)).collect();
     let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(
@@ -81,7 +81,7 @@ fn cached_column_dtype_disagreeing_with_directive_output_is_refused() {
     )
     .unwrap();
 
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(enc.as_bytes());
 
@@ -114,7 +114,7 @@ fn cached_column_dtype_disagreeing_with_directive_output_is_refused() {
 
 #[test]
 fn stale_checkpoint_uses_original_dtype_key_and_refuses_foreign_directive_key() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let init: Vec<f64> = (0..64).map(f64::from).collect();
     let mut live =
         LiveFrame::bounded(close_frame(0, &init), 5, &["ema:3"], Default::default(), &mut budget)
@@ -127,7 +127,7 @@ fn stale_checkpoint_uses_original_dtype_key_and_refuses_foreign_directive_key() 
     let vis = live.visible_view().height();
     live.assign_column("close", Column::i64(vec![7; vis]), &mut budget)
         .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(enc.as_bytes());
     assert!(base.coords.stale_by_write);
@@ -168,9 +168,9 @@ fn stale_checkpoint_uses_original_dtype_key_and_refuses_foreign_directive_key() 
 
 #[test]
 fn state_state_before_last_and_checkpoint_state_are_validated_independently() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let live = windowed_ema5(&mut budget);
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(enc.as_bytes());
     assert!(base.computed[0].state.is_some());
@@ -263,9 +263,9 @@ fn state_state_before_last_and_checkpoint_state_are_validated_independently() {
 
 #[test]
 fn checkpoint_and_lost_are_mutually_exclusive() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let live = windowed_ema5(&mut budget);
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let enc = live.encode_continuation(&mut budget).unwrap();
     let mut rec = Volasct1Record::decode(enc.as_bytes());
     assert!(rec.computed[0].checkpoint.is_some());
@@ -285,7 +285,7 @@ fn checkpoint_and_lost_are_mutually_exclusive() {
 
 #[test]
 fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread_missing_stateless_and_length() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let df = DataFrame::new(
         vec!["high".into(), "low".into(), "close".into(), "x".into()],
         vec![
@@ -313,7 +313,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
             &mut budget,
         )
         .unwrap();
-    let ema_data = ema_live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let ema_data = ema_live.frame().try_clone_funded(&budget).unwrap();
     let ema_base =
         Volasct1Record::decode(ema_live.encode_continuation(&mut budget).unwrap().as_bytes());
     let mut ema_binding = ema_base.computed[0].state.as_ref().unwrap().binding.clone();
@@ -379,7 +379,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
             &mut budget,
         )
         .unwrap();
-    let atr_data = atr_live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let atr_data = atr_live.frame().try_clone_funded(&budget).unwrap();
     let atr_base =
         Volasct1Record::decode(atr_live.encode_continuation(&mut budget).unwrap().as_bytes());
     let mut atr_binding = atr_base.computed[0].state.as_ref().unwrap().binding.clone();
@@ -411,7 +411,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
             &mut budget,
         )
         .unwrap();
-    let plain_data = plain_live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let plain_data = plain_live.frame().try_clone_funded(&budget).unwrap();
     let mut plain_rec =
         Volasct1Record::decode(plain_live.encode_continuation(&mut budget).unwrap().as_bytes());
     let mut plain_binding = ema_binding;
@@ -432,7 +432,7 @@ fn raw_checkpoint_column_invariants_duplicate_computed_absent_wrong_dtype_unread
 
 #[test]
 fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero_col() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let df = DataFrame::new(
         vec!["close".into(), "open".into()],
         vec![
@@ -453,7 +453,7 @@ fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero
     let sliced = live
         .select_rows(RowSelection::Contiguous(4..6), &mut budget)
         .unwrap();
-    let data = sliced.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = sliced.frame().try_clone_funded(&budget).unwrap();
     let base = Volasct1Record::decode(sliced.encode_continuation(&mut budget).unwrap().as_bytes());
     assert_eq!(base.coords.origin, 4);
     assert_eq!(base.coords.lead_rows, 4);
@@ -480,7 +480,7 @@ fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero
     let zero_sliced = zero_live
         .select_rows(RowSelection::Contiguous(4..6), &mut budget)
         .unwrap();
-    let zero_data = zero_sliced.frame().try_clone_in_budget(&mut budget).unwrap();
+    let zero_data = zero_sliced.frame().try_clone_funded(&budget).unwrap();
     let mut zero_col_ok = Volasct1Record::decode(
         zero_sliced.encode_continuation(&mut budget).unwrap().as_bytes(),
     );
@@ -621,7 +621,7 @@ fn lead_column_invariants_duplicate_unknown_length_dtype_lossless_int64_and_zero
 
 #[test]
 fn lead_and_raw_checkpoint_inexact_int64_float_conflict_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let inexact: i64 = (1_i64 << 53) + 1;
     let cases: [(&str, Column, Column); 3] = [
         (
@@ -656,7 +656,7 @@ fn lead_and_raw_checkpoint_inexact_int64_float_conflict_is_refused() {
         let sliced = live
             .select_rows(RowSelection::Contiguous(550..1180), &mut budget)
             .unwrap();
-        let data = sliced.frame().try_clone_in_budget(&mut budget).unwrap();
+        let data = sliced.frame().try_clone_funded(&budget).unwrap();
         let mut rec =
             Volasct1Record::decode(sliced.encode_continuation(&mut budget).unwrap().as_bytes());
         assert_eq!(rec.lead[0].0, "close");
@@ -690,7 +690,7 @@ fn lead_and_raw_checkpoint_inexact_int64_float_conflict_is_refused() {
 
 #[test]
 fn many_columns_unread_raw_checkpoint_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let d = 80;
     let names: Vec<String> = (0..d).map(|i| format!("c{i}")).collect();
     let cols: Vec<Column> = (0..d).map(|_| Column::f64(vec![1.0, 2.0, 3.0])).collect();
@@ -706,7 +706,7 @@ fn many_columns_unread_raw_checkpoint_is_refused() {
         )
         .unwrap();
     }
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let mut rec =
         Volasct1Record::decode(live.encode_continuation(&mut budget).unwrap().as_bytes());
     let zero_col = encode_column(&Column::f64(vec![]), &mut budget);

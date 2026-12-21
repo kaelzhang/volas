@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::column::ColumnSegment;
-use volas_core::{Column, MemoryBudget, VolasError};
+use volas_core::budget::{LeaseBag, MemoryBudget};
+use volas_core::{Column, VolasError};
 
 use crate::types::Ast;
 
@@ -63,12 +63,18 @@ pub(crate) enum CacheChange {
     Invalidate { first_stale_row: usize },
 }
 
+fn admit_column_leases(col: &Column, budget: &MemoryBudget, role: &'static str) -> volas_core::Result<LeaseBag> {
+    let mut owners = Vec::new();
+    col.collect_owners(&mut owners)?;
+    LeaseBag::admit_owners(owners, budget, role)
+}
+
 impl LiveFrame {
     pub(super) fn apply_cache_change(
         &mut self,
         name: &str,
         change: CacheChange,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<bool, ServiceError> {
         match change {
             CacheChange::Install(install) => self.stage_install(name, install, budget),
@@ -89,7 +95,7 @@ impl LiveFrame {
         &mut self,
         name: &str,
         install: CacheInstall,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<bool, ServiceError> {
         let CacheInstall {
             values,
@@ -133,26 +139,12 @@ impl LiveFrame {
         )?;
         self.verify_checkpoints(&anchors, &binding_key, options, since, end)?;
 
-        let val_leases = {
-            let mut scope = budget.scope();
-            values.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
-        let history = {
-            let mut scope = budget.scope();
-            let h = {
-                let mut sink = scope.sink("installed cache anchors");
-                Anchors::from_checkpoints(anchors, &mut sink)?
-            };
-            scope.commit();
-            h
-        };
+        let val_leases = admit_column_leases(&values, budget, "installed cache column")?;
+        let mut res = budget.try_reserve(0, "installed cache anchors")?;
+        let history = Anchors::from_checkpoints(anchors, &mut res)?;
+        drop(res);
 
-        if let Some(pos) = self.frame.column_pos(name) {
-            self.frame.replace_column_at(pos, values)?;
-        } else {
-            super::append_frame_column_leased(&mut self.frame, name, values, budget)?;
-        }
+        self.frame.set_column_funded(name, values, budget)?;
         let pos = self.frame.require_column_pos(name)?;
         let mut meta = ComputedMeta::new(
             Arc::new(directive),
@@ -164,15 +156,13 @@ impl LiveFrame {
         );
         meta.attach_endpoints(state, state_before_last);
         meta.anchors = history;
-        meta.note_written(&self.frame.columns()[pos], self.origin, 0, self.frame.height());
-        {
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("computed metadata");
-                self.computed.try_insert(Arc::from(name), meta, &mut sink)?;
-            }
-            scope.commit();
-        }
+        meta.note_written(
+            &self.frame.columns()[pos],
+            self.origin,
+            0,
+            self.frame.height(),
+        );
+        self.computed.try_insert(Arc::from(name), meta, budget)?;
         self.column_leases.set(name, val_leases);
         self.refresh_first_computed();
         Ok(true)
@@ -182,7 +172,7 @@ impl LiveFrame {
         &mut self,
         name: &str,
         advance: CacheAdvance,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<bool, ServiceError> {
         let CacheAdvance {
             from,
@@ -236,45 +226,35 @@ impl LiveFrame {
         self.verify_checkpoints(&anchors, &binding_key, options, since, end_abs)?;
 
         let pos = self.frame.require_column_pos(name)?;
-        let tail_leases = {
-            let mut scope = budget.scope();
-            tail.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
-        let mut scope = budget.scope();
+        let tail_leases = admit_column_leases(&tail, budget, "cache advance column")?;
+        let mut res = budget.try_reserve(0, "cache advance join")?;
         let existing = &self.frame.columns()[pos];
         let next_col = if from == 0 && end_rel == height {
             tail
+        } else if end_rel == height {
+            Column::join_segments_funded(
+                &[(existing, 0, from), (&tail, 0, tail.len())],
+                0,
+                &mut res,
+            )?
         } else {
-            let mut sink = scope.sink("cache advance join");
-            if end_rel == height {
-                volas_core::column::join::join_segments_in(
-                    &[
-                        ColumnSegment::Slice(existing, 0..from),
-                        ColumnSegment::Slice(&tail, 0..tail.len()),
-                    ],
-                    &mut sink,
-                )?
-            } else {
-                volas_core::column::join::join_segments_in(
-                    &[
-                        ColumnSegment::Slice(existing, 0..from),
-                        ColumnSegment::Slice(&tail, 0..tail.len()),
-                        ColumnSegment::Slice(existing, end_rel..height),
-                    ],
-                    &mut sink,
-                )?
-            }
+            Column::join_segments_funded(
+                &[
+                    (existing, 0, from),
+                    (&tail, 0, tail.len()),
+                    (existing, end_rel, height),
+                ],
+                0,
+                &mut res,
+            )?
         };
         let meta = self.computed.get_mut(name).expect("checked above");
-        {
-            let mut sink = scope.sink("cache advance anchors");
-            if replace_anchors {
-                meta.anchors = Anchors::from_checkpoints(anchors, &mut sink)?;
-            } else {
-                meta.anchors.merge_in(anchors, &mut sink)?;
-            }
+        if replace_anchors {
+            meta.anchors = Anchors::from_checkpoints(anchors, &mut res)?;
+        } else {
+            meta.anchors.merge_in(anchors, &mut res)?;
         }
+        drop(res);
         self.frame.replace_column_at(pos, next_col)?;
         meta.since = since;
         meta.valid_rows = end_rel;
@@ -284,7 +264,6 @@ impl LiveFrame {
         }
         meta.lost = None;
         meta.note_written(&self.frame.columns()[pos], self.origin, from, end_rel);
-        scope.commit();
         self.column_leases.set(name, tail_leases);
         Ok(true)
     }
@@ -293,7 +272,7 @@ impl LiveFrame {
         &mut self,
         name: &str,
         rebind: CacheRebind,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<bool, ServiceError> {
         let CacheRebind {
             previous_binding_key,
@@ -341,16 +320,10 @@ impl LiveFrame {
         self.verify_checkpoints(&anchors, &new_binding_key, options, since, end)?;
 
         let pos = self.frame.require_column_pos(name)?;
-        let val_leases = {
-            let mut scope = budget.scope();
-            values.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
-        let mut scope = budget.scope();
-        let history = {
-            let mut sink = scope.sink("cache rebind anchors");
-            Anchors::from_checkpoints(anchors, &mut sink)?
-        };
+        let val_leases = admit_column_leases(&values, budget, "cache rebind column")?;
+        let mut res = budget.try_reserve(0, "cache rebind anchors")?;
+        let history = Anchors::from_checkpoints(anchors, &mut res)?;
+        drop(res);
         self.frame.replace_column_at(pos, values)?;
 
         let meta = self.computed.get_mut(name).expect("checked above");
@@ -372,7 +345,6 @@ impl LiveFrame {
             meta.first_present = None;
         }
         meta.note_written(&self.frame.columns()[pos], self.origin, 0, height);
-        scope.commit();
         self.column_leases.set(name, val_leases);
         Ok(true)
     }
@@ -402,13 +374,18 @@ impl LiveFrame {
         };
         if let Some((s, b)) = state {
             if valid_rows == 0 {
-                return Err(VolasError::Value("empty column cannot carry endpoint state".into()).into());
+                return Err(
+                    VolasError::Value("empty column cannot carry endpoint state".into()).into(),
+                );
             }
             check(s, b, end)?;
         }
         if let Some((s, b)) = state_before_last {
             if valid_rows < 2 || state.is_none() {
-                return Err(VolasError::Value("penultimate state requires at least two valid rows".into()).into());
+                return Err(VolasError::Value(
+                    "penultimate state requires at least two valid rows".into(),
+                )
+                .into());
             }
             check(s, b, end - 1)?;
         }

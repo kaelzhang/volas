@@ -11,7 +11,8 @@ mod chain_and_payload;
 use chain_and_payload::{
     grow_single_kernel_word, pack_single_carried, CarriedChainRecord, Volasis1Record,
 };
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind};
 use volas_directive::{
     execute, parse, stringify, ContinuationError, LiveFrame, ServiceError,
 };
@@ -44,14 +45,13 @@ fn assert_restore_refused_budget_neutral(
     check: impl FnOnce(&ServiceError),
 ) {
     let cloned = data.clone();
-    let handle = budget.ledger();
-    let committed = handle.committed();
+    let committed = budget.report().reserved_bytes;
     let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("case {label}: expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        handle.committed(),
+        budget.report().reserved_bytes,
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -60,7 +60,7 @@ fn assert_restore_refused_budget_neutral(
 
 #[test]
 fn chain_node_with_oversized_kernel_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let ast = parse("ema:2 - ema:3").unwrap();
     let canonical = stringify(&*ast);
     assert_eq!(canonical, "ema:2-ema:3");
@@ -69,7 +69,7 @@ fn chain_node_with_oversized_kernel_is_refused() {
         LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), &mut budget).unwrap();
     live.install_computed(&canonical, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let encoded = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(encoded.as_bytes());
 
@@ -123,7 +123,7 @@ fn chain_node_with_oversized_kernel_is_refused() {
 
 #[test]
 fn chain_state_invalid_words_metadata_and_tails_are_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let ast = parse("ema:3 - ema:5").unwrap();
     let canonical = stringify(&*ast);
     assert_eq!(canonical, "ema:3-ema:5");
@@ -132,7 +132,7 @@ fn chain_state_invalid_words_metadata_and_tails_are_refused() {
     let mut live = LiveFrame::new_in_budget(close_frame(0, &prices), &mut budget).unwrap();
     live.install_computed(&canonical, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let encoded = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(encoded.as_bytes());
 
@@ -226,7 +226,7 @@ fn chain_state_invalid_words_metadata_and_tails_are_refused() {
 
 #[test]
 fn extra_kernel_word_is_refused_across_state_state_before_last_and_checkpoint_state() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let base_df = close_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
 
     // Single-node directives from test_pickle_admission.py::test_an_extra_kernel_word_is_refused_across_all_state_fields
@@ -236,7 +236,7 @@ fn extra_kernel_word_is_refused_across_state_state_before_last_and_checkpoint_st
         let mut live = LiveFrame::new_in_budget(base_df.clone(), &mut budget).unwrap();
         live.install_computed(&canonical, (*ast).clone(), Default::default(), &mut budget)
             .unwrap();
-        let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+        let data = live.frame().try_clone_funded(&budget).unwrap();
         let base =
             Volasct1Record::decode(live.encode_continuation(&mut budget).unwrap().as_bytes());
         assert!(base.computed[0].state.is_some());
@@ -301,7 +301,7 @@ fn extra_kernel_word_is_refused_across_state_state_before_last_and_checkpoint_st
     chain_live
         .install_computed(&chain_name, (*chain_ast).clone(), Default::default(), &mut budget)
         .unwrap();
-    let chain_data = chain_live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let chain_data = chain_live.frame().try_clone_funded(&budget).unwrap();
     let chain_base =
         Volasct1Record::decode(chain_live.encode_continuation(&mut budget).unwrap().as_bytes());
     let grow_chain_stage0 = |bytes: &[u8]| -> Vec<u8> {

@@ -1,7 +1,31 @@
 //! Anchor coordinate schedule for periodic checkpoint capture.
 
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryHold};
+
 use crate::live::ANCHOR_SPACING;
 use crate::types::{Ast, Continuation};
+
+/// Budget-funded sorted end-exclusive anchor coordinates.
+/// Field order is load-bearing: `data` drops strictly before `_hold`.
+pub(crate) struct AnchorMarks {
+    data: Vec<usize>,
+    _hold: MemoryHold,
+}
+
+impl AnchorMarks {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            data: Vec::new(),
+            _hold: MemoryHold::empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[usize] {
+        self.data.as_slice()
+    }
+}
 
 fn max_seeded_words(node: &Ast) -> u128 {
     match node.continuation() {
@@ -69,35 +93,41 @@ impl AnchorSchedule {
 
     /// Collect sorted, unique end-exclusive anchor boundaries in `(start, stop]`,
     /// admitting the directory allocation against `budget` before populating.
-    pub(crate) fn marks_in_budget(
+    pub(crate) fn marks(
         &self,
         since: usize,
         start: usize,
         stop: usize,
-        budget: &mut volas_core::MemoryBudget,
-    ) -> volas_core::Result<volas_core::materialization::AdmittedVec<usize>> {
+        budget: &MemoryBudget,
+    ) -> volas_core::Result<AnchorMarks> {
         let Some(first) = self.next_end(since, start) else {
-            return Ok(volas_core::materialization::AdmittedVec::empty());
+            return Ok(AnchorMarks::empty());
         };
         if first > stop {
-            return Ok(volas_core::materialization::AdmittedVec::empty());
+            return Ok(AnchorMarks::empty());
         }
         let count = (stop - first) / self.spacing + 1;
-        let mut scope = budget.scope();
-        let admitted = {
-            let mut sink = scope.sink("periodic anchor marks");
-            let mut admitted = sink.vec::<usize>(count)?;
-            let mut cur = Some(first);
-            while let Some(end) = cur {
-                if end > stop {
-                    break;
-                }
-                admitted.try_push(end, &mut sink)?;
-                cur = end.checked_add(self.spacing);
+        let mut res = budget.try_reserve(0, "periodic anchor marks")?;
+        let mut data = try_alloc_exact_vec::<usize>(count, &mut res, "periodic anchor marks")?;
+        let mut cur = Some(first);
+        while let Some(end) = cur {
+            if end > stop {
+                break;
             }
-            admitted
+            data.push(end);
+            cur = end.checked_add(self.spacing);
+        }
+        let bytes = (data.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<usize>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let hold = match res.carve_retained(bytes, "periodic anchor marks") {
+            Ok(carved) => carved.into_hold()?,
+            Err(err) => {
+                drop(data);
+                res.shrink(bytes);
+                return Err(err);
+            }
         };
-        scope.commit();
-        Ok(admitted)
+        Ok(AnchorMarks { data, _hold: hold })
     }
 }

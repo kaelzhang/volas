@@ -1,7 +1,8 @@
 //! Zero-allocation in-place single-row scalar stepping for carried directives.
 
 use volas_compute::resume::StepOutcome;
-use volas_core::{Column, DType, MemoryBudget, Scalar};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::{Column, DType, Scalar};
 
 use crate::element::{binary, unary, Value};
 use crate::exec::ExecResult;
@@ -17,82 +18,78 @@ pub(crate) fn step_scalar_in_place(
     node: &Ast,
     state: &mut CarriedState,
     row: AbsRow,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<Scalar>> {
     let row = row.as_usize();
     let Some(rel_row) = row.checked_sub(frame.origin()).filter(|&r| r < frame.height()) else {
         return Ok(None);
     };
 
-    let mut scope = budget.scope();
-    let result = {
-        let mut sink = scope.sink("in-place scalar step");
-        match (node.continuation(), state) {
-            (Continuation::Own(cmd), CarriedState::Single(inner)) => {
-                step_cmd_scalar(frame, cmd, inner, row, rel_row, &[], &mut sink)?
-            }
-            (Continuation::Chain(plan), CarriedState::Chain(chain)) => {
-                if crate::lookback::lookback_node(&plan.top) != 0
-                    || plan.nodes.len() > crate::operands::SLOTS
-                    || chain.stages.len() != plan.nodes.len()
+    let mut res = budget.try_reserve(0, "in-place scalar step")?;
+    let result = match (node.continuation(), state) {
+        (Continuation::Own(cmd), CarriedState::Single(inner)) => {
+            step_cmd_scalar(frame, cmd, inner, row, rel_row, &[], &mut res)?
+        }
+        (Continuation::Chain(plan), CarriedState::Chain(chain)) => {
+            if crate::lookback::lookback_node(&plan.top) != 0
+                || plan.nodes.len() > crate::operands::SLOTS
+                || chain.stages.len() != plan.nodes.len()
+            {
+                None
+            } else {
+                let mut stage_scalars = [Scalar::NA(DType::F64); crate::operands::SLOTS];
+                let mut stepped_all = true;
+                for (idx, (stage_node, stage_state)) in plan
+                    .nodes
+                    .iter()
+                    .zip(chain.stages.as_mut_slice().iter_mut())
+                    .enumerate()
                 {
-                    None
-                } else {
-                    let mut stage_scalars = [Scalar::NA(DType::F64); crate::operands::SLOTS];
-                    let mut stepped_all = true;
-                    for (idx, (stage_node, stage_state)) in plan
-                        .nodes
-                        .iter()
-                        .zip(chain.stages.as_mut_slice().iter_mut())
-                        .enumerate()
-                    {
-                        let Continuation::Own(cmd) = stage_node.continuation() else {
-                            stepped_all = false;
-                            break;
-                        };
-                        let Some(s) = step_cmd_scalar(
-                            frame,
-                            cmd,
-                            &mut stage_state.state,
-                            row,
-                            rel_row,
-                            &stage_scalars[..idx],
-                            &mut sink,
-                        )?
-                        else {
-                            stepped_all = false;
-                            break;
-                        };
-                        stage_scalars[idx] = s;
-                    }
-                    if stepped_all {
-                        if let Some(top_val) = eval_node_scalar(
-                            frame,
-                            &plan.top,
-                            rel_row,
-                            &stage_scalars[..plan.nodes.len()],
-                        )? {
-                            // In-place stepping only runs when neither `plan.top` nor any stage input reads
-                            // prior stage values (`lookback == 0`), so drop any stale tail without allocating.
-                            for stage_state in chain.stages.as_mut_slice() {
-                                if !stage_state.tail.is_empty() {
-                                    stage_state.tail = empty_tail_column(stage_state.tail.dtype());
-                                }
+                    let Continuation::Own(cmd) = stage_node.continuation() else {
+                        stepped_all = false;
+                        break;
+                    };
+                    let Some(s) = step_cmd_scalar(
+                        frame,
+                        cmd,
+                        &mut stage_state.state,
+                        row,
+                        rel_row,
+                        &stage_scalars[..idx],
+                        &mut res,
+                    )?
+                    else {
+                        stepped_all = false;
+                        break;
+                    };
+                    stage_scalars[idx] = s;
+                }
+                if stepped_all {
+                    if let Some(top_val) = eval_node_scalar(
+                        frame,
+                        &plan.top,
+                        rel_row,
+                        &stage_scalars[..plan.nodes.len()],
+                    )? {
+                        // In-place stepping only runs when neither `plan.top` nor any stage input reads
+                        // prior stage values (`lookback == 0`), so drop any stale tail without allocating.
+                        for stage_state in chain.stages.as_mut_slice() {
+                            if !stage_state.tail.is_empty() {
+                                stage_state.tail = empty_tail_column(stage_state.tail.dtype());
                             }
-                            chain.next_row = row + 1;
-                            Some(top_val.scalar())
-                        } else {
-                            None
                         }
+                        chain.next_row = row + 1;
+                        Some(top_val.scalar())
                     } else {
                         None
                     }
+                } else {
+                    None
                 }
             }
-            _ => None,
         }
+        _ => None,
     };
-    scope.commit();
     Ok(result)
 }
 
@@ -146,7 +143,7 @@ fn step_cmd_scalar(
     row: usize,
     rel_row: usize,
     slots: &[Scalar],
-    sink: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> ExecResult<Option<Scalar>> {
     let Some((codec, clock)) =
         crate::exec_resume::recurrence::typed_codec(&crate::exec_resume::bound(cmd), frame.options())?
@@ -173,7 +170,7 @@ fn step_cmd_scalar(
         };
         *scalar_slot = val;
     }
-    let outcome = codec.advance_scalar_row(state, row, &scalars[..n_inputs], clock, sink)?;
+    let outcome = codec.advance_scalar_row(state, row, &scalars[..n_inputs], clock, res)?;
     match outcome {
         StepOutcome::Value(opt) => {
             let s = match codec.output_dtype() {

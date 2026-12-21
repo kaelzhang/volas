@@ -1,7 +1,8 @@
 //! Boundary tests for history retention across contiguous slices, drops, and refreshes.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame};
 use volas_directive::{bind_live_frame, execute, parse, LiveFrame};
 
 fn prices(start: usize, end: usize) -> DataFrame {

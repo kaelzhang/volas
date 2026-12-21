@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::materialization::{AdmittedHashMap, AdmittedHashSet};
-use volas_core::{
-    Column, DType, DataFrame, IndexKind, MemoryBudget, NanPolicy, Result, SeededHashBuilder,
-    VolasError,
+use volas_core::budget::{
+    try_alloc_exact_string, try_alloc_exact_vec, try_push_exact_vec, MemoryBudget,
+    ReservationHashMap, ReservationHashSet,
 };
+use volas_core::{Column, DType, DataFrame, IndexKind, NanPolicy, Result, VolasError};
 
 use super::super::generation::{GenerationSpan, SourceGeneration, SourceHistory};
 use super::super::lead::{HistoryCompat, Lead};
@@ -16,9 +16,7 @@ use super::super::window::WindowState;
 use super::super::{
     Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedMeta, ServiceError,
 };
-use super::{
-    binding_err, column_digest, history_err, malformed, ContinuationIndexKind,
-};
+use super::{binding_err, column_digest, history_err, malformed, ContinuationIndexKind};
 
 pub(super) struct DecodedCoords {
     pub(super) origin: usize,
@@ -76,17 +74,16 @@ pub(super) fn preflight_frame_binding(
 pub(super) fn validate_frame_binding(
     data: &DataFrame,
     bytes: &[u8],
-    budget: &mut MemoryBudget,
-) -> std::result::Result<AdmittedHashSet<String>, ServiceError> {
+    budget: &MemoryBudget,
+) -> std::result::Result<ReservationHashSet<String>, ServiceError> {
     let mut cursor = bytes;
     let height = read_usize(&mut cursor).map_err(|_| malformed())?;
     let width = read_usize(&mut cursor).map_err(|_| malformed())?;
     if height != data.height() || width != data.width() {
         return Err(binding_err(""));
     }
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("frame binding metadata");
-    let mut expected_computed = sink.hash_set::<String, SeededHashBuilder>(0)?;
+    let mut expected_computed =
+        ReservationHashSet::<String>::try_with_capacity(0, budget, "frame binding metadata")?;
     for (actual_name, actual_col) in data.names().iter().zip(data.columns()) {
         let name = read_str(&mut cursor).map_err(|_| malformed())?;
         let dtype_name = read_str(&mut cursor).map_err(|_| malformed())?;
@@ -103,7 +100,7 @@ pub(super) fn validate_frame_binding(
             return Err(binding_err(actual_name.clone()));
         }
         if is_computed {
-            expected_computed.try_insert(actual_name.clone(), &mut sink)?;
+            expected_computed.try_insert(actual_name.clone())?;
         }
     }
     let idx_kind = read_u8(&mut cursor)
@@ -126,14 +123,12 @@ pub(super) fn validate_frame_binding(
     if !cursor.is_empty() {
         return Err(malformed());
     }
-    drop(sink);
-    scope.commit();
     Ok(expected_computed)
 }
 
 pub(super) fn decode_coordinates(
     bytes: &[u8],
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<DecodedCoords, ServiceError> {
     let mut cursor = bytes;
     let origin = read_usize(&mut cursor).map_err(|_| malformed())?;
@@ -144,19 +139,26 @@ pub(super) fn decode_coordinates(
         let win = read_usize(&mut cursor).map_err(|_| malformed())?;
         let lookback = read_usize(&mut cursor).map_err(|_| malformed())?;
         let count = read_usize(&mut cursor).map_err(|_| malformed())?;
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("decoded window declarations");
-        let mut declared = sink.vec::<String>(count.min(1024))?;
+        let mut res = budget.try_reserve(0, "decoded window declarations")?;
+        let mut declared = try_alloc_exact_vec::<String>(
+            count.min(1024),
+            &mut res,
+            "decoded window declarations",
+        )?;
         for _ in 0..count {
-            declared.try_push(read_str(&mut cursor).map_err(|_| malformed())?.to_owned(), &mut sink)?;
+            let text = read_str(&mut cursor).map_err(|_| malformed())?;
+            let mut owned =
+                try_alloc_exact_string(text.len(), &mut res, "decoded window declarations")?;
+            owned.push_str(text);
+            try_push_exact_vec(&mut declared, owned, &mut res, "decoded window declarations")?;
         }
-        let state = WindowState::restored_admitted(win, lookback, declared, &mut sink)
-            .map_err(|err| match err {
+        let state = WindowState::restored_admitted(win, lookback, declared, &mut res).map_err(
+            |err| match err {
                 VolasError::Memory(_) => ServiceError::Core(err),
                 _ => malformed(),
-            })?;
-        drop(sink);
-        scope.commit();
+            },
+        )?;
+        drop(res);
         Some(state)
     } else {
         None
@@ -174,13 +176,16 @@ pub(super) fn decode_coordinates(
 
 pub(super) fn decode_source_history(
     bytes: &[u8],
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<SourceHistory, ServiceError> {
     let mut cursor = bytes;
     let count = read_usize(&mut cursor).map_err(|_| malformed())?;
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("decoded source history");
-    let mut spans = sink.vec::<GenerationSpan>(count.min(1024))?;
+    let mut res = budget.try_reserve(0, "decoded source history")?;
+    let mut spans = try_alloc_exact_vec::<GenerationSpan>(
+        count.min(1024),
+        &mut res,
+        "decoded source history",
+    )?;
     for _ in 0..count {
         let start = read_usize(&mut cursor).map_err(|_| malformed())?;
         let end = read_usize(&mut cursor).map_err(|_| malformed())?;
@@ -188,63 +193,63 @@ pub(super) fn decode_source_history(
         let w1 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let w2 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let generation = SourceGeneration::from_words([w0, w1, w2]).map_err(|_| malformed())?;
-        spans.try_push(
+        try_push_exact_vec(
+            &mut spans,
             GenerationSpan {
                 rows: start..end,
                 generation,
             },
-            &mut sink,
+            &mut res,
+            "decoded source history",
         )?;
     }
     if !cursor.is_empty() {
+        drop(spans);
+        drop(res);
         return Err(malformed());
     }
-    drop(sink);
-    scope.commit();
-    Ok(SourceHistory { spans })
+    let bytes_held = (spans.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<GenerationSpan>() as u128)
+        .min(u64::MAX as u128) as u64;
+    let hold = res
+        .carve_retained(bytes_held, "decoded source history")?
+        .into_hold()?;
+    drop(res);
+    Ok(SourceHistory { spans, _hold: hold })
 }
 
 pub(super) fn decode_lead_columns(
     data: &DataFrame,
-    computed_names: &AdmittedHashSet<String>,
+    computed_names: &ReservationHashSet<String>,
     lead_rows: usize,
     bytes: &[u8],
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<Lead>, ServiceError> {
     let mut cursor = bytes;
     let count = read_usize(&mut cursor).map_err(|_| malformed())?;
     if lead_rows == 0 && count != 0 {
         return Err(malformed());
     }
-    let (mut cols, mut seen_names) = {
-        let mut scope = budget.scope();
-        let pair = {
-            let mut sink = scope.sink("decoded lead columns");
-            let cols = sink.hash_map::<String, Column, SeededHashBuilder>(count.min(1024))?;
-            let seen = sink.hash_set::<String, SeededHashBuilder>(count.min(1024))?;
-            (cols, seen)
-        };
-        scope.commit();
-        pair
-    };
+    let mut cols = ReservationHashMap::<String, Column>::try_with_capacity(
+        count.min(1024),
+        budget,
+        "decoded lead columns",
+    )?;
+    let mut seen_names = ReservationHashSet::<String>::try_with_capacity(
+        count.min(1024),
+        budget,
+        "decoded lead columns",
+    )?;
     for _ in 0..count {
         let name = read_str(&mut cursor).map_err(|_| malformed())?;
         let col_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
-        let inserted = {
-            let mut scope = budget.scope();
-            let ok = {
-                let mut sink = scope.sink("decoded lead columns");
-                !computed_names.contains(name)
-                    && data.has_column(name)
-                    && seen_names.try_insert(name.to_owned(), &mut sink)?
-            };
-            scope.commit();
-            ok
-        };
+        let inserted = !computed_names.contains(name)
+            && data.has_column(name)
+            && seen_names.try_insert(name.to_owned())?;
         if !inserted {
             return Err(history_err(name));
         }
-        let col = Column::decode_record(col_bytes, budget).map_err(|err| match err {
+        let col = Column::decode_record_funded(col_bytes, budget).map_err(|err| match err {
             VolasError::Memory(_) => ServiceError::Core(err),
             _ => malformed(),
         })?;
@@ -254,12 +259,7 @@ pub(super) fn decode_lead_columns(
         let data_col = data.column(name)?;
         let mut compat = HistoryCompat::of(data_col);
         compat.admit(&col).map_err(|_| binding_err(name))?;
-        let mut scope = budget.scope();
-        {
-            let mut sink = scope.sink("decoded lead columns");
-            cols.try_insert(name.to_owned(), col, &mut sink)?;
-        }
-        scope.commit();
+        cols.try_insert(name.to_owned(), col)?;
     }
     drop(seen_names);
     if !cursor.is_empty() {
@@ -268,26 +268,21 @@ pub(super) fn decode_lead_columns(
     if lead_rows == 0 {
         return Ok(None);
     }
-    let mut scope = budget.scope();
-    let lead = {
-        let mut sink = scope.sink("decoded lead columns");
-        Lead::new_in(cols, lead_rows, &mut sink)?
-    };
-    scope.commit();
+    let lead = Lead::new_in(cols, lead_rows, budget)?;
     Ok(Some(lead))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_computed_entries(
     data: &DataFrame,
-    expected_computed: &AdmittedHashSet<String>,
+    expected_computed: &ReservationHashSet<String>,
     source_history: &SourceHistory,
     lead: Option<&Lead>,
     origin: usize,
     stale_by_write: bool,
     bytes: &[u8],
-    budget: &mut MemoryBudget,
-) -> std::result::Result<AdmittedHashMap<Arc<str>, ComputedMeta>, ServiceError> {
+    budget: &MemoryBudget,
+) -> std::result::Result<ReservationHashMap<Arc<str>, ComputedMeta>, ServiceError> {
     let mut cursor = bytes;
     let count = read_usize(&mut cursor).map_err(|_| malformed())?;
     if count != expected_computed.len() {
@@ -295,39 +290,30 @@ pub(super) fn decode_computed_entries(
     }
     let height = data.height();
     let held_end = origin + height;
-    let (data_names, mut out, mut seen) = {
-        let mut scope = budget.scope();
-        let triple = {
-            let mut sink = scope.sink("decoded computed entries");
-            let mut data_names = sink.hash_set::<&str, SeededHashBuilder>(data.width())?;
-            for name in data.names() {
-                if !expected_computed.contains(name.as_str()) {
-                    data_names.try_insert(name.as_str(), &mut sink)?;
-                }
-            }
-            let out =
-                sink.hash_map::<Arc<str>, ComputedMeta, SeededHashBuilder>(count.min(1024))?;
-            let seen = sink.hash_set::<String, SeededHashBuilder>(count.min(1024))?;
-            (data_names, out, seen)
-        };
-        scope.commit();
-        triple
-    };
+    let mut data_names =
+        ReservationHashSet::<&str>::try_with_capacity(data.width(), budget, "decoded computed entries")?;
+    for name in data.names() {
+        if !expected_computed.contains(name.as_str()) {
+            data_names.try_insert(name.as_str())?;
+        }
+    }
+    let mut out = ReservationHashMap::<Arc<str>, ComputedMeta>::try_with_capacity(
+        count.min(1024),
+        budget,
+        "decoded computed entries",
+    )?;
+    let mut seen = ReservationHashSet::<String>::try_with_capacity(
+        count.min(1024),
+        budget,
+        "decoded computed entries",
+    )?;
+    let mut cp_res = budget.try_reserve(0, "decoded computed entries")?;
 
     for _ in 0..count {
         let entry_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
         let mut ec = entry_bytes;
         let name = read_str(&mut ec).map_err(|_| malformed())?;
-        let inserted = {
-            let mut scope = budget.scope();
-            let ok = {
-                let mut sink = scope.sink("decoded computed entries");
-                expected_computed.contains(name)
-                    && seen.try_insert(name.to_owned(), &mut sink)?
-            };
-            scope.commit();
-            ok
-        };
+        let inserted = expected_computed.contains(name) && seen.try_insert(name.to_owned())?;
         if !inserted {
             return Err(binding_err(name));
         }
@@ -390,7 +376,9 @@ pub(super) fn decode_computed_entries(
         }
 
         let end = origin + valid_rows;
-        let decode_frame = crate::operands::Frame::new(data).with_origin(origin).with_options(options);
+        let decode_frame = crate::operands::Frame::new(data)
+            .with_origin(origin)
+            .with_options(options);
         let state = decode_opt_endpoint(
             &mut ec,
             &directive,
@@ -477,19 +465,17 @@ pub(super) fn decode_computed_entries(
         );
         meta.set_first_present(first_present);
         meta.attach_endpoints(state, state_before_last);
-        {
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("decoded computed entries");
-                meta.checkpoint = checkpoint.map(|cp| sink.arc(cp)).transpose()?;
-                meta.pending = pending.map(|cp| sink.arc(cp)).transpose()?;
-                meta.anchors = Anchors::default();
-                meta.lost = lost;
-                out.try_insert(Arc::from(name), meta, &mut sink)?;
-            }
-            scope.commit();
-        }
+        meta.checkpoint = checkpoint
+            .map(|cp| cp.try_new_ref(&mut cp_res, "decoded computed checkpoint"))
+            .transpose()?;
+        meta.pending = pending
+            .map(|cp| cp.try_new_ref(&mut cp_res, "decoded pending checkpoint"))
+            .transpose()?;
+        meta.anchors = Anchors::default();
+        meta.lost = lost;
+        out.try_insert(Arc::from(name), meta)?;
     }
+    drop(cp_res);
     drop(seen);
     drop(data_names);
 
@@ -515,7 +501,7 @@ fn decode_options(cursor: &mut &[u8]) -> std::result::Result<IndicatorOptions, S
 
 fn decode_binding(
     bytes: &[u8],
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<CheckpointBinding, ServiceError> {
     let mut cursor = bytes;
     let key: Arc<str> = read_str(&mut cursor).map_err(|_| malformed())?.into();
@@ -525,9 +511,12 @@ fn decode_binding(
     let cov_end = read_usize(&mut cursor).map_err(|_| malformed())?;
     let forming = read_bool(&mut cursor).map_err(|_| malformed())?;
     let gen_count = read_usize(&mut cursor).map_err(|_| malformed())?;
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("decoded binding generations");
-    let mut generations = sink.vec::<GenerationSpan>(gen_count.min(256))?;
+    let mut res = budget.try_reserve(0, "decoded binding generations")?;
+    let mut generations = try_alloc_exact_vec::<GenerationSpan>(
+        gen_count.min(256),
+        &mut res,
+        "decoded binding generations",
+    )?;
     for _ in 0..gen_count {
         let s = read_usize(&mut cursor).map_err(|_| malformed())?;
         let e = read_usize(&mut cursor).map_err(|_| malformed())?;
@@ -535,21 +524,22 @@ fn decode_binding(
         let w1 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let w2 = read_u64(&mut cursor).map_err(|_| malformed())?;
         let generation = SourceGeneration::from_words([w0, w1, w2]).map_err(|_| malformed())?;
-        generations.try_push(
+        try_push_exact_vec(
+            &mut generations,
             GenerationSpan {
                 rows: s..e,
                 generation,
             },
-            &mut sink,
+            &mut res,
+            "decoded binding generations",
         )?;
     }
     if !cursor.is_empty() {
+        drop(generations);
+        drop(res);
         return Err(malformed());
     }
-    let (generations, _owner) = generations.into_parts();
-    drop(_owner);
-    drop(sink);
-    scope.commit();
+    drop(res);
     Ok(CheckpointBinding {
         key,
         options,
@@ -578,7 +568,7 @@ fn decode_opt_endpoint(
     height: usize,
     name: &str,
     frame: crate::operands::Frame<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<(Arc<CarriedState>, CheckpointBinding)>, ServiceError> {
     if !read_bool(cursor).map_err(|_| malformed())? {
         return Ok(None);
@@ -596,11 +586,14 @@ fn decode_opt_endpoint(
     {
         return Err(history_err(name));
     }
-    let state = CarriedState::decode(directive, options, s_bytes, Some(frame), budget)
-        .map_err(|err| match err {
+    let mut res = budget.try_reserve(0, "decoded carried state")?;
+    let state = CarriedState::decode(directive, options, s_bytes, Some(frame), &mut res).map_err(
+        |err| match err {
             VolasError::Memory(_) => ServiceError::Core(err),
             _ => history_err(name),
-        })?;
+        },
+    )?;
+    drop(res);
     if state.next_row() != expected_end {
         return Err(history_err(name));
     }
@@ -617,13 +610,13 @@ fn decode_opt_checkpoint(
     since: usize,
     stale_by_write: bool,
     source_history: &SourceHistory,
-    expected_computed: &AdmittedHashSet<String>,
+    expected_computed: &ReservationHashSet<String>,
     lead: Option<&Lead>,
     origin: usize,
     height: usize,
     name: &str,
     frame: crate::operands::Frame<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<Checkpoint>, ServiceError> {
     if !read_bool(cursor).map_err(|_| malformed())? {
         return Ok(None);
@@ -659,13 +652,13 @@ fn decode_checkpoint(
     since: usize,
     stale_by_write: bool,
     source_history: &SourceHistory,
-    expected_computed: &AdmittedHashSet<String>,
+    expected_computed: &ReservationHashSet<String>,
     lead: Option<&Lead>,
     origin: usize,
     height: usize,
     name: &str,
     frame: crate::operands::Frame<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Checkpoint, ServiceError> {
     let mut cursor = bytes;
     let b_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
@@ -685,11 +678,13 @@ fn decode_checkpoint(
     let is_stateful = read_bool(&mut cursor).map_err(|_| malformed())?;
     let cp = if is_stateful {
         let s_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
-        let state = CarriedState::decode(directive, options, s_bytes, Some(frame), budget)
+        let mut res = budget.try_reserve(0, "decoded carried state")?;
+        let state = CarriedState::decode(directive, options, s_bytes, Some(frame), &mut res)
             .map_err(|err| match err {
                 VolasError::Memory(_) => ServiceError::Core(err),
                 _ => history_err(name),
             })?;
+        drop(res);
         Checkpoint::with_state(binding, Arc::new(state)).map_err(|_| history_err(name))?
     } else {
         let carries_state = crate::exec_resume::states::can_carry(directive, options);
@@ -705,17 +700,17 @@ fn decode_checkpoint(
         if raw_count != expected_raw.len() {
             return Err(history_err(name));
         }
-        let (mut seen, mut raw) = {
-            let mut scope = budget.scope();
-            let pair = {
-                let mut sink = scope.sink("decoded raw checkpoint");
-                let seen = sink.hash_set::<&str, SeededHashBuilder>(raw_count)?;
-                let raw = sink.vec::<(String, Column)>(raw_count)?;
-                (seen, raw)
-            };
-            scope.commit();
-            pair
-        };
+        let mut seen = ReservationHashSet::<&str>::try_with_capacity(
+            raw_count,
+            budget,
+            "decoded raw checkpoint",
+        )?;
+        let mut raw_res = budget.try_reserve(0, "decoded raw checkpoint")?;
+        let mut raw = try_alloc_exact_vec::<(String, Column)>(
+            raw_count,
+            &mut raw_res,
+            "decoded raw checkpoint",
+        )?;
         let data = frame.data();
         for _ in 0..raw_count {
             let col_name = read_str(&mut cursor).map_err(|_| malformed())?;
@@ -725,26 +720,20 @@ fn decode_checkpoint(
                 .is_ok()
                 && !expected_computed.contains(col_name)
                 && data.has_column(col_name);
-            let inserted = if valid_name {
-                let mut scope = budget.scope();
-                let ok = {
-                    let mut sink = scope.sink("decoded raw checkpoint");
-                    seen.try_insert(col_name, &mut sink)?
-                };
-                scope.commit();
-                ok
-            } else {
-                false
-            };
+            let inserted = valid_name && seen.try_insert(col_name)?;
             if !inserted {
+                drop(raw);
+                drop(raw_res);
                 return Err(history_err(name));
             }
-            let col = Column::decode_record(col_bytes, budget).map_err(|err| match err {
+            let col = Column::decode_record_funded(col_bytes, budget).map_err(|err| match err {
                 VolasError::Memory(_) => ServiceError::Core(err),
                 _ => malformed(),
             })?;
             if carries_state {
                 if col.len() != binding.covered.len() {
+                    drop(raw);
+                    drop(raw_res);
                     return Err(history_err(name));
                 }
             } else if col.len()
@@ -753,6 +742,8 @@ fn decode_checkpoint(
                     .len()
                     .min(crate::exec_resume::history::raw_checkpoint_limit(directive))
             {
+                drop(raw);
+                drop(raw_res);
                 return Err(history_err(name));
             }
             let data_col = data.column(col_name)?;
@@ -761,34 +752,27 @@ fn decode_checkpoint(
                 compat.admit(lead_col).map_err(|_| history_err(name))?;
             }
             compat.admit(&col).map_err(|_| history_err(name))?;
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("decoded raw checkpoint");
-                raw.try_push((col_name.to_owned(), col), &mut sink)?;
-            }
-            scope.commit();
+            let mut owned_name =
+                try_alloc_exact_string(col_name.len(), &mut raw_res, "decoded raw checkpoint")?;
+            owned_name.push_str(col_name);
+            raw.push((owned_name, col));
         }
         drop(seen);
         let raw_key = crate::exec_resume::history::checkpoint_key(directive, |col_name| {
-            raw.as_slice()
-                .iter()
+            raw.iter()
                 .find(|(n, _)| n == col_name)
                 .map(|(_, c)| c.dtype())
         })
         .map_err(|_| history_err(name))?;
         if raw_key.as_ref() != binding.key.as_ref() {
+            drop(raw);
+            drop(raw_res);
             return Err(history_err(name));
         }
-        let mut scope = budget.scope();
-        let cp = {
-            let mut sink = scope.sink("decoded raw checkpoint");
-            Checkpoint::with_raw_in(binding, raw, &mut sink).map_err(|err| match err {
-                VolasError::Memory(_) => ServiceError::Core(err),
-                _ => history_err(name),
-            })?
-        };
-        scope.commit();
-        cp
+        Checkpoint::with_raw_funded(binding, raw, raw_res).map_err(|err| match err {
+            VolasError::Memory(_) => ServiceError::Core(err),
+            _ => history_err(name),
+        })?
     };
     if !cursor.is_empty() {
         return Err(malformed());

@@ -1,7 +1,8 @@
 //! Exact replay of generated ranges and partial-input window outputs.
 
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Scalar, Validity};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, NanPolicy, Scalar, Validity};
 use volas_directive::{LiveFrame, bind_live_frame, execute, parse};
 
 fn observations() -> IndicatorOptions {
@@ -49,8 +50,7 @@ fn squeeze_bars(bars: &[(f64, f64)]) -> DataFrame {
 #[test]
 fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
     const NAME: &str = "ttm_squeeze.on:2,1,1";
-    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::tracked();
     let node = parse(NAME).unwrap();
     for options in [
         observations(),
@@ -59,8 +59,8 @@ fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
     ] {
         let bars = squeeze_bars(&[(3.0, 1.0), (3.0, 1.0), (3.0, 1.0), (3.0, 1.0),
             (f64::INFINITY, f64::INFINITY), (4.0, 0.0)]);
-        let mut live = LiveFrame::bounded(bars.slice_rows_in_budget(0, 4, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), 3, &[NAME], options, &mut budget).unwrap();
-        live.append_rows(&bars.slice_rows_in_budget(4, 6, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+        let mut live = LiveFrame::bounded(bars.slice_rows_funded(0, 4, volas_core::SliceMode::ReadOnly, &budget).unwrap(), 3, &[NAME], options, &mut budget).unwrap();
+        live.append_rows(&bars.slice_rows_funded(4, 6, volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
         live.refresh_cached(None, &mut budget).unwrap();
         let name = live.frame().names().iter().find(|n| live.is_computed(n)).unwrap().clone();
         let actual = live.frame().column(&name).unwrap();
@@ -79,7 +79,7 @@ fn squeeze_omits_generated_nan_without_losing_the_previous_range() {
         }
         drop(live);
         drop(bars);
-        assert_eq!(budget_handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }
 
@@ -96,21 +96,20 @@ fn squeeze_keeps_both_observation_clocks_across_repeated_head_cuts() {
         ("ttm_squeeze.on:2,1,1+midpoint:2", 3.0),
         ("median:2@(ttm_squeeze.on:2,1,1)", 1.0),
     ] {
-        let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
-        let mut live = LiveFrame::bounded(data.slice_rows_in_budget(0, 4, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), 2, &[name], observations(), &mut budget).unwrap();
+        let mut budget = MemoryBudget::tracked_with_quantum(1);
+        let mut live = LiveFrame::bounded(data.slice_rows_funded(0, 4, volas_core::SliceMode::ReadOnly, &budget).unwrap(), 2, &[name], observations(), &mut budget).unwrap();
         let cache = live.frame().names().iter().find(|n| live.is_computed(n)).unwrap().clone();
         let mut cycle_committed = Vec::new();
         let mut cycle_continuation = Vec::new();
         for (row, &(high, _)) in bars.iter().enumerate().skip(4) {
-            live.append_rows(&data.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+            live.append_rows(&data.slice_rows_funded(row, row + 1, volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
             live.refresh_cached(None, &mut budget).unwrap();
             let got = live.frame().column(&cache).unwrap();
             // Constant close makes Bollinger width zero. Each participating
             // range is positive and the intervening infinite bars are omitted.
             assert_value(got, got.len() - 1, high.is_finite().then_some(expected));
             if (row - 4) % 19 == 18 {
-                cycle_committed.push(budget_handle.committed());
+                cycle_committed.push(budget.report().reserved_bytes);
                 let mut enc_budget = MemoryBudget::tracked();
                 cycle_continuation.push(live.encode_continuation(&mut enc_budget).unwrap().as_bytes().len());
             }
@@ -186,11 +185,11 @@ fn packed_multi_output_windows_keep_their_declared_dispatch_arity() {
             (format!("{command}@(hhv:2@high),low,close"), true),
         ] {
             let mut budget = MemoryBudget::tracked();
-            let mut parent = LiveFrame::new(data.slice_rows_in_budget(0, 48, volas_core::SliceMode::ReadOnly, &mut budget).unwrap()).unwrap();
+            let mut parent = LiveFrame::new(data.slice_rows_funded(0, 48, volas_core::SliceMode::ReadOnly, &budget).unwrap()).unwrap();
             let node = bind_live_frame(&parent, &parse(&name).unwrap()).unwrap();
             parent.install_computed(&name, node.clone(), observations(), &mut budget).unwrap();
             let mut live = parent.slice_rows(47, 48, &mut budget).unwrap();
-            live.append_rows(&data.slice_rows_in_budget(48, 60, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+            live.append_rows(&data.slice_rows_funded(48, 60, volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
             live.refresh_cached(None, &mut budget).unwrap();
             let actual = live.frame().column(&name).unwrap();
             let whole = execute(&data, &node, observations()).unwrap();
@@ -317,13 +316,12 @@ fn retained_lookback_stays_funded_during_nested_suffix_proof() {
     let mut live = LiveFrame::bounded(source, 3, &["llv:1025@open"], opts, &mut budget).unwrap();
     assert_eq!(live.origin(), head);
     let expression = "llv:1025@(close+0)";
-    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(35_000);
-    let mut tight = tight_handle.open_budget();
+    let mut tight = MemoryBudget::with_cap_and_quantum(35_000, 1);
     let err = live.with_series(expression, Some(opts), &mut tight, |e| e, |_, _| Ok(())).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tight_handle.committed(), 0);
-    let ample_handle = volas_core::BudgetLedgerHandle::with_cap(300_000);
-    let mut ample = ample_handle.open_budget();
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
+    let mut ample = MemoryBudget::with_cap_and_quantum(300_000, 1);
     let (col, _) = live.with_series(expression, Some(opts), &mut ample, |e| e, |series, _| Ok(series.data().clone())).unwrap();
     assert_eq!(col.len(), 3);
     for row in 0..3 {
@@ -331,7 +329,7 @@ fn retained_lookback_stays_funded_during_nested_suffix_proof() {
     }
     drop(col);
     drop(live);
-    assert_eq!(ample_handle.committed(), 0);
+    assert_eq!(ample.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -345,11 +343,11 @@ fn periodic_anchors_and_replay_keep_boolean_chain_stages() {
     ).unwrap();
     let opts = observations();
     let mut budget = MemoryBudget::tracked();
-    let mut live = LiveFrame::new(source.slice_rows_in_budget(0, 1030, volas_core::SliceMode::ReadOnly, &mut budget).unwrap()).unwrap();
+    let mut live = LiveFrame::new(source.slice_rows_funded(0, 1030, volas_core::SliceMode::ReadOnly, &budget).unwrap()).unwrap();
     let node = bind_live_frame(&live, &parse(name).unwrap()).unwrap();
     live.install_computed(name, node, opts, &mut budget).unwrap();
     let mut tail = live.slice_rows(1024, 1030, &mut budget).unwrap();
-    tail.append_rows(&source.slice_rows_in_budget(1030, 1040, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+    tail.append_rows(&source.slice_rows_funded(1030, 1040, volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
     tail.refresh_cached(Some(name), &mut budget).unwrap();
     let got = tail.frame().column(name).unwrap();
     assert_eq!(tail.origin(), 1024);

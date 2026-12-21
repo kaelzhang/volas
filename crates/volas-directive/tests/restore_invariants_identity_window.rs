@@ -6,7 +6,8 @@ mod support;
 #[path = "support/volasct1.rs"]
 mod volasct1;
 
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_directive::{parse, ContinuationError, LiveFrame, RowSelection, ServiceError};
 use volas_time::{AggSpec, FormingBar, TimeFrame};
 use volasct1::{insert_forming_bar_override, Volasct1Record, WindowRecord};
@@ -35,14 +36,13 @@ fn assert_restore_refused_budget_neutral(
     check: impl FnOnce(&ServiceError),
 ) {
     let cloned = data.clone();
-    let handle = budget.ledger();
-    let committed = handle.committed();
+    let committed = budget.report().reserved_bytes;
     let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        handle.committed(),
+        budget.report().reserved_bytes,
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -51,7 +51,7 @@ fn assert_restore_refused_budget_neutral(
 
 #[test]
 fn restore_rejects_cached_and_data_column_identity_collisions() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let base_df = close_frame(0, &[1.0, 2.0, 3.0]);
 
     // 1. Cached + data alias collision (both alias-first and cached-first orderings).
@@ -64,7 +64,7 @@ fn restore_rejects_cached_and_data_column_identity_collisions() {
             &mut budget,
         )
         .unwrap();
-        let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+        let data = live.frame().try_clone_funded(&budget).unwrap();
         let base_rec =
             Volasct1Record::decode(live.encode_continuation(&mut budget).unwrap().as_bytes());
 
@@ -105,7 +105,7 @@ fn restore_rejects_cached_and_data_column_identity_collisions() {
     )
     .unwrap();
     wlive.refresh_cached(None, &mut budget).unwrap();
-    let wdata = wlive.frame().try_clone_in_budget(&mut budget).unwrap();
+    let wdata = wlive.frame().try_clone_funded(&budget).unwrap();
     let mut wnames = wdata.names().to_vec();
     let mut wcols = wdata.columns().to_vec();
     wnames.push("EMA:02".into());
@@ -134,7 +134,7 @@ fn restore_rejects_cached_and_data_column_identity_collisions() {
     wide_live
         .install_computed("1", (*parse("1").unwrap()).clone(), Default::default(), &mut budget)
         .unwrap();
-    let wide_data = wide_live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let wide_data = wide_live.frame().try_clone_funded(&budget).unwrap();
     let mut w2_names = wide_data.names().to_vec();
     let mut w2_cols = wide_data.columns().to_vec();
     w2_names.push("1.0".into());
@@ -154,7 +154,7 @@ fn restore_rejects_cached_and_data_column_identity_collisions() {
 
 #[test]
 fn restore_rejects_noncanonical_cached_name_colliding_with_canonical_data_column() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let base_df = close_frame(0, &[1.0, 2.0, 3.0]);
     let mut mlive = LiveFrame::new_in_budget(base_df, &mut budget).unwrap();
     mlive
@@ -165,7 +165,7 @@ fn restore_rejects_noncanonical_cached_name_colliding_with_canonical_data_column
             &mut budget,
         )
         .unwrap();
-    let mdata = mlive.frame().try_clone_in_budget(&mut budget).unwrap();
+    let mdata = mlive.frame().try_clone_funded(&budget).unwrap();
     let mut mnames: Vec<String> = mdata
         .names()
         .iter()
@@ -192,7 +192,7 @@ fn restore_rejects_noncanonical_cached_name_colliding_with_canonical_data_column
 
 #[test]
 fn noncanonical_computed_column_name_without_collision_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let mut live = LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0, 3.0, 4.0]), &mut budget).unwrap();
     live.install_computed(
         "ema:12",
@@ -201,7 +201,7 @@ fn noncanonical_computed_column_name_without_collision_is_refused() {
         &mut budget,
     )
     .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let names: Vec<String> = data
         .names()
         .iter()
@@ -223,7 +223,7 @@ fn noncanonical_computed_column_name_without_collision_is_refused() {
 
 #[test]
 fn window_invariants_zero_lookback_undeclared_duplicate_and_drop_bound_are_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let prices: Vec<f64> = (1..=40).map(f64::from).collect();
 
     // 1. window == 0 is refused.
@@ -236,7 +236,7 @@ fn window_invariants_zero_lookback_undeclared_duplicate_and_drop_bound_are_refus
     )
     .unwrap();
     w_live.refresh_cached(None, &mut budget).unwrap();
-    let w_data = w_live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let w_data = w_live.frame().try_clone_funded(&budget).unwrap();
     let w_base =
         Volasct1Record::decode(w_live.encode_continuation(&mut budget).unwrap().as_bytes());
 
@@ -279,7 +279,7 @@ fn window_invariants_zero_lookback_undeclared_duplicate_and_drop_bound_are_refus
             &mut budget,
         )
         .unwrap();
-    let nested_data = nested.frame().try_clone_in_budget(&mut budget).unwrap();
+    let nested_data = nested.frame().try_clone_funded(&budget).unwrap();
     let mut nested_rec =
         Volasct1Record::decode(nested.encode_continuation(&mut budget).unwrap().as_bytes());
     nested_rec.coords.window = Some(WindowRecord {
@@ -316,7 +316,7 @@ fn window_invariants_zero_lookback_undeclared_duplicate_and_drop_bound_are_refus
 
 #[test]
 fn window_missing_history_without_lost_reason_refuses_refresh() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let init: Vec<f64> = (1..=100).map(f64::from).collect();
     let mut live = LiveFrame::bounded(
         close_frame(0, &init),
@@ -328,7 +328,7 @@ fn window_missing_history_without_lost_reason_refuses_refresh() {
     .unwrap();
     let more: Vec<f64> = (101..=200).map(f64::from).collect();
     live.append_rows(&close_frame(100, &more), &mut budget).unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let mut rec = Volasct1Record::decode(live.encode_continuation(&mut budget).unwrap().as_bytes());
     assert!(rec.coords.origin > 0);
     rec.computed[0].checkpoint = None;
@@ -350,7 +350,7 @@ fn window_missing_history_without_lost_reason_refuses_refresh() {
 
 #[test]
 fn cached_error_discriminants_roundtrip_and_invalid_tags_are_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let mut live = LiveFrame::new_in_budget(close_frame(0, &[1.0, 2.0, 3.0]), &mut budget).unwrap();
     live.install_computed(
         "ema:2",
@@ -359,7 +359,7 @@ fn cached_error_discriminants_roundtrip_and_invalid_tags_are_refused() {
         &mut budget,
     )
     .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let base = Volasct1Record::decode(live.encode_continuation(&mut budget).unwrap().as_bytes());
 
     // All 8 supported error-kind tags in VOLASCT1 must round-trip bit-for-bit.
@@ -396,7 +396,7 @@ fn cached_error_discriminants_roundtrip_and_invalid_tags_are_refused() {
 
 #[test]
 fn time_subrecord_override_naming_cached_directive_column_is_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let base_ns: i64 = 1_767_225_600_000_000_000;
     let step_ns: i64 = 5 * 60_000_000_000;
     let idx = Index::new(
@@ -423,7 +423,7 @@ fn time_subrecord_override_naming_cached_directive_column_is_refused() {
         &mut budget,
     )
     .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let mut rec = Volasct1Record::decode(live.encode_continuation(&mut budget).unwrap().as_bytes());
     let forming = rec.forming_bar.as_ref().expect("forming bar subrecord");
     rec.forming_bar = Some(insert_forming_bar_override(forming, "close>open", "sum"));
@@ -438,7 +438,7 @@ fn time_subrecord_override_naming_cached_directive_column_is_refused() {
 
 #[test]
 fn failed_refresh_keeps_a_lazy_slice_unrestored() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let name = "mavp:2,3,1@close,p";
     let df = DataFrame::new(
         vec!["close".into(), "p".into()],

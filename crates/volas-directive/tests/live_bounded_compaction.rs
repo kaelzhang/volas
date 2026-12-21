@@ -1,7 +1,8 @@
 //! Boundary tests for bounded-frame compaction under repeated appends and replacements.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind};
 use volas_directive::{execute, parse, LiveFrame};
 
 fn labelled(range: std::ops::Range<usize>) -> DataFrame {
@@ -116,8 +117,8 @@ fn bounded_stream_with_chained_comparison_refreshes_across_compaction() {
     let abs_end = live.origin() + vis_end;
     for d in &directives {
         let expected = execute(&full, &parse(d).unwrap(), Default::default()).unwrap();
-        let actual = live.frame().column(d).unwrap().slice_in_budget(vis_start, vis_end, &mut budget).unwrap();
-        let expected_vis = expected.slice_in_budget(abs_start, abs_end, &mut budget).unwrap();
+        let actual = live.frame().column(d).unwrap().slice_in_ar7_budget(vis_start, vis_end, &budget).unwrap();
+        let expected_vis = expected.slice_in_ar7_budget(abs_start, abs_end, &budget).unwrap();
         assert!(actual.equals(&expected_vis), "mismatch on {d}");
     }
 }

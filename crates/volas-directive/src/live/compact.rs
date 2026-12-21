@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use volas_core::materialization::{AllocPlan, ExternalLayout};
-use volas_core::{MemoryBudget, Result, SliceMode};
+use volas_core::budget::{BudgetArg, MemoryBudget};
+use volas_core::{Result, SliceMode};
 
 use crate::operands::Frame;
 use crate::replay::ReplayHistory;
@@ -14,28 +14,25 @@ impl LiveFrame {
     /// Compact the head of this frame down to the last `keep` rows, staging every
     /// carried-state column's checkpoint at the new head atomically before dropping rows.
     /// On any error, `self` and `budget` are unchanged.
-    pub fn compact_to(&mut self, keep: usize, budget: &mut MemoryBudget) -> Result<()> {
+    pub fn compact_to(&mut self, keep: usize, budget: &mut impl BudgetArg) -> Result<()> {
+        let budget = budget.ar7_budget(); // M26 compat
+        self.compact_to_in(keep, &budget)
+    }
+
+    pub(super) fn compact_to_in(&mut self, keep: usize, budget: &MemoryBudget) -> Result<()> {
         let height = self.frame.height();
         if keep >= height {
             return Ok(());
         }
         let start = height - keep;
         self.preflight_slice_and_lead(start, height, SliceMode::LiveAppend, budget)?;
-        let ledger_id = budget.ledger().ledger_id();
-        let _pre_leases = {
-            let mut scope = budget.scope();
-            self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
+        let ledger_id = budget.ledger_id();
+        let _pre_leases = self.admit_on(budget, "compact source")?;
         let mut next = self.slice_rows_core(start, height, SliceMode::LiveAppend, budget)?;
-        let post_leases = {
-            let mut scope = budget.scope();
-            next.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
+        let post_leases = next.admit_on(budget, "compact result")?;
         next.serving_leases
-            .merge_from(&self.serving_leases, Some(ledger_id));
-        next.serving_leases.set(ledger_id, post_leases);
+            .merge_from(&self.serving_leases, Some(ledger_id))?;
+        next.serving_leases.set(ledger_id, post_leases)?;
         next.column_leases = self.column_leases.clone();
         next.forming = self.forming.take();
         *self = next;
@@ -43,7 +40,7 @@ impl LiveFrame {
     }
 
     /// Observe warm-up checkpoints when a bounded frame is approaching compaction.
-    pub(super) fn observe_warmup(&mut self, budget: &mut MemoryBudget) {
+    pub(super) fn observe_warmup(&mut self, budget: &MemoryBudget) {
         if self.window.is_none() {
             return;
         }
@@ -59,7 +56,7 @@ impl LiveFrame {
             .map(|(name, _)| Arc::clone(name))
             .collect();
         for name in cold_names {
-            if let Err(err) = self.refresh_cached(Some(name.as_ref()), budget) {
+            if let Err(err) = self.refresh_cached_funded(Some(name.as_ref()), budget) {
                 let recoverable = matches!(
                     &err,
                     super::ServiceError::Core(e)
@@ -79,7 +76,7 @@ impl LiveFrame {
                             let mid = lo + (hi - lo) / 2;
                             let ok = self
                                 .frame
-                                .slice_rows_in_budget(0, mid, SliceMode::ReadOnly, budget)
+                                .slice_rows_funded(0, mid, SliceMode::ReadOnly, budget)
                                 .map_err(super::ServiceError::from)
                                 .and_then(|sliced| {
                                     let view = Frame::new(&sliced)
@@ -111,7 +108,7 @@ impl LiveFrame {
         start: usize,
         end: usize,
         mode: SliceMode,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         let height = self.frame.height();
         let start = start.min(height);
@@ -140,14 +137,17 @@ impl LiveFrame {
             })
             .max()
             .unwrap_or(0);
-        let lead_plan =
-            super::lead::Lead::extended_from_frame_plan(self.lead.as_ref(), self, start, want)?;
-        if lead_plan.peak_bytes() > 0 {
-            let mut combined_plan = AllocPlan::empty();
+        let lead_bytes =
+            super::lead::Lead::extended_from_frame_bytes(self.lead.as_ref(), self, start, want)?;
+        if lead_bytes > 0 {
             let slice_bytes = if mode == SliceMode::ReadOnly && start == 0 && end == height {
-                0
+                0u128
             } else {
-                let spare = if mode == SliceMode::LiveAppend { new_height } else { 0 };
+                let spare = if mode == SliceMode::LiveAppend {
+                    new_height
+                } else {
+                    0
+                };
                 self.frame
                     .columns()
                     .iter()
@@ -156,18 +156,10 @@ impl LiveFrame {
                     })
                     .saturating_add(self.frame.index().slice_bytes(start, end))
             };
-            if slice_bytes > 0 {
-                combined_plan.output(ExternalLayout::new(new_height, slice_bytes))?;
-            }
-            combined_plan.include(&lead_plan)?;
-            if combined_plan.peak_bytes() > 0 {
-                let mut scope = budget.scope();
-                let funded = combined_plan.fund(
-                    &mut scope,
-                    "frame slice and lead bytes",
-                    new_height.max(want),
-                )?;
-                drop(funded);
+            let total = slice_bytes.saturating_add(lead_bytes);
+            if total > 0 {
+                let preflight = budget.try_reserve(total, "frame slice and lead bytes")?;
+                drop(preflight);
             }
         }
         Ok(())
@@ -180,7 +172,7 @@ impl LiveFrame {
         start: usize,
         end: usize,
         mode: SliceMode,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<Self> {
         let height = self.frame.height();
         let start = start.min(height);
@@ -189,46 +181,46 @@ impl LiveFrame {
         let new_origin = self.origin + start;
 
         self.preflight_slice_and_lead(start, end, mode, budget)?;
-        let next_frame = self
-            .frame
-            .slice_rows_in_budget(start, end, mode, budget)?;
+        let next_frame = self.frame.slice_rows_funded(start, end, mode, budget)?;
 
-        let mut next_computed = {
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("sliced computed metadata");
-            let map = super::ComputedMap::with_capacity_in(self.computed.len(), &mut sink)?;
-            scope.commit();
-            map
-        };
+        let mut next_computed = super::ComputedMap::with_capacity_in(self.computed.len(), budget)?;
+        let mut meta_res = budget.try_reserve(0, "sliced computed metadata")?;
 
         // Build lead+frame execution view once if any computed column needs a checkpoint.
         let mut combined_df = None;
         let mut full_df = None;
         for (name, meta) in self.computed.iter() {
-            let mut next_meta = {
-                let mut scope = budget.scope();
-                let m = {
-                    let mut sink = scope.sink("sliced computed metadata");
-                    meta.fork_in(&mut sink)?
-                };
-                scope.commit();
-                m
-            };
+            let mut next_meta = meta.fork_in(&mut meta_res)?;
             next_meta.valid_rows = meta.valid_rows.saturating_sub(start).min(new_height);
 
             // If we're slicing off the end, truncate endpoints/anchors/checkpoints past `new_origin + new_height`.
             let new_end = new_origin + new_height;
-            if end < height || new_height == 0 || next_meta.valid_rows == 0 || next_meta.lost.is_some() {
+            if end < height
+                || new_height == 0
+                || next_meta.valid_rows == 0
+                || next_meta.lost.is_some()
+            {
                 next_meta.clear_endpoints();
                 if end < height || new_height == 0 {
                     next_meta.anchors.truncate_before(new_end);
-                    if next_meta.checkpoint.as_ref().is_some_and(|cp| cp.at >= new_end) {
+                    if next_meta
+                        .checkpoint
+                        .as_ref()
+                        .is_some_and(|cp| cp.at >= new_end)
+                    {
                         next_meta.checkpoint = None;
                     }
-                    if next_meta.pending.as_ref().is_some_and(|cp| cp.at >= new_end) {
+                    if next_meta
+                        .pending
+                        .as_ref()
+                        .is_some_and(|cp| cp.at >= new_end)
+                    {
                         next_meta.pending = None;
                     }
-                    if next_meta.first_present_row().is_some_and(|row| row >= new_end) {
+                    if next_meta
+                        .first_present_row()
+                        .is_some_and(|row| row >= new_end)
+                    {
                         next_meta.first_present = None;
                     }
                 }
@@ -240,12 +232,7 @@ impl LiveFrame {
                 next_meta.checkpoint = None;
                 next_meta.pending = None;
                 next_meta.anchors.clear();
-                let mut scope = budget.scope();
-                {
-                    let mut sink = scope.sink("sliced computed metadata");
-                    next_computed.try_insert(Arc::clone(name), next_meta, &mut sink)?;
-                }
-                scope.commit();
+                next_computed.try_insert(Arc::clone(name), next_meta, budget)?;
                 continue;
             }
 
@@ -269,7 +256,9 @@ impl LiveFrame {
                     ]
                     .into_iter()
                     .find_map(|(st, b)| {
-                        let (Some(st), Some(b)) = (st, b) else { return None; };
+                        let (Some(st), Some(b)) = (st, b) else {
+                            return None;
+                        };
                         if b.covered.end == new_origin && self.source.proves_binding(b) {
                             let mut cp_b = b.clone();
                             cp_b.phase = super::CheckpointPhase::Closed;
@@ -279,13 +268,12 @@ impl LiveFrame {
                         }
                     });
                     if let Some(cp) = reused_endpoint {
-                        let mut scope = budget.scope();
-                        let cp_ref = scope.sink("sliced computed checkpoint").arc(cp)?;
-                        scope.commit();
+                        let cp_ref = cp.try_new_ref(&mut meta_res, "sliced computed checkpoint")?;
                         next_meta.checkpoint = Some(cp_ref);
                     } else {
                         if combined_df.is_none() && self.lead_rows() > 0 {
-                            combined_df = Some(super::lead::lead_frame_prefix_in(self, start, budget)?);
+                            combined_df =
+                                Some(super::lead::lead_frame_prefix_in(self, start, budget)?);
                         }
                         let (rows_df, rows_origin) = match &combined_df {
                             Some(df) => (df, self.retained_start()),
@@ -302,15 +290,14 @@ impl LiveFrame {
                             anchors: meta.anchors.view(),
                             kept: meta.checkpoint.as_ref(),
                         };
-                        match history.stage_at_in_budget(rows_view, target_view, target_at, budget) {
+                        match history.stage_at(rows_view, target_view, target_at, budget) {
                             Ok(Some(staged)) => {
-                                let mut scope = budget.scope();
-                                {
-                                    let mut sink = scope.sink("sliced computed metadata");
-                                    next_meta.checkpoint = Some(sink.arc(staged.point)?);
-                                    next_meta.anchors.merge_in(staged.anchors, &mut sink)?;
-                                }
-                                scope.commit();
+                                next_meta.checkpoint = Some(
+                                    staged
+                                        .point
+                                        .try_new_ref(&mut meta_res, "sliced computed checkpoint")?,
+                                );
+                                next_meta.anchors.merge_in(staged.anchors, &mut meta_res)?;
                             }
                             Ok(None) => {}
                             Err(super::ServiceError::Core(err))
@@ -329,14 +316,18 @@ impl LiveFrame {
                                 next_meta.clear_endpoints();
                             }
                             Err(super::ServiceError::Core(err)) => return Err(err),
-                            Err(other) => return Err(volas_core::VolasError::Value(other.to_string())),
+                            Err(other) => {
+                                return Err(volas_core::VolasError::Value(other.to_string()));
+                            }
                         }
                     }
                 }
             }
 
             let spacing = crate::exec_resume::plan::AnchorSchedule::new(&meta.directive).spacing;
-            next_meta.anchors.retain_from(new_origin.saturating_sub(spacing));
+            next_meta
+                .anchors
+                .retain_from(new_origin.saturating_sub(spacing));
 
             if start > 0 {
                 let has_mavp = next_meta
@@ -366,20 +357,14 @@ impl LiveFrame {
                         .with_source(Some(self.source_view()))
                         .with_options(meta.options);
                     let retain_arc = |arc: &mut Arc<super::state_buffer::CarriedState>,
-                                      budget: &mut MemoryBudget|
+                                      budget: &MemoryBudget|
                      -> Result<()> {
                         if !arc.has_mavp_covered() {
                             return Ok(());
                         }
-                        let mut forked = {
-                            let mut scope = budget.scope();
-                            let f = {
-                                let mut sink = scope.sink("MAVP prefix retention");
-                                arc.fork(&mut sink)?
-                            };
-                            scope.commit();
-                            f
-                        };
+                        let mut fork_res = budget.try_reserve(0, "MAVP prefix retention")?;
+                        let mut forked = arc.fork(&mut fork_res)?;
+                        drop(fork_res);
                         crate::exec_resume::states::retain_mavp_prefix(
                             retain_view,
                             &meta.directive,
@@ -406,10 +391,7 @@ impl LiveFrame {
                             if let Some(st) = &mut cp.state {
                                 retain_arc(st, budget)?;
                             }
-                            let mut scope = budget.scope();
-                            let next_cp = scope.sink("MAVP checkpoint retention").arc(cp)?;
-                            scope.commit();
-                            *cp_arc = next_cp;
+                            *cp_arc = cp.try_new_ref(&mut meta_res, "MAVP checkpoint retention")?;
                         }
                     }
                     // Ephemeral anchors would otherwise duplicate the full retained MAVP prefix;
@@ -418,14 +400,7 @@ impl LiveFrame {
                 }
             }
 
-            {
-                let mut scope = budget.scope();
-                {
-                    let mut sink = scope.sink("sliced computed metadata");
-                    next_computed.try_insert(Arc::clone(name), next_meta, &mut sink)?;
-                }
-                scope.commit();
-            }
+            next_computed.try_insert(Arc::clone(name), next_meta, budget)?;
         }
 
         let next_lead = if start > 0 && !next_computed.is_empty() {
@@ -435,29 +410,17 @@ impl LiveFrame {
         } else {
             None
         };
-        let retained_start = new_origin.saturating_sub(next_lead.as_ref().map_or(0, super::lead::Lead::len));
-        let next_source = {
-            let mut scope = budget.scope();
-            let src = {
-                let mut sink = scope.sink("source directory");
-                self.source
-                    .select_in(retained_start..new_origin + new_height, &mut sink)?
-            };
-            scope.commit();
-            src
-        };
-        {
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("trimmed computed generations");
-                for name in next_frame.names() {
-                    if let Some(meta) = next_computed.get_mut(name.as_str()) {
-                        meta.trim_generations(retained_start, &mut sink)?;
-                    }
-                }
+        let retained_start =
+            new_origin.saturating_sub(next_lead.as_ref().map_or(0, super::lead::Lead::len));
+        let next_source = self
+            .source
+            .select_in(retained_start..new_origin + new_height, &mut meta_res)?;
+        for name in next_frame.names() {
+            if let Some(meta) = next_computed.get_mut(name.as_str()) {
+                meta.trim_generations(retained_start, &mut meta_res)?;
             }
-            scope.commit();
         }
+        drop(meta_res);
 
         let mut next = Self {
             frame: next_frame,

@@ -2,7 +2,8 @@
 //! `attach_forming_bar`, `FrameEdit::Localize`, and NA vs NaN preservation.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind, Tz, Validity};
 use volas_directive::{bind_live_frame, parse, FrameEdit, LiveFrame, RowSelection, ServiceError};
 use volas_time::{AggSpec, TimeFrame};
 

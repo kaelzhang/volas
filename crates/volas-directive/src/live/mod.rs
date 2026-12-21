@@ -5,10 +5,10 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AdmittedHashMap, AllocSink, BudgetScope};
-use volas_core::{
-    DataFrame, MemoryBudget, PhysicalRow, Result, ServingLeases, VolasError,
+use volas_core::budget::{
+    try_box, BudgetArg, LeaseBag, MemoryBudget, OwnerDescriptor, ReservationHashMap,
 };
+use volas_core::{DataFrame, PhysicalRow, Result, VolasError};
 
 use crate::types::Ast;
 
@@ -99,90 +99,45 @@ pub(crate) struct ComputedMeta {
     pub(crate) first_present: Option<std::num::NonZeroUsize>,
 }
 
-/// Concrete live frame combining a pure tabular [`DataFrame`] with cached directive
-/// metadata, source generations, lead history, optional forming period, and optional
-/// bounded window retention.
 /// Per-ledger serving leases so refreshing or compacting on one ledger
 /// replaces only that ledger's leases (preventing unbounded `LeaseNode`
-/// growth and pinned compacted generations) while preserving leases held for
-/// other ledgers (`V-02`).
+/// growth and pinned compacted generations) while preserving live leases held
+/// for other ledgers (`V-02`).
 #[derive(Clone, Default)]
 pub(super) struct LedgerLeases {
-    /// Kept sorted and unique by `ledger_id` so `set` and `merge_from` stay
-    /// linear even when multiple live ledgers share one frame.
-    entries: Vec<(usize, ServingLeases)>,
+    bag: LeaseBag,
 }
 
 impl LedgerLeases {
-    pub(super) fn from_one(ledger_id: usize, leases: ServingLeases) -> Self {
-        let mut out = Self::default();
-        out.set(ledger_id, leases);
-        out
+    pub(super) fn from_one(leases: LeaseBag) -> Self {
+        Self { bag: leases }
     }
 
-    pub(super) fn set(&mut self, ledger_id: usize, leases: ServingLeases) {
-        self.entries
-            .retain(|(_, existing)| existing.is_ledger_live());
-        let keep = !leases.is_empty() && leases.is_ledger_live();
-        match self.entries.binary_search_by_key(&ledger_id, |(id, _)| *id) {
-            Ok(pos) => {
-                if keep {
-                    self.entries[pos].1 = leases;
-                } else {
-                    self.entries.remove(pos);
-                }
+    pub(super) fn set(&mut self, ledger_id: usize, leases: LeaseBag) -> Result<()> {
+        self.bag.replace_for_ledger(ledger_id, leases)
+    }
+
+    pub(super) fn merge_from(&mut self, other: &Self, skip_ledger: Option<usize>) -> Result<()> {
+        match skip_ledger {
+            Some(skip) => {
+                let retained = other.bag.retain_other_ledgers(skip)?;
+                self.bag.merge_from(&retained)
             }
-            Err(pos) if keep => {
-                self.entries.insert(pos, (ledger_id, leases));
-            }
-            Err(_) => {}
+            None => self.bag.merge_from(&other.bag),
         }
     }
 
-    pub(super) fn merge_from(&mut self, other: &Self, skip_ledger: Option<usize>) {
-        self.entries
-            .retain(|(_, existing)| existing.is_ledger_live());
-        if self.entries.is_empty() {
-            for (id, leases) in &other.entries {
-                if skip_ledger == Some(*id) || !leases.is_ledger_live() {
-                    continue;
-                }
-                self.entries.push((*id, leases.clone()));
-            }
-            return;
-        }
-        let mut merged = Vec::with_capacity(self.entries.len() + other.entries.len());
-        let mut lhs = std::mem::take(&mut self.entries).into_iter().peekable();
-        let mut rhs = other
-            .entries
+    #[cfg(test)]
+    pub(super) fn distinct_ledger_count(&self) -> usize {
+        let mut ids: Vec<usize> = self
+            .bag
+            .as_slice()
             .iter()
-            .filter(|(id, leases)| skip_ledger != Some(*id) && leases.is_ledger_live())
-            .peekable();
-        loop {
-            match (lhs.peek(), rhs.peek()) {
-                (Some((l_id, _)), Some((r_id, _))) => match l_id.cmp(r_id) {
-                    std::cmp::Ordering::Less => merged.push(lhs.next().expect("peeked")),
-                    std::cmp::Ordering::Equal => {
-                        merged.push(lhs.next().expect("peeked"));
-                        let _ = rhs.next();
-                    }
-                    std::cmp::Ordering::Greater => {
-                        let (id, leases) = rhs.next().expect("peeked");
-                        merged.push((*id, leases.clone()));
-                    }
-                },
-                (Some(_), None) => {
-                    merged.extend(lhs);
-                    break;
-                }
-                (None, Some(_)) => {
-                    merged.extend(rhs.map(|(id, leases)| (*id, leases.clone())));
-                    break;
-                }
-                (None, None) => break,
-            }
-        }
-        self.entries = merged;
+            .map(volas_core::budget::ServingLeaseHandle::ledger_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
     }
 }
 
@@ -190,14 +145,26 @@ impl LedgerLeases {
 /// that column's lease while preserving other columns' foreign leases (`V-02`).
 #[derive(Clone, Default)]
 pub(super) struct ColumnLeases {
-    entries: Vec<(Arc<str>, ServingLeases)>,
+    entries: Vec<(Arc<str>, LeaseBag)>,
 }
 
 impl ColumnLeases {
-    pub(super) fn set(&mut self, name: &str, leases: ServingLeases) {
-        self.entries
-            .retain(|(_, existing)| existing.is_ledger_live());
-        let keep = !leases.is_empty() && leases.is_ledger_live();
+    fn prune_existing(&mut self) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            let _ = self.entries[i].1.prune_dead();
+            if self.entries[i].1.is_empty() {
+                self.entries.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(super) fn set(&mut self, name: &str, mut leases: LeaseBag) {
+        self.prune_existing();
+        let _ = leases.prune_dead();
+        let keep = !leases.is_empty();
         if let Some(pos) = self.entries.iter().position(|(n, _)| n.as_ref() == name) {
             if !keep {
                 self.entries.swap_remove(pos);
@@ -210,26 +177,29 @@ impl ColumnLeases {
     }
 
     pub(super) fn merge_from(&mut self, other: &Self) {
-        self.entries
-            .retain(|(_, existing)| existing.is_ledger_live());
+        self.prune_existing();
         if self.entries.is_empty() {
             for (name, leases) in &other.entries {
-                if leases.is_ledger_live() {
-                    self.entries.push((Arc::clone(name), leases.clone()));
+                let mut cloned = leases.clone();
+                let _ = cloned.prune_dead();
+                if !cloned.is_empty() {
+                    self.entries.push((Arc::clone(name), cloned));
                 }
             }
             return;
         }
         let existing_len = self.entries.len();
         for (name, leases) in &other.entries {
-            if !leases.is_ledger_live() {
+            let mut cloned = leases.clone();
+            let _ = cloned.prune_dead();
+            if cloned.is_empty() {
                 continue;
             }
             if !self.entries[..existing_len]
                 .iter()
                 .any(|(existing, _)| existing.as_ref() == name.as_ref())
             {
-                self.entries.push((Arc::clone(name), leases.clone()));
+                self.entries.push((Arc::clone(name), cloned));
             }
         }
     }
@@ -238,22 +208,23 @@ impl ColumnLeases {
 /// Cold, lazily boxed map of cached directive metadata so plain [`LiveFrame`]s
 /// stay compact enough for CPython's 512-byte small-object allocator.
 #[derive(Default)]
-pub(super) struct ComputedMap(Option<Box<AdmittedHashMap<Arc<str>, ComputedMeta>>>);
+pub(super) struct ComputedMap(Option<Box<ReservationHashMap<Arc<str>, ComputedMeta>>>);
 
 impl ComputedMap {
-    pub(super) fn from_map(map: AdmittedHashMap<Arc<str>, ComputedMeta>) -> Self {
+    pub(super) fn from_map(map: ReservationHashMap<Arc<str>, ComputedMeta>) -> Result<Self> {
         if map.is_empty() {
-            Self(None)
+            Ok(Self(None))
         } else {
-            Self(Some(Box::new(map)))
+            Ok(Self(Some(try_box(map, "computed metadata")?)))
         }
     }
 
-    pub(super) fn with_capacity_in(capacity: usize, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(super) fn with_capacity_in(capacity: usize, budget: &MemoryBudget) -> Result<Self> {
         if capacity == 0 {
             Ok(Self(None))
         } else {
-            Ok(Self(Some(Box::new(sink.hash_map(capacity)?))))
+            let map = ReservationHashMap::try_with_capacity(capacity, budget, "computed metadata")?;
+            Ok(Self(Some(try_box(map, "computed metadata")?)))
         }
     }
 
@@ -296,16 +267,22 @@ impl ComputedMap {
         &mut self,
         key: Arc<str>,
         value: ComputedMeta,
-        sink: &mut AllocSink<'_, '_>,
+        budget: &MemoryBudget,
     ) -> Result<Option<ComputedMeta>> {
         let map = match &mut self.0 {
             Some(map) => map,
-            None => self.0.insert(Box::new(sink.hash_map(1)?)),
+            None => {
+                let fresh = ReservationHashMap::try_with_capacity(1, budget, "computed metadata")?;
+                self.0.insert(try_box(fresh, "computed metadata")?)
+            }
         };
-        map.try_insert(key, value, sink)
+        map.try_insert(key, value)
     }
 }
 
+/// Concrete live frame combining a pure tabular [`DataFrame`] with cached directive
+/// metadata, source generations, lead history, optional forming period, and optional
+/// bounded window retention.
 pub struct LiveFrame {
     pub(super) frame: DataFrame,
     pub(super) forming: Option<Box<volas_time::FormingBar>>,
@@ -340,26 +317,37 @@ pub(crate) fn bind_for_live<'a>(
 impl LiveFrame {
     /// Wrap a pure tabular [`DataFrame`] in a fresh [`LiveFrame`].
     pub fn new(frame: DataFrame) -> std::result::Result<Self, ServiceError> {
-        Self::new_in_budget(frame, &mut MemoryBudget::tracked())
+        let mut budget = MemoryBudget::try_tracked()?;
+        Self::new_in_budget(frame, &mut budget)
     }
 
     pub fn new_in_budget(
         frame: DataFrame,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<Self, ServiceError> {
-        let ledger_id = budget.ledger().ledger_id();
-        let mut scope = budget.scope();
-        frame.admit_storage_in(&mut scope)?;
-        let mut live = Self::new_untracked_in(frame, &mut scope)?;
-        live.serving_leases.set(ledger_id, scope.commit_leased()?);
+        let budget = budget.ar7_budget(); // M26 compat
+        Self::new_funded(frame, &budget)
+    }
+
+    pub(super) fn new_funded(
+        frame: DataFrame,
+        budget: &MemoryBudget,
+    ) -> std::result::Result<Self, ServiceError> {
+        let ledger_id = budget.ledger_id();
+        let leases = {
+            let mut owners = Vec::new();
+            frame.collect_owners(&mut owners)?;
+            LeaseBag::admit_owners(owners, budget, "live frame storage")?
+        };
+        let mut live = Self::new_untracked_in(frame, budget)?;
+        live.serving_leases.set(ledger_id, leases)?;
         Ok(live)
     }
 
-    fn new_untracked_in(frame: DataFrame, scope: &mut BudgetScope<'_>) -> Result<Self> {
-        let source = {
-            let mut sink = scope.sink("source directory");
-            generation::SourceDirectory::new_in(0..frame.height(), &mut sink)?
-        };
+    fn new_untracked_in(frame: DataFrame, budget: &MemoryBudget) -> Result<Self> {
+        let mut res = budget.try_reserve(0, "source directory")?;
+        let source = generation::SourceDirectory::new_in(0..frame.height(), &mut res)?;
+        drop(res);
         let live = Self {
             frame,
             forming: None,
@@ -379,11 +367,9 @@ impl LiveFrame {
 
     #[cfg(test)]
     pub(crate) fn with_window(frame: DataFrame, window: WindowState) -> Result<Self> {
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut live = Self::new_untracked_in(frame, &mut scope)?;
+        let budget = MemoryBudget::try_tracked()?;
+        let mut live = Self::new_untracked_in(frame, &budget)?;
         live.window = Some(Box::new(window));
-        scope.commit();
         Ok(live)
     }
 
@@ -504,35 +490,46 @@ impl LiveFrame {
         self.window = Some(window);
     }
 
-    /// Admit all storage owned by this live frame onto `scope`.
+    /// Collect all AR7 backing-storage owner descriptors owned by this live frame.
     #[doc(hidden)]
-    pub fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        self.frame.admit_storage_in(scope)?;
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.frame.collect_owners(out)?;
         if let Some(lead) = &self.lead {
-            lead.admit_storage_in(scope)?;
+            lead.collect_owners(out)?;
         }
-        self.source.admit_storage_in(scope)?;
+        self.source.collect_owners(out)?;
         for (_, meta) in self.computed.iter() {
-            meta.admit_storage_in(scope)?;
+            meta.collect_owners(out)?;
         }
         Ok(())
     }
 
-    pub(super) fn clone_for_transaction(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let frame = self.frame.try_clone_in_budget(budget)?;
-        let mut scope = budget.scope();
-        let (computed, source) = {
-            let mut sink = scope.sink("transaction candidate");
-            let mut computed = ComputedMap::with_capacity_in(self.computed.len(), &mut sink)?;
-            for (name, meta) in self.computed.iter() {
-                let forked = meta.fork_in(&mut sink)?;
-                computed.try_insert(Arc::clone(name), forked, &mut sink)?;
-            }
-            let source = self.source.fork_in(&mut sink)?;
-            (computed, source)
-        };
-        let ledger_id = scope.ledger().ledger_id();
-        let serving_leases = LedgerLeases::from_one(ledger_id, scope.commit_leased()?);
+    /// Acquire cross-ledger serving leases for all backing owners of this live frame.
+    pub(super) fn admit_on(&self, budget: &MemoryBudget, role: &'static str) -> Result<LeaseBag> {
+        let mut owners = Vec::new();
+        self.collect_owners(&mut owners)?;
+        LeaseBag::admit_owners(owners, budget, role)
+    }
+
+    // M26 compat: deleted in Step 10 Contract (called by unmigrated `volas-python/src/frame_io.rs`).
+    #[doc(hidden)]
+    pub fn admit_storage_in(
+        &self,
+        scope: &mut volas_core::materialization::BudgetScope<'_>,
+    ) -> Result<()> {
+        self.frame.admit_storage_in(scope)
+    }
+
+    pub(super) fn clone_for_transaction(&self, budget: &MemoryBudget) -> Result<Self> {
+        let frame = self.frame.try_clone_funded(budget)?;
+        let mut res = budget.try_reserve(0, "transaction candidate")?;
+        let mut computed = ComputedMap::with_capacity_in(self.computed.len(), budget)?;
+        for (name, meta) in self.computed.iter() {
+            let forked = meta.fork_in(&mut res)?;
+            computed.try_insert(Arc::clone(name), forked, budget)?;
+        }
+        let source = self.source.fork_in(&mut res)?;
+        drop(res);
         Ok(Self {
             frame,
             forming: None,
@@ -543,86 +540,32 @@ impl LiveFrame {
             lead: self.lead.clone(),
             source,
             window: self.window.clone(),
-            serving_leases,
+            serving_leases: LedgerLeases::default(),
             column_leases: ColumnLeases::default(),
         })
     }
 
-    pub(super) fn clone_untracked(&self, budget: &mut MemoryBudget) -> Result<Self> {
+    pub(super) fn clone_untracked(&self, budget: &MemoryBudget) -> Result<Self> {
         self.clone_for_transaction(budget)
     }
 
     /// Fallible clone sharing copy-on-write column buffers and continuation state within `budget`.
-    pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let ledger_id = budget.ledger().ledger_id();
-        let leases = {
-            let mut scope = budget.scope();
-            self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
-        let mut cloned = self.clone_for_transaction(budget)?;
+    pub fn try_clone(&self, budget: &mut impl BudgetArg) -> Result<Self> {
+        let budget = budget.ar7_budget(); // M26 compat
+        let ledger_id = budget.ledger_id();
+        let leases = self.admit_on(&budget, "live frame clone")?;
+        let mut cloned = self.clone_for_transaction(&budget)?;
         cloned.forming = self
             .forming
             .as_ref()
-            .map(|forming| forming.try_clone(budget).map(Box::new))
+            .map(|forming| {
+                let mut b = budget.clone();
+                forming.try_clone(&mut b).map(Box::new)
+            })
             .transpose()?;
-        cloned.serving_leases.set(ledger_id, leases);
+        cloned.serving_leases.set(ledger_id, leases)?;
         Ok(cloned)
     }
-}
-
-/// Append a new column to `frame` via [`DataFrame::from_admitted_parts`] so shared
-/// columns and index storage are held by `frame`'s [`ServingLeases`] rather than
-/// permanently pinned onto `budget`.
-pub(super) fn append_frame_column_leased(
-    frame: &mut DataFrame,
-    name: &str,
-    col: volas_core::Column,
-    budget: &mut MemoryBudget,
-) -> Result<()> {
-    col.check_layout().map_err(|e| e.with_column(name))?;
-    let first_rows = frame.columns().is_empty() && frame.height() == 0;
-    let height = if first_rows { col.len() } else { frame.height() };
-    if col.len() != height {
-        return Err(VolasError::Shape(format!(
-            "new column \"{}\" has length {} but frame height is {}",
-            name,
-            col.len(),
-            height
-        )));
-    }
-    let width = frame
-        .width()
-        .checked_add(1)
-        .ok_or_else(|| VolasError::Overflow("frame columns".into()))?;
-    let mut scope = budget.scope();
-    let (names, columns) = {
-        let mut sink = scope.sink("frame columns");
-        let mut names = sink.vec(width)?;
-        let mut columns = sink.vec(width)?;
-        for existing in frame.names() {
-            let mut s = sink.string(existing.len())?;
-            s.try_push_str(existing, &mut sink)?;
-            names.try_push(s, &mut sink)?;
-        }
-        let mut new_name = sink.string(name.len())?;
-        new_name.try_push_str(name, &mut sink)?;
-        names.try_push(new_name, &mut sink)?;
-        for existing in frame.columns() {
-            columns.try_push(existing.clone(), &mut sink)?;
-        }
-        columns.try_push(col, &mut sink)?;
-        (names, columns)
-    };
-    let index = if first_rows && height > 0 {
-        volas_core::Index::positional(height)?
-    } else {
-        (**frame.index()).clone()
-    };
-    let next = DataFrame::from_admitted_parts_funded(names, columns, index, &mut scope)?;
-    scope.commit();
-    *frame = next;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -642,7 +585,8 @@ mod size_tests {
 
     #[test]
     fn ephemeral_budgets_do_not_accumulate_dead_serving_leases() {
-        use volas_core::{BudgetLedgerHandle, Column, DataFrame, MemoryBudget};
+        use volas_core::budget::MemoryBudget;
+        use volas_core::{Column, DataFrame};
 
         let make_rows = |v: f64| {
             DataFrame::new(
@@ -667,14 +611,14 @@ mod size_tests {
         drop(init_budget);
 
         // One long-lived external ledger touches the frame and must keep its lease alive.
-        let external_handle = BudgetLedgerHandle::tracked();
+        let external_budget = MemoryBudget::tracked();
         {
-            let mut ext_budget = external_handle.open_budget();
+            let mut ext_budget = external_budget.clone();
             live.append_rows(&make_rows(4.0), &mut ext_budget).unwrap();
             live.refresh_cached(None, &mut ext_budget).unwrap();
         }
         assert!(
-            external_handle.committed() > 0,
+            external_budget.report().reserved_bytes > 0,
             "external live ledger must hold serving leases on the frame"
         );
 
@@ -692,12 +636,12 @@ mod size_tests {
 
         // Only the live external ledger plus at most the last call's ledger may remain.
         assert!(
-            live.serving_leases.entries.len() <= 2,
-            "dead ephemeral ledgers leaked into serving_leases: {} entries",
-            live.serving_leases.entries.len(),
+            live.serving_leases.distinct_ledger_count() <= 2,
+            "dead ephemeral ledgers leaked into serving_leases: {} ledgers",
+            live.serving_leases.distinct_ledger_count(),
         );
         assert!(
-            external_handle.committed() > 0,
+            external_budget.report().reserved_bytes > 0,
             "live external ledger lease was prematurely evicted"
         );
 
@@ -710,18 +654,18 @@ mod size_tests {
             drop(b);
         }
         assert!(
-            live.serving_leases.entries.len() <= 2,
-            "dead ephemeral ledgers leaked after assign_column: {} entries",
-            live.serving_leases.entries.len(),
+            live.serving_leases.distinct_ledger_count() <= 2,
+            "dead ephemeral ledgers leaked after assign_column: {} ledgers",
+            live.serving_leases.distinct_ledger_count(),
         );
         assert!(
-            external_handle.committed() > 0,
+            external_budget.report().reserved_bytes > 0,
             "live external ledger lease must survive column churn"
         );
 
         drop(live);
         assert_eq!(
-            external_handle.committed(),
+            external_budget.report().reserved_bytes,
             0,
             "dropping the frame must refund the live external ledger"
         );

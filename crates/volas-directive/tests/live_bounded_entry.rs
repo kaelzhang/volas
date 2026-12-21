@@ -1,7 +1,8 @@
 mod support;
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::{bind_live_frame, parse, BoundedLookback, BoundedOptions, LiveFrame, ServiceError};
 
 fn close_frame(values: &[f64]) -> DataFrame {
@@ -198,7 +199,7 @@ fn bounded_rejects_window_zero_and_empty_declarations() {
 #[test]
 fn append_rows_under_tiny_budget_errors_and_leaves_frame_unchanged() {
     let mut live = LiveFrame::new(close_frame(&[10.0, 20.0, 30.0])).unwrap();
-    let (tiny_handle, mut tiny) = support::capped_budget(1);
+    let mut tiny = support::ar7_capped_budget_with_quantum(1, 1);
     let err = live
         .append_rows(&close_frame(&[40.0, 50.0]), &mut tiny)
         .unwrap_err();
@@ -206,7 +207,8 @@ fn append_rows_under_tiny_budget_errors_and_leaves_frame_unchanged() {
         matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error, got {err:?}"
     );
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
     assert_eq!(live.height(), 3);
     assert_eq!(f64_slice(live.frame(), "close", 0, 3), vec![10.0, 20.0, 30.0]);
 }
@@ -214,7 +216,7 @@ fn append_rows_under_tiny_budget_errors_and_leaves_frame_unchanged() {
 #[test]
 fn append_folded_under_tiny_budget_errors_and_leaves_frame_unchanged() {
     let mut live = LiveFrame::new(close_frame(&[10.0, 20.0, 30.0])).unwrap();
-    let (tiny_handle, mut tiny) = support::capped_budget(1);
+    let mut tiny = support::ar7_capped_budget_with_quantum(1, 1);
     let err = live
         .append_folded(&close_frame(&[35.0, 40.0]), true, &mut tiny)
         .unwrap_err();
@@ -222,7 +224,8 @@ fn append_folded_under_tiny_budget_errors_and_leaves_frame_unchanged() {
         matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error, got {err:?}"
     );
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
     assert_eq!(live.height(), 3);
     assert_eq!(f64_slice(live.frame(), "close", 0, 3), vec![10.0, 20.0, 30.0]);
 }
@@ -230,13 +233,14 @@ fn append_folded_under_tiny_budget_errors_and_leaves_frame_unchanged() {
 #[test]
 fn slice_rows_under_tiny_budget_errors_and_leaves_frame_unchanged() {
     let live = LiveFrame::new(close_frame(&[10.0, 20.0, 30.0, 40.0])).unwrap();
-    let (tiny_handle, mut tiny) = support::capped_budget(1);
+    let mut tiny = support::ar7_capped_budget_with_quantum(1, 1);
     let err = live.slice_rows(1, 3, &mut tiny).err().expect("slice_rows must error under 1-byte cap");
     assert!(
         matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error, got {err:?}"
     );
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
     assert_eq!(live.height(), 4);
     assert_eq!(
         f64_slice(live.frame(), "close", 0, 4),
@@ -260,7 +264,7 @@ fn try_clone_under_tiny_budget_errors_and_leaves_frame_unchanged() {
     .unwrap();
 
     let expected_ema = f64_slice(live.frame(), "ema:3", 0, rows);
-    let (tiny_handle, mut tiny) = support::capped_budget(1);
+    let mut tiny = support::ar7_capped_budget_with_quantum(1, 1);
     let err = live
         .try_clone(&mut tiny)
         .err()
@@ -269,7 +273,8 @@ fn try_clone_under_tiny_budget_errors_and_leaves_frame_unchanged() {
         matches!(err, VolasError::Memory(_)),
         "expected Memory error, got {err:?}"
     );
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
     assert_eq!(live.height(), rows);
     assert_eq!(f64_slice(live.frame(), "close", 0, rows), values);
     assert_eq!(f64_slice(live.frame(), "ema:3", 0, rows), expected_ema);
@@ -291,29 +296,29 @@ fn bounded_options_classify_empty_declarations_after_the_window_check() {
 
 #[test]
 fn evaluated_output_remains_funded_until_presentation_returns() {
-    let (handle, mut budget) = support::capped_budget(1 << 20);
+    let mut budget = support::ar7_capped_budget_with_quantum(1 << 20, 1);
     let mut live = LiveFrame::new(close_frame(&[2.0, 4.0, 8.0, 16.0])).unwrap();
-    let before = handle.committed();
+    let before = budget.report().reserved_bytes;
     let map_err = |e: ServiceError| match e {
         ServiceError::Core(e) => e,
         other => VolasError::Value(other.to_string()),
     };
-    let handle_ref = handle.clone();
+    let budget_ref = budget.clone();
     let result = live.with_series(
         "close+1", Some(Default::default()), &mut budget,
         map_err,
         |series, scope| {
             let column = series.data();
             assert_eq!(column.as_f64().unwrap(), &[3.0, 5.0, 9.0, 17.0]);
-            assert!(handle_ref.committed() >= before + 4 * 8);
-            let rem = handle_ref.limit() - handle_ref.committed();
-            let mut sub = scope.scope();
-            let mut sink = sub.sink("result presentation");
-            sink.reserve(4, rem + 1).map(|_| ())
+            let report = budget_ref.report();
+            assert!(report.reserved_bytes >= before + 4 * 8);
+            let rem = report.limit_bytes - u128::from(report.reserved_bytes);
+            scope.try_reserve(rem + 1, "result presentation").map(|_| ())
         },
     );
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(handle.committed(), before);
+    assert_eq!(budget.report().reserved_bytes, before);
+    assert!(budget.report().refusal_count >= 1);
     assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[2.0, 4.0, 8.0, 16.0]);
     let (len, _) = live.with_series(
         "close+1", Some(Default::default()), &mut budget,
@@ -326,7 +331,7 @@ fn evaluated_output_remains_funded_until_presentation_returns() {
     ).unwrap();
     assert_eq!(len, 4);
     drop(live);
-    assert_eq!(handle.committed(), before);
+    assert_eq!(budget.report().reserved_bytes, before);
 }
 
 #[test]
@@ -346,11 +351,12 @@ fn hidden_history_cast_refusal_preserves_the_memory_diagnostic_and_rows() {
         ),
         (128, 2)
     );
-    let (tiny_handle, mut tiny) = support::capped_budget(1);
+    let mut tiny = support::ar7_capped_budget_with_quantum(1, 1);
     let result = live.assign_column("close", Column::f32(vec![2.0, 3.0]), &mut tiny);
     assert!(matches!(&result, Err(ServiceError::Core(VolasError::Memory(_)))), "{result:?}");
     assert_eq!(live.frame().column("close").unwrap().storage_identity(), original);
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
     live.assign_column("close", Column::f32(vec![2.0, 3.0]), &mut budget).unwrap();
     assert_eq!(live.frame().column("close").unwrap().get_f64(128), 2.0);
     assert_eq!(live.frame().column("close").unwrap().get_f64(129), 3.0);
@@ -375,17 +381,17 @@ fn slice_rows_on_fresh_budget_charges_only_output_slice() {
     .unwrap();
     // Fresh 131_072-byte cap can fit the 5968-row output slice (~95_598 B) but NOT
     // source (97_200 B) + output slice (95_598 B) = 192_798 B.
-    let (slice_handle, mut slice_budget) = support::capped_budget(131_072);
+    let mut slice_budget = support::ar7_capped_budget_with_quantum(131_072, 1);
     let sliced = live
         .select_rows(volas_directive::RowSelection::Contiguous(0..5968), &mut slice_budget)
         .expect("slicing visible rows on a fresh budget must charge only the new slice");
     assert_eq!(sliced.height(), 5968);
-    assert!(slice_handle.committed() < 131_072);
+    assert!(slice_budget.report().reserved_bytes < 131_072);
     drop(sliced);
     // Serving leases release foreign admissions immediately on drop even while `live` lives.
-    assert_eq!(slice_handle.committed(), 0);
+    assert_eq!(slice_budget.report().reserved_bytes, 0);
     drop(live);
-    assert_eq!(slice_handle.committed(), 0);
+    assert_eq!(slice_budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -397,16 +403,16 @@ fn try_clone_serving_leases_refund_foreign_ledger_while_source_lives() {
         "ema:5",
         ast,
         IndicatorOptions::default(),
-        &mut support::tracked_budget().1,
+        &mut support::ar7_tracked_budget(),
     )
     .unwrap();
 
     for _ in 0..8 {
-        let (foreign_handle, mut foreign) = support::tracked_budget();
+        let mut foreign = support::ar7_tracked_budget();
         let cloned = live.try_clone(&mut foreign).unwrap();
-        assert!(foreign_handle.committed() > 0);
+        assert!(foreign.report().reserved_bytes > 0);
         drop(cloned);
-        support::assert_reclaimed(&foreign_handle, 1);
+        support::assert_ar7_reclaimed(&foreign, 1);
     }
     assert_eq!(live.height(), 64);
 }
@@ -415,26 +421,27 @@ fn try_clone_serving_leases_refund_foreign_ledger_while_source_lives() {
 fn bounded_with_enforces_caller_budget_on_input_frame() {
     let df = close_frame(&[1.0, 2.0, 3.0, 4.0, 5.0]);
     let options = BoundedOptions::new(3, BoundedLookback::Count(2), Default::default()).unwrap();
-    let (tiny_handle, mut tiny) = support::capped_budget(1);
+    let mut tiny = support::ar7_capped_budget_with_quantum(1, 1);
     let err = LiveFrame::bounded_with(df, options, &mut tiny)
         .err()
         .expect("bounded_with must admit input frame onto caller budget");
     assert!(matches!(err, volas_directive::live::BoundedError::Core(VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
 }
 
 #[test]
 fn with_series_existing_column_releases_leases_while_source_lives() {
-    let (handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let mut live = LiveFrame::new(close_frame(&[2.0, 4.0, 8.0, 16.0])).unwrap();
     let map_err = |e: ServiceError| match e {
         ServiceError::Core(e) => e,
         other => VolasError::Value(other.to_string()),
     };
-    let handle_ref = handle.clone();
+    let budget_ref = budget.clone();
     let (len, changed) = live
         .with_series("close", None, &mut budget, map_err, |series, _| {
-            assert!(handle_ref.committed() > 0);
+            assert!(budget_ref.report().reserved_bytes > 0);
             assert_eq!(series.data().as_f64().unwrap(), &[2.0, 4.0, 8.0, 16.0]);
             Ok(series.len())
         })
@@ -442,7 +449,7 @@ fn with_series_existing_column_releases_leases_while_source_lives() {
     assert_eq!(len, 4);
     assert!(!changed);
     // Reading an existing column must not permanently pin `live` onto the caller budget.
-    support::assert_reclaimed(&handle, 1);
+    support::assert_ar7_reclaimed(&budget, 1);
     assert_eq!(live.height(), 4);
 }
 
@@ -454,16 +461,16 @@ fn assign_column_leases_shared_storage_and_refunds_on_drop_while_clones_live() {
     let retained_replace = Column::f64(vec![10.0, 20.0, 30.0, 40.0]);
     let mut live = LiveFrame::new(source_df).unwrap();
 
-    let (handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     live.assign_column("extra", retained_extra.clone(), &mut budget)
         .unwrap();
     live.assign_column("close", retained_replace.clone(), &mut budget)
         .unwrap();
-    assert!(handle.committed() > 0);
+    assert!(budget.report().reserved_bytes > 0);
 
     drop(live);
     // All leases must release even while external clones of every input buffer stay live.
-    support::assert_reclaimed(&handle, 1);
+    support::assert_ar7_reclaimed(&budget, 1);
     assert_eq!(retained_source.height(), 4);
     assert_eq!(retained_extra.len(), 4);
     assert_eq!(retained_replace.len(), 4);
@@ -471,7 +478,7 @@ fn assign_column_leases_shared_storage_and_refunds_on_drop_while_clones_live() {
 
 #[test]
 fn stale_refresh_presentation_failure_releases_leases_while_source_lives() {
-    let (_, mut setup) = support::tracked_budget();
+    let mut setup = support::ar7_tracked_budget();
     let mut live = LiveFrame::new(close_frame(&[2.0, 4.0, 8.0, 16.0])).unwrap();
     let ast = bind_live_frame(&live, &parse("ema:2@close").unwrap()).unwrap();
     live.install_computed("ema:2", ast, IndicatorOptions::default(), &mut setup)
@@ -479,8 +486,8 @@ fn stale_refresh_presentation_failure_releases_leases_while_source_lives() {
     live.append_rows(&close_frame(&[32.0, 64.0]), &mut setup)
         .unwrap();
 
-    let (handle, mut budget) = support::tracked_budget();
-    let handle_ref = handle.clone();
+    let mut budget = support::ar7_tracked_budget();
+    let budget_ref = budget.clone();
     let map_err = |e: ServiceError| match e {
         ServiceError::Core(e) => e,
         other => VolasError::Value(other.to_string()),
@@ -488,12 +495,12 @@ fn stale_refresh_presentation_failure_releases_leases_while_source_lives() {
     let err = live
         .with_series("ema:2", None, &mut budget, map_err, |series, _| {
             assert_eq!(series.len(), 6);
-            assert!(handle_ref.committed() > 0);
+            assert!(budget_ref.report().reserved_bytes > 0);
             Err::<(), _>(VolasError::Value("refuse presentation".into()))
         })
         .unwrap_err();
     assert!(matches!(err, VolasError::Value(_)));
-    support::assert_reclaimed(&handle, 1);
+    support::assert_ar7_reclaimed(&budget, 1);
     assert!(live.has_stale_computed());
 }
 
@@ -503,58 +510,58 @@ fn live_frame_clone_publish_mutate_merge_leases_without_premature_release() {
     let retained_source = source_df.clone();
 
     // Ledger B owns initial LiveFrame serving leases on source_df.
-    let (handle_b, mut budget_b) = support::tracked_budget();
+    let mut budget_b = support::ar7_tracked_budget();
     let mut live = LiveFrame::new_in_budget(source_df, &mut budget_b).unwrap();
-    assert!(handle_b.committed() > 0, "new_in_budget must lease source storage");
+    assert!(budget_b.report().reserved_bytes > 0, "new_in_budget must lease source storage");
 
     // 1. try_clone onto foreign Ledger C keeps Ledger B > 0 and debits Ledger C > 0.
-    let (handle_c, mut budget_c) = support::tracked_budget();
+    let mut budget_c = support::ar7_tracked_budget();
     let cloned = live.try_clone(&mut budget_c).unwrap();
-    assert!(handle_b.committed() > 0);
-    assert!(handle_c.committed() > 0);
+    assert!(budget_b.report().reserved_bytes > 0);
+    assert!(budget_c.report().reserved_bytes > 0);
 
     // 2. publish (install_computed + append + refresh_cached via FrameTransaction) on Ledger D
     //    must merge leases rather than overwriting Ledger B's leases.
-    let (handle_d, mut budget_d) = support::tracked_budget();
+    let mut budget_d = support::ar7_tracked_budget();
     let ast = bind_live_frame(&live, &parse("ema:5@close").unwrap()).unwrap();
     live.install_computed("ema:5", ast, IndicatorOptions::default(), &mut budget_d)
         .unwrap();
-    assert!(handle_b.committed() > 0, "install_computed must preserve prior serving leases");
-    assert!(handle_d.committed() > 0);
+    assert!(budget_b.report().reserved_bytes > 0, "install_computed must preserve prior serving leases");
+    assert!(budget_d.report().reserved_bytes > 0);
 
     let extra_rows = close_frame(&[33.0, 34.0]);
     live.append_rows(&extra_rows, &mut budget_d).unwrap();
-    assert!(handle_b.committed() > 0, "append_rows must preserve prior serving leases");
+    assert!(budget_b.report().reserved_bytes > 0, "append_rows must preserve prior serving leases");
     live.refresh_cached(Some("ema:5"), &mut budget_d).unwrap();
-    assert!(handle_b.committed() > 0, "refresh_cached publish must preserve prior serving leases");
-    assert!(handle_d.committed() > 0);
+    assert!(budget_b.report().reserved_bytes > 0, "refresh_cached publish must preserve prior serving leases");
+    assert!(budget_d.report().reserved_bytes > 0);
 
     // 3. mutate (assign_column replacing two columns on Ledger E & F) must merge column leases.
     let col_a = Column::f64((1..=34).map(|i| (i * 2) as f64).collect());
     let col_b = Column::f64((1..=34).map(|i| (i * 3) as f64).collect());
-    let (handle_e, mut budget_e) = support::tracked_budget();
-    let (handle_f, mut budget_f) = support::tracked_budget();
+    let mut budget_e = support::ar7_tracked_budget();
+    let mut budget_f = support::ar7_tracked_budget();
     live.assign_column("extra_a", col_a.clone(), &mut budget_e).unwrap();
     live.assign_column("extra_b", col_b.clone(), &mut budget_f).unwrap();
-    assert!(handle_b.committed() > 0);
-    assert!(handle_d.committed() > 0);
-    assert!(handle_e.committed() > 0, "second assign_column must not drop first column lease");
-    assert!(handle_f.committed() > 0);
+    assert!(budget_b.report().reserved_bytes > 0);
+    assert!(budget_d.report().reserved_bytes > 0);
+    assert!(budget_e.report().reserved_bytes > 0, "second assign_column must not drop first column lease");
+    assert!(budget_f.report().reserved_bytes > 0);
 
     // 4. Dropping cloned releases Ledger C while live retains B, D, E, F.
     drop(cloned);
-    support::assert_reclaimed(&handle_c, 1);
-    assert!(handle_b.committed() > 0);
-    assert!(handle_d.committed() > 0);
-    assert!(handle_e.committed() > 0);
-    assert!(handle_f.committed() > 0);
+    support::assert_ar7_reclaimed(&budget_c, 1);
+    assert!(budget_b.report().reserved_bytes > 0);
+    assert!(budget_d.report().reserved_bytes > 0);
+    assert!(budget_e.report().reserved_bytes > 0);
+    assert!(budget_f.report().reserved_bytes > 0);
 
     // 5. Dropping live releases all foreign leases even while external source clones stay alive.
     drop(live);
-    support::assert_reclaimed(&handle_b, 1);
-    support::assert_reclaimed(&handle_d, 1);
-    support::assert_reclaimed(&handle_e, 1);
-    support::assert_reclaimed(&handle_f, 1);
+    support::assert_ar7_reclaimed(&budget_b, 1);
+    support::assert_ar7_reclaimed(&budget_d, 1);
+    support::assert_ar7_reclaimed(&budget_e, 1);
+    support::assert_ar7_reclaimed(&budget_f, 1);
     assert_eq!(retained_source.height(), 32);
     assert_eq!(col_a.len(), 34);
     assert_eq!(col_b.len(), 34);
@@ -564,14 +571,14 @@ fn live_frame_clone_publish_mutate_merge_leases_without_premature_release() {
 fn into_bounded_in_budget_admits_declared_directives_without_reservation_param() {
     let df = close_frame(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let options = BoundedOptions::from_directives(3, &["ma:3"], IndicatorOptions::default()).unwrap();
-    let (handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let live = LiveFrame::new_in_budget(df, &mut budget)
         .unwrap()
         .into_bounded_in_budget(options, &mut budget)
         .unwrap();
     assert!(live.is_windowed());
     assert!(live.is_computed("ma:3"));
-    assert!(handle.committed() > 0);
+    assert!(budget.report().reserved_bytes > 0);
     drop(live);
-    support::assert_reclaimed(&handle, 1);
+    support::assert_ar7_reclaimed(&budget, 1);
 }

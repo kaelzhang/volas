@@ -1,8 +1,11 @@
 //! Sole binary continuation envelope (`VOLASCT1`) for [`LiveFrame`].
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AdmittedVec, AllocSink};
-use volas_core::{Column, DType, DataFrame, IndexKind, MemoryBudget, Result, VolasError};
+use volas_core::budget::{
+    try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, BudgetArg, LeaseBag,
+    MemoryHold, MemoryReservation,
+};
+use volas_core::{Column, DType, DataFrame, IndexKind, Result, VolasError};
 use volas_time::FormingBar;
 
 use super::generation::{SourceDirectory, SourceHistory};
@@ -61,7 +64,9 @@ impl ContinuationIndexKind {
 
 /// Budget-tracked binary continuation payload produced by [`LiveFrame::encode_continuation`].
 pub struct ContinuationBytes {
-    bytes: AdmittedVec<u8>,
+    // Field order is load-bearing: `bytes` drops strictly before `_hold` (AR7 §5.2).
+    bytes: Vec<u8>,
+    _hold: MemoryHold,
 }
 
 impl ContinuationBytes {
@@ -138,63 +143,83 @@ impl LiveFrame {
     /// Encode this live frame's continuation state into the sole `VOLASCT1` binary envelope.
     pub fn encode_continuation(
         &self,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<ContinuationBytes, ServiceError> {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("live continuation envelope");
-        let mut out = sink.vec::<u8>(64)?;
-        out.try_extend_from_slice(MAGIC, &mut sink)?;
+        let budget = budget.ar7_budget(); // M26 compat
+        let mut res = budget.try_reserve(0, "live continuation envelope")?;
+        let mut out = try_alloc_exact_vec::<u8>(64, &mut res, "live continuation envelope")?;
 
-        // 1. Physical frame binding
-        write_section(&mut out, TAG_FRAME_BINDING, &mut sink, |buf, ws| {
-            encode_frame_binding(self, buf, ws)
-        })?;
+        let encode_result = (|| -> Result<()> {
+            try_extend_exact_vec(&mut out, MAGIC, &mut res, "live continuation envelope")?;
 
-        // 2. Coordinates, staleness, lead count, and optional bounded window
-        write_section(&mut out, TAG_COORDINATES, &mut sink, |buf, ws| {
-            encode_coordinates(self, buf, ws)
-        })?;
-
-        // 3. Source generations in coordinate order
-        let retained = self.retained_start()..self.origin + self.height();
-        let source_history = self.source.snapshot_in(retained, &mut sink)?;
-        write_section(&mut out, TAG_SOURCE_GENERATIONS, &mut sink, |buf, ws| {
-            encode_source_history(&source_history, buf, ws)
-        })?;
-        drop(source_history);
-
-        // 4. Retained lead columns in physical schema order
-        drop(sink);
-        let lead_entries = match &self.lead {
-            Some(lead) if lead.len() > 0 => {
-                lead.export_ordered_in(self.frame.names(), &mut scope)?
-            }
-            _ => AdmittedVec::empty(),
-        };
-        let mut sink = scope.sink("live continuation envelope");
-        write_section(&mut out, TAG_LEAD_COLUMNS, &mut sink, |buf, ws| {
-            encode_lead_columns(lead_entries, buf, ws)
-        })?;
-
-        // 5. Computed entries in physical schema order
-        write_section(&mut out, TAG_COMPUTED_ENTRIES, &mut sink, |buf, ws| {
-            encode_computed_entries(self, buf, ws)
-        })?;
-
-        // 6. Optional Time subrecord
-        if let Some(forming) = &self.forming {
-            write_section(&mut out, TAG_FORMING_BAR, &mut sink, |buf, ws| {
-                forming.encode_state(buf, ws)
+            // 1. Physical frame binding
+            write_section(&mut out, TAG_FRAME_BINDING, &mut res, |buf, ws| {
+                encode_frame_binding(self, buf, ws)
             })?;
+
+            // 2. Coordinates, staleness, lead count, and optional bounded window
+            write_section(&mut out, TAG_COORDINATES, &mut res, |buf, ws| {
+                encode_coordinates(self, buf, ws)
+            })?;
+
+            // 3. Source generations in coordinate order
+            let retained = self.retained_start()..self.origin + self.height();
+            let source_history = self.source.snapshot_in(retained, &mut res)?;
+            let src_res = write_section(&mut out, TAG_SOURCE_GENERATIONS, &mut res, |buf, ws| {
+                encode_source_history(&source_history, buf, ws)
+            });
+            drop(source_history);
+            src_res?;
+
+            // 4. Retained lead columns in physical schema order
+            let (lead_entries, lead_hold) = match &self.lead {
+                Some(lead) if lead.len() > 0 => {
+                    lead.export_ordered_in(self.frame.names(), &budget)?
+                }
+                _ => (Vec::new(), MemoryHold::empty()),
+            };
+            let lead_res = write_section(&mut out, TAG_LEAD_COLUMNS, &mut res, |buf, ws| {
+                encode_lead_columns(&lead_entries, buf, ws)
+            });
+            drop(lead_entries);
+            drop(lead_hold);
+            lead_res?;
+
+            // 5. Computed entries in physical schema order
+            write_section(&mut out, TAG_COMPUTED_ENTRIES, &mut res, |buf, ws| {
+                encode_computed_entries(self, buf, ws)
+            })?;
+
+            // 6. Optional Time subrecord
+            if let Some(forming) = &self.forming {
+                write_section(&mut out, TAG_FORMING_BAR, &mut res, |buf, ws| {
+                    forming.encode_state_funded(buf, ws)
+                })?;
+            }
+
+            // 7. Trailing 8-byte integrity digest over the entire envelope.
+            let digest = envelope_digest(out.as_slice());
+            write_u64(&mut out, digest, &mut res)?;
+            Ok(())
+        })();
+
+        if let Err(err) = encode_result {
+            drop_vec_shrink(out, &mut res);
+            return Err(err.into());
         }
-
-        // 7. Trailing 8-byte integrity digest over the entire envelope.
-        let digest = envelope_digest(out.as_slice());
-        write_u64(&mut out, digest, &mut sink)?;
-
-        drop(sink);
-        scope.commit();
-        Ok(ContinuationBytes { bytes: out })
+        let out_bytes = out.capacity() as u64;
+        let hold = match res.carve_retained(out_bytes, "live continuation envelope") {
+            Ok(carved) => carved.into_hold()?,
+            Err(err) => {
+                drop_vec_shrink(out, &mut res);
+                return Err(err.into());
+            }
+        };
+        drop(res);
+        Ok(ContinuationBytes {
+            bytes: out,
+            _hold: hold,
+        })
     }
 
     /// Validate the `VOLASCT1` envelope integrity and physical frame binding header
@@ -222,8 +247,9 @@ impl LiveFrame {
     pub fn restore(
         data: DataFrame,
         record: &[u8],
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<Self, ServiceError> {
+        let budget = budget.ar7_budget(); // M26 compat
         let EnvelopeSections {
             frame_binding: frame_binding_bytes,
             coords: coords_bytes,
@@ -234,13 +260,13 @@ impl LiveFrame {
         } = parse_envelope(record)?;
 
         let leases = {
-            let mut scope = budget.scope();
-            data.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
+            let mut owners = Vec::new();
+            data.collect_owners(&mut owners)?;
+            LeaseBag::admit_owners(owners, &budget, "restored frame storage")?
         };
 
-        let expected_computed = validate_frame_binding(&data, frame_binding_bytes, budget)?;
-        let coords = decode_coordinates(coords_bytes, budget)?;
+        let expected_computed = validate_frame_binding(&data, frame_binding_bytes, &budget)?;
+        let coords = decode_coordinates(coords_bytes, &budget)?;
         let height = data.height();
         let retained_start = coords
             .origin
@@ -253,7 +279,7 @@ impl LiveFrame {
         )
         .map_err(|_| malformed())?;
 
-        let source_history = decode_source_history(source_bytes, budget)?;
+        let source_history = decode_source_history(source_bytes, &budget)?;
         source_history
             .validate(retained_start..held_end)
             .map_err(|_| malformed())?;
@@ -263,7 +289,7 @@ impl LiveFrame {
             &expected_computed,
             coords.lead_rows,
             lead_bytes,
-            budget,
+            &budget,
         )?;
 
         let mut computed = decode_computed_entries(
@@ -274,7 +300,7 @@ impl LiveFrame {
             coords.origin,
             coords.stale_by_write,
             computed_bytes,
-            budget,
+            &budget,
         )?;
         if coords.window.is_some() {
             for name in data.names() {
@@ -294,20 +320,12 @@ impl LiveFrame {
             }
         }
 
-        let source = {
-            let mut scope = budget.scope();
-            let src = {
-                let mut sink = scope.sink("source directory");
-                SourceDirectory::from_history_in(source_history, &mut sink)?
-            };
-            scope.commit();
-            src
-        };
+        let source = SourceDirectory::from_history(source_history);
 
         let mut live = Self {
             frame: data,
             forming: None,
-            computed: super::ComputedMap::from_map(computed),
+            computed: super::ComputedMap::from_map(computed)?,
             first_computed: None,
             origin: coords.origin,
             stale_by: if coords.stale_by_write {
@@ -318,7 +336,7 @@ impl LiveFrame {
             lead,
             source,
             window: coords.window.map(Box::new),
-            serving_leases: super::LedgerLeases::from_one(budget.ledger().ledger_id(), leases),
+            serving_leases: super::LedgerLeases::from_one(leases),
             column_leases: super::ColumnLeases::default(),
         };
         live.refresh_first_computed();
@@ -334,8 +352,8 @@ impl LiveFrame {
         }
 
         if let Some(forming_bytes) = forming_bytes {
-            let data_only = live.data_frame_in_budget(budget)?;
-            let forming = FormingBar::restore(&data_only, forming_bytes, budget)?;
+            let data_only = live.data_frame_funded(&budget)?;
+            let forming = FormingBar::restore_funded(&data_only, forming_bytes, &budget)?;
             live.forming = Some(Box::new(forming));
         }
 
@@ -359,17 +377,30 @@ pub(super) fn history_err(column: impl Into<String>) -> ServiceError {
     })
 }
 
+#[inline]
+fn drop_vec_shrink<T>(vec: Vec<T>, res: &mut MemoryReservation) {
+    let bytes = (vec.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<T>() as u128)
+        .min(u64::MAX as u128) as u64;
+    drop(vec);
+    res.shrink(bytes);
+}
+
 fn write_section(
-    out: &mut AdmittedVec<u8>,
+    out: &mut Vec<u8>,
     tag: u8,
-    sink: &mut AllocSink<'_, '_>,
-    encode: impl FnOnce(&mut AdmittedVec<u8>, &mut AllocSink<'_, '_>) -> Result<()>,
+    res: &mut MemoryReservation,
+    encode: impl FnOnce(&mut Vec<u8>, &mut MemoryReservation) -> Result<()>,
 ) -> Result<()> {
-    let mut payload = sink.vec::<u8>(0)?;
-    encode(&mut payload, sink)?;
-    out.try_push(tag, sink)?;
-    write_u64(out, payload.len() as u64, sink)?;
-    out.try_extend_from_slice(payload.as_slice(), sink)
+    let mut payload = Vec::new();
+    let result = (|| -> Result<()> {
+        encode(&mut payload, res)?;
+        try_push_exact_vec(out, tag, res, "live continuation envelope")?;
+        write_u64(out, payload.len() as u64, res)?;
+        try_extend_exact_vec(out, &payload, res, "live continuation envelope")
+    })();
+    drop_vec_shrink(payload, res);
+    result
 }
 
 fn envelope_digest(bytes: &[u8]) -> u64 {
@@ -430,7 +461,12 @@ pub(super) fn column_digest(col: &Column) -> u64 {
             }
         }
         DType::Datetime => {
-            for (row, &v) in col.as_datetime().expect("datetime column").iter().enumerate() {
+            for (row, &v) in col
+                .as_datetime()
+                .expect("datetime column")
+                .iter()
+                .enumerate()
+            {
                 let v = if col.is_valid(row) { v } else { 0i64 };
                 fnv1a_extend(&mut hash, &v.to_le_bytes());
             }
@@ -452,7 +488,11 @@ pub(super) fn column_digest(col: &Column) -> u64 {
         }
         DType::Utf8 => {
             for row in 0..len {
-                let s = if col.is_valid(row) { col.str_at(row).unwrap_or("") } else { "" };
+                let s = if col.is_valid(row) {
+                    col.str_at(row).unwrap_or("")
+                } else {
+                    ""
+                };
                 fnv1a_extend(&mut hash, &(s.len() as u64).to_le_bytes());
                 fnv1a_extend(&mut hash, s.as_bytes());
             }
@@ -463,20 +503,20 @@ pub(super) fn column_digest(col: &Column) -> u64 {
 
 fn encode_frame_binding(
     live: &LiveFrame,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     write_u64(out, live.height() as u64, ws)?;
     write_u64(out, live.width() as u64, ws)?;
     for (name, col) in live.frame.names().iter().zip(live.frame.columns()) {
         write_str(out, name, ws)?;
         write_str(out, col.dtype().name(), ws)?;
-        out.try_push(u8::from(live.is_computed(name)), ws)?;
+        try_push_exact_vec(out, u8::from(live.is_computed(name)), ws, "frame binding")?;
         write_u64(out, column_digest(col), ws)?;
     }
     let index = live.frame.index();
     let index_kind = ContinuationIndexKind::from_index_kind(index.kind());
-    out.try_push(index_kind as u8, ws)?;
+    try_push_exact_vec(out, index_kind as u8, ws, "frame binding")?;
     write_opt_str(out, index.name(), ws)?;
     if let IndexKind::Datetime(_, tz) = index.kind() {
         write_str(out, &tz.name(), ws)?;
@@ -486,16 +526,21 @@ fn encode_frame_binding(
 
 fn encode_coordinates(
     live: &LiveFrame,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     write_u64(out, live.origin as u64, ws)?;
-    out.try_push(u8::from(live.stale_by == StaleCause::Write), ws)?;
+    try_push_exact_vec(
+        out,
+        u8::from(live.stale_by == StaleCause::Write),
+        ws,
+        "continuation coordinates",
+    )?;
     write_u64(out, live.lead_rows() as u64, ws)?;
     match &live.window {
-        None => out.try_push(0, ws)?,
+        None => try_push_exact_vec(out, 0, ws, "continuation coordinates")?,
         Some(w) => {
-            out.try_push(1, ws)?;
+            try_push_exact_vec(out, 1, ws, "continuation coordinates")?;
             write_u64(out, w.window() as u64, ws)?;
             write_u64(out, w.lookback() as u64, ws)?;
             write_u64(out, w.declared().len() as u64, ws)?;
@@ -509,8 +554,8 @@ fn encode_coordinates(
 
 fn encode_source_history(
     history: &SourceHistory,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     write_u64(out, history.spans.len() as u64, ws)?;
     for span in history.spans.as_slice() {
@@ -524,25 +569,29 @@ fn encode_source_history(
 }
 
 fn encode_lead_columns(
-    entries: AdmittedVec<(String, Column)>,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    entries: &[(String, Column)],
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     write_u64(out, entries.len() as u64, ws)?;
-    for (name, col) in entries.as_slice() {
+    for (name, col) in entries {
         write_str(out, name, ws)?;
-        let mut col_bytes = ws.vec::<u8>(0)?;
-        col.encode_record(&mut col_bytes, ws)?;
-        write_u64(out, col_bytes.len() as u64, ws)?;
-        out.try_extend_from_slice(col_bytes.as_slice(), ws)?;
+        let mut col_bytes = Vec::new();
+        let res = (|| -> Result<()> {
+            col.encode_record_funded(&mut col_bytes, ws)?;
+            write_u64(out, col_bytes.len() as u64, ws)?;
+            try_extend_exact_vec(out, &col_bytes, ws, "lead column record")
+        })();
+        drop_vec_shrink(col_bytes, ws);
+        res?;
     }
     Ok(())
 }
 
 fn encode_computed_entries(
     live: &LiveFrame,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     let entries: Vec<(&String, &ComputedMeta)> = live
         .frame
@@ -553,80 +602,90 @@ fn encode_computed_entries(
     write_u64(out, entries.len() as u64, ws)?;
     let frame_end = live.origin + live.height();
     for (name, meta) in entries {
-        let mut entry = ws.vec::<u8>(0)?;
-        write_str(&mut entry, name, ws)?;
-        write_str(&mut entry, &meta.binding_key, ws)?;
-        encode_options(meta.options, &mut entry, ws)?;
-        write_u64(&mut entry, meta.valid_rows as u64, ws)?;
-        write_u64(&mut entry, meta.since as u64, ws)?;
-        match meta.first_present_row() {
-            None => entry.try_push(0, ws)?,
-            Some(row) => {
-                entry.try_push(1, ws)?;
-                write_u64(&mut entry, row as u64, ws)?;
+        let mut entry = Vec::new();
+        let res = (|| -> Result<()> {
+            write_str(&mut entry, name, ws)?;
+            write_str(&mut entry, &meta.binding_key, ws)?;
+            encode_options(meta.options, &mut entry, ws)?;
+            write_u64(&mut entry, meta.valid_rows as u64, ws)?;
+            write_u64(&mut entry, meta.since as u64, ws)?;
+            match meta.first_present_row() {
+                None => try_push_exact_vec(&mut entry, 0, ws, "computed entry")?,
+                Some(row) => {
+                    try_push_exact_vec(&mut entry, 1, ws, "computed entry")?;
+                    write_u64(&mut entry, row as u64, ws)?;
+                }
             }
-        }
-        encode_opt_endpoint(
-            meta.state.as_deref(),
-            meta.state_binding.as_ref(),
-            &meta.directive,
-            meta.options,
-            frame_end,
-            &mut entry,
-            ws,
-        )?;
-        encode_opt_endpoint(
-            meta.state_before_last.as_deref(),
-            meta.state_before_last_binding.as_ref(),
-            &meta.directive,
-            meta.options,
-            frame_end,
-            &mut entry,
-            ws,
-        )?;
-        encode_opt_checkpoint(
-            meta.checkpoint.as_deref(),
-            &meta.directive,
-            meta.options,
-            frame_end,
-            &mut entry,
-            ws,
-        )?;
-        encode_opt_checkpoint(
-            meta.pending.as_deref(),
-            &meta.directive,
-            meta.options,
-            frame_end,
-            &mut entry,
-            ws,
-        )?;
-        // Periodic anchors are an ephemeral in-memory acceleration cache and are
-        // not carried across continuation serialization.
-        write_u64(&mut entry, 0u64, ws)?;
-        encode_opt_error(meta.lost.as_ref(), &mut entry, ws)?;
+            encode_opt_endpoint(
+                meta.state.as_deref(),
+                meta.state_binding.as_ref(),
+                &meta.directive,
+                meta.options,
+                frame_end,
+                &mut entry,
+                ws,
+            )?;
+            encode_opt_endpoint(
+                meta.state_before_last.as_deref(),
+                meta.state_before_last_binding.as_ref(),
+                &meta.directive,
+                meta.options,
+                frame_end,
+                &mut entry,
+                ws,
+            )?;
+            encode_opt_checkpoint(
+                meta.checkpoint.as_deref(),
+                &meta.directive,
+                meta.options,
+                frame_end,
+                &mut entry,
+                ws,
+            )?;
+            encode_opt_checkpoint(
+                meta.pending.as_deref(),
+                &meta.directive,
+                meta.options,
+                frame_end,
+                &mut entry,
+                ws,
+            )?;
+            // Periodic anchors are an ephemeral in-memory acceleration cache and are
+            // not carried across continuation serialization.
+            write_u64(&mut entry, 0u64, ws)?;
+            encode_opt_error(meta.lost.as_ref(), &mut entry, ws)?;
 
-        write_u64(out, entry.len() as u64, ws)?;
-        out.try_extend_from_slice(entry.as_slice(), ws)?;
+            write_u64(out, entry.len() as u64, ws)?;
+            try_extend_exact_vec(out, &entry, ws, "computed entry")
+        })();
+        drop_vec_shrink(entry, ws);
+        res?;
     }
     Ok(())
 }
 
 fn encode_options(
     options: IndicatorOptions,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
-    out.try_push(options.nan_policy.code(), ws)?;
-    out.try_push(options.recursive_clock.code(), ws)?;
-    out.try_push(options.window_clock.code(), ws)?;
-    Ok(())
+    try_extend_exact_vec(
+        out,
+        &[
+            options.nan_policy.code(),
+            options.recursive_clock.code(),
+            options.window_clock.code(),
+        ],
+        ws,
+        "continuation options",
+    )
 }
 
 fn encode_binding(
     binding: &CheckpointBinding,
     frame_end: usize,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     write_str(out, &binding.key, ws)?;
     encode_options(binding.options, out, ws)?;
@@ -638,7 +697,12 @@ fn encode_binding(
     } else {
         binding.phase
     };
-    out.try_push(u8::from(phase == CheckpointPhase::Forming), ws)?;
+    try_push_exact_vec(
+        out,
+        u8::from(phase == CheckpointPhase::Forming),
+        ws,
+        "checkpoint binding",
+    )?;
     write_u64(out, binding.generations.len() as u64, ws)?;
     for span in &binding.generations {
         write_u64(out, span.rows.start as u64, ws)?;
@@ -656,25 +720,34 @@ fn encode_opt_endpoint(
     directive: &crate::types::Ast,
     options: IndicatorOptions,
     frame_end: usize,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     match (state, binding) {
         (Some(state), Some(binding)) => {
-            out.try_push(1, ws)?;
-            let mut b_buf = ws.vec::<u8>(0)?;
-            encode_binding(binding, frame_end, &mut b_buf, ws)?;
-            write_u64(out, b_buf.len() as u64, ws)?;
-            out.try_extend_from_slice(b_buf.as_slice(), ws)?;
+            try_push_exact_vec(out, 1, ws, "endpoint state")?;
+            let mut b_buf = Vec::new();
+            let b_res = (|| -> Result<()> {
+                encode_binding(binding, frame_end, &mut b_buf, ws)?;
+                write_u64(out, b_buf.len() as u64, ws)?;
+                try_extend_exact_vec(out, &b_buf, ws, "endpoint binding")
+            })();
+            drop_vec_shrink(b_buf, ws);
+            b_res?;
 
-            let mut s_buf = ws.vec::<u8>(0)?;
-            state.encode(directive, options, &mut s_buf, ws)?;
-            write_u64(out, s_buf.len() as u64, ws)?;
-            out.try_extend_from_slice(s_buf.as_slice(), ws)?;
-            Ok(())
+            let mut s_buf = Vec::new();
+            let s_res = (|| -> Result<()> {
+                state.encode(directive, options, &mut s_buf, ws)?;
+                write_u64(out, s_buf.len() as u64, ws)?;
+                try_extend_exact_vec(out, &s_buf, ws, "endpoint state")
+            })();
+            drop_vec_shrink(s_buf, ws);
+            s_res
         }
-        (None, None) => out.try_push(0, ws),
-        _ => Err(VolasError::Value("inconsistent endpoint state and binding".into())),
+        (None, None) => try_push_exact_vec(out, 0, ws, "endpoint state"),
+        _ => Err(VolasError::Value(
+            "inconsistent endpoint state and binding".into(),
+        )),
     }
 }
 
@@ -683,17 +756,21 @@ fn encode_opt_checkpoint(
     directive: &crate::types::Ast,
     options: IndicatorOptions,
     frame_end: usize,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     match cp {
-        None => out.try_push(0, ws),
+        None => try_push_exact_vec(out, 0, ws, "checkpoint record"),
         Some(cp) => {
-            out.try_push(1, ws)?;
-            let mut buf = ws.vec::<u8>(0)?;
-            encode_checkpoint(cp, directive, options, frame_end, &mut buf, ws)?;
-            write_u64(out, buf.len() as u64, ws)?;
-            out.try_extend_from_slice(buf.as_slice(), ws)
+            try_push_exact_vec(out, 1, ws, "checkpoint record")?;
+            let mut buf = Vec::new();
+            let res = (|| -> Result<()> {
+                encode_checkpoint(cp, directive, options, frame_end, &mut buf, ws)?;
+                write_u64(out, buf.len() as u64, ws)?;
+                try_extend_exact_vec(out, &buf, ws, "checkpoint record")
+            })();
+            drop_vec_shrink(buf, ws);
+            res
         }
     }
 }
@@ -703,30 +780,43 @@ fn encode_checkpoint(
     directive: &crate::types::Ast,
     options: IndicatorOptions,
     frame_end: usize,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
-    let mut b_buf = ws.vec::<u8>(0)?;
-    encode_binding(cp.binding(), frame_end, &mut b_buf, ws)?;
-    write_u64(out, b_buf.len() as u64, ws)?;
-    out.try_extend_from_slice(b_buf.as_slice(), ws)?;
+    let mut b_buf = Vec::new();
+    let b_res = (|| -> Result<()> {
+        encode_binding(cp.binding(), frame_end, &mut b_buf, ws)?;
+        write_u64(out, b_buf.len() as u64, ws)?;
+        try_extend_exact_vec(out, &b_buf, ws, "checkpoint binding")
+    })();
+    drop_vec_shrink(b_buf, ws);
+    b_res?;
+
     match &cp.state {
         Some(state) => {
-            out.try_push(1, ws)?;
-            let mut s_buf = ws.vec::<u8>(0)?;
-            state.encode(directive, options, &mut s_buf, ws)?;
-            write_u64(out, s_buf.len() as u64, ws)?;
-            out.try_extend_from_slice(s_buf.as_slice(), ws)?;
+            try_push_exact_vec(out, 1, ws, "checkpoint state")?;
+            let mut s_buf = Vec::new();
+            let s_res = (|| -> Result<()> {
+                state.encode(directive, options, &mut s_buf, ws)?;
+                write_u64(out, s_buf.len() as u64, ws)?;
+                try_extend_exact_vec(out, &s_buf, ws, "checkpoint state")
+            })();
+            drop_vec_shrink(s_buf, ws);
+            s_res?;
         }
         None => {
-            out.try_push(0, ws)?;
+            try_push_exact_vec(out, 0, ws, "raw checkpoint")?;
             write_u64(out, cp.raw.len() as u64, ws)?;
             for (name, col) in cp.raw.iter() {
                 write_str(out, name, ws)?;
-                let mut col_buf = ws.vec::<u8>(0)?;
-                col.encode_record(&mut col_buf, ws)?;
-                write_u64(out, col_buf.len() as u64, ws)?;
-                out.try_extend_from_slice(col_buf.as_slice(), ws)?;
+                let mut col_buf = Vec::new();
+                let c_res = (|| -> Result<()> {
+                    col.encode_record_funded(&mut col_buf, ws)?;
+                    write_u64(out, col_buf.len() as u64, ws)?;
+                    try_extend_exact_vec(out, &col_buf, ws, "raw checkpoint column")
+                })();
+                drop_vec_shrink(col_buf, ws);
+                c_res?;
             }
         }
     }
@@ -735,13 +825,13 @@ fn encode_checkpoint(
 
 fn encode_opt_error(
     err: Option<&super::LostError>,
-    out: &mut AdmittedVec<u8>,
-    ws: &mut AllocSink<'_, '_>,
+    out: &mut Vec<u8>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     match err {
-        None => out.try_push(0, ws),
+        None => try_push_exact_vec(out, 0, ws, "lost error"),
         Some(err) => {
-            out.try_push(1, ws)?;
+            try_push_exact_vec(out, 1, ws, "lost error")?;
             let (tag, msg): (u8, String) = match err {
                 super::LostError::Core(VolasError::Value(m)) => (1, m.clone()),
                 super::LostError::Core(VolasError::DType(m)) => (2, m.clone()),
@@ -753,30 +843,30 @@ fn encode_opt_error(
                 super::LostError::Core(VolasError::ColumnNotFound(m)) => (8, m.clone()),
                 super::LostError::Core(other) => (1, other.detail().into_owned()),
             };
-            out.try_push(tag, ws)?;
+            try_push_exact_vec(out, tag, ws, "lost error")?;
             write_str(out, &msg, ws)
         }
     }
 }
 
-fn write_u64(out: &mut AdmittedVec<u8>, value: u64, ws: &mut AllocSink<'_, '_>) -> Result<()> {
-    out.try_extend_from_slice(&value.to_le_bytes(), ws)
+fn write_u64(out: &mut Vec<u8>, value: u64, ws: &mut MemoryReservation) -> Result<()> {
+    try_extend_exact_vec(out, &value.to_le_bytes(), ws, "live continuation envelope")
 }
 
-fn write_str(out: &mut AdmittedVec<u8>, value: &str, ws: &mut AllocSink<'_, '_>) -> Result<()> {
+fn write_str(out: &mut Vec<u8>, value: &str, ws: &mut MemoryReservation) -> Result<()> {
     write_u64(out, value.len() as u64, ws)?;
-    out.try_extend_from_slice(value.as_bytes(), ws)
+    try_extend_exact_vec(out, value.as_bytes(), ws, "live continuation envelope")
 }
 
 fn write_opt_str(
-    out: &mut AdmittedVec<u8>,
+    out: &mut Vec<u8>,
     value: Option<&str>,
-    ws: &mut AllocSink<'_, '_>,
+    ws: &mut MemoryReservation,
 ) -> Result<()> {
     match value {
-        None => out.try_push(0, ws),
+        None => try_push_exact_vec(out, 0, ws, "live continuation envelope"),
         Some(s) => {
-            out.try_push(1, ws)?;
+            try_push_exact_vec(out, 1, ws, "live continuation envelope")?;
             write_str(out, s, ws)
         }
     }

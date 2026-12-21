@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use volas_compute::resume::IndicatorStep;
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::budget::{try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget, MemoryHold};
+use volas_core::index::SharedIndex;
+use volas_core::{Column, Result, VolasError};
 
 use crate::exec_resume::history;
 use crate::exec_resume::plan::AnchorSchedule;
@@ -38,7 +40,7 @@ pub(crate) fn restart_retained_fallback(
     options: IndicatorOptions,
     allow_zero_when_lead: bool,
     original_error: VolasError,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<(usize, Column), ServiceError> {
     let height = live.height();
     let start = live.visible_view().phys_start().as_usize();
@@ -49,7 +51,7 @@ pub(crate) fn restart_retained_fallback(
     if cannot_restart {
         return Err(ServiceError::execution(original_error));
     }
-    let sliced = live.frame().slice_rows_in_budget(
+    let sliced = live.frame().slice_rows_funded(
         restart_rel,
         height,
         volas_core::SliceMode::ReadOnly,
@@ -68,21 +70,9 @@ pub(crate) fn restart_retained_fallback(
 pub(super) fn pad_missing_prefix(
     missing_rows: usize,
     suffix: &Column,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> Result<Column> {
-    let mut scope = budget.scope();
-    let values = {
-        let mut sink = scope.sink("restarted column join");
-        volas_core::column::join::join_segments_in(
-            &[
-                volas_core::column::ColumnSegment::Missing(missing_rows),
-                volas_core::column::ColumnSegment::Slice(suffix, 0..suffix.len()),
-            ],
-            &mut sink,
-        )?
-    };
-    scope.commit();
-    Ok(values)
+    suffix.prepend_missing_funded(missing_rows, budget)
 }
 
 struct RefreshContext<'a> {
@@ -116,7 +106,7 @@ fn eligible_endpoint<'a>(ctx: &'a RefreshContext<'a>) -> Option<(&'a Arc<Carried
 
 fn try_single_row_step(
     ctx: &RefreshContext<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<CacheChange>, ServiceError> {
     let Some((endpoint, resume_abs)) = eligible_endpoint(ctx) else {
         return Ok(None);
@@ -138,13 +128,8 @@ fn try_single_row_step(
         None => Frame::live(ctx.live).with_options(options),
     };
     let mut next_state = {
-        let mut scope = budget.scope();
-        let forked = {
-            let mut sink = scope.sink("live step fork");
-            endpoint.fork(&mut sink)?
-        };
-        scope.commit();
-        forked
+        let mut res = budget.try_reserve(0, "live step fork")?;
+        endpoint.fork(&mut res)?
     };
     match states::step_directive(frame, &ctx.meta.directive, &mut next_state, resume_abs, budget)
         .map_err(ServiceError::map_missing_input)?
@@ -152,13 +137,8 @@ fn try_single_row_step(
         IndicatorStep::Value(scalar) => {
             let tail = crate::exec_resume::scalar_to_unit_column(scalar, budget)?;
             let before_state = {
-                let mut scope = budget.scope();
-                let forked = {
-                    let mut sink = scope.sink("live step fork");
-                    endpoint.fork(&mut sink)?
-                };
-                scope.commit();
-                forked
+                let mut res = budget.try_reserve(0, "live step fork")?;
+                endpoint.fork(&mut res)?
             };
             let (state, state_before_last) = bind_endpoints(
                 frame,
@@ -174,13 +154,8 @@ fn try_single_row_step(
             let mut anchors = Vec::new();
             if ctx.meta.reach.history.recursive() && schedule.contains(ctx.meta.since, resume_abs) {
                 let anchor_state = {
-                    let mut scope = budget.scope();
-                    let forked = {
-                        let mut sink = scope.sink("live step fork");
-                        endpoint.fork(&mut sink)?
-                    };
-                    scope.commit();
-                    forked
+                    let mut res = budget.try_reserve(0, "live step fork")?;
+                    endpoint.fork(&mut res)?
                 };
                 anchors.push(
                     history::checkpoint_for_state(
@@ -211,7 +186,7 @@ fn try_single_row_step(
 
 fn try_multi_row_continue(
     ctx: &RefreshContext<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<CacheChange>, ServiceError> {
     let Some((endpoint, resume_abs)) = eligible_endpoint(ctx) else {
         return Ok(None);
@@ -231,14 +206,20 @@ fn try_multi_row_continue(
         None => Frame::live(ctx.live).with_options(options),
     };
     frame.check_computed_positions().map_err(ServiceError::execution)?;
-    crate::exec::preflight_directive_output(frame.data(), ctx.meta.directive.node(), stale_rows, budget)?;
+    crate::exec::preflight_directive_output(
+        frame.data(),
+        ctx.meta.directive.node(),
+        stale_rows,
+        "directive output",
+        budget,
+    )?;
     let schedule = AnchorSchedule::new(&ctx.meta.directive);
     let marks = if ctx.meta.reach.history.recursive() {
         schedule
-            .marks_in_budget(ctx.meta.since, resume_abs, ctx.end.saturating_sub(1), budget)
+            .marks(ctx.meta.since, resume_abs, ctx.end.saturating_sub(1), budget)
             .map_err(ServiceError::execution)?
     } else {
-        volas_core::materialization::AdmittedVec::empty()
+        crate::exec_resume::plan::AnchorMarks::empty()
     };
     let captured = states::capture_directive(
         frame,
@@ -250,13 +231,8 @@ fn try_multi_row_continue(
     )
     .map_err(ServiceError::map_missing_input)?;
     let before = if stale_rows == 1 {
-        let mut scope = budget.scope();
-        let forked = {
-            let mut sink = scope.sink("penultimate endpoint");
-            endpoint.fork(&mut sink)?
-        };
-        scope.commit();
-        Some(forked)
+        let mut res = budget.try_reserve(0, "penultimate endpoint")?;
+        Some(endpoint.fork(&mut res)?)
     } else {
         captured.state_before_last
     };
@@ -301,7 +277,7 @@ fn replay_from_raw_checkpoint(
     rows_df: &volas_core::DataFrame,
     rows_origin: usize,
     cp: &crate::live::Checkpoint,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<CacheChange>, ServiceError> {
     let cp_end = cp.binding().covered.end;
     if cp_end < rows_origin || cp_end > ctx.end {
@@ -314,34 +290,58 @@ fn replay_from_raw_checkpoint(
     let tail_rel = cp_end - rows_origin;
     let tail_len = ctx.end - cp_end;
     let total_len = raw_len + tail_len;
-    let index = volas_core::Index::new_in_budget(
+    let index = volas_core::Index::new_funded(
         None,
         volas_core::IndexKind::Range { start: 0, len: total_len },
         budget,
     )?;
+    let shared_index = SharedIndex::try_new_funded(index)?;
     let replay_df = {
-        let mut scope = budget.scope();
-        let (col_names, col_data) = {
-            let mut sink = scope.sink("raw checkpoint replay frame");
-            let mut col_names = sink.vec::<String>(cp.raw.len())?;
-            let mut col_data = sink.vec::<Column>(cp.raw.len())?;
-            for (cname, raw_col) in cp.raw.iter() {
-                let tail_col = rows_df.column(cname)?;
-                let joined = volas_core::column::join::join_segments_in(
-                    &[
-                        volas_core::column::ColumnSegment::Slice(raw_col, 0..raw_len),
-                        volas_core::column::ColumnSegment::Slice(tail_col, tail_rel..tail_rel + tail_len),
-                    ],
-                    &mut sink,
-                )?;
-                col_names.try_push(cname.clone(), &mut sink)?;
-                col_data.try_push(joined, &mut sink)?;
-            }
-            (col_names, col_data)
+        let mut res = budget.try_reserve(0, "raw checkpoint replay frame")?;
+        let mut col_names = try_alloc_exact_vec::<String>(
+            cp.raw.len(),
+            &mut res,
+            "raw checkpoint replay frame",
+        )?;
+        let mut col_data = try_alloc_exact_vec::<Column>(
+            cp.raw.len(),
+            &mut res,
+            "raw checkpoint replay frame",
+        )?;
+        for (cname, raw_col) in cp.raw.iter() {
+            let tail_col = rows_df.column(cname)?;
+            let joined = Column::join_segments_funded(
+                &[
+                    (raw_col, 0, raw_len),
+                    (tail_col, tail_rel, tail_rel + tail_len),
+                ],
+                0,
+                &mut res,
+            )?;
+            let mut name_buf =
+                try_alloc_exact_string(cname.len(), &mut res, "raw checkpoint replay frame")?;
+            name_buf.push_str(cname);
+            col_names.push(name_buf);
+            col_data.push(joined);
+        }
+        let cols_bytes = (col_data.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Column>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let cols_hold = if cols_bytes == 0 {
+            MemoryHold::empty()
+        } else {
+            res.carve_retained(cols_bytes, "raw checkpoint replay frame")?
+                .into_hold()?
         };
-        let df = volas_core::DataFrame::from_admitted_parts(col_names, col_data, index, &mut scope)?;
-        scope.commit();
-        df
+        volas_core::DataFrame::try_from_funded_parts(
+            col_names,
+            col_data,
+            cols_hold,
+            shared_index,
+            Some(total_len),
+            &mut res,
+            budget,
+        )?
     };
     let replay_frame = Frame::new(&replay_df)
         .with_origin(cp_end.saturating_sub(raw_len))
@@ -363,19 +363,12 @@ fn replay_from_raw_checkpoint(
             tail
         } else {
             let existing = ctx.live.frame().column(ctx.name)?;
-            let mut scope = budget.scope();
-            let joined = {
-                let mut sink = scope.sink("rebind column join");
-                volas_core::column::join::join_segments_in(
-                    &[
-                        volas_core::column::ColumnSegment::Slice(existing, 0..from),
-                        volas_core::column::ColumnSegment::Slice(&tail, 0..tail.len()),
-                    ],
-                    &mut sink,
-                )?
-            };
-            scope.commit();
-            joined
+            let mut res = budget.try_reserve(0, "rebind column join")?;
+            Column::join_segments_funded(
+                &[(existing, 0, from), (&tail, 0, tail.len())],
+                0,
+                &mut res,
+            )?
         };
         CacheChange::Rebind(CacheRebind {
             previous_binding_key: Arc::clone(&ctx.meta.binding_key),
@@ -408,7 +401,7 @@ fn replay_from_state_or_restart(
     ctx: &RefreshContext<'_>,
     rows_frame: Frame<'_>,
     nearest: Option<&crate::live::Checkpoint>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<CacheChange, ServiceError> {
     let rows_origin = rows_frame.origin();
     let (capture_start, initial_state, new_since) = match nearest {
@@ -427,15 +420,16 @@ fn replay_from_state_or_restart(
         rows_frame.data(),
         ctx.meta.directive.node(),
         capture_rows,
+        "directive output",
         budget,
     )?;
     let schedule = AnchorSchedule::new(&ctx.meta.directive);
     let marks = if ctx.meta.reach.history.recursive() && ctx.end > capture_start {
         schedule
-            .marks_in_budget(new_since, capture_start, ctx.end.saturating_sub(1), budget)
+            .marks(new_since, capture_start, ctx.end.saturating_sub(1), budget)
             .map_err(ServiceError::execution)?
     } else {
-        volas_core::materialization::AdmittedVec::empty()
+        crate::exec_resume::plan::AnchorMarks::empty()
     };
 
     let captured = match states::capture_directive(
@@ -518,19 +512,12 @@ fn replay_from_state_or_restart(
             tail
         } else {
             let existing = ctx.live.frame().column(ctx.name)?;
-            let mut scope = budget.scope();
-            let joined = {
-                let mut sink = scope.sink("rebind column join");
-                volas_core::column::join::join_segments_in(
-                    &[
-                        volas_core::column::ColumnSegment::Slice(existing, 0..from),
-                        volas_core::column::ColumnSegment::Slice(&tail, 0..tail.len()),
-                    ],
-                    &mut sink,
-                )?
-            };
-            scope.commit();
-            joined
+            let mut res = budget.try_reserve(0, "rebind column join")?;
+            Column::join_segments_funded(
+                &[(existing, 0, from), (&tail, 0, tail.len())],
+                0,
+                &mut res,
+            )?
         };
         Ok(CacheChange::Rebind(CacheRebind {
             previous_binding_key: Arc::clone(&ctx.meta.binding_key),
@@ -597,7 +584,7 @@ impl<'a> RefreshContext<'a> {
 fn nearest_replay_checkpoint(
     ctx: &RefreshContext<'_>,
     rows_frame: Frame<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<crate::replay::ReplayPoint>, ServiceError> {
     if ctx.meta.lost.is_some() {
         return Ok(None);
@@ -621,7 +608,7 @@ fn nearest_replay_checkpoint(
 pub(crate) fn prepare_refresh_change(
     live: &LiveFrame,
     name: &str,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<Option<CacheChange>, ServiceError> {
     let Some(ctx) = RefreshContext::prepare(live, name)? else {
         return Ok(None);

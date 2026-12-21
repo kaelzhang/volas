@@ -1,5 +1,6 @@
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_core::budget::{MemoryBudget, ReservationHashSet};
+use volas_core::{Column, DataFrame};
 
 use crate::live::{ContinuationError, LiveFrame, ServiceError};
 use crate::{bind_live_frame, parse};
@@ -22,7 +23,8 @@ fn volasct1_roundtrip_and_corruption_rejection() {
     assert!(encoded.as_bytes().starts_with(b"VOLASCT1"));
 
     // Valid restore succeeds and continues identically.
-    let restored = LiveFrame::restore(live.frame().clone(), encoded.as_bytes(), &mut budget).unwrap();
+    let restored =
+        LiveFrame::restore(live.frame().clone(), encoded.as_bytes(), &mut budget).unwrap();
     assert_eq!(restored.height(), live.height());
     assert!(restored.is_computed("ema:3"));
 
@@ -64,7 +66,7 @@ fn volasct1_roundtrip_and_corruption_rejection() {
 
 #[test]
 fn streaming_column_digest_matches_encode_record_for_all_dtypes_and_stays_within_tight_cap() {
-    use volas_core::{Column, DataFrame, MemoryBudget, Validity};
+    use volas_core::{Column, DataFrame, Validity};
 
     let cols = [
         Column::from_f64_buffer(
@@ -100,31 +102,31 @@ fn streaming_column_digest_matches_encode_record_for_all_dtypes_and_stays_within
         Column::str(vec!["alpha".into(), "".into(), "utf8-π".into(), "x".into()]),
     ];
 
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    {
-        let mut sink = scope.sink("digest parity");
-        for col in &cols {
-            let mut buf = sink.vec::<u8>(0).unwrap();
-            col.encode_record(&mut buf, &mut sink).unwrap();
-            assert_eq!(
-                super::column_digest(col),
-                super::envelope_digest(buf.as_slice()),
-                "streaming digest mismatch for {:?}",
-                col.dtype()
-            );
-        }
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "digest parity").unwrap();
+    for col in &cols {
+        let mut buf = Vec::new();
+        col.encode_record_funded(&mut buf, &mut res).unwrap();
+        assert_eq!(
+            super::column_digest(col),
+            super::envelope_digest(buf.as_slice()),
+            "streaming digest mismatch for {:?}",
+            col.dtype()
+        );
+        let cap = buf.capacity() as u64;
+        drop(buf);
+        res.shrink(cap);
     }
-    scope.commit();
+    drop(res);
 
     // 8,000-row 1-column frame must encode under a 96 KiB cap without double-charging resident bytes.
     let values: Vec<f64> = (0..8_000).map(|i| i as f64).collect();
     let df = DataFrame::new(vec!["close".into()], vec![Column::f64(values)], None).unwrap();
     let live = LiveFrame::new(df).unwrap();
-    let (tight_handle, mut tight) = volas_core::materialization::test_support::capped_budget(98_304);
+    let mut tight = MemoryBudget::with_cap_and_quantum(98_304, 1);
     let encoded = live.encode_continuation(&mut tight).unwrap();
     assert!(encoded.as_bytes().len() < 1024);
-    assert!(tight_handle.committed() < 2048);
+    assert!(tight.report().reserved_bytes < 2048);
 }
 
 #[test]
@@ -152,26 +154,30 @@ fn encode_continuation_preflights_shared_lead_columns_before_allocation() {
     // ma:7 retains 6 lead rows (2 * 6 >= 10), so lead shares the 10-row columns zero-copy.
     let sub = live.slice_rows(nrows - 1, nrows, &mut setup).unwrap();
     // 8 shared columns * 6 lead rows * 16 KiB = ~768 KiB > 256 KiB cap, while 1 column alone fits.
-    let (tight_handle, mut tight) = volas_core::materialization::test_support::capped_budget(256 * 1024);
+    let mut tight = MemoryBudget::with_cap(256 * 1024);
     let err = sub
         .encode_continuation(&mut tight)
         .err()
         .expect("shared lead encoding should be refused before allocation");
-    assert!(matches!(err, ServiceError::Core(volas_core::VolasError::Memory(_))), "{err:?}");
-    assert_eq!(tight_handle.committed(), 0);
+    assert!(
+        matches!(err, ServiceError::Core(volas_core::VolasError::Memory(_))),
+        "{err:?}"
+    );
+    assert_eq!(tight.report().reserved_bytes, 0);
 }
 
 #[test]
 fn decode_empty_lead_with_large_lead_rows_does_not_charge_phantom_f64_bytes() {
     let df = DataFrame::new(vec![], vec![], None).unwrap();
-    let mut setup = MemoryBudget::tracked();
-    let computed: volas_core::materialization::AdmittedHashSet<String> = setup.scope().sink("test computed").hash_set(0).unwrap();
+    let setup = MemoryBudget::tracked();
+    let computed =
+        ReservationHashSet::<String>::try_with_capacity(0, &setup, "test computed").unwrap();
     // Payload encodes count = 0 lead columns while lead_rows = 1_000_000.
     let payload = 0u64.to_le_bytes();
-    let (handle, mut tight) = volas_core::materialization::test_support::capped_budget(1024);
-    let lead = super::decode::decode_lead_columns(&df, &computed, 1_000_000, &payload, &mut tight)
+    let tight = MemoryBudget::with_cap_and_quantum(1024, 1);
+    let lead = super::decode::decode_lead_columns(&df, &computed, 1_000_000, &payload, &tight)
         .expect("empty Lead holds no f64 buffers and must not fail under tight cap")
         .expect("lead_rows > 0 produces Some(Lead)");
     assert_eq!(lead.len(), 1_000_000);
-    assert_eq!(handle.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
 }

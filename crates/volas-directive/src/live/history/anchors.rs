@@ -1,7 +1,9 @@
 //! Sorted periodic checkpoint anchors owned by a cached computed column.
 
-use volas_core::materialization::{AdmittedArc, AdmittedVec, AllocSink, AllocationOwner, BudgetScope};
-use volas_core::Result;
+use volas_core::budget::{
+    try_alloc_exact_vec, MemoryHold, MemoryReservation, OwnerDescriptor,
+};
+use volas_core::{Result, VolasError};
 
 use super::{Checkpoint, CheckpointRef};
 
@@ -11,8 +13,9 @@ pub(crate) const ANCHOR_SPACING: usize = 256;
 /// Periodic checkpoint anchors stored in ascending `at` order.
 #[derive(Debug, Default)]
 pub(crate) struct Anchors {
+    // Field order is load-bearing: `points` drops strictly before `_hold` (AR7 §5.2).
     points: Vec<CheckpointRef>,
-    _owner: Option<AllocationOwner>,
+    _hold: MemoryHold,
 }
 
 /// Read-only borrowed view over a column's anchors.
@@ -35,7 +38,7 @@ impl<'a> AnchorView<'a> {
     /// Nearest anchor with `point.at <= at`.
     pub(crate) fn nearest(&self, at: usize) -> Option<CheckpointRef> {
         let idx = self.points.partition_point(|p| p.at <= at);
-        idx.checked_sub(1).map(|i| AdmittedArc::clone(&self.points[i]))
+        idx.checked_sub(1).map(|i| self.points[i].clone())
     }
 }
 
@@ -65,35 +68,41 @@ impl Anchors {
         self.view().nearest(at)
     }
 
-    pub(crate) fn fork_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(crate) fn fork_in(&self, res: &mut MemoryReservation) -> Result<Self> {
         if self.points.is_empty() {
             return Ok(Self::default());
         }
-        let mut vec: AdmittedVec<CheckpointRef> = sink.vec(self.points.len())?;
+        let mut points =
+            try_alloc_exact_vec::<CheckpointRef>(self.points.len(), res, "checkpoint anchors")?;
         for point in &self.points {
-            vec.try_push(AdmittedArc::clone(point), sink)?;
+            points.push(point.clone());
         }
-        let (points, owner) = vec.into_parts();
+        let bytes = vec_bytes(&points);
+        let hold = res.carve_retained(bytes, "checkpoint anchors")?.into_hold()?;
         Ok(Self {
             points,
-            _owner: Some(owner),
+            _hold: hold,
         })
     }
 
-    pub(crate) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        if let Some(owner) = &self._owner {
-            owner.admit_in(scope)?;
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        let bytes = vec_bytes(&self.points);
+        if bytes > 0 {
+            push_owner(
+                out,
+                OwnerDescriptor::from_hold(self.points.as_ptr().addr(), &self._hold, bytes),
+            )?;
         }
         for point in &self.points {
-            point.owner().admit_in(scope)?;
-            point.admit_storage_in(scope)?;
+            push_owner(out, point.descriptor())?;
+            point.collect_owners(out)?;
         }
         Ok(())
     }
 
     pub(crate) fn from_checkpoints(
         incoming: Vec<Checkpoint>,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
         if incoming.is_empty() {
             return Ok(Self::default());
@@ -101,50 +110,76 @@ impl Anchors {
         let mut sorted: Vec<Checkpoint> = incoming;
         sorted.sort_by_key(|p| p.at);
         sorted.dedup_by_key(|p| p.at);
-        let mut vec: AdmittedVec<CheckpointRef> = sink.vec(sorted.len())?;
+        let mut points =
+            try_alloc_exact_vec::<CheckpointRef>(sorted.len(), res, "checkpoint anchors")?;
+        let bytes = vec_bytes(&points);
         for point in sorted {
-            let arc = sink.arc(point)?;
-            vec.try_push(arc, sink)?;
+            match point.try_new_ref(res, "checkpoint anchor") {
+                Ok(cp_ref) => points.push(cp_ref),
+                Err(err) => {
+                    drop(points);
+                    res.shrink(bytes);
+                    return Err(err);
+                }
+            }
         }
-        let (points, owner) = vec.into_parts();
+        let hold = res.carve_retained(bytes, "checkpoint anchors")?.into_hold()?;
         Ok(Self {
             points,
-            _owner: Some(owner),
+            _hold: hold,
         })
     }
 
     pub(crate) fn merge_in(
         &mut self,
         incoming: Vec<Checkpoint>,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<()> {
         if incoming.is_empty() {
             return Ok(());
         }
-        let mut combined: AdmittedVec<CheckpointRef> =
-            sink.vec(self.points.len() + incoming.len())?;
-        for point in &self.points {
-            combined.try_push(AdmittedArc::clone(point), sink)?;
-        }
-        for point in incoming {
-            let arc = sink.arc(point)?;
-            combined.try_push(arc, sink)?;
-        }
-        combined.as_mut_slice().sort_by_key(|p| p.at);
-        let (combined_vec, _combined_owner) = combined.into_parts();
-        // Keep the latest entry for any duplicate coordinate.
-        let mut vec: AdmittedVec<CheckpointRef> = sink.vec(combined_vec.len())?;
-        for point in combined_vec {
-            if vec.as_slice().last().is_some_and(|last| last.at == point.at) {
-                *vec.as_mut_slice().last_mut().unwrap() = point;
-            } else {
-                vec.try_push(point, sink)?;
+        let mut combined = try_alloc_exact_vec::<CheckpointRef>(
+            self.points.len() + incoming.len(),
+            res,
+            "checkpoint anchors",
+        )?;
+        let combined_bytes = vec_bytes(&combined);
+        let build_res = (|| -> Result<(Vec<CheckpointRef>, MemoryHold)> {
+            for point in &self.points {
+                combined.push(point.clone());
             }
-        }
-        drop(_combined_owner);
-        let (points, owner) = vec.into_parts();
-        self.points = points;
-        self._owner = Some(owner);
+            for point in incoming {
+                let cp_ref = point.try_new_ref(res, "checkpoint anchor")?;
+                combined.push(cp_ref);
+            }
+            combined.sort_by_key(|p| p.at);
+            let mut next =
+                try_alloc_exact_vec::<CheckpointRef>(combined.len(), res, "checkpoint anchors")?;
+            let next_bytes = vec_bytes(&next);
+            for point in combined.drain(..) {
+                if next.last().is_some_and(|last| last.at == point.at) {
+                    *next.last_mut().unwrap() = point;
+                } else {
+                    next.push(point);
+                }
+            }
+            let hold = match res.carve_retained(next_bytes, "checkpoint anchors") {
+                Ok(carved) => carved.into_hold()?,
+                Err(err) => {
+                    drop(next);
+                    res.shrink(next_bytes);
+                    return Err(err);
+                }
+            };
+            Ok((next, hold))
+        })();
+        drop(combined);
+        res.shrink(combined_bytes);
+        let (next, next_hold) = build_res?;
+        // Drop old backing Vec strictly before refunding its old MemoryHold (AR7 §5.2).
+        let old_points = std::mem::replace(&mut self.points, next);
+        drop(old_points);
+        self._hold = next_hold;
         Ok(())
     }
 
@@ -166,6 +201,21 @@ impl Anchors {
     pub(crate) fn clear(&mut self) {
         self.points.clear();
         self.points.shrink_to_fit();
-        self._owner = None;
+        self._hold = MemoryHold::empty();
     }
+}
+
+#[inline]
+fn vec_bytes(vec: &Vec<CheckpointRef>) -> u64 {
+    (vec.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<CheckpointRef>() as u128)
+        .min(u64::MAX as u128) as u64
+}
+
+#[inline]
+fn push_owner(out: &mut Vec<OwnerDescriptor>, desc: OwnerDescriptor) -> Result<()> {
+    out.try_reserve(1)
+        .map_err(|_| VolasError::allocator_failure(1, "anchor owner descriptors"))?;
+    out.push(desc);
+    Ok(())
 }

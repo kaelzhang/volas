@@ -1,5 +1,6 @@
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, DataFrame, MemoryBudget, Validity};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Validity};
 use volas_directive::{bind_live_frame, parse, LiveFrame};
 
 fn prices(start: usize, end: usize) -> DataFrame {
@@ -53,7 +54,7 @@ fn unit_period_averages_have_the_same_bounded_history_with_joint_missing_inputs(
     };
     for (clock, at_nine) in [(Clock::Observations, Some(9.0)), (Clock::Positions, None)] {
         for name in ["ma:1,0@(midprice:2)", "ma:1,1@(midprice:2)"] {
-            let mut budget = MemoryBudget::with_cap(2 << 20);
+            let mut budget = MemoryBudget::with_cap_and_quantum(2 << 20, 4096);
             let options = IndicatorOptions { window_clock: clock, ..Default::default() };
             let mut live = LiveFrame::bounded(ohlc(0, 3), 1, &[name], options, &mut budget).unwrap();
             for row in 3..12 {
@@ -84,21 +85,17 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
     };
     let mut baseline = None;
     for gap in [16, 128, 512] {
-        let budget_handle = volas_core::BudgetLedgerHandle::with_cap(4 << 20);
-        let mut budget = budget_handle.open_budget();
+        let mut budget = MemoryBudget::with_cap_and_quantum(4 << 20, 1);
         let seed = data(&[Some(3.0), Some(1.0), Some(9.0), Some(5.0), None], &[0.0; 5]);
         let mut frame = LiveFrame::bounded(seed, 1, &[name], Default::default(), &mut budget).unwrap();
         for _ in 0..gap {
             frame.append_folded(&data(&[None, None], &[1.0, 0.0]), true, &mut budget).unwrap();
             frame.refresh_cached(Some(name), &mut budget).unwrap();
         }
-        let committed = budget_handle.committed();
+        let committed = budget.report().reserved_bytes;
         let snapshot = frame.encode_continuation(&mut budget).unwrap();
-        // AR6 (M19 / V-08 / V-11) admitted LiveFrame's fixed metadata containers onto the
-        // ledger (~2,950 B independent of gap count: AdmittedHashMap<Arc<str>, ComputedMeta>
-        // ~1,804 B + Lead AdmittedArc<AdmittedHashMap<String, Column>> ~620 B + CheckpointRef
-        // AdmittedArc ~120 B + SourceDirectory AdmittedVec<GenerationSpan> ~400 B), raising
-        // the fixed per-frame footprint from ~2.6 KiB (a521e005) to ~5.6 KiB.
+        // LiveFrame's fixed per-frame metadata footprint (computed entries, lead map,
+        // checkpoint refs, and source directory) is independent of gap count (~5.6 KiB).
         assert!(committed < 7168, "{gap} gaps retained {committed} bytes");
         if let Some(base) = baseline {
             assert!(
@@ -109,7 +106,7 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
         } else {
             baseline = Some(committed);
         }
-        let physical = frame.frame().try_clone_in_budget(&mut budget).unwrap();
+        let physical = frame.frame().try_clone_funded(&budget).unwrap();
         let restored = LiveFrame::restore(physical, snapshot.as_bytes(), &mut budget).unwrap();
         assert_eq!(restored.origin(), frame.origin());
         assert_eq!(restored.visible_view().height(), frame.visible_view().height());

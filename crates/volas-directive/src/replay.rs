@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 
-use volas_core::{MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::VolasError;
 
 use crate::exec::ExecResult;
 use crate::exec_resume::history;
@@ -40,7 +41,7 @@ pub(crate) fn usable_boundary<'a>(
     node: &Ast,
     since: usize,
     point: &'a Checkpoint,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<Cow<'a, Checkpoint>>> {
     if point.binding().covered.end < frame.origin() {
         return Ok(None);
@@ -75,12 +76,12 @@ pub(crate) struct ReplayHistory<'a> {
 impl ReplayHistory<'_> {
     /// Stage a checkpoint at absolute row `at` (inclusive), reusing the nearest
     /// valid anchor or checkpoint when available.
-    pub(crate) fn stage_at_in_budget(
+    pub(crate) fn stage_at(
         &self,
         rows: Frame<'_>,
         target: Frame<'_>,
         at: usize,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> ExecResult<Option<StagedCheckpoint>> {
         let Some(last_row) = (target.origin() + target.height()).checked_sub(1) else {
             return Ok(None);
@@ -131,7 +132,7 @@ impl ReplayHistory<'_> {
         let from_cp = anchor.as_deref();
         let start = from_cp.map_or(self.since, |cp| cp.binding().covered.end);
         let stop = end.min(last_row);
-        let marks = schedule.marks_in_budget(self.since, start, stop, budget)?;
+        let marks = schedule.marks(self.since, start, stop, budget)?;
 
         if let Some(cp) = from_cp {
             if let Some((_, point, anchors)) =
@@ -174,9 +175,9 @@ impl ReplayHistory<'_> {
         &self,
         frame: Frame<'_>,
         at: usize,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> ExecResult<Option<ReplayPoint>> {
-        let candidate = |cp: CheckpointRef, budget: &mut MemoryBudget| -> ExecResult<Option<ReplayPoint>> {
+        let candidate = |cp: CheckpointRef, budget: &MemoryBudget| -> ExecResult<Option<ReplayPoint>> {
             if cp.at > at || cp.binding().covered.end < frame.origin() {
                 return Ok(None);
             }
@@ -210,7 +211,8 @@ impl ReplayHistory<'_> {
 
 #[cfg(test)]
 mod tests {
-    use volas_core::{Column, DataFrame, MemoryBudget};
+    use volas_core::budget::MemoryBudget;
+    use volas_core::{Column, DataFrame};
 
     use crate::LiveFrame;
 

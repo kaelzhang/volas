@@ -1,7 +1,8 @@
 //! Initial cache installation for a newly requested bound directive column.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::VolasError;
 
 use crate::exec_resume::history;
 use crate::exec_resume::plan::AnchorSchedule;
@@ -20,7 +21,7 @@ pub(crate) fn prepare_install_change(
     live: &LiveFrame,
     directive: &Ast,
     options: IndicatorOptions,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<CacheInstall, ServiceError> {
     let bound = crate::live::bind_for_live(live, directive)?.into_owned();
     let reach = crate::lookback::reach(&bound);
@@ -55,14 +56,20 @@ pub(crate) fn prepare_install_change(
     };
     let eval_height = end - eval_origin;
     frame.check_computed_positions().map_err(ServiceError::execution)?;
-    crate::exec::preflight_directive_output(frame.data(), bound.node(), eval_height, budget)?;
+    crate::exec::preflight_directive_output(
+        frame.data(),
+        bound.node(),
+        eval_height,
+        "directive output",
+        budget,
+    )?;
     let schedule = AnchorSchedule::new(&bound);
     let marks = if reach.history.recursive() && eval_height > 0 {
         schedule
-            .marks_in_budget(eval_origin, eval_origin, end.saturating_sub(1), budget)
+            .marks(eval_origin, eval_origin, end.saturating_sub(1), budget)
             .map_err(ServiceError::execution)?
     } else {
-        volas_core::materialization::AdmittedVec::empty()
+        crate::exec_resume::plan::AnchorMarks::empty()
     };
 
     let captured = match states::capture_directive(

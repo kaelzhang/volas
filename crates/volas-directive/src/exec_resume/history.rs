@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use volas_core::column::ColumnSegment;
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::budget::{try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget};
+use volas_core::{Column, Result, VolasError};
 
 use crate::exec::ExecResult;
 use crate::live::state_buffer::CarriedState;
@@ -137,7 +137,7 @@ pub(crate) fn checkpoint_raw(
     end: usize,
     phase: CheckpointPhase,
     prior: Option<&Checkpoint>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> Result<Option<Checkpoint>> {
     let limit = raw_checkpoint_limit(node);
     if limit == 0 || end <= since || end > frame.origin() + frame.height() {
@@ -175,9 +175,9 @@ pub(crate) fn checkpoint_raw(
     let omit_nan = frame.options().nan_policy == volas_core::NanPolicy::Omit;
     let omit_non_finite = omit_nan && node_omits_non_finite(node.node());
 
-    let mut raw = Vec::with_capacity(names.len());
     if observations {
-        let mut picked = Vec::with_capacity(keep);
+        let mut res = budget.try_reserve(0, "raw checkpoint bytes")?;
+        let mut picked = try_alloc_exact_vec::<usize>(keep, &mut res, "raw checkpoint bytes")?;
         let mut truncated = scan_start_abs > expected_start;
         for r in (rel_start..rel_end).rev() {
             if row_participates(&cols, r, omit_nan, omit_non_finite) {
@@ -200,38 +200,59 @@ pub(crate) fn checkpoint_raw(
         if dormant_mavp && truncated {
             return Err(dormant_mavp_err());
         }
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("raw checkpoint bytes");
+        let mut raw = try_alloc_exact_vec::<(String, Column)>(
+            names.len(),
+            &mut res,
+            "raw checkpoint bytes",
+        )?;
         for (name, col) in names.into_iter().zip(cols) {
             let prior_col = prior_raw.and_then(|cp| {
                 cp.raw.iter().find(|(n, _)| n == &name).map(|(_, c)| c)
             });
-            let mut segments: Vec<ColumnSegment<'_>> = Vec::with_capacity(picked.len() + 1);
+            let mut segments = try_alloc_exact_vec::<(&Column, usize, usize)>(
+                picked.len() + 1,
+                &mut res,
+                "raw checkpoint bytes",
+            )?;
             if need_prior > 0 {
                 if let Some(pcol) = prior_col {
                     let take = need_prior.min(pcol.len());
                     if take > 0 {
-                        segments.push(ColumnSegment::Slice(pcol, pcol.len() - take..pcol.len()));
+                        segments.push((pcol, pcol.len() - take, pcol.len()));
                     }
                 }
             }
             for &r in &picked {
-                segments.push(ColumnSegment::Slice(col, r..r + 1));
+                segments.push((col, r, r + 1));
             }
             let slice = if segments.is_empty() {
-                volas_core::column::join::join_segments_in(
-                    &[ColumnSegment::Slice(col, 0..0)],
-                    &mut sink,
-                )?
+                col.slice_funded(0, 0, 0, &mut res)
             } else {
-                volas_core::column::join::join_segments_in(&segments, &mut sink)?
+                Column::join_segments_funded(&segments, 0, &mut res)
             };
-            raw.push((name, slice));
+            let seg_bytes = (segments.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<(&Column, usize, usize)>() as u128)
+                .min(u64::MAX as u128) as u64;
+            drop(segments);
+            res.shrink(seg_bytes);
+            let slice = slice?;
+            let mut name_buf =
+                try_alloc_exact_string(name.len(), &mut res, "raw checkpoint bytes")?;
+            name_buf.push_str(&name);
+            raw.push((name_buf, slice));
         }
-        drop(sink);
+        let picked_bytes = (picked.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<usize>() as u128)
+            .min(u64::MAX as u128) as u64;
+        drop(picked);
+        res.shrink(picked_bytes);
         let binding = source_binding(frame, node, since, since..end, phase)?;
-        let checkpoint = Checkpoint::with_raw(binding, raw)?;
-        scope.commit();
+        let raw_bytes = (raw.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<(String, Column)>() as u128)
+            .saturating_add(raw.iter().map(|(s, _)| s.capacity() as u128).sum::<u128>())
+            .min(u64::MAX as u128) as u64;
+        let raw_res = res.carve_retained(raw_bytes, "raw checkpoint bytes")?;
+        let checkpoint = Checkpoint::with_raw_funded(binding, raw, raw_res)?;
         Ok(Some(checkpoint))
     } else {
         if dormant_mavp && end - since > keep {
@@ -251,8 +272,12 @@ pub(crate) fn checkpoint_raw(
                     return Ok(None);
                 }
             }
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("raw checkpoint bytes");
+            let mut res = budget.try_reserve(0, "raw checkpoint bytes")?;
+            let mut raw = try_alloc_exact_vec::<(String, Column)>(
+                names.len(),
+                &mut res,
+                "raw checkpoint bytes",
+            )?;
             for (name, col) in names.into_iter().zip(cols) {
                 let pcol = pcp
                     .raw
@@ -260,35 +285,49 @@ pub(crate) fn checkpoint_raw(
                     .find(|(n, _)| n == &name)
                     .map(|(_, c)| c)
                     .expect("validated prior column");
-                let slice = volas_core::column::join::join_segments_in(
+                let slice = Column::join_segments_funded(
                     &[
-                        ColumnSegment::Slice(pcol, pcol.len() - need_prior..pcol.len()),
-                        ColumnSegment::Slice(col, 0..rel_end),
+                        (pcol, pcol.len() - need_prior, pcol.len()),
+                        (col, 0, rel_end),
                     ],
-                    &mut sink,
+                    0,
+                    &mut res,
                 )?;
-                raw.push((name, slice));
+                let mut name_buf =
+                    try_alloc_exact_string(name.len(), &mut res, "raw checkpoint bytes")?;
+                name_buf.push_str(&name);
+                raw.push((name_buf, slice));
             }
-            drop(sink);
             let binding = source_binding(frame, node, since, since..end, phase)?;
-            let checkpoint = Checkpoint::with_raw(binding, raw)?;
-            scope.commit();
+            let raw_bytes = (raw.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<(String, Column)>() as u128)
+                .saturating_add(raw.iter().map(|(s, _)| s.capacity() as u128).sum::<u128>())
+                .min(u64::MAX as u128) as u64;
+            let raw_res = res.carve_retained(raw_bytes, "raw checkpoint bytes")?;
+            let checkpoint = Checkpoint::with_raw_funded(binding, raw, raw_res)?;
             return Ok(Some(checkpoint));
         }
         let phys_start = start - frame.origin();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("raw checkpoint bytes");
+        let mut res = budget.try_reserve(0, "raw checkpoint bytes")?;
+        let mut raw = try_alloc_exact_vec::<(String, Column)>(
+            names.len(),
+            &mut res,
+            "raw checkpoint bytes",
+        )?;
         for (name, col) in names.into_iter().zip(cols) {
-            let slice = volas_core::column::join::join_segments_in(
-                &[ColumnSegment::Slice(col, phys_start..rel_end)],
-                &mut sink,
-            )?;
-            raw.push((name, slice));
+            let slice = col.slice_funded(phys_start, rel_end, 0, &mut res)?;
+            let mut name_buf =
+                try_alloc_exact_string(name.len(), &mut res, "raw checkpoint bytes")?;
+            name_buf.push_str(&name);
+            raw.push((name_buf, slice));
         }
-        drop(sink);
         let binding = source_binding(frame, node, since, start..end, phase)?;
-        let checkpoint = Checkpoint::with_raw(binding, raw)?;
-        scope.commit();
+        let raw_bytes = (raw.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<(String, Column)>() as u128)
+            .saturating_add(raw.iter().map(|(s, _)| s.capacity() as u128).sum::<u128>())
+            .min(u64::MAX as u128) as u64;
+        let raw_res = res.carve_retained(raw_bytes, "raw checkpoint bytes")?;
+        let checkpoint = Checkpoint::with_raw_funded(binding, raw, raw_res)?;
         Ok(Some(checkpoint))
     }
 }
@@ -334,7 +373,7 @@ pub(crate) fn replay_state_to(
     end: usize,
     since: usize,
     marks: &[usize],
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<(Column, Checkpoint, Vec<Checkpoint>)>> {
     let Some(initial) = from.state.as_deref() else {
         return Ok(None);

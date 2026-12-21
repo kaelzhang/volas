@@ -28,15 +28,14 @@ fn borrowed_batch_matches_evaluate_node_and_admits_its_output() {
             let node = parse(expr).unwrap();
             let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
             let view = Frame::new(&df).with_origin(391).with_options(options);
-            let (short_handle, mut short) =
-                volas_core::materialization::test_support::capped_budget(1);
-            let rejected = execute_borrowed_batch(view, bound.node(), &mut short).unwrap();
+            let short = MemoryBudget::with_cap(1);
+            let rejected = execute_borrowed_batch(view, bound.node(), &short).unwrap();
             assert!(matches!(rejected, Err(VolasError::Memory(_))), "{expr}");
-            assert_eq!(short_handle.committed(), 0, "{expr}");
+            assert_eq!(short.report().reserved_bytes, 0, "{expr}");
 
             let direct = execute(&df, &bound, options).unwrap();
-            let mut budget = MemoryBudget::tracked();
-            let evaluated = evaluate_node(Frame::new(&df).with_options(options), bound.node(), &mut budget).unwrap();
+            let budget = MemoryBudget::tracked();
+            let evaluated = evaluate_node(Frame::new(&df).with_options(options), bound.node(), &budget).unwrap();
             assert_eq!(direct.validity(), evaluated.validity(), "{expr}");
             assert!(direct.as_f64().unwrap().iter().map(|v| v.to_bits())
                 .eq(evaluated.as_f64().unwrap().iter().map(|v| v.to_bits())), "{expr}");
@@ -48,11 +47,11 @@ fn borrowed_batch_matches_evaluate_node_and_admits_its_output() {
 fn borrowed_batch_leaves_other_inputs_and_errors_to_general_evaluation() {
     let df = frame(Column::f64(vec![1.0, 2.0, 4.0, 5.0]));
     let view = Frame::new(&df);
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     for expr in ["ma:3,7", "ema:2@(close + 1)", "sum:2@(ma:2)", "sum:2@missing", "sum:2 + 1", "beta:2@close,open"] {
         let node = parse(expr).unwrap();
         let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-        assert!(execute_borrowed_batch(view, bound.node(), &mut budget).is_none(), "{expr}");
+        assert!(execute_borrowed_batch(view, bound.node(), &budget).is_none(), "{expr}");
     }
     assert!(matches!(parse("sum:0"), Err(crate::DirectiveError::Directive(_))));
     assert!(matches!(parse("sum:2@close,open"), Err(crate::DirectiveError::Directive(_))));
@@ -80,7 +79,7 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
         let df = frame(close);
         let node = parse("sum:2").unwrap();
         let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-        assert!(execute_borrowed_batch(Frame::new(&df), bound.node(), &mut MemoryBudget::tracked()).is_none());
+        assert!(execute_borrowed_batch(Frame::new(&df), bound.node(), &MemoryBudget::tracked()).is_none());
     }
 
     let mut df = crate::live::LiveFrame::new(frame(Column::f64(vec![1.0, 2.0, 4.0]))).unwrap();
@@ -89,7 +88,7 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
     df.install_computed("cached", (*cached).clone(), options, &mut MemoryBudget::tracked()).unwrap();
     let node = parse("sum:2@cached").unwrap();
     let bound = crate::bind_frame(&node, &|name| df.frame().has_column(name)).unwrap();
-    assert!(execute_borrowed_batch(Frame::new(df.frame()).with_source(Some(df.source_view())), bound.node(), &mut MemoryBudget::tracked()).is_none());
+    assert!(execute_borrowed_batch(Frame::new(df.frame()).with_source(Some(df.source_view())), bound.node(), &MemoryBudget::tracked()).is_none());
     assert_eq!(execute(df.frame(), &bound, options).unwrap().get_f64(2), 6.0);
 }
 
@@ -97,7 +96,7 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
 fn sum_evaluates_sliced_and_derived_inputs_under_budget() {
     let df = frame(Column::f64(vec![1.0, 2.0, 4.0, 8.0]));
     let mut budget = MemoryBudget::tracked();
-    let tail = df.slice_rows_in_budget(1, df.height(), volas_core::SliceMode::ReadOnly, &mut budget).unwrap();
+    let tail = df.slice_rows_funded(1, df.height(), volas_core::SliceMode::ReadOnly, &budget).unwrap();
     let options = IndicatorOptions::default();
     for (text, expected) in [("sum:2", 12.0), ("sum:2@(close + 1)", 14.0)] {
         let node = parse(text).unwrap();

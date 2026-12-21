@@ -8,9 +8,11 @@ use std::sync::{
     Arc, OnceLock,
 };
 
-use volas_core::materialization::{AdmittedVec, AllocSink, AllocationOwner, BudgetScope};
+use volas_core::budget::{
+    try_alloc_exact_vec, MemoryHold, MemoryReservation, OwnerDescriptor,
+};
 #[cfg(test)]
-use volas_core::MemoryBudget;
+use volas_core::budget::MemoryBudget;
 use volas_core::{Result, VolasError};
 
 use crate::types::Ast;
@@ -45,7 +47,9 @@ impl SourceGeneration {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let [high, low] = Self::namespace();
         let sequence = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
             .map_err(|_| VolasError::Overflow("source generation sequence exhausted".into()))?;
         Ok(Self([high, low, sequence]))
     }
@@ -59,7 +63,16 @@ pub(crate) struct GenerationSpan {
 
 #[derive(Debug)]
 pub(crate) struct SourceHistory {
-    pub(crate) spans: AdmittedVec<GenerationSpan>,
+    // Field order is load-bearing: `spans` drops strictly before `_hold` (AR7 §5.2).
+    pub(crate) spans: Vec<GenerationSpan>,
+    pub(crate) _hold: MemoryHold,
+}
+
+#[inline]
+fn spans_vec_bytes(spans: &Vec<GenerationSpan>) -> u64 {
+    (spans.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<GenerationSpan>() as u128)
+        .min(u64::MAX as u128) as u64
 }
 
 #[cfg(test)]
@@ -69,11 +82,11 @@ fn generation_at(spans: &[GenerationSpan], absolute: usize) -> Option<SourceGene
     span.rows.contains(&absolute).then_some(span.generation)
 }
 
-fn spans_intersect_vec_in(
+fn spans_intersect_funded(
     spans: &[GenerationSpan],
     range: Range<usize>,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<AdmittedVec<GenerationSpan>> {
+    res: &mut MemoryReservation,
+) -> Result<(Vec<GenerationSpan>, MemoryHold)> {
     let start_idx = spans.partition_point(|span| span.rows.end <= range.start);
     let mut count = 0usize;
     for span in &spans[start_idx..] {
@@ -87,9 +100,9 @@ fn spans_intersect_vec_in(
         }
     }
     if count == 0 {
-        return Ok(AdmittedVec::empty());
+        return Ok((Vec::new(), MemoryHold::empty()));
     }
-    let mut out = sink.vec::<GenerationSpan>(count)?;
+    let mut out = try_alloc_exact_vec::<GenerationSpan>(count, res, "source directory")?;
     for span in &spans[start_idx..] {
         if span.rows.start >= range.end {
             break;
@@ -97,32 +110,22 @@ fn spans_intersect_vec_in(
         let s = span.rows.start.max(range.start);
         let e = span.rows.end.min(range.end);
         if s < e {
-            out.try_push(
-                GenerationSpan {
-                    rows: s..e,
-                    generation: span.generation,
-                },
-                sink,
-            )?;
+            out.push(GenerationSpan {
+                rows: s..e,
+                generation: span.generation,
+            });
         }
     }
-    Ok(out)
+    let bytes = spans_vec_bytes(&out);
+    let hold = res.carve_retained(bytes, "source directory")?.into_hold()?;
+    Ok((out, hold))
 }
 
-fn spans_intersect_in(
-    spans: &[GenerationSpan],
-    range: Range<usize>,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<(Vec<GenerationSpan>, Option<AllocationOwner>)> {
-    let out = spans_intersect_vec_in(spans, range, sink)?;
-    if out.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-    let (vec, owner) = out.into_parts();
-    Ok((vec, Some(owner)))
-}
-
-fn spans_match(directory: &[GenerationSpan], covered: &Range<usize>, proof: &[GenerationSpan]) -> bool {
+fn spans_match(
+    directory: &[GenerationSpan],
+    covered: &Range<usize>,
+    proof: &[GenerationSpan],
+) -> bool {
     let Some(first) = directory.first() else {
         return true;
     };
@@ -198,7 +201,10 @@ impl SourceHistory {
         let mut prior_end = 0;
         let mut covered = retained.start;
         for span in self.spans.as_slice() {
-            if span.rows.is_empty() || span.rows.start < prior_end || span.rows.end > retained.end {
+            if span.rows.is_empty()
+                || span.rows.start < prior_end
+                || span.rows.end > retained.end
+            {
                 return Err(VolasError::Value("invalid source history spans".into()));
             }
             if span.rows.start <= covered {
@@ -207,7 +213,9 @@ impl SourceHistory {
             prior_end = span.rows.end;
         }
         if retained.start > retained.end || covered != retained.end {
-            return Err(VolasError::Value("source history does not cover all retained rows".into()));
+            return Err(VolasError::Value(
+                "source history does not cover all retained rows".into(),
+            ));
         }
         Ok(())
     }
@@ -220,66 +228,56 @@ impl SourceHistory {
 
 #[derive(Debug)]
 pub(super) struct SourceDirectory {
+    // Field order is load-bearing: `spans` drops strictly before `_hold` (AR7 §5.2).
     spans: Vec<GenerationSpan>,
-    owner: Option<AllocationOwner>,
+    _hold: MemoryHold,
 }
 
 impl SourceDirectory {
-    pub(super) fn new_in(rows: Range<usize>, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(super) fn new_in(rows: Range<usize>, res: &mut MemoryReservation) -> Result<Self> {
         if rows.is_empty() {
             return Ok(Self {
                 spans: Vec::new(),
-                owner: None,
+                _hold: MemoryHold::empty(),
             });
         }
-        let mut out = sink.vec::<GenerationSpan>(1)?;
-        out.try_push(
-            GenerationSpan {
-                rows,
-                generation: SourceGeneration::issue()?,
-            },
-            sink,
-        )?;
-        let (spans, owner) = out.into_parts();
-        Ok(Self {
-            spans,
-            owner: Some(owner),
-        })
+        let generation = SourceGeneration::issue()?;
+        let mut spans = try_alloc_exact_vec::<GenerationSpan>(1, res, "source directory")?;
+        spans.push(GenerationSpan { rows, generation });
+        let bytes = spans_vec_bytes(&spans);
+        let hold = res.carve_retained(bytes, "source directory")?.into_hold()?;
+        Ok(Self { spans, _hold: hold })
     }
 
-    pub(super) fn fork_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(super) fn fork_in(&self, res: &mut MemoryReservation) -> Result<Self> {
         if self.spans.is_empty() {
             return Ok(Self {
                 spans: Vec::new(),
-                owner: None,
+                _hold: MemoryHold::empty(),
             });
         }
-        let mut out = sink.vec::<GenerationSpan>(self.spans.len())?;
+        let mut spans =
+            try_alloc_exact_vec::<GenerationSpan>(self.spans.len(), res, "source directory")?;
         for span in &self.spans {
-            out.try_push(span.clone(), sink)?;
+            spans.push(span.clone());
         }
-        let (spans, owner) = out.into_parts();
-        Ok(Self {
-            spans,
-            owner: Some(owner),
-        })
+        let bytes = spans_vec_bytes(&spans);
+        let hold = res.carve_retained(bytes, "source directory")?.into_hold()?;
+        Ok(Self { spans, _hold: hold })
     }
 
-    pub(super) fn from_history_in(
-        history: SourceHistory,
-        _sink: &mut AllocSink<'_, '_>,
-    ) -> Result<Self> {
+    pub(super) fn from_history(history: SourceHistory) -> Self {
         if history.spans.is_empty() {
-            return Ok(Self {
+            drop(history);
+            return Self {
                 spans: Vec::new(),
-                owner: None,
-            });
+                _hold: MemoryHold::empty(),
+            };
         }
-        let (spans, owner) = history.spans.into_parts();
-        Ok(Self {
-            spans,
-            owner: Some(owner),
-        })
+        Self {
+            spans: history.spans,
+            _hold: history._hold,
+        }
     }
 
     pub(super) fn spans(&self) -> &[GenerationSpan] {
@@ -304,10 +302,10 @@ impl SourceDirectory {
         prev_end: usize,
         added: usize,
         last_changed: bool,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<()> {
         if last_changed && prev_end > 0 {
-            self.bump_range_in(prev_end - 1..prev_end, sink)?;
+            self.bump_range_in(prev_end - 1..prev_end, res)?;
         }
         if added > 0 {
             let new_end = prev_end
@@ -325,17 +323,31 @@ impl SourceDirectory {
                 rows: prev_end..new_end,
                 generation,
             };
-            if self.spans.len() < self.spans.capacity() && self.owner.is_some() {
+            if self.spans.len() < self.spans.capacity() && !self._hold.is_empty() {
                 self.spans.push(new_span);
             } else {
-                let mut next = sink.vec::<GenerationSpan>(self.spans.len() + 1)?;
+                let mut next = try_alloc_exact_vec::<GenerationSpan>(
+                    self.spans.len() + 1,
+                    res,
+                    "source directory",
+                )?;
+                let next_bytes = spans_vec_bytes(&next);
+                let next_hold = match res.carve_retained(next_bytes, "source directory") {
+                    Ok(carved) => carved.into_hold()?,
+                    Err(err) => {
+                        drop(next);
+                        res.shrink(next_bytes);
+                        return Err(err);
+                    }
+                };
                 for span in self.spans.drain(..) {
-                    next.try_push(span, sink)?;
+                    next.push(span);
                 }
-                next.try_push(new_span, sink)?;
-                let (spans, owner) = next.into_parts();
-                self.spans = spans;
-                self.owner = Some(owner);
+                next.push(new_span);
+                // Drop old Vec strictly before refunding its old MemoryHold (AR7 §5.2).
+                let old = std::mem::replace(&mut self.spans, next);
+                drop(old);
+                self._hold = next_hold;
             }
         }
         Ok(())
@@ -344,97 +356,99 @@ impl SourceDirectory {
     pub(super) fn bump_range_in(
         &mut self,
         range: Range<usize>,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<()> {
         if range.is_empty() {
             return Ok(());
         }
         let fresh = SourceGeneration::issue()?;
-        let mut next = sink.vec::<GenerationSpan>(self.spans.len() + 2)?;
+        let mut next =
+            try_alloc_exact_vec::<GenerationSpan>(self.spans.len() + 2, res, "source directory")?;
+        let next_bytes = spans_vec_bytes(&next);
+        let next_hold = match res.carve_retained(next_bytes, "source directory") {
+            Ok(carved) => carved.into_hold()?,
+            Err(err) => {
+                drop(next);
+                res.shrink(next_bytes);
+                return Err(err);
+            }
+        };
         let mut inserted = false;
         for span in self.spans.drain(..) {
             if span.rows.end <= range.start {
-                next.try_push(span, sink)?;
+                next.push(span);
             } else if span.rows.start >= range.end {
                 if !inserted {
-                    next.try_push(
-                        GenerationSpan {
-                            rows: range.clone(),
-                            generation: fresh,
-                        },
-                        sink,
-                    )?;
+                    next.push(GenerationSpan {
+                        rows: range.clone(),
+                        generation: fresh,
+                    });
                     inserted = true;
                 }
-                next.try_push(span, sink)?;
+                next.push(span);
             } else {
                 if span.rows.start < range.start {
-                    next.try_push(
-                        GenerationSpan {
-                            rows: span.rows.start..range.start,
-                            generation: span.generation,
-                        },
-                        sink,
-                    )?;
+                    next.push(GenerationSpan {
+                        rows: span.rows.start..range.start,
+                        generation: span.generation,
+                    });
                 }
                 if !inserted {
-                    next.try_push(
-                        GenerationSpan {
-                            rows: range.clone(),
-                            generation: fresh,
-                        },
-                        sink,
-                    )?;
+                    next.push(GenerationSpan {
+                        rows: range.clone(),
+                        generation: fresh,
+                    });
                     inserted = true;
                 }
                 if span.rows.end > range.end {
-                    next.try_push(
-                        GenerationSpan {
-                            rows: range.end..span.rows.end,
-                            generation: span.generation,
-                        },
-                        sink,
-                    )?;
+                    next.push(GenerationSpan {
+                        rows: range.end..span.rows.end,
+                        generation: span.generation,
+                    });
                 }
             }
         }
         if !inserted {
-            next.try_push(
-                GenerationSpan {
-                    rows: range,
-                    generation: fresh,
-                },
-                sink,
-            )?;
+            next.push(GenerationSpan {
+                rows: range,
+                generation: fresh,
+            });
         }
-        let (spans, owner) = next.into_parts();
-        self.spans = spans;
-        self.owner = Some(owner);
+        // Drop old Vec strictly before refunding its old MemoryHold (AR7 §5.2).
+        let old = std::mem::replace(&mut self.spans, next);
+        drop(old);
+        self._hold = next_hold;
         Ok(())
     }
 
     pub(super) fn select_in(
         &self,
         retained: Range<usize>,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
-        let (spans, owner) = spans_intersect_in(&self.spans, retained, sink)?;
-        Ok(Self { spans, owner })
+        let (spans, hold) = spans_intersect_funded(&self.spans, retained, res)?;
+        Ok(Self { spans, _hold: hold })
     }
 
     pub(super) fn snapshot_in(
         &self,
         retained: Range<usize>,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<SourceHistory> {
-        Ok(SourceHistory {
-            spans: spans_intersect_vec_in(&self.spans, retained, sink)?,
-        })
+        let (spans, hold) = spans_intersect_funded(&self.spans, retained, res)?;
+        Ok(SourceHistory { spans, _hold: hold })
     }
 
-    pub(super) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        if let Some(owner) = &self.owner {
-            owner.admit_in(scope)?;
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        let bytes = spans_vec_bytes(&self.spans);
+        if bytes > 0 {
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "source directory owners"))?;
+            out.push(OwnerDescriptor::from_hold(
+                self.spans.as_ptr().addr(),
+                &self._hold,
+                bytes,
+            ));
         }
         Ok(())
     }
@@ -478,7 +492,10 @@ impl<'a> SourceView<'a> {
         })
     }
 
-    pub(crate) fn bind<'n>(self, node: &'n Ast) -> std::result::Result<std::borrow::Cow<'n, Ast>, super::DirectiveError> {
+    pub(crate) fn bind<'n>(
+        self,
+        node: &'n Ast,
+    ) -> std::result::Result<std::borrow::Cow<'n, Ast>, super::DirectiveError> {
         if node.frame_bound {
             Ok(std::borrow::Cow::Borrowed(node))
         } else {
@@ -491,7 +508,11 @@ impl<'a> SourceView<'a> {
             if self.live.is_computed(name) {
                 return None;
             }
-            self.live.frame.column(name).ok().map(volas_core::Column::dtype)
+            self.live
+                .frame
+                .column(name)
+                .ok()
+                .map(volas_core::Column::dtype)
         })
     }
 
@@ -502,7 +523,6 @@ impl<'a> SourceView<'a> {
     pub(crate) fn proves_binding(self, binding: &CheckpointBinding) -> bool {
         self.live.source.proves_binding(binding)
     }
-
 }
 
 #[cfg(test)]
@@ -511,18 +531,18 @@ mod tests {
 
     #[test]
     fn source_directory_tracks_appends_and_writes() {
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("source directory test");
-        let mut dir = SourceDirectory::new_in(0..5, &mut sink).unwrap();
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "source directory test").unwrap();
+        let mut dir = SourceDirectory::new_in(0..5, &mut res).unwrap();
         let g0 = dir.generation_at(2).unwrap();
-        dir.record_append_in(5, 3, false, &mut sink).unwrap();
+        dir.record_append_in(5, 3, false, &mut res).unwrap();
         assert_eq!(dir.generation_at(7), Some(g0));
-        dir.bump_range_in(2..4, &mut sink).unwrap();
+        dir.bump_range_in(2..4, &mut res).unwrap();
         assert_ne!(dir.generation_at(2), Some(g0));
         assert_eq!(dir.generation_at(1), Some(g0));
         assert_eq!(dir.generation_at(4), Some(g0));
-        drop(sink);
-        scope.commit();
+        drop(dir);
+        drop(res);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }

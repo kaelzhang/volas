@@ -1,7 +1,8 @@
 //! Boundary tests for bounded-window compaction, lookback preservation, and rollback.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::{execute, parse, LiveFrame, ServiceError};
 
 fn prices(start: usize, end: usize) -> DataFrame {
@@ -65,11 +66,11 @@ fn bounded_compaction_refusal_leaves_origin_rows_and_budget_unchanged() {
     .unwrap();
     let prev_origin = live.origin();
     let prev_height = live.height();
-    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(1);
-    let mut tiny = tiny_handle.open_budget();
+    let mut tiny = MemoryBudget::with_cap_and_quantum(1, 1);
     let err = live.append_rows(&prices(6, 20), &mut tiny).unwrap_err();
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))));
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
     assert_eq!(live.origin(), prev_origin);
     assert_eq!(live.height(), prev_height);
 }

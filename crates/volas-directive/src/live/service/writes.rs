@@ -1,8 +1,7 @@
 //! Forming-bar attachment and transactional write operations on [`LiveFrame`].
 
-use volas_core::{
-    CastTarget, CellWrite, Column, DataFrame, IndexKind, MemoryBudget, VolasError,
-};
+use volas_core::budget::{try_alloc_exact_vec, BudgetArg, MemoryBudget};
+use volas_core::{CastTarget, CellWrite, Column, DataFrame, IndexKind, VolasError};
 use volas_time::{AggSpec, FormingBar, FormingEdit, TimeFrame};
 
 use super::super::coords::VisRow;
@@ -13,11 +12,12 @@ impl LiveFrame {
     pub fn with_forming_bar(
         frame: DataFrame,
         forming: FormingBar,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<Self, ServiceError> {
-        let mut live = Self::new_in_budget(frame, budget)?;
+        let mut budget = budget.ar7_budget(); // M26 compat
+        let mut live = Self::new_funded(frame, &budget)?;
         forming.validate_against(live.frame())?;
-        let forming = forming.try_clone(budget)?;
+        let forming = forming.try_clone(&mut budget)?;
         live.forming = Some(Box::new(forming));
         Ok(live)
     }
@@ -26,16 +26,13 @@ impl LiveFrame {
         &mut self,
         interval: TimeFrame,
         spec: AggSpec,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<(), ServiceError> {
-        let ledger_id = budget.ledger().ledger_id();
-        let leases = {
-            let mut scope = budget.scope();
-            self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
-        let data = self.data_frame_in_budget(budget)?;
-        let forming = FormingBar::seeded(interval, spec, &data, budget)?;
+        let mut budget = budget.ar7_budget(); // M26 compat
+        let ledger_id = budget.ledger_id();
+        let leases = self.admit_on(&budget, "attach forming bar")?;
+        let data = self.data_frame_funded(&budget)?;
+        let forming = FormingBar::seeded(interval, spec, &data, &mut budget)?;
         let mut typed_frame = None;
         if self.height() == 0 {
             let needs_retype = self
@@ -48,7 +45,7 @@ impl LiveFrame {
                         && forming.spec().op_for(name).result_dtype(col.dtype()) != col.dtype()
                 });
             if needs_retype {
-                let mut cloned = self.frame.try_clone_in_budget(budget)?;
+                let mut cloned = self.frame.try_clone_funded(&budget)?;
                 for pos in 0..cloned.width() {
                     let name = &self.frame.names()[pos];
                     if self.is_computed(name) {
@@ -57,8 +54,7 @@ impl LiveFrame {
                     let col = &self.frame.columns()[pos];
                     let target = forming.spec().op_for(name).result_dtype(col.dtype());
                     if target != col.dtype() {
-                        let empty =
-                            col.astype_in_budget(CastTarget::DType(target), budget)?;
+                        let empty = col.astype_funded(CastTarget::DType(target), &budget)?;
                         cloned.replace_column_at(pos, empty)?;
                     }
                 }
@@ -70,7 +66,7 @@ impl LiveFrame {
             self.frame = frame;
         }
         self.forming = Some(Box::new(forming));
-        self.serving_leases.set(ledger_id, leases);
+        self.serving_leases.set(ledger_id, leases)?;
         Ok(())
     }
 
@@ -81,12 +77,13 @@ impl LiveFrame {
     pub fn append_rows(
         &mut self,
         rows: &DataFrame,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<(), ServiceError> {
+        let mut budget = budget.ar7_budget(); // M26 compat
         self.check_data_rows(rows)?;
         let Some(mut forming) = self.forming.take() else {
             return self
-                .append_physical_rows(rows, budget)
+                .append_physical_rows(rows, &budget)
                 .map_err(|error| self.append_error(error));
         };
         let tz = match self.frame.index().kind() {
@@ -102,10 +99,10 @@ impl LiveFrame {
                     index_name: index_name.as_deref(),
                 },
                 |name, value| self.check_history_integer(name, value),
-                budget,
+                &mut budget,
             )?;
             if let Some(folded) = transition.rows() {
-                self.append_physical_folded(folded, transition.replaces_last(), budget)
+                self.append_physical_folded(folded, transition.replaces_last(), &budget)
                     .map_err(|error| self.append_error(error))?;
             }
             transition.land();
@@ -119,12 +116,13 @@ impl LiveFrame {
         &mut self,
         rows: &DataFrame,
         replace_last: bool,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<(), ServiceError> {
+        let mut budget = budget.ar7_budget(); // M26 compat
         self.check_data_rows(rows)?;
         if self.forming.is_none() {
             return self
-                .append_physical_folded(rows, replace_last, budget)
+                .append_physical_folded(rows, replace_last, &budget)
                 .map_err(|error| self.append_error(error));
         }
         if rows.height() == 0 {
@@ -142,21 +140,23 @@ impl LiveFrame {
             )
             .into());
         }
-        let mut tx = FrameTransaction::begin(self, budget)?;
+        let mut tx = FrameTransaction::begin(self, &budget)?;
         let append_res = tx
             .candidate_mut()
-            .append_physical_folded(rows, replace_last, budget);
+            .append_physical_folded(rows, replace_last, &budget);
         if let Err(error) = append_res {
             return Err(tx.target().append_error(error));
         }
-        tx.candidate_mut().forming = if rows.height() == 1 && replace_last && forming_label.is_some()
-        {
-            tx.target().follow_forming(tx.candidate(), budget)?.map(Box::new)
-        } else {
-            let data = tx.candidate().data_frame_in_budget(budget)?;
-            let forming = tx.target().forming.as_ref().expect("forming bar checked");
-            Some(Box::new(forming.reseeded(&data, budget)?))
-        };
+        tx.candidate_mut().forming =
+            if rows.height() == 1 && replace_last && forming_label.is_some() {
+                tx.target()
+                    .follow_forming(tx.candidate(), &budget)?
+                    .map(Box::new)
+            } else {
+                let data = tx.candidate().data_frame_funded(&budget)?;
+                let forming = tx.target().forming.as_ref().expect("forming bar checked");
+                Some(Box::new(forming.reseeded(&data, &mut budget)?))
+            };
         let _ = tx.publish();
         Ok(())
     }
@@ -199,8 +199,9 @@ impl LiveFrame {
         &mut self,
         name: &str,
         values: Column,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<(), ServiceError> {
+        let budget = budget.ar7_budget(); // M26 compat
         let converts_cached_column = self.is_computed(name);
         let names = [name];
         let introduced = if converts_cached_column || !self.frame.has_column(name) {
@@ -210,24 +211,24 @@ impl LiveFrame {
         };
         let adds_rows = self.height() == 0 && self.width() == 0 && !values.is_empty();
         self.admit_assignment(introduced, adds_rows)?;
-        let mut tx = FrameTransaction::begin(self, budget)?;
+        let mut tx = FrameTransaction::begin(self, &budget)?;
         let (col, protected_rows) = tx
             .candidate()
-            .prepare_whole_column(name, values, budget)?;
+            .prepare_whole_column_funded(name, values, &budget)?;
         tx.candidate_mut()
-            .stage_data_column(name, col, protected_rows, budget)?;
+            .stage_data_column(name, col, protected_rows, &budget)?;
         tx.candidate_mut().prune_window_declarations();
-        tx.candidate_mut().observe_warmup(budget);
+        tx.candidate_mut().observe_warmup(&budget);
         if adds_rows {
             if let Some(keep) = tx
                 .candidate()
                 .window()
                 .and_then(|window| window.compaction_keep(tx.candidate().height()))
             {
-                tx.candidate_mut().compact_to(keep, budget)?;
+                tx.candidate_mut().compact_to_in(keep, &budget)?;
             }
         }
-        let followed = tx.target().follow_forming(tx.candidate(), budget)?;
+        let followed = tx.target().follow_forming(tx.candidate(), &budget)?;
         tx.candidate_mut().forming = followed.map(Box::new);
         let _ = tx.publish();
         Ok(())
@@ -236,7 +237,7 @@ impl LiveFrame {
     fn follow_forming(
         &self,
         next: &Self,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<Option<FormingBar>, ServiceError> {
         let Some(forming) = self.forming.as_ref() else {
             return Ok(None);
@@ -244,19 +245,20 @@ impl LiveFrame {
         let before = self
             .height()
             .checked_sub(1)
-            .map(|row| self.data_slice_in_budget(row, row + 1, budget))
+            .map(|row| self.data_slice_funded(row, row + 1, budget))
             .transpose()?;
         let after = next
             .height()
             .checked_sub(1)
-            .map(|row| next.data_slice_in_budget(row, row + 1, budget))
+            .map(|row| next.data_slice_funded(row, row + 1, budget))
             .transpose()?;
         let empty_next = if next.height() == 0 {
-            Some(next.data_slice_in_budget(0, 0, budget)?)
+            Some(next.data_slice_funded(0, 0, budget)?)
         } else {
             None
         };
-        let mut next_forming = forming.try_clone(budget)?;
+        let mut b = budget.clone();
+        let mut next_forming = forming.try_clone(&mut b)?;
         next_forming
             .prepare(
                 FormingEdit::Follow {
@@ -265,7 +267,7 @@ impl LiveFrame {
                     empty_next: empty_next.as_ref(),
                 },
                 |name, value| next.check_history_integer(name, value),
-                budget,
+                &mut b,
             )?
             .land();
         Ok(Some(next_forming))
@@ -278,81 +280,81 @@ impl LiveFrame {
     pub fn write_cells(
         &mut self,
         writes: &[CellWrite],
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> std::result::Result<(), ServiceError> {
+        let budget = budget.ar7_budget(); // M26 compat
         let view = self.visible_view();
         let len = view.height();
-        let (introduced, physical, _positions) = {
-            let mut scope = budget.scope();
-            let res = {
-                let mut sink = scope.sink("visible cell writes");
-                let mut introduced = sink.vec(writes.len())?;
-                let mut physical = sink.vec(writes.len())?;
-                let mut positions = sink.vec(writes.len())?;
-                for write in writes {
-                    let name = self.frame.names().get(write.col).ok_or_else(|| {
-                        VolasError::Shape(format!(
-                            "cell write column {} is outside the frame",
-                            write.col
-                        ))
-                    })?;
-                    if write.rows.is_empty() {
-                        continue;
-                    }
-                    if self.is_computed(name) && !introduced.as_slice().contains(&name.as_str()) {
-                        introduced.try_push(name.as_str(), &mut sink)?;
-                    }
-                    let mut rows = sink.vec(write.rows.len())?;
-                    for &row in &write.rows {
-                        volas_core::bounds::check_pos(row, len, "row")?;
-                        let phys = view
-                            .resolve_visible_row(VisRow(row))
-                            .ok_or_else(|| VolasError::Index("row write is out of bounds".into()))?;
-                        rows.try_push(phys.as_usize(), &mut sink)?;
-                    }
-                    let (rows, owner) = rows.into_parts();
-                    positions.try_push(owner, &mut sink)?;
-                    physical.try_push(
-                        CellWrite {
-                            col: write.col,
-                            rows,
-                            values: write.values.clone(),
-                        },
-                        &mut sink,
-                    )?;
-                }
-                (introduced, physical, positions)
-            };
-            scope.commit();
-            res
-        };
-        self.admit_assignment(introduced.as_slice(), false)?;
-        if physical.is_empty() {
-            return Ok(());
+        let mut res = budget.try_reserve(0, "visible cell writes")?;
+        let mut introduced =
+            try_alloc_exact_vec::<&str>(writes.len(), &mut res, "visible cell writes")?;
+        let mut physical =
+            try_alloc_exact_vec::<CellWrite>(writes.len(), &mut res, "visible cell writes")?;
+        for write in writes {
+            let name = self.frame.names().get(write.col).ok_or_else(|| {
+                VolasError::Shape(format!(
+                    "cell write column {} is outside the frame",
+                    write.col
+                ))
+            })?;
+            if write.rows.is_empty() {
+                continue;
+            }
+            if self.is_computed(name) && !introduced.contains(&name.as_str()) {
+                introduced.push(name.as_str());
+            }
+            let mut rows =
+                try_alloc_exact_vec::<usize>(write.rows.len(), &mut res, "visible cell writes")?;
+            for &row in &write.rows {
+                volas_core::bounds::check_pos(row, len, "row")?;
+                let phys = view
+                    .resolve_visible_row(VisRow(row))
+                    .ok_or_else(|| VolasError::Index("row write is out of bounds".into()))?;
+                rows.push(phys.as_usize());
+            }
+            physical.push(CellWrite {
+                col: write.col,
+                rows,
+                values: write.values.clone(),
+            });
         }
-        let (physical, _directory) = physical.into_parts();
+        let admit_res = self.admit_assignment(&introduced, false);
         let had_introduced = !introduced.is_empty();
         drop(introduced);
+        if let Err(err) = admit_res {
+            drop(physical);
+            drop(res);
+            return Err(err);
+        }
+        if physical.is_empty() {
+            drop(physical);
+            drop(res);
+            return Ok(());
+        }
         let follows = self.forming.is_some()
             && (had_introduced
                 || self
                     .height()
                     .checked_sub(1)
                     .is_some_and(|row| self.may_change_data_row(&physical, row)));
-        if !follows && self.window.is_none() {
-            self.apply_cell_writes(&physical, budget)?;
-            return Ok(());
-        }
-        let mut tx = FrameTransaction::begin(self, budget)?;
-        tx.candidate_mut()
-            .apply_cell_writes(&physical, budget)?;
-        tx.candidate_mut().prune_window_declarations();
-        tx.candidate_mut().observe_warmup(budget);
-        if follows {
-            let followed = tx.target().follow_forming(tx.candidate(), budget)?;
-            tx.candidate_mut().forming = followed.map(Box::new);
-        }
-        let _ = tx.publish();
-        Ok(())
+        let apply_res = if !follows && self.window.is_none() {
+            self.apply_cell_writes(&physical, &budget).map_err(Into::into)
+        } else {
+            (|| -> std::result::Result<(), ServiceError> {
+                let mut tx = FrameTransaction::begin(self, &budget)?;
+                tx.candidate_mut().apply_cell_writes(&physical, &budget)?;
+                tx.candidate_mut().prune_window_declarations();
+                tx.candidate_mut().observe_warmup(&budget);
+                if follows {
+                    let followed = tx.target().follow_forming(tx.candidate(), &budget)?;
+                    tx.candidate_mut().forming = followed.map(Box::new);
+                }
+                let _ = tx.publish();
+                Ok(())
+            })()
+        };
+        drop(physical);
+        drop(res);
+        apply_res
     }
 }

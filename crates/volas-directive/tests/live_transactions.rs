@@ -1,4 +1,5 @@
-use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_directive::{execute, parse, LiveFrame, RowSelection, ServiceError};
 use volas_time::{AggSpec, TimeFrame};
 
@@ -17,17 +18,16 @@ fn install(live: &mut LiveFrame, name: &str, expr: &str, budget: &mut MemoryBudg
 
 #[test]
 fn ordinary_cache_install_rejects_a_binding_change_without_publishing() {
-    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let mut live = LiveFrame::new_in_budget(rows(vec![2.0, 4.0], vec![1, 2]), &mut budget).unwrap();
     install(&mut live, "signal", "ma:2@close", &mut budget);
     let prior = live.frame().series("signal").unwrap();
-    let committed = budget_handle.committed();
+    let committed = budget.report().reserved_bytes;
 
     let replacement = parse("ma:3@close").unwrap();
     let error = live.install_computed("signal", (*replacement).clone(), Default::default(), &mut budget);
     assert!(matches!(error, Err(ServiceError::Core(VolasError::Value(_)))));
-    assert_eq!(budget_handle.committed(), committed);
+    assert_eq!(budget.report().reserved_bytes, committed);
     assert_eq!(live.frame().column("signal").unwrap(), prior.data());
 
     live.append_rows(&rows(vec![8.0], vec![3]), &mut budget).unwrap();
@@ -38,8 +38,7 @@ fn ordinary_cache_install_rejects_a_binding_change_without_publishing() {
 
 #[test]
 fn refresh_rolls_back_the_first_cache_when_the_second_cache_fails() {
-    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let mut live = LiveFrame::new_in_budget(rows(vec![2.0, 4.0, 8.0], vec![1, 2, 3]), &mut budget).unwrap();
     install(&mut live, "signal", "ema:2@close", &mut budget);
     install(&mut live, "total", "volume + 1", &mut budget);
@@ -51,10 +50,10 @@ fn refresh_rolls_back_the_first_cache_when_the_second_cache_fails() {
     assert!(probe.refresh_cached(Some("signal"), &mut budget).unwrap().changed);
     drop(probe);
     let previous: Vec<_> = live.frame().columns().to_vec();
-    let committed = budget_handle.committed();
+    let committed = budget.report().reserved_bytes;
 
     assert!(matches!(live.refresh_cached(None, &mut budget), Err(ServiceError::Core(VolasError::PrecisionLoss(_)))));
-    assert_eq!(budget_handle.committed(), committed);
+    assert_eq!(budget.report().reserved_bytes, committed);
     for (actual, expected) in live.frame().columns().iter().zip(&previous) {
         assert!(actual.equals(expected));
         for row in 0..actual.len() {
@@ -71,17 +70,16 @@ fn refresh_rolls_back_the_first_cache_when_the_second_cache_fails() {
         assert!(live.frame().column(name).unwrap().equals(&expected));
     }
     assert!(!live.refresh_cached(None, &mut budget).unwrap().changed);
-    assert!(old_view.data().equals(&live.frame().column("signal").unwrap().slice_in_budget(0, 3, &mut budget).unwrap()));
+    assert!(old_view.data().equals(&live.frame().column("signal").unwrap().slice_in_ar7_budget(0, 3, &budget).unwrap()));
 }
 
 #[test]
 fn failed_series_materialization_publishes_neither_new_nor_stale_cache_entries() {
-    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let mut live = LiveFrame::new_in_budget(rows(vec![2.0, 4.0], vec![1, 2]), &mut budget).unwrap();
     let refused = "materializer refused the result";
     let request = "ema:2";
-    let before = budget_handle.committed();
+    let before = budget.report().reserved_bytes;
     let result = live.with_series(
         request, Default::default(), &mut budget, |error| error.to_string(),
         |series, _| {
@@ -91,12 +89,12 @@ fn failed_series_materialization_publishes_neither_new_nor_stale_cache_entries()
     );
     assert_eq!(result.unwrap_err(), refused);
     assert!(!live.frame().has_column(request));
-    assert_eq!(budget_handle.committed(), before);
+    assert_eq!(budget.report().reserved_bytes, before);
 
     install(&mut live, request, request, &mut budget);
     live.append_rows(&rows(vec![8.0], vec![3]), &mut budget).unwrap();
     let stale = live.frame().column(request).unwrap().clone();
-    let before = budget_handle.committed();
+    let before = budget.report().reserved_bytes;
     let result = live.with_series(
         request, Default::default(), &mut budget, |error| error.to_string(),
         |series, _| {
@@ -106,7 +104,7 @@ fn failed_series_materialization_publishes_neither_new_nor_stale_cache_entries()
     );
     assert_eq!(result.unwrap_err(), refused);
     assert_eq!(live.frame().column(request).unwrap(), &stale);
-    assert_eq!(budget_handle.committed(), before);
+    assert_eq!(budget.report().reserved_bytes, before);
     assert!(live.refresh_cached(None, &mut budget).unwrap().changed);
 }
 
@@ -132,7 +130,7 @@ fn bounded_compaction_and_equivalent_contiguous_selections_continue_the_same_his
     ] {
         let selected = live.select_rows(selection, &mut budget).unwrap();
         assert_eq!(selected.origin(), 22);
-        assert!(selected.frame().column(request).unwrap().equals(&reference.slice_in_budget(22, 24, &mut budget).unwrap()));
+        assert!(selected.frame().column(request).unwrap().equals(&reference.slice_in_ar7_budget(22, 24, &budget).unwrap()));
     }
     let disjoint = live.select_rows(RowSelection::Positions(&[0, 2]), &mut budget).unwrap();
     assert_eq!(disjoint.origin(), 0);
@@ -148,14 +146,13 @@ fn failed_append_keeps_the_forming_period_and_display_in_sync() {
             vec!["volume".into()], vec![Column::i64(volumes.to_vec())], Some(index),
         ).unwrap()
     };
-    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let base = LiveFrame::new_in_budget(fine(&[0, 20], &[1, 2]), &mut budget).unwrap();
     let mut live = base.cumulate(TimeFrame::Min1, AggSpec::ohlcv(), &mut budget).unwrap();
     let old_view = live.frame().series("volume").unwrap();
-    let debit = budget_handle.committed();
+    let debit = budget.report().reserved_bytes;
     assert!(live.append_rows(&fine(&[30, 70], &[i64::MAX, 1]), &mut budget).is_err());
-    assert_eq!(budget_handle.committed(), debit);
+    assert_eq!(budget.report().reserved_bytes, debit);
     assert_eq!(live.forming_bar().unwrap().last_ts(), Some(20_000_000_000));
     assert_eq!(live.frame().column("volume").unwrap(), old_view.data());
 
@@ -190,8 +187,7 @@ fn forming_frame_derivations_admit_their_storage_on_the_supplied_budget() {
     let mut owner = MemoryBudget::tracked();
     let source = LiveFrame::new_in_budget(data, &mut owner).unwrap()
         .cumulate(TimeFrame::Min1, AggSpec::ohlcv(), &mut owner).unwrap();
-    let budget_handle = volas_core::BudgetLedgerHandle::with_cap(0);
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::with_cap_and_quantum(0, 1);
     let renamed = [("close".to_owned(), "open".to_owned())];
     let check = |result: Result<LiveFrame, ServiceError>| {
         assert!(matches!(result, Err(ServiceError::Core(VolasError::Memory(_)))));
@@ -201,6 +197,7 @@ fn forming_frame_derivations_admit_their_storage_on_the_supplied_budget() {
     check(source.project_columns(&["close"], &mut budget));
     check(source.edit(FrameEdit::RenameColumns(&renamed), &mut budget));
     check(source.edit(FrameEdit::Rezone(Tz::Utc), &mut budget));
-    assert_eq!(budget_handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert!(budget.report().refusal_count >= 1);
     assert_eq!(source.forming_bar().unwrap().last_ts(), Some(60_000_000_000));
 }

@@ -1,7 +1,8 @@
 //! Boundary tests for incremental cache step and multi-row refresh transactions.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame};
 use volas_directive::{bind_live_frame, execute, parse, LiveFrame};
 
 fn close(range: std::ops::Range<usize>) -> DataFrame {

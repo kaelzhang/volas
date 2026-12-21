@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AdmittedArc, AdmittedVec, AllocSink, BudgetScope};
+use volas_core::budget::{MemoryReservation, OwnerDescriptor, TrackedHandle};
 use volas_core::{Column, Result, VolasError};
 
 use super::generation::GenerationSpan;
@@ -64,7 +64,7 @@ impl CheckpointBinding {
 #[derive(Clone, Debug)]
 pub(crate) enum RawColumns {
     Owned(Box<[(String, Column)]>),
-    Admitted(AdmittedArc<AdmittedVec<(String, Column)>>),
+    Admitted(TrackedHandle<Vec<(String, Column)>>),
 }
 
 impl Default for RawColumns {
@@ -95,7 +95,7 @@ pub(crate) struct Checkpoint {
     pub(crate) raw: RawColumns,
 }
 
-pub(crate) type CheckpointRef = AdmittedArc<Checkpoint>;
+pub(crate) type CheckpointRef = TrackedHandle<Checkpoint>;
 
 impl Checkpoint {
     pub(crate) fn with_state(binding: CheckpointBinding, state: Arc<CarriedState>) -> Result<Self> {
@@ -111,31 +111,40 @@ impl Checkpoint {
         })
     }
 
-    pub(crate) fn with_raw(binding: CheckpointBinding, raw: Vec<(String, Column)>) -> Result<Self> {
-        Self::validate_raw(&binding, &raw)?;
-        let at = binding.covered.end - 1;
-        Ok(Self {
-            at,
-            binding: Arc::new(binding),
-            state: None,
-            raw: RawColumns::Owned(raw.into_boxed_slice()),
-        })
-    }
-
-    pub(crate) fn with_raw_in(
+    pub(crate) fn with_raw_funded(
         binding: CheckpointBinding,
-        raw: AdmittedVec<(String, Column)>,
-        sink: &mut AllocSink<'_, '_>,
+        raw: Vec<(String, Column)>,
+        res: MemoryReservation,
     ) -> Result<Self> {
-        Self::validate_raw(&binding, raw.as_slice())?;
+        if let Err(err) = Self::validate_raw(&binding, &raw) {
+            // Drop backing storage strictly before refunding `res` (AR7 §5.2).
+            drop(raw);
+            drop(res);
+            return Err(err);
+        }
         let at = binding.covered.end - 1;
-        let admitted = sink.arc(raw)?;
+        let bytes = (raw.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<(String, Column)>() as u128)
+            .saturating_add(raw.iter().map(|(s, _)| s.capacity() as u128).sum::<u128>())
+            .min(u64::MAX as u128) as u64;
+        let admitted = TrackedHandle::try_new(raw, res, bytes, "raw checkpoint columns")?;
         Ok(Self {
             at,
             binding: Arc::new(binding),
             state: None,
             raw: RawColumns::Admitted(admitted),
         })
+    }
+
+    pub(crate) fn try_new_ref(
+        self,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<CheckpointRef> {
+        let bytes = std::mem::size_of::<Self>() as u64;
+        res.try_grow(u128::from(bytes), role)?;
+        let child = res.carve_retained(bytes, role)?;
+        TrackedHandle::try_new(self, child, bytes, role)
     }
 
     fn validate_raw(binding: &CheckpointBinding, raw: &[(String, Column)]) -> Result<()> {
@@ -152,7 +161,9 @@ impl Checkpoint {
                 return Err(VolasError::Value("raw checkpoint column length mismatch".into()));
             }
             if raw[..i].iter().any(|(other, _)| other == name) {
-                return Err(VolasError::Value(format!("duplicate raw checkpoint column {name:?}")));
+                return Err(VolasError::Value(format!(
+                    "duplicate raw checkpoint column {name:?}"
+                )));
             }
             col.check_layout()?;
         }
@@ -194,15 +205,17 @@ impl Checkpoint {
         }
     }
 
-    pub(crate) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         if let Some(state) = &self.state {
-            state.admit_storage_in(scope)?;
+            state.collect_owners(out)?;
         }
         if let RawColumns::Admitted(admitted) = &self.raw {
-            admitted.owner().admit_in(scope)?;
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "checkpoint owner descriptors"))?;
+            out.push(admitted.descriptor());
         }
         for (_, col) in self.raw.iter() {
-            col.admit_storage_in(scope)?;
+            col.collect_owners(out)?;
         }
         Ok(())
     }

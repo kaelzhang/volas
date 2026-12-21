@@ -1,4 +1,5 @@
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind, VolasError};
 use volas_directive::{execute, parse, ContinuationError, LiveFrame, ServiceError};
 
 fn labelled(start: usize, prices: &[f64]) -> DataFrame {
@@ -10,44 +11,42 @@ fn labelled(start: usize, prices: &[f64]) -> DataFrame {
 
 #[test]
 fn window_continuation_rejects_tampered_payload_without_leaking_budget() {
-    let budget_handle = volas_core::BudgetLedgerHandle::with_cap(1 << 20);
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::with_cap_and_quantum(1 << 20, 1);
     let mut live = LiveFrame::new_in_budget(labelled(0, &[9.0, 11.0, 13.0, 17.0]), &mut budget).unwrap();
     live.install_computed("ma:3@close", (*parse("ma:3@close").unwrap()).clone(), Default::default(), &mut budget)
         .unwrap();
     let record = live.encode_continuation(&mut budget).unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
 
     let mut tampered = record.as_bytes().to_vec();
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0xFF;
-    let committed = budget_handle.committed();
+    let committed = budget.report().reserved_bytes;
     let result = LiveFrame::restore(data.clone(), &tampered, &mut budget);
     assert!(matches!(result, Err(ServiceError::Continuation(_))));
-    assert_eq!(budget_handle.committed(), committed);
+    assert_eq!(budget.report().reserved_bytes, committed);
 }
 
 #[test]
 fn restore_rejects_wrong_source_corrupt_truncated_and_trailing_records() {
-    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let mut live = LiveFrame::new_in_budget(labelled(0, &[1.0, 2.0, 4.0]), &mut budget).unwrap();
     live.install_computed("ema:2", (*parse("ema:2").unwrap()).clone(), Default::default(), &mut budget)
         .unwrap();
     let record = live.encode_continuation(&mut budget).unwrap();
     assert!(record.as_bytes().starts_with(b"VOLASCT1"));
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let wrong = DataFrame::new(
         data.names().to_vec(),
         vec![Column::f64(vec![1.0, 2.0, 5.0]), data.columns()[1].clone()],
         Some((**data.index()).clone()),
     ).unwrap();
-    let before = budget_handle.committed();
+    let before = budget.report().reserved_bytes;
     assert!(matches!(
         LiveFrame::restore(wrong, record.as_bytes(), &mut budget),
         Err(ServiceError::Continuation(ContinuationError::Binding { .. }))
     ));
-    assert_eq!(budget_handle.committed(), before);
+    assert_eq!(budget.report().reserved_bytes, before);
 
     let mut corrupt = record.as_bytes().to_vec();
     corrupt[0] ^= 1;
@@ -55,12 +54,12 @@ fn restore_rejects_wrong_source_corrupt_truncated_and_trailing_records() {
     trailing.push(0);
     let bytes = record.as_bytes();
     for rejected in [corrupt.as_slice(), trailing.as_slice(), &bytes[..8], &bytes[..bytes.len() - 1]] {
-        let before = budget_handle.committed();
+        let before = budget.report().reserved_bytes;
         assert!(matches!(
             LiveFrame::restore(data.clone(), rejected, &mut budget),
             Err(ServiceError::Continuation(_))
         ));
-        assert_eq!(budget_handle.committed(), before);
+        assert_eq!(budget.report().reserved_bytes, before);
     }
 }
 
@@ -74,7 +73,7 @@ fn restored_caches_continue_after_append_and_final_row_replacement_at_multiple_c
             let mut live = LiveFrame::new_in_budget(labelled(0, &prices[..cut]), &mut budget).unwrap();
             live.install_computed(expression, (*ast).clone(), Default::default(), &mut budget).unwrap();
             let record = live.encode_continuation(&mut budget).unwrap();
-            let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+            let data = live.frame().try_clone_funded(&budget).unwrap();
             let mut restored = LiveFrame::restore(data, record.as_bytes(), &mut budget).unwrap();
             assert!(restored.frame().equals(live.frame()));
 
@@ -100,8 +99,7 @@ fn bounded_cold_error_survives_restore_with_its_structured_cause() {
     let data = |values| DataFrame::new(
         vec!["close".into()], vec![Column::i64(values)], None,
     ).unwrap();
-    let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = budget_handle.open_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let request = "ema:40";
     let mut live = LiveFrame::bounded(data(vec![1, 2]), 3, &[request], Default::default(), &mut budget).unwrap();
     let mut values = vec![3, (1_i64 << 53) + 1];
@@ -113,17 +111,17 @@ fn bounded_cold_error_survives_restore_with_its_structured_cause() {
     };
 
     let record = live.encode_continuation(&mut budget).unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let mut restored = LiveFrame::restore(data, record.as_bytes(), &mut budget).unwrap();
     assert_eq!(restored.visible_view().height(), live.visible_view().height());
     assert_eq!(
         restored.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)),
         live.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)),
     );
-    let before = budget_handle.committed();
+    let before = budget.report().reserved_bytes;
     assert!(matches!(
         restored.refresh_cached(Some(request), &mut budget),
         Err(ServiceError::Core(VolasError::PrecisionLoss(restored))) if restored == message
     ));
-    assert_eq!(budget_handle.committed(), before);
+    assert_eq!(budget.report().reserved_bytes, before);
 }

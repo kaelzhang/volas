@@ -211,7 +211,8 @@ pub(crate) fn check_introduced_columns(
 
 #[cfg(test)]
 mod tests {
-    use volas_core::{Column, DataFrame, MemoryBudget};
+    use volas_core::budget::MemoryBudget;
+    use volas_core::{Column, DataFrame};
     use volas_compute::IndicatorOptions;
 
     use super::check_introduced_columns;

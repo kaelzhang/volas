@@ -4,25 +4,98 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use volas_core::budget::{try_alloc_exact_vec, BudgetArg, LeaseBag, MemoryBudget};
 use volas_core::index::RowStride;
-use volas_core::{
-    CellWrite, Column, DataFrame, MemoryBudget, Result, SliceMode, VolasError,
-};
+use volas_core::{CellWrite, Column, DataFrame, Result, SliceMode, VolasError};
 
 use super::transaction::FrameTransaction;
 use super::{LiveConflict, LiveFrame, ServiceError, StaleCause};
 
+fn admit_append_rows_funded<'a>(
+    target: &DataFrame,
+    rows: &'a DataFrame,
+    from: usize,
+    shown: usize,
+    budget: &MemoryBudget,
+) -> Result<(Cow<'a, DataFrame>, bool)> {
+    let leads =
+        rows.width() <= target.width() && target.names()[..rows.width()] == rows.names()[..];
+    let mut extra = None;
+    let mut convert = false;
+    for (k, (name, col)) in rows.names().iter().zip(rows.columns()).enumerate() {
+        let dst = if leads {
+            Some(k)
+        } else {
+            target.column_pos(name)
+        };
+        let Some(dst) = dst else {
+            extra.get_or_insert(name);
+            continue;
+        };
+        convert |= col.dtype() != target.columns()[dst].dtype();
+    }
+    if let Some(name) = extra {
+        return Err(VolasError::Value(format!(
+            "append: column {name:?} is not in the target frame — appended rows must \
+             not introduce a new column (a missing column is NA-padded; an extra one \
+             is rejected so data is never silently dropped)"
+        )));
+    }
+    // Validate index compatibility and window bounds before converting columns.
+    let _ = target
+        .index()
+        .admit_input(rows.index())?
+        .row_plan(from, shown)?;
+    if !convert {
+        return Ok((Cow::Borrowed(rows), leads));
+    }
+    let mut res = budget.try_reserve(0, "converted row columns")?;
+    let mut columns =
+        try_alloc_exact_vec::<Column>(rows.width(), &mut res, "converted row columns")?;
+    for (name, col) in rows.names().iter().zip(rows.columns()) {
+        let target_dtype = target.columns()[target.require_column_pos(name)?].dtype();
+        columns.push(if col.dtype() == target_dtype {
+            col.clone()
+        } else {
+            col.convert_lossless_funded(target_dtype, budget)
+                .map_err(|e| e.with_column(name))?
+        });
+    }
+    let cols_bytes = (columns.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<Column>() as u128)
+        .min(u64::MAX as u128) as u64;
+    let cols_hold = res
+        .carve_retained(cols_bytes, "converted row columns")?
+        .into_hold()?;
+    let converted = rows.same_schema_funded(columns, cols_hold, rows.index().clone(), budget)?;
+    drop(res);
+    Ok((Cow::Owned(converted), leads))
+}
+
 impl LiveFrame {
     /// Return a pure tabular view of this frame's data columns only (borrowed when
     /// no computed columns are cached).
-    pub fn data_frame_in_budget(&self, budget: &mut MemoryBudget) -> Result<Cow<'_, DataFrame>> {
+    pub fn data_frame_in_budget(
+        &self,
+        budget: &mut impl BudgetArg,
+    ) -> Result<Cow<'_, DataFrame>> {
+        let budget = budget.ar7_budget(); // M26 compat
+        self.data_frame_funded(&budget)
+    }
+
+    pub(super) fn data_frame_funded(&self, budget: &MemoryBudget) -> Result<Cow<'_, DataFrame>> {
         if !self.has_computed() {
             return Ok(Cow::Borrowed(&self.frame));
         }
         self.project_data(0, self.height(), budget).map(Cow::Owned)
     }
 
-    fn project_data(&self, start: usize, end: usize, budget: &mut MemoryBudget) -> Result<DataFrame> {
+    fn project_data(
+        &self,
+        start: usize,
+        end: usize,
+        budget: &MemoryBudget,
+    ) -> Result<DataFrame> {
         let names = self
             .frame
             .names()
@@ -36,26 +109,18 @@ impl LiveFrame {
         names: impl Iterator<Item = &'a String> + Clone,
         start: usize,
         end: usize,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         let count = names.clone().count();
-        let kept = {
-            let mut scope = budget.scope();
-            let kept = {
-                let mut sink = scope.sink("data column selection names");
-                let mut kept = sink.vec::<String>(count)?;
-                for name in names {
-                    kept.try_push(name.clone(), &mut sink)?;
-                }
-                kept
-            };
-            scope.commit();
-            kept
-        };
-        let projected = self
-            .frame
-            .project_in_budget(kept.as_slice(), start, end, budget)?;
+        let mut res = budget.try_reserve(0, "data column selection names")?;
+        let mut kept =
+            try_alloc_exact_vec::<String>(count, &mut res, "data column selection names")?;
+        for name in names {
+            kept.push(name.clone());
+        }
+        let projected = self.frame.project_funded(&kept, start, end, budget)?;
         drop(kept);
+        drop(res);
         Ok(projected)
     }
 
@@ -64,13 +129,23 @@ impl LiveFrame {
         &self,
         start: usize,
         end: usize,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
+    ) -> Result<DataFrame> {
+        let budget = budget.ar7_budget(); // M26 compat
+        self.data_slice_funded(start, end, &budget)
+    }
+
+    pub(super) fn data_slice_funded(
+        &self,
+        start: usize,
+        end: usize,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         if self.has_computed() {
             self.project_data(start, end, budget)
         } else {
             self.frame
-                .slice_rows_in_budget(start, end, SliceMode::ReadOnly, budget)
+                .slice_rows_funded(start, end, SliceMode::ReadOnly, budget)
         }
     }
 
@@ -78,10 +153,19 @@ impl LiveFrame {
     pub fn take_data(
         &self,
         positions: &[usize],
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> Result<DataFrame> {
-        let input = self.data_frame_in_budget(budget)?;
-        let result = input.take_in_budget(positions, budget)?;
+        let budget = budget.ar7_budget(); // M26 compat
+        self.take_data_funded(positions, &budget)
+    }
+
+    pub(super) fn take_data_funded(
+        &self,
+        positions: &[usize],
+        budget: &MemoryBudget,
+    ) -> Result<DataFrame> {
+        let input = self.data_frame_funded(budget)?;
+        let result = input.take_funded(positions, budget)?;
         drop(input);
         Ok(result)
     }
@@ -89,10 +173,19 @@ impl LiveFrame {
     pub fn take_data_stride_in_budget(
         &self,
         stride: RowStride,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> Result<DataFrame> {
-        let input = self.data_frame_in_budget(budget)?;
-        let result = input.take_data_stride_in_budget(stride, budget)?;
+        let budget = budget.ar7_budget(); // M26 compat
+        self.take_data_stride_funded(stride, &budget)
+    }
+
+    pub(super) fn take_data_stride_funded(
+        &self,
+        stride: RowStride,
+        budget: &MemoryBudget,
+    ) -> Result<DataFrame> {
+        let input = self.data_frame_funded(budget)?;
+        let result = input.take_data_stride_funded(stride, budget)?;
         drop(input);
         Ok(result)
     }
@@ -103,71 +196,67 @@ impl LiveFrame {
         names: &[String],
         start: usize,
         end: usize,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> Result<DataFrame> {
-        self.frame.project_in_budget(names, start, end, budget)
+        let budget = budget.ar7_budget(); // M26 compat
+        self.project_funded(names, start, end, &budget)
+    }
+
+    pub(super) fn project_funded(
+        &self,
+        names: &[String],
+        start: usize,
+        end: usize,
+        budget: &MemoryBudget,
+    ) -> Result<DataFrame> {
+        self.frame.project_funded(names, start, end, budget)
     }
 
     /// Drop `names` from this live frame, demoting any cached column whose
     /// directive inputs are no longer present in the remaining schema to plain data.
-    pub fn drop_columns(&self, names: &[&str], budget: &mut MemoryBudget) -> Result<Self> {
-        let leases = {
-            let mut scope = budget.scope();
-            self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
+    pub fn drop_columns(&self, names: &[&str], budget: &mut impl BudgetArg) -> Result<Self> {
+        let budget = budget.ar7_budget(); // M26 compat
+        self.drop_columns_funded(names, &budget)
+    }
+
+    pub(super) fn drop_columns_funded(
+        &self,
+        names: &[&str],
+        budget: &MemoryBudget,
+    ) -> Result<Self> {
+        let leases = self.admit_on(budget, "drop columns source")?;
         let width = self.width();
-        let mut dropped = {
-            let mut scope = budget.scope();
-            let dropped = {
-                let mut sink = scope.sink("dropped column mask");
-                let mut dropped = sink.vec::<bool>(width)?;
-                for _ in 0..width {
-                    dropped.try_push(false, &mut sink)?;
-                }
-                dropped
-            };
-            scope.commit();
-            dropped
-        };
+        let mut mask_res = budget.try_reserve(0, "dropped column mask")?;
+        let mut dropped = try_alloc_exact_vec::<bool>(width, &mut mask_res, "dropped column mask")?;
+        dropped.resize(width, false);
         for name in names {
             if let Some(position) = self.frame.column_pos(name) {
-                dropped.as_mut_slice()[position] = true;
+                dropped[position] = true;
             }
         }
         let keep = self
             .frame
             .names()
             .iter()
-            .zip(dropped.as_slice())
+            .zip(&dropped)
             .filter_map(|(name, &drop)| (!drop).then_some(name));
         let next_frame = self.project_names(keep, 0, self.height(), budget)?;
         drop(dropped);
+        drop(mask_res);
 
-        let (surviving_computed, initial_source) = {
-            let mut scope = budget.scope();
-            let (surviving_computed, initial_source) = {
-                let mut meta_sink = scope.sink("surviving computed metadata");
-                let mut surviving_computed =
-                    super::ComputedMap::with_capacity_in(self.computed.len(), &mut meta_sink)?;
-                for n in next_frame.names() {
-                    if let Some(meta) = self.computed.get(n.as_str()) {
-                        if crate::exec_resume::history::inputs_present(&meta.directive, &next_frame) {
-                            let forked = meta.fork_in(&mut meta_sink)?;
-                            surviving_computed.try_insert(
-                                Arc::from(n.as_str()),
-                                forked,
-                                &mut meta_sink,
-                            )?;
-                        }
-                    }
+        let mut meta_res = budget.try_reserve(0, "surviving computed metadata")?;
+        let mut surviving_computed =
+            super::ComputedMap::with_capacity_in(self.computed.len(), budget)?;
+        for n in next_frame.names() {
+            if let Some(meta) = self.computed.get(n.as_str()) {
+                if crate::exec_resume::history::inputs_present(&meta.directive, &next_frame) {
+                    let forked = meta.fork_in(&mut meta_res)?;
+                    surviving_computed.try_insert(Arc::from(n.as_str()), forked, budget)?;
                 }
-                let initial_source = self.source.fork_in(&mut meta_sink)?;
-                (surviving_computed, initial_source)
-            };
-            scope.commit();
-            (surviving_computed, initial_source)
-        };
+            }
+        }
+        let initial_source = self.source.fork_in(&mut meta_res)?;
+        drop(meta_res);
 
         let mut next = Self {
             forming: None,
@@ -179,7 +268,7 @@ impl LiveFrame {
             lead: None,
             source: initial_source,
             window: self.window.clone(),
-            serving_leases: super::LedgerLeases::from_one(budget.ledger().ledger_id(), leases),
+            serving_leases: super::LedgerLeases::from_one(leases),
             column_leases: super::ColumnLeases::default(),
         };
         next.refresh_first_computed();
@@ -191,16 +280,11 @@ impl LiveFrame {
             next.retrim_lead(budget)?;
         }
         let retained_start = next.retained_start();
-        next.source = {
-            let mut scope = budget.scope();
-            let src = {
-                let mut sink = scope.sink("source directory");
-                self.source
-                    .select_in(retained_start..next.origin + next.frame.height(), &mut sink)?
-            };
-            scope.commit();
-            src
-        };
+        let mut src_res = budget.try_reserve(0, "source directory")?;
+        next.source = self
+            .source
+            .select_in(retained_start..next.origin + next.frame.height(), &mut src_res)?;
+        drop(src_res);
         next.prune_window_declarations();
         Ok(next)
     }
@@ -254,7 +338,7 @@ impl LiveFrame {
     pub(super) fn append_physical_rows(
         &mut self,
         rows: &DataFrame,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         self.validate_append_rows(rows)?;
         self.append_physical_inner(rows, false, budget)
@@ -265,7 +349,7 @@ impl LiveFrame {
         &mut self,
         rows: &DataFrame,
         replace_last: bool,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         self.validate_append_rows(rows)?;
         self.append_physical_inner(rows, replace_last, budget)
@@ -275,14 +359,10 @@ impl LiveFrame {
         &mut self,
         rows: &DataFrame,
         force_replace_last: bool,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
-        let ledger_id = budget.ledger().ledger_id();
-        let leases = {
-            let mut scope = budget.scope();
-            self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
+        let ledger_id = budget.ledger_id();
+        let leases = self.admit_on(budget, "append source")?;
         let (from, shown) = match self.window() {
             Some(w) => (
                 self.frame.height().saturating_sub(w.window_and_margin()),
@@ -290,8 +370,13 @@ impl LiveFrame {
             ),
             None => (0, 0),
         };
-        let (admitted_rows, leads, plan) =
-            self.frame.plan_append_in_window(rows, from, shown, budget)?;
+        let (admitted_rows, leads) =
+            admit_append_rows_funded(&self.frame, rows, from, shown, budget)?;
+        let plan = self
+            .frame
+            .index()
+            .admit_input(admitted_rows.index())?
+            .row_plan(from, shown)?;
         let prev_height = self.frame.height();
         let compact = plan.compact_from();
         let added = plan.appended();
@@ -315,48 +400,46 @@ impl LiveFrame {
 
         if compact == 0 && drop_bound_keep.is_none() {
             if replaces && added == 0 && !last_changed && !self.has_computed() {
-                self.serving_leases.set(ledger_id, leases);
+                self.serving_leases.set(ledger_id, leases)?;
                 return Ok(());
             }
-            // Non-compacting append: `prepare_row_append` stages any needed growth
+            // Non-compacting append: `prepare_row_append_funded` stages any needed growth
             // before `.land()` mutates in place, keeping existing column storage
             // shared with held views without forcing a copy.
             let prev_end = self.origin + kept_height;
-            let next_source = {
-                let mut scope = budget.scope();
-                let src = {
-                    let mut sink = scope.sink("source directory");
-                    let mut src = self.source.fork_in(&mut sink)?;
-                    src.record_append_in(prev_end, added, last_changed, &mut sink)?;
-                    src
-                };
-                scope.commit();
-                src
-            };
-            let mut prepared_spares: Vec<(Arc<str>, Arc<super::state_buffer::CarriedState>, super::CheckpointBinding)> =
-                Vec::new();
+            let mut src_res = budget.try_reserve(0, "source directory")?;
+            let mut next_source = self.source.fork_in(&mut src_res)?;
+            next_source.record_append_in(prev_end, added, last_changed, &mut src_res)?;
+            drop(src_res);
+
+            let mut prepared_spares: Vec<(
+                Arc<str>,
+                Arc<super::state_buffer::CarriedState>,
+                super::CheckpointBinding,
+            )> = Vec::new();
             if !(replaces && kept_height > 0) && added == 1 {
-                let mut scope = budget.scope();
-                {
-                    let mut sink = scope.sink("step spare state");
-                    for (name, meta) in self.computed.iter() {
-                        if meta.spare_state.is_none() {
-                            if let (Some(st), Some(b)) = (&meta.state, &meta.state_binding) {
-                                if let Ok(forked) = st.fork(&mut sink) {
-                                    prepared_spares.push((Arc::clone(name), Arc::new(forked), b.clone()));
-                                }
+                let mut spare_res = budget.try_reserve(0, "step spare state")?;
+                for (name, meta) in self.computed.iter() {
+                    if meta.spare_state.is_none() {
+                        if let (Some(st), Some(b)) = (&meta.state, &meta.state_binding) {
+                            if let Ok(forked) = st.fork(&mut spare_res) {
+                                prepared_spares.push((
+                                    Arc::clone(name),
+                                    Arc::new(forked),
+                                    b.clone(),
+                                ));
                             }
                         }
                     }
                 }
-                scope.commit();
+                drop(spare_res);
             }
             let prepared = self
                 .frame
-                .prepare_row_append(&admitted_rows, leads, plan, budget)?;
+                .prepare_row_append_funded(&admitted_rows, leads, plan, budget)?;
             prepared.land();
             self.source = next_source;
-            self.serving_leases.set(ledger_id, leases);
+            self.serving_leases.set(ledger_id, leases)?;
             if self.stale_by != StaleCause::Write
                 || self
                     .computed
@@ -380,29 +463,25 @@ impl LiveFrame {
             return Ok(());
         }
 
-        let mut tx = FrameTransaction::begin(self, budget)
-            .map_err(|e| match e {
-                ServiceError::Core(err) => err,
-                other => VolasError::Value(other.to_string()),
-            })?;
+        let mut tx = FrameTransaction::begin(self, budget).map_err(|e| match e {
+            ServiceError::Core(err) => err,
+            other => VolasError::Value(other.to_string()),
+        })?;
         let candidate = tx.candidate_mut();
         if compact > 0 {
-            candidate.compact_to(kept_height, budget)?;
+            candidate.compact_to_in(kept_height, budget)?;
         }
         candidate
             .frame
-            .prepare_row_append(&admitted_rows, leads, plan, budget)?
+            .prepare_row_append_funded(&admitted_rows, leads, plan, budget)?
             .land();
         let prev_end = candidate.origin + kept_height;
         {
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("source directory");
-                candidate
-                    .source
-                    .record_append_in(prev_end, added, last_changed, &mut sink)?;
-            }
-            scope.commit();
+            let mut src_res = budget.try_reserve(0, "source directory")?;
+            candidate
+                .source
+                .record_append_in(prev_end, added, last_changed, &mut src_res)?;
+            drop(src_res);
         }
         if candidate.stale_by != StaleCause::Write
             || candidate
@@ -415,28 +494,25 @@ impl LiveFrame {
         if replaces && kept_height > 0 {
             candidate.invalidate_computed_forming_row(kept_height - 1);
         } else if added == 1 {
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("step spare state");
-                for name in candidate.frame.names() {
-                    if let Some(meta) = candidate.computed.get_mut(name.as_str()) {
-                        if meta.spare_state.is_none() {
-                            if let (Some(st), Some(b)) = (&meta.state, &meta.state_binding) {
-                                if let Ok(forked) = st.fork(&mut sink) {
-                                    meta.spare_state = Some(std::sync::Arc::new(forked));
-                                    meta.spare_binding = Some(b.clone());
-                                }
+            let mut spare_res = budget.try_reserve(0, "step spare state")?;
+            for name in candidate.frame.names() {
+                if let Some(meta) = candidate.computed.get_mut(name.as_str()) {
+                    if meta.spare_state.is_none() {
+                        if let (Some(st), Some(b)) = (&meta.state, &meta.state_binding) {
+                            if let Ok(forked) = st.fork(&mut spare_res) {
+                                meta.spare_state = Some(Arc::new(forked));
+                                meta.spare_binding = Some(b.clone());
                             }
                         }
                     }
                 }
             }
-            scope.commit();
+            drop(spare_res);
         }
         candidate.clear_expired_finite_endpoints();
         candidate.observe_warmup(budget);
         if let Some(keep) = drop_bound_keep {
-            candidate.compact_to(keep, budget)?;
+            candidate.compact_to_in(keep, budget)?;
             candidate.clear_expired_finite_endpoints();
             candidate.observe_warmup(budget);
         }
@@ -513,12 +589,12 @@ impl LiveFrame {
         name: &str,
         col: Column,
         protected_rows: usize,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         let col_leases = {
-            let mut scope = budget.scope();
-            col.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
+            let mut owners = Vec::new();
+            col.collect_owners(&mut owners)?;
+            LeaseBag::admit_owners(owners, budget, "assigned column")?
         };
         self.check_lead_values(name, &col, 0, col.len())?;
         let prev_height = self.frame.height();
@@ -540,11 +616,7 @@ impl LiveFrame {
         } else {
             None
         };
-        if let Some(pos) = self.frame.column_pos(name) {
-            self.frame.replace_column_at(pos, col)?;
-        } else {
-            super::append_frame_column_leased(&mut self.frame, name, col, budget)?;
-        }
+        self.frame.set_column_funded(name, col, budget)?;
         self.column_leases.set(name, col_leases);
         if was_computed {
             self.computed.remove(name);
@@ -555,25 +627,22 @@ impl LiveFrame {
         }
         let new_height = self.frame.height();
         if new_height > prev_height || (existed && new_height > protected_rows) {
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("source directory");
-                if new_height > prev_height {
-                    self.source.record_append_in(
-                        self.origin + prev_height,
-                        new_height - prev_height,
-                        false,
-                        &mut sink,
-                    )?;
-                }
-                if existed && new_height > protected_rows {
-                    self.source.bump_range_in(
-                        self.origin + protected_rows..self.origin + new_height,
-                        &mut sink,
-                    )?;
-                }
+            let mut src_res = budget.try_reserve(0, "source directory")?;
+            if new_height > prev_height {
+                self.source.record_append_in(
+                    self.origin + prev_height,
+                    new_height - prev_height,
+                    false,
+                    &mut src_res,
+                )?;
             }
-            scope.commit();
+            if existed && new_height > protected_rows {
+                self.source.bump_range_in(
+                    self.origin + protected_rows..self.origin + new_height,
+                    &mut src_res,
+                )?;
+            }
+            drop(src_res);
         }
         if existed && new_height > protected_rows {
             self.stale_by = StaleCause::Write;
@@ -595,14 +664,10 @@ impl LiveFrame {
     pub(super) fn apply_cell_writes(
         &mut self,
         writes: &[CellWrite],
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
-        let ledger_id = budget.ledger().ledger_id();
-        let leases = {
-            let mut scope = budget.scope();
-            self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
+        let ledger_id = budget.ledger_id();
+        let leases = self.admit_on(budget, "cell writes source")?;
 
         let mut min_row: Option<usize> = None;
         let mut max_row: usize = 0;
@@ -623,7 +688,7 @@ impl LiveFrame {
         }
 
         let has_retained = self.has_retained_inputs();
-        let staged = self.frame.stage_cell_writes(writes, budget)?;
+        let staged = self.frame.stage_cell_writes_funded(writes, budget)?;
         // Validate lead and raw-checkpoint compatibility on staged columns before landing.
         if has_retained {
             for write in writes {
@@ -669,17 +734,16 @@ impl LiveFrame {
             self.prune_window_declarations();
         }
         if let Some(first) = min_row {
-            let mut scope = budget.scope();
-            {
-                let mut sink = scope.sink("source directory");
-                self.source
-                    .bump_range_in(self.origin + first..self.origin + max_row + 1, &mut sink)?;
-            }
-            scope.commit();
+            let mut src_res = budget.try_reserve(0, "source directory")?;
+            self.source.bump_range_in(
+                self.origin + first..self.origin + max_row + 1,
+                &mut src_res,
+            )?;
+            drop(src_res);
             self.stale_by = StaleCause::Write;
             self.invalidate_all_computed_from(first);
         }
-        self.serving_leases.set(ledger_id, leases);
+        self.serving_leases.set(ledger_id, leases)?;
         Ok(())
     }
 }

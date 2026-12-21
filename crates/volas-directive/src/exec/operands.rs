@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
-use volas_core::{Column, DataFrame, MemoryBudget, Result, SliceMode, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Result, SliceMode, VolasError};
 
 use crate::exec::{evaluate_node, ExecResult};
 use crate::live::DirectiveError;
@@ -54,19 +55,19 @@ impl<'a> Operands<'a> {
         )))
     }
 
-    fn operand_frame(&self, budget: &mut MemoryBudget) -> Result<Frame<'_>> {
+    fn operand_frame(&self, budget: &MemoryBudget) -> Result<Frame<'_>> {
         if self.whole() {
             return Ok(self.df);
         }
         if self.window.get().is_none() {
-            let window = self.df.slice_rows_in_budget(self.start, self.end, SliceMode::ReadOnly, budget)?;
+            let window = self.df.slice_rows_funded(self.start, self.end, SliceMode::ReadOnly, budget)?;
             let _ = self.window.set(window);
         }
         let window = self.window.get().expect("operand range initialized");
         Ok(self.df.sliced(window, self.start))
     }
 
-    pub(crate) fn column(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> ExecResult<Cow<'_, Column>> {
+    pub(crate) fn column(&self, slot: usize, default: &str, budget: &MemoryBudget) -> ExecResult<Cow<'_, Column>> {
         let (input, start) = self.input(slot, default, budget)?;
         let end = start + self.len();
         if start == 0 && end == input.len() {
@@ -76,7 +77,7 @@ impl<'a> Operands<'a> {
     }
 
     /// Resolve a typed operand and the first row of its requested range.
-    pub(crate) fn input(&self, slot: usize, default: &str, budget: &mut MemoryBudget) -> ExecResult<(Cow<'_, Column>, usize)> {
+    pub(crate) fn input(&self, slot: usize, default: &str, budget: &MemoryBudget) -> ExecResult<(Cow<'_, Column>, usize)> {
         let (input, start) = match operand(self.series, slot) {
             Some(Node::Data(name)) => (input_column(&self.df, name)?, self.start),
             Some(Node::Name(name)) if self.df.has_column(name) => (input_column(&self.df, name)?, self.start),

@@ -4,7 +4,8 @@ use volas_core::column::{
     ArithOp, BinOp, BoolOp, CastTarget, CmpOp, UnaryOp as ColumnUnaryOp, arith_f64,
     compare_numeric, kleene, neg_numeric,
 };
-use volas_core::{Buffer, Column, DType, Element, MemoryBudget, Result, Scalar, Validity, VolasError};
+use volas_core::budget::{try_alloc_exact_vec, FundedValidityBuilder, MemoryBudget};
+use volas_core::{Buffer, Column, DType, Element, Result, Scalar, Validity, VolasError};
 
 use crate::types::{Op, UnaryOp};
 
@@ -128,50 +129,39 @@ fn collect_fixed<T: Element>(
     rows: usize,
     nullable: bool,
     default: T,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
     values: impl Iterator<Item = Result<Option<T>>>,
     column: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
 ) -> Result<Column> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("directive column operation");
-    let mut out = sink.vec::<T>(rows)?;
+    let mut res = budget.try_reserve(0, "directive column operation")?;
+    let mut out = try_alloc_exact_vec::<T>(rows, &mut res, "directive column operation")?;
     let validity = if nullable && rows > 0 {
-        let word_count = rows.div_ceil(64);
-        let mut words = sink.vec::<u64>(word_count)?;
-        for _ in 0..word_count {
-            words.try_push(0, &mut sink)?;
-        }
-        let mut any_null = false;
-        for (i, value) in values.enumerate() {
-            let value = value?;
-            match value {
+        let mut vb = FundedValidityBuilder::new(rows, &mut res);
+        for value in values {
+            match value? {
                 Some(v) => {
-                    out.try_push(v, &mut sink)?;
-                    words.as_mut_slice()[i / 64] |= 1u64 << (i % 64);
+                    out.push(v);
+                    vb.push(true)?;
                 }
                 None => {
-                    out.try_push(default, &mut sink)?;
-                    any_null = true;
+                    out.push(default);
+                    vb.push(false)?;
                 }
             }
         }
-        if any_null {
-            Validity::from_admitted_words(words, rows, &mut sink)?
-        } else {
-            drop(words);
-            Validity::dense()
-        }
+        vb.finish()?
     } else {
         for value in values {
-            out.try_push(value?.unwrap_or(default), &mut sink)?;
+            out.push(value?.unwrap_or(default));
         }
         Validity::dense()
     };
-    let buffer = Buffer::from_admitted(out, &mut sink)?;
-    drop(sink);
-    let col = column(buffer, validity)?;
-    scope.commit();
-    Ok(col)
+    let bytes = (out.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<T>() as u128)
+        .min(u64::MAX as u128) as u64;
+    let carved = res.carve_retained(bytes, "directive column operation")?;
+    let buffer = Buffer::try_from_vec_with_reservation(out, carved)?;
+    column(buffer, validity)
 }
 
 fn cmp_op(op: Op) -> Option<CmpOp> {
@@ -196,11 +186,11 @@ fn arithmetic_op(op: Op) -> Option<ArithOp> {
     })
 }
 
-pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, budget: &mut MemoryBudget) -> Result<Column> {
+pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, budget: &MemoryBudget) -> Result<Column> {
     if op == UnaryOp::Neg {
         let dtype = if c.dtype().is_float() { DType::F64 } else { DType::I64 };
-        let promoted = c.astype_in_budget(CastTarget::DType(dtype), budget)?;
-        return promoted.unary_in_budget(ColumnUnaryOp::Neg, budget).map_err(|error| {
+        let promoted = c.astype_funded(CastTarget::DType(dtype), budget)?;
+        return promoted.unary_funded(ColumnUnaryOp::Neg, budget).map_err(|error| {
             if matches!(error, VolasError::Overflow(_)) {
                 if let Some(row) = (0..promoted.len()).find(|&row| {
                     promoted.numeric_scalar_at(row).and_then(neg_numeric).is_err()
@@ -215,16 +205,16 @@ pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, budget: &mut 
     collect_fixed(c.len(), c.null_count() != 0, false, budget, values, Column::from_bool_buffer)
 }
 
-pub(crate) fn binary_column(op: Op, l: &Column, r: &Column, origin: usize, budget: &mut MemoryBudget) -> Result<Column> {
+pub(crate) fn binary_column(op: Op, l: &Column, r: &Column, origin: usize, budget: &MemoryBudget) -> Result<Column> {
     if l.len() != r.len() {
         return Err(VolasError::Shape("directive operands have different lengths".into()));
     }
     if let Some(op) = cmp_op(op) {
-        return l.compare_in_budget(r.into(), op, budget);
+        return l.compare_funded(r.into(), op, budget);
     }
     if let Some(op) = arithmetic_op(op) {
         if l.dtype() == DType::F64 && r.dtype() == DType::F64 {
-            return l.arith_in_budget(r.into(), op, budget);
+            return l.arith_funded(r.into(), op, budget);
         }
         // Match the hot step's pairwise precision gate and f64 result dtype.
         let apply = |row| arith_f64(l.numeric_scalar_at(row)?, r.numeric_scalar_at(row)?, op)
@@ -287,15 +277,15 @@ mod traversal_tests {
         ];
         let comparisons = [(Op::Lt, CmpOp::Lt), (Op::Le, CmpOp::Le), (Op::Eq, CmpOp::Eq),
             (Op::Ne, CmpOp::Ne), (Op::Ge, CmpOp::Ge), (Op::Gt, CmpOp::Gt)];
-        let mut budget = MemoryBudget::tracked();
+        let budget = MemoryBudget::tracked();
         for left in &columns {
             for right in &columns {
                 for (op, cmp) in comparisons {
                     for (start, end) in [(0, 0), (0, 3), (1, 3)] {
-                        let l = left.slice_in_budget(start, end, &mut budget).unwrap();
-                        let r = right.slice_in_budget(start, end, &mut budget).unwrap();
-                        let expected = l.compare_in_budget((&r).into(), cmp, &mut budget).unwrap();
-                        let actual = binary_column(op, &l, &r, 0, &mut budget).unwrap();
+                        let l = left.slice_in_ar7_budget(start, end, &budget).unwrap();
+                        let r = right.slice_in_ar7_budget(start, end, &budget).unwrap();
+                        let expected = l.compare_funded((&r).into(), cmp, &budget).unwrap();
+                        let actual = binary_column(op, &l, &r, 0, &budget).unwrap();
                         assert_eq!(actual.as_bool(), expected.as_bool(), "{op:?}, range {start}..{end}");
                         assert_eq!(actual.validity(), expected.validity());
                     }
@@ -306,12 +296,12 @@ mod traversal_tests {
 
     #[test]
     fn crossings_keep_the_prior_row_and_exact_integer_boundary() {
-        let mut budget = MemoryBudget::tracked();
+        let budget = MemoryBudget::tracked();
         let high = 9_007_199_254_740_993i64;
         let low = 9_007_199_254_740_992i64;
         let l = Column::i64(vec![low, high, low]);
         let r = Column::i64(vec![high, low, high]);
-        let up = binary_column(Op::CrossUp, &l, &r, 0, &mut budget).unwrap();
+        let up = binary_column(Op::CrossUp, &l, &r, 0, &budget).unwrap();
         assert!(up.is_valid(0) && !up.as_bool().unwrap()[0]);
         assert!(up.as_bool().unwrap()[1]);
         assert!(!up.as_bool().unwrap()[2]);

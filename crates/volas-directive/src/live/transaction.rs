@@ -1,6 +1,7 @@
 //! Transactional cache publication (`FrameTransaction`) and atomic public refresh.
 
-use volas_core::{MemoryBudget, PhysicalRow};
+use volas_core::budget::{BudgetArg, MemoryBudget};
+use volas_core::PhysicalRow;
 
 use super::coords::AbsRow;
 use super::publish::CacheChange;
@@ -31,19 +32,15 @@ pub(super) struct FrameTransaction<'a> {
 impl<'a> FrameTransaction<'a> {
     pub(super) fn begin(
         target: &'a mut LiveFrame,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
-        let ledger_id = budget.ledger().ledger_id();
-        let staged_leases = {
-            let mut scope = budget.scope();
-            target.admit_storage_in(&mut scope)?;
-            scope.commit_leased()?
-        };
+        let ledger_id = budget.ledger_id();
+        let staged_leases = target.admit_on(budget, "transaction source")?;
         let mut candidate = target.clone_for_transaction(budget)?;
         candidate
             .serving_leases
-            .merge_from(&target.serving_leases, Some(ledger_id));
-        candidate.serving_leases.set(ledger_id, staged_leases);
+            .merge_from(&target.serving_leases, Some(ledger_id))?;
+        candidate.serving_leases.set(ledger_id, staged_leases)?;
         candidate.column_leases.merge_from(&target.column_leases);
         Ok(Self {
             target,
@@ -68,7 +65,7 @@ impl<'a> FrameTransaction<'a> {
         &mut self,
         name: &str,
         change: CacheChange,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<(), ServiceError> {
         if self.candidate.apply_cache_change(name, change, budget)? {
             self.changed = true;
@@ -91,7 +88,7 @@ impl LiveFrame {
     pub(super) fn try_step_single_row_in_place(
         &mut self,
         name: &str,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<InPlaceOutcome, ServiceError> {
         let height = self.height();
         let Some(pos) = self.frame.column_pos(name) else {
@@ -135,18 +132,16 @@ impl LiveFrame {
             let Ok(cp) = super::Checkpoint::with_state(cb, std::sync::Arc::clone(ep)) else {
                 return Ok(InPlaceOutcome::FallbackToTransaction);
             };
-            let mut anchor_scope = budget.scope();
-            let staged = {
-                let mut sink = anchor_scope.sink("step anchor");
-                let Ok(mut staged) = meta.anchors.fork_in(&mut sink) else {
-                    return Ok(InPlaceOutcome::FallbackToTransaction);
-                };
-                if staged.merge_in(vec![cp], &mut sink).is_err() {
-                    return Ok(InPlaceOutcome::FallbackToTransaction);
-                }
-                staged
+            let Ok(mut anchor_res) = budget.try_reserve(0, "step anchor") else {
+                return Ok(InPlaceOutcome::FallbackToTransaction);
             };
-            anchor_scope.commit();
+            let Ok(mut staged) = meta.anchors.fork_in(&mut anchor_res) else {
+                return Ok(InPlaceOutcome::FallbackToTransaction);
+            };
+            if staged.merge_in(vec![cp], &mut anchor_res).is_err() {
+                return Ok(InPlaceOutcome::FallbackToTransaction);
+            }
+            drop(anchor_res);
             Some(staged)
         } else {
             None
@@ -178,10 +173,22 @@ impl LiveFrame {
         // otherwise fork `ep` so the column itself still steps in place without copying.
         let mut step_arc = {
             let mut reused = None;
-            if let Some(mut spare_arc) = self.computed.get_mut(name).expect("checked").spare_state.take() {
+            if let Some(mut spare_arc) = self
+                .computed
+                .get_mut(name)
+                .expect("checked")
+                .spare_state
+                .take()
+            {
                 let ok = std::sync::Arc::strong_count(&spare_arc) == 1
                     && std::sync::Arc::get_mut(&mut spare_arc).is_some_and(|dst| {
-                        let ep_ref = self.computed.get(name).expect("checked").state.as_ref().expect("checked");
+                        let ep_ref = self
+                            .computed
+                            .get(name)
+                            .expect("checked")
+                            .state
+                            .as_ref()
+                            .expect("checked");
                         dst.copy_from(ep_ref)
                     });
                 if ok {
@@ -193,16 +200,20 @@ impl LiveFrame {
             match reused {
                 Some(arc) => arc,
                 None => {
-                    let mut fork_scope = budget.scope();
-                    let forked = {
-                        let mut sink = fork_scope.sink("step state fork");
-                        let ep_ref = self.computed.get(name).expect("checked").state.as_ref().expect("checked");
-                        let Ok(forked) = ep_ref.fork(&mut sink) else {
-                            return Ok(InPlaceOutcome::FallbackToTransaction);
-                        };
-                        forked
+                    let Ok(mut fork_res) = budget.try_reserve(0, "step state fork") else {
+                        return Ok(InPlaceOutcome::FallbackToTransaction);
                     };
-                    fork_scope.commit();
+                    let ep_ref = self
+                        .computed
+                        .get(name)
+                        .expect("checked")
+                        .state
+                        .as_ref()
+                        .expect("checked");
+                    let Ok(forked) = ep_ref.fork(&mut fork_res) else {
+                        return Ok(InPlaceOutcome::FallbackToTransaction);
+                    };
+                    drop(fork_res);
                     std::sync::Arc::new(forked)
                 }
             }
@@ -246,8 +257,8 @@ impl LiveFrame {
         let meta_mut = self.computed.get_mut(name).expect("checked");
         let prev_state = meta_mut.state.replace(step_arc);
         let prev_binding = meta_mut.state_binding.replace(next_binding);
-        let prev_anchors = next_anchors
-            .map(|staged| std::mem::replace(&mut meta_mut.anchors, staged));
+        let prev_anchors =
+            next_anchors.map(|staged| std::mem::replace(&mut meta_mut.anchors, staged));
         if !matches!(scalar, volas_core::Scalar::NA(_)) && meta_mut.first_present.is_none() {
             meta_mut.set_first_present(Some(resume_abs.as_usize()));
         }
@@ -263,7 +274,16 @@ impl LiveFrame {
     pub fn refresh_cached(
         &mut self,
         only: Option<&str>,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
+    ) -> std::result::Result<RefreshOutcome, ServiceError> {
+        let budget = budget.ar7_budget(); // M26 compat
+        self.refresh_cached_funded(only, &budget)
+    }
+
+    pub(super) fn refresh_cached_funded(
+        &mut self,
+        only: Option<&str>,
+        budget: &MemoryBudget,
     ) -> std::result::Result<RefreshOutcome, ServiceError> {
         if let Some(name) = only {
             if let InPlaceOutcome::Stepped { outcome, .. } =

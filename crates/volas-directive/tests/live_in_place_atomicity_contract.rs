@@ -11,7 +11,8 @@
 //! - `VisibleView` enforces bounds across compacted bounded windows.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{CellWrite, Column, DType, DataFrame, MemoryBudget, Scalar, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{CellWrite, Column, DType, DataFrame, Scalar, VolasError};
 use volas_directive::{
     parse, AbsRow, ContinuationIndexKind, LiveFrame, ServiceError, VisRow,
 };
@@ -159,7 +160,7 @@ fn continuation_decode_propagates_oom_as_memory_error() {
     // Restoring under a tight budget that admits the DataFrame but refuses state decoding
     // must surface `ServiceError::Core(VolasError::Memory(_))`, never `ContinuationError::History`.
     let base_bytes: u128 = live.frame().columns().iter().map(|c| c.storage_bytes()).sum();
-    let mut tight = MemoryBudget::with_cap(base_bytes as u64 + 16);
+    let mut tight = MemoryBudget::with_cap_and_quantum(base_bytes as u64 + 16, 1);
     let err = match LiveFrame::restore(live.frame().clone(), encoded.as_bytes(), &mut tight) {
         Err(e) => e,
         Ok(_) => panic!("tight budget must fail restore"),

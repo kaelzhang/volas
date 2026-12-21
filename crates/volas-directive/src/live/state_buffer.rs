@@ -4,8 +4,11 @@ use std::fmt;
 
 use volas_compute::resume::IndicatorState;
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AdmittedVec, AllocSink, BudgetScope};
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::budget::{
+    try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, MemoryHold, MemoryReservation,
+    OwnerDescriptor,
+};
+use volas_core::{Column, Result, VolasError};
 
 use crate::types::{Ast, Continuation};
 
@@ -19,7 +22,47 @@ pub(crate) struct ChainStageState {
 /// Carried continuation state for a `Continuation::Chain` directive.
 pub(crate) struct ChainState {
     pub(crate) next_row: usize,
-    pub(crate) stages: AdmittedVec<ChainStageState>,
+    // Field order is load-bearing: `stages` drops strictly before `_hold` (AR7 §5.2).
+    pub(crate) stages: Vec<ChainStageState>,
+    pub(crate) _hold: MemoryHold,
+}
+
+impl ChainState {
+    /// Assemble a `ChainState`, carving the backing `stages` capacity hold from `res`.
+    pub(crate) fn try_new(
+        next_row: usize,
+        stages: Vec<ChainStageState>,
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        let bytes = vec_capacity_bytes(&stages);
+        let hold = match res.carve_retained(bytes, "chain state stages") {
+            Ok(carved) => carved.into_hold()?,
+            Err(err) => {
+                // Ensure `stages` frees before returning so no unowned backing outlives its credit.
+                drop(stages);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            next_row,
+            stages,
+            _hold: hold,
+        })
+    }
+
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        let bytes = vec_capacity_bytes(&self.stages);
+        if bytes > 0 {
+            push_owner(
+                out,
+                OwnerDescriptor::from_hold(self.stages.as_ptr().addr(), &self._hold, bytes),
+            )?;
+        }
+        for stage in &self.stages {
+            stage.tail.collect_owners(out)?;
+        }
+        Ok(())
+    }
 }
 
 /// Carried continuation state for any resumable directive.
@@ -34,10 +77,12 @@ pub(crate) enum CarriedState {
 impl fmt::Debug for CarriedState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Single(state) => f.debug_struct("CarriedState::Single")
+            Self::Single(state) => f
+                .debug_struct("CarriedState::Single")
                 .field("next_row", &state.next_row())
                 .finish(),
-            Self::Chain(chain) => f.debug_struct("CarriedState::Chain")
+            Self::Chain(chain) => f
+                .debug_struct("CarriedState::Chain")
                 .field("next_row", &chain.next_row)
                 .field("stages", &chain.stages.len())
                 .finish(),
@@ -56,7 +101,7 @@ impl CarriedState {
     pub(crate) fn has_mavp_covered(&self) -> bool {
         match self {
             Self::Single(state) => state.is_mavp_covered(),
-            Self::Chain(chain) => chain.stages.as_slice().iter().any(|s| s.state.is_mavp_covered()),
+            Self::Chain(chain) => chain.stages.iter().any(|s| s.state.is_mavp_covered()),
         }
     }
 
@@ -67,7 +112,7 @@ impl CarriedState {
                 if dst.stages.len() != s.stages.len() {
                     return false;
                 }
-                for (d_st, s_st) in dst.stages.as_mut_slice().iter_mut().zip(s.stages.as_slice()) {
+                for (d_st, s_st) in dst.stages.iter_mut().zip(&s.stages) {
                     if !d_st.state.copy_from(&s_st.state) {
                         return false;
                     }
@@ -80,30 +125,34 @@ impl CarriedState {
         }
     }
 
-    pub(crate) fn fork(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(crate) fn fork(&self, res: &mut MemoryReservation) -> Result<Self> {
         match self {
-            Self::Single(state) => state.fork(sink).map(Self::Single),
+            Self::Single(state) => state.fork(res).map(Self::Single),
             Self::Chain(chain) => {
-                let mut stages = sink.vec(chain.stages.len())?;
-                for stage in chain.stages.as_slice() {
-                    stages.try_push(
-                        ChainStageState {
-                            state: stage.state.fork(sink)?,
+                let mut stages =
+                    try_alloc_exact_vec::<ChainStageState>(chain.stages.len(), res, "chain state")?;
+                let stages_bytes = vec_capacity_bytes(&stages);
+                for stage in &chain.stages {
+                    match stage.state.fork(res) {
+                        Ok(forked_state) => stages.push(ChainStageState {
+                            state: forked_state,
                             tail: stage.tail.clone(),
-                        },
-                        sink,
-                    )?;
+                        }),
+                        Err(err) => {
+                            drop(stages);
+                            res.shrink(stages_bytes);
+                            return Err(err);
+                        }
+                    }
                 }
-                Ok(Self::Chain(ChainState { next_row: chain.next_row, stages }))
+                ChainState::try_new(chain.next_row, stages, res).map(Self::Chain)
             }
         }
     }
 
-    pub(crate) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         if let Self::Chain(chain) = self {
-            for stage in chain.stages.as_slice() {
-                stage.tail.admit_storage_in(scope)?;
-            }
+            chain.collect_owners(out)?;
         }
         Ok(())
     }
@@ -112,54 +161,71 @@ impl CarriedState {
         &self,
         node: &Ast,
         options: IndicatorOptions,
-        out: &mut AdmittedVec<u8>,
-        sink: &mut AllocSink<'_, '_>,
+        out: &mut Vec<u8>,
+        res: &mut MemoryReservation,
     ) -> Result<()> {
         match (self, node.continuation()) {
             (Self::Single(state), Continuation::Own(cmd)) => {
                 let Some((codec, _)) = crate::exec_resume::recurrence::typed_codec(
                     &crate::exec_resume::bound(cmd),
                     options,
-                )? else {
+                )?
+                else {
                     return Err(VolasError::Value("directive has no indicator codec".into()));
                 };
-                out.try_push(0u8, sink)?;
-                let mut payload = sink.vec::<u8>(0)?;
-                codec.encode_state(state, &mut payload, sink)?;
-                write_u64(out, payload.len() as u64, sink)?;
-                out.try_extend_from_slice(payload.as_slice(), sink)?;
-                Ok(())
+                try_push_exact_vec(out, 0u8, res, "carried state record")?;
+                let mut payload = Vec::new();
+                let write_res = (|| -> Result<()> {
+                    codec.encode_state_funded(state, &mut payload, res)?;
+                    write_u64(out, payload.len() as u64, res)?;
+                    try_extend_exact_vec(out, &payload, res, "carried state record")
+                })();
+                drop_vec_shrink(payload, res);
+                write_res
             }
             (Self::Chain(chain), Continuation::Chain(plan)) => {
                 if chain.stages.len() != plan.nodes.len() {
                     return Err(VolasError::Value("chain stage count mismatch".into()));
                 }
-                out.try_push(1u8, sink)?;
-                write_u64(out, chain.next_row as u64, sink)?;
-                write_u64(out, chain.stages.len() as u64, sink)?;
-                for (stage, stage_node) in chain.stages.as_slice().iter().zip(&plan.nodes) {
+                try_push_exact_vec(out, 1u8, res, "carried state record")?;
+                write_u64(out, chain.next_row as u64, res)?;
+                write_u64(out, chain.stages.len() as u64, res)?;
+                for (stage, stage_node) in chain.stages.iter().zip(&plan.nodes) {
                     let Continuation::Own(cmd) = stage_node.continuation() else {
                         return Err(VolasError::Value("invalid chain stage node".into()));
                     };
                     let Some((codec, _)) = crate::exec_resume::recurrence::typed_codec(
                         &crate::exec_resume::bound(cmd),
                         options,
-                    )? else {
-                        return Err(VolasError::Value("chain stage has no indicator codec".into()));
+                    )?
+                    else {
+                        return Err(VolasError::Value(
+                            "chain stage has no indicator codec".into(),
+                        ));
                     };
-                    let mut state_bytes = sink.vec::<u8>(0)?;
-                    codec.encode_state(&stage.state, &mut state_bytes, sink)?;
-                    write_u64(out, state_bytes.len() as u64, sink)?;
-                    out.try_extend_from_slice(state_bytes.as_slice(), sink)?;
+                    let mut state_bytes = Vec::new();
+                    let state_res = (|| -> Result<()> {
+                        codec.encode_state_funded(&stage.state, &mut state_bytes, res)?;
+                        write_u64(out, state_bytes.len() as u64, res)?;
+                        try_extend_exact_vec(out, &state_bytes, res, "carried state record")
+                    })();
+                    drop_vec_shrink(state_bytes, res);
+                    state_res?;
 
-                    let mut tail_bytes = sink.vec::<u8>(0)?;
-                    stage.tail.encode_record(&mut tail_bytes, sink)?;
-                    write_u64(out, tail_bytes.len() as u64, sink)?;
-                    out.try_extend_from_slice(tail_bytes.as_slice(), sink)?;
+                    let mut tail_bytes = Vec::new();
+                    let tail_res = (|| -> Result<()> {
+                        stage.tail.encode_record_funded(&mut tail_bytes, res)?;
+                        write_u64(out, tail_bytes.len() as u64, res)?;
+                        try_extend_exact_vec(out, &tail_bytes, res, "carried state record")
+                    })();
+                    drop_vec_shrink(tail_bytes, res);
+                    tail_res?;
                 }
                 Ok(())
             }
-            _ => Err(VolasError::Value("carried state does not match directive continuation".into())),
+            _ => Err(VolasError::Value(
+                "carried state does not match directive continuation".into(),
+            )),
         }
     }
 
@@ -168,30 +234,34 @@ impl CarriedState {
         options: IndicatorOptions,
         bytes: &[u8],
         frame: Option<crate::operands::Frame<'_>>,
-        budget: &mut MemoryBudget,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
+        let budget = res.budget().ok_or_else(|| {
+            VolasError::Value("carried state decode requires a budget-backed reservation".into())
+        })?;
         let mut cursor = bytes;
         let tag = read_u8(&mut cursor)?;
         let decode_cmd = |cmd: &crate::types::Command<crate::types::Bound>,
                           payload: &[u8],
-                          stage_frame: Option<crate::operands::Frame<'_>>,
-                          budget: &mut MemoryBudget|
+                          stage_frame: Option<crate::operands::Frame<'_>>|
          -> Result<(volas_compute::resume::IndicatorCodec, IndicatorState)> {
             crate::exec_resume::recurrence::decode_state_command(
                 &crate::exec_resume::bound(cmd),
                 options,
                 payload,
                 stage_frame,
-                budget,
+                &budget,
             )
         };
         let result = match (tag, node.continuation()) {
             (0, Continuation::Own(cmd)) => {
                 let payload = read_slice(&mut cursor)?;
                 if !cursor.is_empty() {
-                    return Err(VolasError::Value("trailing bytes in carried indicator state".into()));
+                    return Err(VolasError::Value(
+                        "trailing bytes in carried indicator state".into(),
+                    ));
                 }
-                let (_, state) = decode_cmd(cmd, payload, frame, budget)?;
+                let (_, state) = decode_cmd(cmd, payload, frame)?;
                 Self::Single(state)
             }
             (1, Continuation::Chain(plan)) => {
@@ -200,48 +270,74 @@ impl CarriedState {
                 if count != plan.nodes.len() {
                     return Err(VolasError::Value("chain stage count mismatch".into()));
                 }
-                let mut stages = {
-                    let mut scope = budget.scope();
-                    let v = scope.sink("decoded carried state").vec(count)?;
-                    scope.commit();
-                    v
-                };
-                for stage_node in &plan.nodes {
-                    let Continuation::Own(cmd) = stage_node.continuation() else {
-                        return Err(VolasError::Value("invalid chain stage node".into()));
-                    };
-                    let state_bytes = read_slice(&mut cursor)?;
-                    let tail_bytes = read_slice(&mut cursor)?;
-                    let (codec, state) = decode_cmd(cmd, state_bytes, None, budget)?;
-                    if state.next_row() != next_row {
-                        return Err(VolasError::Value("chain stage cursor mismatch".into()));
+                let mut stages =
+                    try_alloc_exact_vec::<ChainStageState>(count, res, "decoded carried state")?;
+                let stages_bytes = vec_capacity_bytes(&stages);
+                let fill_res = (|| -> Result<()> {
+                    for stage_node in &plan.nodes {
+                        let Continuation::Own(cmd) = stage_node.continuation() else {
+                            return Err(VolasError::Value("invalid chain stage node".into()));
+                        };
+                        let state_bytes = read_slice(&mut cursor)?;
+                        let tail_bytes = read_slice(&mut cursor)?;
+                        let (codec, state) = decode_cmd(cmd, state_bytes, None)?;
+                        if state.next_row() != next_row {
+                            return Err(VolasError::Value("chain stage cursor mismatch".into()));
+                        }
+                        let tail = Column::decode_record_funded(tail_bytes, &budget)?;
+                        if tail.len() > plan.span || tail.dtype() != codec.output_dtype() {
+                            return Err(VolasError::Value("invalid chain stage tail".into()));
+                        }
+                        stages.push(ChainStageState { state, tail });
                     }
-                    let tail = Column::decode_record(tail_bytes, budget)?;
-                    if tail.len() > plan.span || tail.dtype() != codec.output_dtype() {
-                        return Err(VolasError::Value("invalid chain stage tail".into()));
+                    if !cursor.is_empty() {
+                        return Err(VolasError::Value(
+                            "trailing bytes in carried chain state".into(),
+                        ));
                     }
-                    let mut scope = budget.scope();
-                    {
-                        let mut sink = scope.sink("decoded carried state");
-                        stages.try_push(ChainStageState { state, tail }, &mut sink)?;
-                    }
-                    scope.commit();
+                    Ok(())
+                })();
+                if let Err(err) = fill_res {
+                    drop(stages);
+                    res.shrink(stages_bytes);
+                    return Err(err);
                 }
-                if !cursor.is_empty() {
-                    return Err(VolasError::Value("trailing bytes in carried chain state".into()));
-                }
-                Self::Chain(ChainState { next_row, stages })
+                Self::Chain(ChainState::try_new(next_row, stages, res)?)
             }
             _ => {
-                return Err(VolasError::Value("carried state tag does not match directive".into()));
+                return Err(VolasError::Value(
+                    "carried state tag does not match directive".into(),
+                ));
             }
         };
         Ok(result)
     }
 }
 
-fn write_u64(out: &mut AdmittedVec<u8>, value: u64, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-    out.try_extend_from_slice(&value.to_le_bytes(), sink)
+#[inline]
+fn vec_capacity_bytes<T>(vec: &Vec<T>) -> u64 {
+    (vec.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<T>() as u128)
+        .min(u64::MAX as u128) as u64
+}
+
+#[inline]
+fn drop_vec_shrink<T>(vec: Vec<T>, res: &mut MemoryReservation) {
+    let bytes = vec_capacity_bytes(&vec);
+    drop(vec);
+    res.shrink(bytes);
+}
+
+#[inline]
+fn push_owner(out: &mut Vec<OwnerDescriptor>, desc: OwnerDescriptor) -> Result<()> {
+    out.try_reserve(1)
+        .map_err(|_| VolasError::allocator_failure(1, "carried state owner descriptors"))?;
+    out.push(desc);
+    Ok(())
+}
+
+fn write_u64(out: &mut Vec<u8>, value: u64, res: &mut MemoryReservation) -> Result<()> {
+    try_extend_exact_vec(out, &value.to_le_bytes(), res, "carried state record")
 }
 
 fn read_u8(cursor: &mut &[u8]) -> Result<u8> {

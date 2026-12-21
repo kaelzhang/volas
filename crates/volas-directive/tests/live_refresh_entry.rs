@@ -1,5 +1,6 @@
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::{bind_live_frame, parse, LiveFrame, ServiceError};
 
 fn close_frame(values: &[f64]) -> DataFrame {
@@ -25,7 +26,7 @@ fn refresh_cached_updates_stale_column_to_expected_value() {
     .unwrap();
     assert!(!live.has_stale_computed());
 
-    live.append_rows(&close_frame(&[40.0]), &mut volas_core::MemoryBudget::tracked()).unwrap();
+    live.append_rows(&close_frame(&[40.0]), &mut MemoryBudget::tracked()).unwrap();
     assert!(live.has_stale_computed());
 
     live.refresh_cached(None, &mut MemoryBudget::tracked())
@@ -52,18 +53,18 @@ fn refresh_cached_under_tiny_budget_errors_and_leaves_column_unchanged() {
     )
     .unwrap();
 
-    live.append_rows(&close_frame(&[40.0]), &mut volas_core::MemoryBudget::tracked()).unwrap();
+    live.append_rows(&close_frame(&[40.0]), &mut MemoryBudget::tracked()).unwrap();
     assert!(live.has_stale_computed());
 
     let before = live.frame().column("ma:2@close").unwrap().clone();
-    let tiny_handle = volas_core::BudgetLedgerHandle::with_cap(1);
-    let mut tiny = tiny_handle.open_budget();
+    let mut tiny = MemoryBudget::with_cap_and_quantum(1, 1);
     let err = live.refresh_cached(None, &mut tiny).unwrap_err();
     assert!(
         matches!(err, ServiceError::Core(VolasError::Memory(_))),
         "expected Memory error under 1-byte budget, got: {err:?}"
     );
-    assert_eq!(tiny_handle.committed(), 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
     assert!(live.has_stale_computed());
     assert_eq!(*live.frame().column("ma:2@close").unwrap(), before);
 }
@@ -80,35 +81,27 @@ fn refresh_prices_the_source_only_on_a_ledger_that_does_not_hold_it() {
         ).unwrap()
     };
     let name = "ema:3";
-    let owner_handle = volas_core::BudgetLedgerHandle::with_cap(1 << 20);
-    let mut owner = owner_handle.open_budget();
+    let mut owner = MemoryBudget::with_cap_and_quantum(1 << 20, 1);
     let mut frame = LiveFrame::new(rows(0, 64)).unwrap();
     let node = bind_live_frame(&frame, &parse(name).unwrap()).unwrap();
     frame.install_computed(name, node, Default::default(), &mut owner).unwrap();
     frame.append_rows(&rows(64, 68), &mut owner).unwrap();
     let before = frame.encode_continuation(&mut owner).unwrap().as_bytes().to_vec();
-    let old_credit = owner_handle.committed();
+    let old_credit = owner.report().reserved_bytes;
     let old_values = frame.frame().column(name).unwrap().clone();
-    assert!(old_credit >= 16_384 * size_of::<f64>() as u128);
+    assert!(old_credit >= 16_384 * size_of::<f64>() as u64);
 
-    let foreign_handle = volas_core::BudgetLedgerHandle::with_cap(8192);
-    let mut foreign = foreign_handle.open_budget();
+    let mut foreign = MemoryBudget::with_cap_and_quantum(8192, 1);
     assert!(matches!(frame.refresh_cached(Some(name), &mut foreign), Err(ServiceError::Core(VolasError::Memory(_)))));
-    assert_eq!(foreign_handle.committed(), 0);
-    assert_eq!(owner_handle.committed(), old_credit);
+    assert_eq!(foreign.report().reserved_bytes, 0);
+    assert!(foreign.report().refusal_count >= 1);
+    assert_eq!(owner.report().reserved_bytes, old_credit);
     assert_eq!(frame.encode_continuation(&mut owner).unwrap().as_bytes(), before);
     assert!(frame.frame().column(name).unwrap().equals(&old_values));
 
-    let held = owner_handle.limit() - owner_handle.committed() - 8192;
-    let ballast = {
-        let mut ballast_scope = owner.scope();
-        let res = {
-            let mut sink = ballast_scope.sink("retained refresh fixture");
-            sink.reserve(1, held).unwrap()
-        };
-        ballast_scope.commit();
-        res
-    };
+    let report = owner.report();
+    let held = report.limit_bytes - u128::from(report.reserved_bytes) - 8192;
+    let ballast = owner.try_reserve(held, "retained refresh fixture").unwrap();
     frame.refresh_cached(Some(name), &mut owner).unwrap();
     let column = frame.frame().column(name).unwrap();
     for (row, expected) in (64..68).zip([64.0_f64, 65.0, 66.0, 67.0]) {
@@ -119,5 +112,5 @@ fn refresh_prices_the_source_only_on_a_ledger_that_does_not_hold_it() {
     drop(ballast);
     drop(old_values);
     drop(frame);
-    assert_eq!(owner_handle.committed(), 0);
+    assert_eq!(owner.report().reserved_bytes, 0);
 }

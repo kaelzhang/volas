@@ -1,5 +1,6 @@
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Scalar, Validity, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, NanPolicy, Scalar, Validity, VolasError};
 use volas_directive::{bind_live_frame, execute, parse, LiveFrame, ServiceError};
 
 fn assert_column_bits_equal(actual: &Column, expected: &Column, label: &str) {
@@ -87,25 +88,25 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
             let parsed = parse(expr).unwrap();
             let oracle = execute(&df, &parsed, obs_opts).unwrap();
             // Slice + append + refresh
-            let mut parent = LiveFrame::new(df.slice_rows_in_budget(0, 48, volas_core::SliceMode::ReadOnly, &mut budget).unwrap()).unwrap();
+            let mut parent = LiveFrame::new(df.slice_rows_funded(0, 48, volas_core::SliceMode::ReadOnly, &budget).unwrap()).unwrap();
             let ast = bind(&parent, expr);
             parent.install_computed(expr, ast, obs_opts, &mut budget).unwrap();
             let mut sliced = parent.slice_rows(45, 48, &mut budget).unwrap();
-            sliced.append_rows(&df.slice_rows_in_budget(48, n, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+            sliced.append_rows(&df.slice_rows_funded(48, n, volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
             sliced.refresh_cached(None, &mut budget).unwrap();
-            assert_column_bits_equal(sliced.frame().column(expr).unwrap(), &oracle.slice_in_budget(45, n, &mut budget).unwrap(), &format!("slice {expr} gap={gap}"));
+            assert_column_bits_equal(sliced.frame().column(expr).unwrap(), &oracle.slice_in_ar7_budget(45, n, &budget).unwrap(), &format!("slice {expr} gap={gap}"));
             // Bounded lazy multi-append
-            let mut bounded = LiveFrame::bounded(df.slice_rows_in_budget(0, 12, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), 4, &[expr], obs_opts, &mut budget).unwrap();
+            let mut bounded = LiveFrame::bounded(df.slice_rows_funded(0, 12, volas_core::SliceMode::ReadOnly, &budget).unwrap(), 4, &[expr], obs_opts, &mut budget).unwrap();
             for chunk in (12..n).step_by(4) {
-                bounded.append_rows(&df.slice_rows_in_budget(chunk, (chunk + 4).min(n), volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+                bounded.append_rows(&df.slice_rows_funded(chunk, (chunk + 4).min(n), volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
             }
             bounded.refresh_cached(None, &mut budget).unwrap();
             let vis = bounded.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
             let (o, h) = (bounded.origin(), bounded.height());
             let col_name = bounded.frame().names().last().unwrap().as_str();
             assert_column_bits_equal(
-                &bounded.frame().column(col_name).unwrap().slice_in_budget(vis, h, &mut budget).unwrap(),
-                &oracle.slice_in_budget(o + vis, o + h, &mut budget).unwrap(),
+                &bounded.frame().column(col_name).unwrap().slice_in_ar7_budget(vis, h, &budget).unwrap(),
+                &oracle.slice_in_ar7_budget(o + vis, o + h, &budget).unwrap(),
                 &format!("bounded lazy {expr} gap={gap}"),
             );
         }
@@ -115,16 +116,16 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
     let nan_df = make_ohlcv(4, true);
     for expr in ["cdp", "cdp.ah", "pivot_points", "pivot_points.r2", "tr"] {
         let oracle = execute(&nan_df, &parse(expr).unwrap(), obs_opts).unwrap();
-        let mut bounded = LiveFrame::bounded(nan_df.slice_rows_in_budget(0, 10, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), 4, &[expr], obs_opts, &mut budget).unwrap();
+        let mut bounded = LiveFrame::bounded(nan_df.slice_rows_funded(0, 10, volas_core::SliceMode::ReadOnly, &budget).unwrap(), 4, &[expr], obs_opts, &mut budget).unwrap();
         for chunk in (10..n).step_by(5) {
-            bounded.append_rows(&nan_df.slice_rows_in_budget(chunk, (chunk + 5).min(n), volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+            bounded.append_rows(&nan_df.slice_rows_funded(chunk, (chunk + 5).min(n), volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
         }
         bounded.refresh_cached(None, &mut budget).unwrap();
         let vis = bounded.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
         let (o, h) = (bounded.origin(), bounded.height());
         assert_column_bits_equal(
-            &bounded.frame().column(expr).unwrap().slice_in_budget(vis, h, &mut budget).unwrap(),
-            &oracle.slice_in_budget(o + vis, o + h, &mut budget).unwrap(),
+            &bounded.frame().column(expr).unwrap().slice_in_ar7_budget(vis, h, &budget).unwrap(),
+            &oracle.slice_in_ar7_budget(o + vis, o + h, &budget).unwrap(),
             &format!("bounded lazy NaN {expr}"),
         );
     }
@@ -134,17 +135,17 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
     let gap_df = make_ohlcv(3, false);
     let expr = "mavp:2,6,0@close,volume";
     let oracle = execute(&gap_df, &parse(expr).unwrap(), pos_opts).unwrap();
-    let mut bounded = LiveFrame::bounded(gap_df.slice_rows_in_budget(0, 10, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), 4, &[expr], pos_opts, &mut budget).unwrap();
+    let mut bounded = LiveFrame::bounded(gap_df.slice_rows_funded(0, 10, volas_core::SliceMode::ReadOnly, &budget).unwrap(), 4, &[expr], pos_opts, &mut budget).unwrap();
     for chunk in (10..n).step_by(5) {
-        bounded.append_rows(&gap_df.slice_rows_in_budget(chunk, (chunk + 5).min(n), volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+        bounded.append_rows(&gap_df.slice_rows_funded(chunk, (chunk + 5).min(n), volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
     }
     bounded.refresh_cached(None, &mut budget).unwrap();
     let vis = bounded.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
     let (o, h) = (bounded.origin(), bounded.height());
     let col_name = bounded.frame().names().last().unwrap().as_str();
     assert_column_bits_equal(
-        &bounded.frame().column(col_name).unwrap().slice_in_budget(vis, h, &mut budget).unwrap(),
-        &oracle.slice_in_budget(o + vis, o + h, &mut budget).unwrap(),
+        &bounded.frame().column(col_name).unwrap().slice_in_ar7_budget(vis, h, &budget).unwrap(),
+        &oracle.slice_in_ar7_budget(o + vis, o + h, &budget).unwrap(),
         "bounded lazy mavp Positions",
     );
 }
@@ -246,10 +247,10 @@ fn increase_follows_window_basis_rows_vs_observations() {
         (rows, [None, None, None, None, None]),
     ] {
         let mut b = MemoryBudget::tracked();
-        let mut live = LiveFrame::new(data.slice_rows_in_budget(0, 3, volas_core::SliceMode::ReadOnly, &mut b).unwrap()).unwrap();
+        let mut live = LiveFrame::new(data.slice_rows_funded(0, 3, volas_core::SliceMode::ReadOnly, &b).unwrap()).unwrap();
         live.install_computed("increase:2", bind(&live, "increase:2"), options, &mut b).unwrap();
         for row in 3..data.height() {
-            live.append_rows(&data.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut b).unwrap(), &mut b).unwrap();
+            live.append_rows(&data.slice_rows_funded(row, row + 1, volas_core::SliceMode::ReadOnly, &b).unwrap(), &mut b).unwrap();
             live.refresh_cached(None, &mut b).unwrap();
         }
         assert_eq!(bools(live.frame().column("increase:2").unwrap()), expected, "{options:?}");

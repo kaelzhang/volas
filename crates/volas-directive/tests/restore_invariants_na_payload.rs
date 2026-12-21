@@ -18,7 +18,8 @@ use chain_and_payload::{
     truncate_column_record_mask, truncate_single_kernel_words, unpack_single_carried,
 };
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, DType, DataFrame, Index, IndexKind, MemoryBudget, NanPolicy, Validity};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DType, DataFrame, Index, IndexKind, NanPolicy, Validity};
 use volas_directive::{
     execute, parse, stringify, BoundedLookback, BoundedOptions, ContinuationError, LiveFrame,
     ServiceError,
@@ -71,14 +72,13 @@ fn assert_restore_refused_budget_neutral(
     check: impl FnOnce(&ServiceError),
 ) {
     let cloned = data.clone();
-    let handle = budget.ledger();
-    let committed = handle.committed();
+    let committed = budget.report().reserved_bytes;
     let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("case {label}: expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        handle.committed(),
+        budget.report().reserved_bytes,
         committed,
         "failed LiveFrame::restore must not leak committed budget"
     );
@@ -110,7 +110,7 @@ fn assert_f64_bits_and_validity_equal(actual: &Column, expected: &Column) {
 
 #[test]
 fn raw_warmup_checkpoint_keeps_native_columns_resumes_and_refuses_corrupt_payloads() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
 
     for directive in ["ema:4", "ema:4@(1)"] {
         let ast = parse(directive).unwrap();
@@ -212,7 +212,7 @@ fn raw_warmup_checkpoint_keeps_native_columns_resumes_and_refuses_corrupt_payloa
         if directive == "ema:4" {
             assert_eq!(saved_raw.len(), 1);
             assert_eq!(saved_raw[0].0, "close");
-            let decoded_col = Column::decode_record(&saved_raw[0].1, &mut budget).unwrap();
+            let decoded_col = Column::decode_record_funded(&saved_raw[0].1, &budget).unwrap();
             assert_eq!(decoded_col.dtype(), DType::F32);
             assert_eq!(decoded_col.len(), 2);
             assert!(decoded_col.is_valid(0));
@@ -286,14 +286,14 @@ fn raw_warmup_checkpoint_keeps_native_columns_resumes_and_refuses_corrupt_payloa
 
 #[test]
 fn invalid_source_history_missing_section_and_column_dtype_are_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let directive = "ema:3";
     let ast = parse(directive).unwrap();
     let mut live =
         LiveFrame::new_in_budget(close_f64_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0]), &mut budget).unwrap();
     live.install_computed(directive, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let encoded = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(encoded.as_bytes());
 
@@ -372,14 +372,14 @@ fn invalid_source_history_missing_section_and_column_dtype_are_refused() {
 
 #[test]
 fn invalid_computed_binding_history_phase_endpoint_and_words_are_refused() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let directive = "ema:3";
     let ast = parse(directive).unwrap();
     let mut live =
         LiveFrame::new_in_budget(close_f64_frame(0, &[1.0, 2.0, 3.0, 4.0, 5.0]), &mut budget).unwrap();
     live.install_computed(directive, (*ast).clone(), Default::default(), &mut budget)
         .unwrap();
-    let data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let data = live.frame().try_clone_funded(&budget).unwrap();
     let encoded = live.encode_continuation(&mut budget).unwrap();
     let base = Volasct1Record::decode(encoded.as_bytes());
     let ep_state = base.computed[0].state.as_ref().expect("state");
@@ -490,7 +490,7 @@ fn invalid_computed_binding_history_phase_endpoint_and_words_are_refused() {
     live.assign_column("close", Column::f32(vec![1.0, 2.0, 3.0, 4.0, 5.0]), &mut budget)
         .unwrap();
     assert_eq!(live.stale_cause(), Some("a column write"));
-    let stale_data = live.frame().try_clone_in_budget(&mut budget).unwrap();
+    let stale_data = live.frame().try_clone_funded(&budget).unwrap();
     let stale_enc = live.encode_continuation(&mut budget).unwrap();
     let mut restored_stale =
         LiveFrame::restore(stale_data, stale_enc.as_bytes(), &mut budget).unwrap();
@@ -515,7 +515,7 @@ fn invalid_computed_binding_history_phase_endpoint_and_words_are_refused() {
 
 #[test]
 fn endpoint_only_continuation_promotes_to_checkpoint_when_rewindowed() {
-    let (_budget_handle, mut budget) = support::tracked_budget();
+    let mut budget = support::ar7_tracked_budget();
     let directive = "ema:3";
     let ast = parse(directive).unwrap();
     let options = IndicatorOptions {
@@ -536,7 +536,7 @@ fn endpoint_only_continuation_promotes_to_checkpoint_when_rewindowed() {
 
     // Decode VOLASCT1 and keep the computed endpoint as the ONLY continuation
     // for the truncated history (clear checkpoint and window).
-    let src_data = source.frame().try_clone_in_budget(&mut budget).unwrap();
+    let src_data = source.frame().try_clone_funded(&budget).unwrap();
     let src_enc = source.encode_continuation(&mut budget).unwrap();
     let mut rec = Volasct1Record::decode(src_enc.as_bytes());
     let cached = &mut rec.computed[0];
@@ -579,7 +579,7 @@ fn endpoint_only_continuation_promotes_to_checkpoint_when_rewindowed() {
     assert_eq!(promoted_cp.binding.forming, endpoint_binding.forming);
 
     // Round-trip the re-windowed frame and verify visible values match `source`.
-    let bounded_data = bounded.frame().try_clone_in_budget(&mut budget).unwrap();
+    let bounded_data = bounded.frame().try_clone_funded(&budget).unwrap();
     let mut restored = LiveFrame::restore(bounded_data, bounded_enc.as_bytes(), &mut budget)
         .expect("re-windowed frame must round-trip");
     let s_view = source.visible_view();

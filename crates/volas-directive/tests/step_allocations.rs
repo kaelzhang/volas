@@ -1,6 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use volas_core::budget::MemoryBudget;
 use volas_core::{Column, DataFrame};
 use volas_directive::{live::LiveFrame, parse};
 
@@ -55,32 +56,32 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
             (0..height as i64).collect::<Vec<_>>().into(), volas_core::Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let mut budget = volas_core::MemoryBudget::tracked();
+    let mut budget = MemoryBudget::tracked();
     let initial = df
-        .slice_rows_in_budget(0, height - 2, volas_core::SliceMode::ReadOnly, &mut budget)
+        .slice_rows_funded(0, height - 2, volas_core::SliceMode::ReadOnly, &budget)
         .unwrap();
     let mut frame = LiveFrame::new(initial).unwrap();
     let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
     frame.install_computed(d, node.clone(), Default::default(), &mut budget).unwrap();
     let pre_append = df
-        .slice_rows_in_budget(height - 2, height - 1, volas_core::SliceMode::ReadOnly, &mut budget)
+        .slice_rows_funded(height - 2, height - 1, volas_core::SliceMode::ReadOnly, &budget)
         .unwrap();
     frame.append_rows(&pre_append, &mut budget).unwrap();
     let outcome = frame.refresh_cached(Some(d), &mut budget).unwrap();
     assert!(outcome.changed);
     let incoming = df
-        .slice_rows_in_budget(height - 1, height, volas_core::SliceMode::ReadOnly, &mut budget)
+        .slice_rows_funded(height - 1, height, volas_core::SliceMode::ReadOnly, &budget)
         .unwrap();
     let mut same_budget = (!fresh_caller).then_some(budget);
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
-    let mut check_budget = volas_core::MemoryBudget::tracked();
-    let expected_last = expected.slice_in_budget(height - 1, height, &mut check_budget).unwrap();
+    let check_budget = MemoryBudget::tracked();
+    let expected_last = expected.slice_in_ar7_budget(height - 1, height, &check_budget).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
     for _ in 0..1000 {
-        let mut fresh = volas_core::MemoryBudget::tracked();
+        let mut fresh = MemoryBudget::tracked();
         frame.append_rows(&incoming, same_budget.as_mut().unwrap_or(&mut fresh)).unwrap();
         drop(fresh);
-        let mut fresh_step = fresh_caller.then(volas_core::MemoryBudget::tracked);
+        let mut fresh_step = fresh_caller.then(MemoryBudget::tracked);
         let step_budget = same_budget
             .as_mut()
             .or(fresh_step.as_mut())
@@ -93,7 +94,7 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
             .frame()
             .column(d)
             .unwrap()
-            .slice_in_budget(height - 1, height, &mut check_budget)
+            .slice_in_ar7_budget(height - 1, height, &check_budget)
             .unwrap();
         assert!(value.equals(&expected_last), "{d}");
     }

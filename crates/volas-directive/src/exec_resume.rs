@@ -1,6 +1,7 @@
 //! Incremental directive resume support for cached computed columns.
 
-use volas_core::{Buffer, Column, DType, MemoryBudget, Result, Scalar, Validity};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
+use volas_core::{Buffer, Column, DType, Result, Scalar, Validity};
 
 use crate::spec::CommandSpec;
 use crate::types::{ArgValue, Bound, BoundNode, Command};
@@ -34,89 +35,49 @@ pub(crate) fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
     }
 }
 
+fn unit_column_from_value<T: volas_core::Element>(
+    value: T,
+    valid: bool,
+    budget: &MemoryBudget,
+    column: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
+) -> Result<Column> {
+    let mut res = budget.try_reserve(0, "unit scalar column")?;
+    let mut vec = try_alloc_exact_vec::<T>(1, &mut res, "unit scalar column")?;
+    vec.push(value);
+    let bytes = (vec.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<T>() as u128)
+        .min(u64::MAX as u128) as u64;
+    let carved = res.carve_retained(bytes, "unit scalar column")?;
+    let buf = Buffer::try_from_vec_with_reservation(vec, carved)?;
+    let validity = if valid {
+        Validity::dense()
+    } else {
+        Validity::missing_prefix(1, 1)
+    };
+    column(buf, validity)
+}
+
 /// Build a single-row [`Column`] preserving the exact [`DType`] of `scalar`
 /// (including `F32` and `I32`, without silent widening to `F64`).
-pub(crate) fn scalar_to_unit_column(scalar: Scalar, budget: &mut MemoryBudget) -> Result<Column> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("unit scalar column");
-    let col = match scalar {
-        Scalar::F64(v) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(v, &mut sink)?;
-            Column::from_f64_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
-        }
-        Scalar::F32(v) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(v, &mut sink)?;
-            Column::from_f32_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
-        }
-        Scalar::I64(v) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(v, &mut sink)?;
-            Column::from_i64_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
-        }
-        Scalar::I32(v) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(v, &mut sink)?;
-            Column::from_i32_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
-        }
-        Scalar::Bool(v) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(v, &mut sink)?;
-            Column::from_bool_buffer(Buffer::from_admitted(vec, &mut sink)?, Validity::dense())?
-        }
+pub(crate) fn scalar_to_unit_column(scalar: Scalar, budget: &MemoryBudget) -> Result<Column> {
+    match scalar {
+        Scalar::F64(v) => unit_column_from_value(v, true, budget, Column::from_f64_buffer),
+        Scalar::F32(v) => unit_column_from_value(v, true, budget, Column::from_f32_buffer),
+        Scalar::I64(v) => unit_column_from_value(v, true, budget, Column::from_i64_buffer),
+        Scalar::I32(v) => unit_column_from_value(v, true, budget, Column::from_i32_buffer),
+        Scalar::Bool(v) => unit_column_from_value(v, true, budget, Column::from_bool_buffer),
         Scalar::NA(DType::Bool) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(false, &mut sink)?;
-            let mut words = sink.vec(1)?;
-            words.try_push(0u64, &mut sink)?;
-            Column::from_bool_buffer(
-                Buffer::from_admitted(vec, &mut sink)?,
-                Validity::from_admitted_words(words, 1, &mut sink)?,
-            )?
+            unit_column_from_value(false, false, budget, Column::from_bool_buffer)
         }
         Scalar::NA(DType::I64) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(0i64, &mut sink)?;
-            let mut words = sink.vec(1)?;
-            words.try_push(0u64, &mut sink)?;
-            Column::from_i64_buffer(
-                Buffer::from_admitted(vec, &mut sink)?,
-                Validity::from_admitted_words(words, 1, &mut sink)?,
-            )?
+            unit_column_from_value(0i64, false, budget, Column::from_i64_buffer)
         }
         Scalar::NA(DType::I32) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(0i32, &mut sink)?;
-            let mut words = sink.vec(1)?;
-            words.try_push(0u64, &mut sink)?;
-            Column::from_i32_buffer(
-                Buffer::from_admitted(vec, &mut sink)?,
-                Validity::from_admitted_words(words, 1, &mut sink)?,
-            )?
+            unit_column_from_value(0i32, false, budget, Column::from_i32_buffer)
         }
         Scalar::NA(DType::F32) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(0.0f32, &mut sink)?;
-            let mut words = sink.vec(1)?;
-            words.try_push(0u64, &mut sink)?;
-            Column::from_f32_buffer(
-                Buffer::from_admitted(vec, &mut sink)?,
-                Validity::from_admitted_words(words, 1, &mut sink)?,
-            )?
+            unit_column_from_value(0.0f32, false, budget, Column::from_f32_buffer)
         }
-        Scalar::NA(_) => {
-            let mut vec = sink.vec(1)?;
-            vec.try_push(0.0f64, &mut sink)?;
-            let mut words = sink.vec(1)?;
-            words.try_push(0u64, &mut sink)?;
-            Column::from_f64_buffer(
-                Buffer::from_admitted(vec, &mut sink)?,
-                Validity::from_admitted_words(words, 1, &mut sink)?,
-            )?
-        }
-    };
-    drop(sink);
-    scope.commit();
-    Ok(col)
+        Scalar::NA(_) => unit_column_from_value(0.0f64, false, budget, Column::from_f64_buffer),
+    }
 }

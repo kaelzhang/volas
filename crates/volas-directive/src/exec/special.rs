@@ -2,7 +2,8 @@
 //! candlestick patterns, and `repeat`/`style`.
 
 use super::*;
-use volas_core::{Column, MemoryBudget, QuantileMethod, RankMethod};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, QuantileMethod, RankMethod};
 use crate::types::ArgValue;
 use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{Clock, ObsCount, RowSpan, WindowSpan};
@@ -49,24 +50,26 @@ pub(crate) fn validate_clocks(cmd: &crate::exec_resume::BoundCommand<'_>, option
     Ok(())
 }
 
-pub(super) fn window(ops: &Operands<'_>, request: WindowRequest, budget: &mut MemoryBudget) -> ExecResult<Column> {
+pub(super) fn window(ops: &Operands<'_>, request: WindowRequest, budget: &MemoryBudget) -> ExecResult<Column> {
     let close = ops.column(0, "close", budget)?;
-    Ok(request.run_with_options(&close, None, ops.origin(), ops.frame().options(), budget)?)
+    let mut b = budget.clone();
+    Ok(request.run_with_options(&close, None, ops.origin(), ops.frame().options(), &mut b)?)
 }
 
-pub(super) fn style(ops: &Operands<'_>, bullish: bool, budget: &mut MemoryBudget) -> ExecResult<Column> {
+pub(super) fn style(ops: &Operands<'_>, bullish: bool, budget: &MemoryBudget) -> ExecResult<Column> {
     let open = ops.column(0, "open", budget)?;
     let close = ops.column(1, "close", budget)?;
     let op = if bullish { crate::types::Op::Gt } else { crate::types::Op::Lt };
     Ok(crate::element::binary_column(op, &close, &open, ops.origin(), budget)?)
 }
 
-pub(super) fn repeat(ops: &Operands<'_>, period: usize, budget: &mut MemoryBudget) -> ExecResult<Column> {
+pub(super) fn repeat(ops: &Operands<'_>, period: usize, budget: &MemoryBudget) -> ExecResult<Column> {
     let column = ops.column(0, "", budget)?;
-    Ok(volas_compute::indicators::repeat(&column, period, budget)?)
+    let mut b = budget.clone();
+    Ok(volas_compute::indicators::repeat(&column, period, &mut b)?)
 }
 
-pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue], budget: &mut MemoryBudget) -> ExecResult<Column> {
+pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue], budget: &MemoryBudget) -> ExecResult<Column> {
     use volas_compute::indicators::{CandleColumnPattern, candle_column_pattern};
 
     let (pattern, _) = candle_column_pattern(pattern).expect("candle pattern validated by command binding");
@@ -77,10 +80,11 @@ pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue], budge
     let close = ops.column(3, "close", budget)?;
     let origin = ops.origin();
     let options = ops.frame().options();
+    let mut b = budget.clone();
     Ok(match pattern {
-        CandleColumnPattern::Plain(kernel) => kernel(&open, &high, &low, &close, origin, options, budget)?,
+        CandleColumnPattern::Plain(kernel) => kernel(&open, &high, &low, &close, origin, options, &mut b)?,
         CandleColumnPattern::Penetration { f, .. } => {
-            f(&open, &high, &low, &close, arg_f64(args, 0), origin, options, budget)?
+            f(&open, &high, &low, &close, arg_f64(args, 0), origin, options, &mut b)?
         }
     })
 }

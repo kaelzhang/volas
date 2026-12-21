@@ -1,7 +1,7 @@
 use super::{arg_f64, arg_usize, bound, ma_complete, special, typed_values, Bound, Command, Column, DirectiveError, ExecResult, Frame, MemoryBudget, Operands};
 
 /// Resolve a bound command's operands and execute its column kernel.
-pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>, budget: &mut MemoryBudget) -> ExecResult<Column> {
+pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>, budget: &MemoryBudget) -> ExecResult<Column> {
     if cmd.args.spec.emits_position() {
         df.check_computed_positions()?;
     }
@@ -11,7 +11,7 @@ pub(super) fn dispatch(df: Frame<'_>, cmd: &Command<Bound>, budget: &mut MemoryB
 /// Dispatch the column kernels with the same bound operands and request
 /// options used by a derived input.
 fn execute_typed(
-    operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand<'_>, budget: &mut MemoryBudget,
+    operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand<'_>, budget: &MemoryBudget,
 ) -> Option<ExecResult<Column>> {
     use volas_compute::indicators as column_indicators;
 
@@ -23,7 +23,8 @@ fn execute_typed(
         ($function:path, [$($input:ident = $slot:literal => $default:literal),+] $(, $argument:expr)*) => {
             (|| -> ExecResult<Column> {
                 $(let $input = operands.column($slot, $default, budget)?;)+
-                let res = $function($(&$input,)+ $($argument,)* options, budget)?;
+                let mut b = budget.clone();
+                let res = $function($(&$input,)+ $($argument,)* options, &mut b)?;
                 Ok(res)
             })()
         };
@@ -103,7 +104,7 @@ fn execute_typed(
 
 /// Execute one bound command against inputs already resolved by the continuation owner.
 pub(crate) fn execute_inputs(
-    ops: &Operands, cmd: &crate::exec_resume::BoundCommand, budget: &mut MemoryBudget,
+    ops: &Operands, cmd: &crate::exec_resume::BoundCommand, budget: &MemoryBudget,
 ) -> ExecResult<Column> {
     special::validate_clocks(cmd, ops.frame().options())?;
     if let Some(request) = special::window_request(cmd.name, cmd.args, ops.frame().options()) {
@@ -295,7 +296,7 @@ mod tests {
         // unreachable from the validated directive boundary — are exercised
         // directly: the underflow-prone tools, the ADX/ADXR pair, and the
         // EMA-cascade warm-up (via DEMA / TEMA / T3).
-        let mut budget = volas_core::MemoryBudget::tracked();
+        let mut budget = MemoryBudget::tracked();
         let opts = volas_compute::IndicatorOptions::default();
         let assert_guarded = |res: Result<Column>| match res {
             Ok(col) => assert!((0..col.len()).all(|i| !col.is_valid(i))),
@@ -619,7 +620,7 @@ mod tests {
     #[test]
     fn empty_name_is_an_error() {
         let df = stock();
-        let mut budget = MemoryBudget::tracked();
-        assert!(evaluate_node(Frame::new(&df), &Node::Name(String::new()), &mut budget).is_err());
+        let budget = MemoryBudget::tracked();
+        assert!(evaluate_node(Frame::new(&df), &Node::Name(String::new()), &budget).is_err());
     }
 }

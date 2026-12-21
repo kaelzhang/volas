@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{AllocSink, BudgetScope};
+use volas_core::budget::{MemoryReservation, OwnerDescriptor};
 use volas_core::{Column, Result, VolasError};
 
 use crate::types::Ast;
@@ -149,7 +149,7 @@ impl ComputedMeta {
         }
     }
 
-    pub(super) fn fork_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(super) fn fork_in(&self, res: &mut MemoryReservation) -> Result<Self> {
         Ok(Self {
             directive: Arc::clone(&self.directive),
             reach: self.reach,
@@ -165,7 +165,7 @@ impl ComputedMeta {
             since: self.since,
             checkpoint: self.checkpoint.clone(),
             pending: self.pending.clone(),
-            anchors: self.anchors.fork_in(sink)?,
+            anchors: self.anchors.fork_in(res)?,
             lost: self.lost.clone(),
             first_present: self.first_present,
         })
@@ -174,7 +174,7 @@ impl ComputedMeta {
     pub(super) fn trim_generations(
         &mut self,
         min_row: usize,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<()> {
         if let Some(binding) = &mut self.state_binding {
             super::generation::trim_generations(&mut binding.generations, min_row);
@@ -183,42 +183,56 @@ impl ComputedMeta {
             super::generation::trim_generations(&mut binding.generations, min_row);
         }
         if let Some(cp) = &mut self.checkpoint {
-            if cp.binding().generations.first().is_some_and(|s| s.rows.start < min_row) {
+            if cp
+                .binding()
+                .generations
+                .first()
+                .is_some_and(|s| s.rows.start < min_row)
+            {
                 let mut binding = cp.binding().clone();
                 super::generation::trim_generations(&mut binding.generations, min_row);
                 if let Ok(trimmed) = cp.with_binding(binding) {
-                    *cp = sink.arc(trimmed)?;
+                    *cp = trimmed.try_new_ref(res, "trimmed computed checkpoint")?;
                 }
             }
         }
         if let Some(cp) = &mut self.pending {
-            if cp.binding().generations.first().is_some_and(|s| s.rows.start < min_row) {
+            if cp
+                .binding()
+                .generations
+                .first()
+                .is_some_and(|s| s.rows.start < min_row)
+            {
                 let mut binding = cp.binding().clone();
                 super::generation::trim_generations(&mut binding.generations, min_row);
                 if let Ok(trimmed) = cp.with_binding(binding) {
-                    *cp = sink.arc(trimmed)?;
+                    *cp = trimmed.try_new_ref(res, "trimmed pending checkpoint")?;
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         if let Some(state) = &self.state {
-            state.admit_storage_in(scope)?;
+            state.collect_owners(out)?;
         }
         if let Some(state) = &self.state_before_last {
-            state.admit_storage_in(scope)?;
+            state.collect_owners(out)?;
         }
         if let Some(cp) = &self.checkpoint {
-            cp.owner().admit_in(scope)?;
-            cp.admit_storage_in(scope)?;
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "computed owner descriptors"))?;
+            out.push(cp.descriptor());
+            cp.collect_owners(out)?;
         }
         if let Some(cp) = &self.pending {
-            cp.owner().admit_in(scope)?;
-            cp.admit_storage_in(scope)?;
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "computed owner descriptors"))?;
+            out.push(cp.descriptor());
+            cp.collect_owners(out)?;
         }
-        self.anchors.admit_storage_in(scope)?;
+        self.anchors.collect_owners(out)?;
         Ok(())
     }
 }

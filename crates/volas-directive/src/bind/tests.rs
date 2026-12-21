@@ -203,7 +203,7 @@ fn directive_named_data_shadows_commands_in_every_operand() {
         &Column::f64(data.clone()),
         2,
         volas_compute::IndicatorOptions::default(),
-        &mut volas_core::MemoryBudget::tracked(),
+        &mut volas_core::budget::MemoryBudget::tracked(),
     )
     .unwrap()
     .to_f64_vec()

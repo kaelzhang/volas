@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use volas_compute::resume::{HistoryNeed, IndicatorStep};
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, VolasError};
 
 use crate::exec::operands::Operands;
 use crate::exec::ExecResult;
@@ -80,7 +81,7 @@ pub(crate) fn capture_directive(
     rows: Range<usize>,
     marks: &[usize],
     initial: Option<&CarriedState>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<CapturedDirective> {
     frame.check_computed_positions()?;
     crate::exec::validate_clocks(frame.data(), frame.options(), node.node())?;
@@ -97,7 +98,7 @@ pub(crate) fn capture_directive(
         let values = if rel_start == 0 && rel_end == frame.height() {
             crate::exec::execute_frame_in(frame, node, budget)?
         } else {
-            let sliced = frame.data().slice_rows_in_budget(
+            let sliced = frame.data().slice_rows_funded(
                 rel_start,
                 rel_end,
                 volas_core::SliceMode::ReadOnly,
@@ -153,16 +154,17 @@ pub(crate) fn capture_directive(
             )?
             .ok_or_else(|| VolasError::Value("indicator lacks codec".into()))?;
 
-            let mut scope = budget.scope();
+            let mut res = budget.try_reserve(0, "capture marks")?;
             let mut state_before_last = None;
             let mut out_marks = Vec::with_capacity(marks.len());
             {
-                let mut sink = scope.sink("capture marks");
-                let (raw_marks, _owner) = capture.marks.into_parts();
+                let parts = capture.marks.into_parts();
+                let _marks_hold = parts.1;
+                let raw_marks = parts.0;
                 for (mark_end, st) in raw_marks {
                     if before_end == Some(mark_end) {
                         if before_was_periodic {
-                            let forked = st.fork(&mut sink)?;
+                            let forked = st.fork(&mut res)?;
                             out_marks.push((mark_end, CarriedState::Single(forked)));
                         }
                         state_before_last = Some(CarriedState::Single(st));
@@ -171,7 +173,6 @@ pub(crate) fn capture_directive(
                     }
                 }
             }
-            scope.commit();
             let [state, state_before_last] = publication_endpoints(
                 [Some(CarriedState::Single(capture.end)), state_before_last],
                 rows.len(),
@@ -193,25 +194,21 @@ pub(crate) fn capture_directive(
             };
             let (values, end_chain, raw_marks) =
                 super::chain::capture_chain(frame, node, rows.clone(), &all_marks, init, budget)?;
-            let mut scope = budget.scope();
+            let mut res = budget.try_reserve(0, "chain marks")?;
             let mut state_before_last = None;
             let mut out_marks = Vec::with_capacity(marks.len());
-            {
-                let mut sink = scope.sink("chain marks");
-                for (mark_end, st) in raw_marks {
-                    let carried = CarriedState::Chain(st);
-                    if before_end == Some(mark_end) {
-                        if before_was_periodic {
-                            let forked = carried.fork(&mut sink)?;
-                            out_marks.push((mark_end, forked));
-                        }
-                        state_before_last = Some(carried);
-                    } else {
-                        out_marks.push((mark_end, carried));
+            for (mark_end, st) in raw_marks {
+                let carried = CarriedState::Chain(st);
+                if before_end == Some(mark_end) {
+                    if before_was_periodic {
+                        let forked = carried.fork(&mut res)?;
+                        out_marks.push((mark_end, forked));
                     }
+                    state_before_last = Some(carried);
+                } else {
+                    out_marks.push((mark_end, carried));
                 }
             }
-            scope.commit();
             let [state, state_before_last] = publication_endpoints(
                 [Some(CarriedState::Chain(end_chain)), state_before_last],
                 rows.len(),
@@ -234,7 +231,7 @@ pub(crate) fn step_directive(
     node: &Ast,
     state: &mut CarriedState,
     row: usize,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<IndicatorStep> {
     match (node.continuation(), state) {
         (Continuation::Own(cmd), CarriedState::Single(inner)) => {
@@ -256,7 +253,7 @@ pub(crate) fn required_history(
     node: &Ast,
     row: usize,
     state: Option<&CarriedState>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<HistoryNeed>> {
     match (node.continuation(), state) {
         (Continuation::Own(cmd), None) => {
@@ -289,7 +286,7 @@ pub(crate) fn retain_mavp_prefix(
     node: &Ast,
     state: &mut CarriedState,
     keep_from: usize,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<()> {
     if !state.has_mavp_covered() {
         return Ok(());

@@ -9,7 +9,8 @@ use volas_compute::resume::{
     IndicatorState, IndicatorStep, KernelSpec, KERNEL_SPECS,
 };
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, PhysicalRow, Reduction, Result, VolasError};
+use volas_core::budget::{capacity_overflow, try_alloc_exact_vec, MemoryBudget};
+use volas_core::{Column, PhysicalRow, Reduction, Result, VolasError};
 
 use crate::exec::operands::Operands;
 use crate::exec::{arg_f64, arg_usize, ExecResult};
@@ -425,7 +426,7 @@ impl<'a> TypedInputs<'a> {
     pub(crate) fn resolve(
         ops: &'a Operands<'_>,
         cmd: &super::BoundCommand<'_>,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> ExecResult<Self> {
         let names = cmd.spec.series;
         let mut scalar_slots: [Option<(usize, crate::types::Number)>; crate::operands::SLOTS] =
@@ -444,63 +445,57 @@ impl<'a> TypedInputs<'a> {
         let mut columns: [Option<(Cow<'_, Column>, usize)>; crate::operands::SLOTS] =
             std::array::from_fn(|_| None);
         if scalar_count > 0 && ops.len() > 0 {
-            use volas_core::materialization::{AllocPlan, BufferLayout, LayoutToken};
-            let mut plan = AllocPlan::empty();
-            type ScalarTokens<T> =
-                [Option<(usize, T, LayoutToken<BufferLayout<T>>)>; crate::operands::SLOTS];
-            let mut i64_tokens: ScalarTokens<i64> = [None; crate::operands::SLOTS];
-            let mut f64_tokens: ScalarTokens<f64> = [None; crate::operands::SLOTS];
+            let output_elem_size: u128 = match cmd.spec.output_dtype() {
+                volas_core::DType::Bool => std::mem::size_of::<bool>() as u128,
+                volas_core::DType::F32 => std::mem::size_of::<f32>() as u128,
+                volas_core::DType::I32 => std::mem::size_of::<i32>() as u128,
+                _ => std::mem::size_of::<f64>() as u128,
+            };
+            let mut total_bytes = (ops.len() as u128)
+                .checked_mul(output_elem_size)
+                .ok_or_else(|| capacity_overflow("literal values"))?;
+            for entry in scalar_slots[..scalar_count].iter().flatten() {
+                let elem_size = match entry.1 {
+                    crate::types::Number::Int(_) => std::mem::size_of::<i64>() as u128,
+                    crate::types::Number::Float(_) => std::mem::size_of::<f64>() as u128,
+                };
+                let slot_bytes = (ops.len() as u128)
+                    .checked_mul(elem_size)
+                    .ok_or_else(|| capacity_overflow("literal values"))?;
+                total_bytes = total_bytes
+                    .checked_add(slot_bytes)
+                    .ok_or_else(|| capacity_overflow("literal values"))?;
+            }
+            let mut res = budget.try_reserve(total_bytes, "literal values")?;
             for entry in scalar_slots[..scalar_count].iter().flatten() {
                 match *entry {
                     (slot, crate::types::Number::Int(v)) => {
-                        let tok = plan.output(BufferLayout::<i64>::new(ops.len()))?;
-                        i64_tokens[slot] = Some((slot, v, tok));
+                        let slot_bytes = ((ops.len() as u128) * (std::mem::size_of::<i64>() as u128))
+                            .min(u64::MAX as u128) as u64;
+                        res.shrink(slot_bytes);
+                        let col = crate::exec::repeat_literal_funded(
+                            v,
+                            ops.len(),
+                            &mut res,
+                            Column::from_i64_buffer,
+                        )?;
+                        columns[slot] = Some((Cow::Owned(col), 0));
                     }
                     (slot, crate::types::Number::Float(v)) => {
-                        let tok = plan.output(BufferLayout::<f64>::new(ops.len()))?;
-                        f64_tokens[slot] = Some((slot, v, tok));
+                        let slot_bytes = ((ops.len() as u128) * (std::mem::size_of::<f64>() as u128))
+                            .min(u64::MAX as u128) as u64;
+                        res.shrink(slot_bytes);
+                        let col = crate::exec::repeat_literal_funded(
+                            v,
+                            ops.len(),
+                            &mut res,
+                            Column::from_f64_buffer,
+                        )?;
+                        columns[slot] = Some((Cow::Owned(col), 0));
                     }
                 }
             }
-            match cmd.spec.output_dtype() {
-                volas_core::DType::Bool => {
-                    plan.scratch(BufferLayout::<bool>::new(ops.len()))?;
-                }
-                volas_core::DType::F32 => {
-                    plan.scratch(BufferLayout::<f32>::new(ops.len()))?;
-                }
-                volas_core::DType::I32 => {
-                    plan.scratch(BufferLayout::<i32>::new(ops.len()))?;
-                }
-                _ => {
-                    plan.scratch(BufferLayout::<f64>::new(ops.len()))?;
-                }
-            }
-            let mut scope = budget.scope();
-            {
-                let funded = plan.fund(&mut scope, "literal values", ops.len())?;
-                for (slot, v, tok) in i64_tokens.into_iter().flatten() {
-                    let col = crate::exec::repeat_literal_funded(
-                        v,
-                        ops.len(),
-                        &funded,
-                        tok,
-                        Column::from_i64_buffer,
-                    )?;
-                    columns[slot] = Some((Cow::Owned(col), 0));
-                }
-                for (slot, v, tok) in f64_tokens.into_iter().flatten() {
-                    let col = crate::exec::repeat_literal_funded(
-                        v,
-                        ops.len(),
-                        &funded,
-                        tok,
-                        Column::from_f64_buffer,
-                    )?;
-                    columns[slot] = Some((Cow::Owned(col), 0));
-                }
-            }
-            scope.commit();
+            drop(res);
         }
         for (slot, name) in names.iter().enumerate() {
             if columns[slot].is_some() {
@@ -567,7 +562,7 @@ impl<'a> TypedInputs<'a> {
 pub(crate) fn typed_values(
     ops: &Operands<'_>,
     cmd: &super::BoundCommand<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<Column>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
@@ -576,28 +571,25 @@ pub(crate) fn typed_values(
     let (origin, rows) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
     if rows.start == origin && rows.end == origin + cols[0].len() {
+        let mut b = budget.clone();
         return Ok(Some(codec.column(
             &cols[..inputs.len()],
             PhysicalRow(origin),
-            budget,
+            &mut b,
         )?));
     }
-    let mut scope = budget.scope();
-    let capture = {
-        let mut sink = scope.sink("indicator column");
-        codec
-            .prepare_capture(CaptureRequest {
-                input: IndicatorInput {
-                    columns: &cols[..inputs.len()],
-                    origin: PhysicalRow(origin),
-                },
-                rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
-                marks: &[],
-                initial: None,
-            })?
-            .capture(&mut sink)?
-    };
-    scope.commit();
+    let mut res = budget.try_reserve(0, "indicator column")?;
+    let capture = codec
+        .prepare_capture(CaptureRequest {
+            input: IndicatorInput {
+                columns: &cols[..inputs.len()],
+                origin: PhysicalRow(origin),
+            },
+            rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
+            marks: &[],
+            initial: None,
+        })?
+        .capture(&mut res)?;
     Ok(Some(capture.values))
 }
 
@@ -608,7 +600,7 @@ pub(crate) fn capture_command(
     rows: Range<usize>,
     marks: &[usize],
     initial: Option<&IndicatorState>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<IndicatorCapture>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
@@ -616,29 +608,29 @@ pub(crate) fn capture_command(
     let inputs = TypedInputs::resolve(ops, cmd, budget)?;
     let (origin, _) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
-    let mut scope = budget.scope();
-    let capture = {
-        let mut sink = scope.sink("indicator capture");
-        let mut phys_marks = sink.vec::<PhysicalRow>(marks.len())?;
-        for &m in marks {
-            phys_marks.try_push(PhysicalRow(m), &mut sink)?;
-        }
-        let capture = codec
-            .prepare_capture(CaptureRequest {
-                input: IndicatorInput {
-                    columns: &cols[..inputs.len()],
-                    origin: PhysicalRow(origin),
-                },
-                rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
-                marks: phys_marks.as_slice(),
-                initial,
-            })?
-            .capture(&mut sink)?;
-        drop(phys_marks);
-        capture
-    };
-    scope.commit();
-    Ok(Some(capture))
+    let mut res = budget.try_reserve(0, "indicator capture")?;
+    let mut phys_marks =
+        try_alloc_exact_vec::<PhysicalRow>(marks.len(), &mut res, "indicator capture")?;
+    for &m in marks {
+        phys_marks.push(PhysicalRow(m));
+    }
+    let capture = codec
+        .prepare_capture(CaptureRequest {
+            input: IndicatorInput {
+                columns: &cols[..inputs.len()],
+                origin: PhysicalRow(origin),
+            },
+            rows: PhysicalRow(rows.start)..PhysicalRow(rows.end),
+            marks: phys_marks.as_slice(),
+            initial,
+        })?
+        .capture(&mut res);
+    let marks_bytes = (phys_marks.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<PhysicalRow>() as u128)
+        .min(u64::MAX as u128) as u64;
+    drop(phys_marks);
+    res.shrink(marks_bytes);
+    Ok(Some(capture?))
 }
 
 /// Step a single-command `IndicatorState` by one absolute row.
@@ -647,7 +639,7 @@ pub(crate) fn step_command(
     cmd: &super::BoundCommand<'_>,
     state: &mut IndicatorState,
     row: usize,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<IndicatorStep>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
@@ -655,20 +647,16 @@ pub(crate) fn step_command(
     let inputs = TypedInputs::resolve(ops, cmd, budget)?;
     let (origin, _) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
-    let mut scope = budget.scope();
-    let step = {
-        let mut sink = scope.sink("indicator step");
-        codec.step(
-            state,
-            IndicatorInput {
-                columns: &cols[..inputs.len()],
-                origin: PhysicalRow(origin),
-            },
-            PhysicalRow(row),
-            &mut sink,
-        )?
-    };
-    scope.commit();
+    let mut res = budget.try_reserve(0, "indicator step")?;
+    let step = codec.step(
+        state,
+        IndicatorInput {
+            columns: &cols[..inputs.len()],
+            origin: PhysicalRow(origin),
+        },
+        PhysicalRow(row),
+        &mut res,
+    )?;
     Ok(Some(step))
 }
 
@@ -678,7 +666,7 @@ pub(crate) fn required_history_command(
     cmd: &super::BoundCommand<'_>,
     row: usize,
     state: Option<&IndicatorState>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<Option<HistoryNeed>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else {
         return Ok(None);
@@ -686,6 +674,7 @@ pub(crate) fn required_history_command(
     let inputs = TypedInputs::resolve(ops, cmd, budget)?;
     let (origin, _) = inputs.capture_range(ops).expect("aligned capture range");
     let cols = inputs.columns();
+    let mut b = budget.clone();
     Ok(Some(codec.required_history(
         IndicatorInput {
             columns: &cols[..inputs.len()],
@@ -693,7 +682,7 @@ pub(crate) fn required_history_command(
         },
         PhysicalRow(row),
         state,
-        budget,
+        &mut b,
     )?))
 }
 
@@ -703,7 +692,7 @@ pub(crate) fn retain_mavp_command(
     cmd: &super::BoundCommand<'_>,
     state: &mut IndicatorState,
     keep_from: usize,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> ExecResult<()> {
     if !state.is_mavp_covered() {
         return Ok(());
@@ -717,12 +706,8 @@ pub(crate) fn retain_mavp_command(
     let cols = inputs.columns();
     let clamped = keep_from.clamp(origin, end);
     let source = volas_compute::resume::MavpSource::new(cols[0], cols[1], origin..end, clamped)?;
-    let mut scope = budget.scope();
-    {
-        let mut sink = scope.sink("MAVP prefix retention");
-        codec.retain_mavp_prefix(state, &source, &mut sink)?;
-    }
-    scope.commit();
+    let mut res = budget.try_reserve(0, "MAVP prefix retention")?;
+    codec.retain_mavp_prefix(state, &source, &mut res)?;
     Ok(())
 }
 
@@ -733,11 +718,12 @@ pub(crate) fn decode_state_command(
     options: IndicatorOptions,
     payload: &[u8],
     frame: Option<crate::operands::Frame<'_>>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> Result<(IndicatorCodec, IndicatorState)> {
     let Some((codec, _)) = typed_codec(cmd, options)? else {
         return Err(VolasError::Value("directive has no indicator codec".into()));
     };
+    let mut res = budget.try_reserve(0, "decoded carried state")?;
     let state = if cmd.name == "mavp" {
         if let Some(frame) = frame {
             let ops = Operands::new(frame, cmd.series);
@@ -749,30 +735,12 @@ pub(crate) fn decode_state_command(
             let cols = inputs.columns();
             let source =
                 volas_compute::resume::MavpSource::new(cols[0], cols[1], origin..range.end, origin)?;
-            let mut scope = budget.scope();
-            let state = {
-                let mut sink = scope.sink("decoded carried state");
-                codec.decode_state_with_mavp_source(payload, Some(&source), &mut sink)?
-            };
-            scope.commit();
-            state
+            codec.decode_state_with_mavp_source(payload, Some(&source), &mut res)?
         } else {
-            let mut scope = budget.scope();
-            let state = {
-                let mut sink = scope.sink("decoded carried state");
-                codec.decode_state_with_mavp_source(payload, None, &mut sink)?
-            };
-            scope.commit();
-            state
+            codec.decode_state_with_mavp_source(payload, None, &mut res)?
         }
     } else {
-        let mut scope = budget.scope();
-        let state = {
-            let mut sink = scope.sink("decoded carried state");
-            codec.decode_state_with_mavp_source(payload, None, &mut sink)?
-        };
-        scope.commit();
-        state
+        codec.decode_state_with_mavp_source(payload, None, &mut res)?
     };
     Ok((codec, state))
 }
