@@ -11,7 +11,7 @@ def test_pickle_prices_compact_unicode_payload_at_its_widest_character(host_cap_
 
         from volas import DataFrame
 
-        small = 'a' * 30_000
+        small = 'a' * 480_000
         wide = small + '\U0001f34e'
         assert len(wide.encode()) < cap < sys.getsizeof(wide)
         assert DataFrame({'text': [small]}).__reduce__()[1][0]['columns'][0][1][1] == [small]
@@ -23,7 +23,7 @@ def test_pickle_prices_compact_unicode_payload_at_its_widest_character(host_cap_
         else:
             raise AssertionError('pickle admitted a Unicode object wider than the host cap')
         assert frame.iat[0, 0] == wide
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=1_572_864 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 
@@ -40,7 +40,7 @@ def test_packed_observations_restore_without_expanding_gaps(host_cap_library):
         _, (state,) = frame.__reduce__()
         assert state["version"] == 9
         assert isinstance(state["continuation"], bytes) and len(state["continuation"]) < cap
-        assert cap == 98_304
+        assert cap == 2_097_152
         restored = volas_rs._unpickle(state)
         assert restored[name].to_list() == [6.5]
         restored.append(DataFrame({"close": [20.0]}))
@@ -56,7 +56,7 @@ def test_packed_observations_restore_without_expanding_gaps(host_cap_library):
             assert "malformed live continuation record" in str(error)
         else:
             raise AssertionError("a tampered continuation record was restored")
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=2_097_152 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 
@@ -72,7 +72,7 @@ def test_stale_checkpoint_uses_its_original_dtype_key_on_restore(host_cap_librar
         frame[name]
         frame["close"] = np.full(frame.shape[0], 7, dtype=np.int64)
         _, (state,) = frame.__reduce__()
-        assert cap == 98_304 and state["version"] == 9
+        assert cap == 1_572_864 and state["version"] == 9
         assert isinstance(state["continuation"], bytes)
         assert state["columns"][0][1][0] == "int64"
         try:
@@ -95,7 +95,7 @@ def test_stale_checkpoint_uses_its_original_dtype_key_on_restore(host_cap_librar
             assert "live continuation does not match" in str(error)
         else:
             raise AssertionError("a checkpoint of another directive was restored")
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=1_572_864 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 

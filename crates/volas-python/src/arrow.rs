@@ -14,7 +14,8 @@ use volas_arrow::{
     ArrowColumnImport, ArrowInput, BudgetImportOptions, ColumnSchema, FFI_ArrowArrayStream,
     FFI_ArrowSchema, ImportOptions,
 };
-use volas_core::{Column, DType, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DType};
 
 use crate::array_like::Materializes;
 use crate::errors::pyerr;
@@ -103,12 +104,10 @@ pub(crate) fn column_from_arrow_obj_in_budget(
     let (import, empty) = column_import(obj, options, budget)?;
     let column = match empty {
         Some(dtype) => crate::cell_scalar::na_column(dtype, 0)?,
-        None => obj.py().detach(|| {
-            let mut scope = budget.scope();
-            let col = import.finish(&mut scope)?;
-            scope.commit();
-            Ok(col)
-        }).map_err(pyerr)?,
+        None => obj
+            .py()
+            .detach(|| import.finish_funded(budget))
+            .map_err(pyerr)?,
     };
     Ok(column)
 }
@@ -121,7 +120,7 @@ pub(crate) fn column_from_arrow_obj(
         let input = arrow_input(&method)?;
         return obj.py().detach(|| input.into_column(options)).map_err(pyerr);
     }
-    let mut budget = match options.max_bytes {
+    let budget = match options.max_bytes {
         Some(cap) => MemoryBudget::with_cap(cap),
         None => MemoryBudget::tracked(),
     };
@@ -129,12 +128,10 @@ pub(crate) fn column_from_arrow_obj(
     let (import, empty) = column_import_with_cap(obj, data_options, &budget, true, true)?;
     let column = match empty {
         Some(dtype) => crate::cell_scalar::na_column(dtype, 0)?,
-        None => obj.py().detach(|| {
-            let mut scope = budget.scope();
-            let col = import.finish_standalone(&mut scope)?;
-            scope.commit();
-            Ok(col)
-        }).map_err(pyerr)?,
+        None => obj
+            .py()
+            .detach(|| import.finish_standalone_funded(&budget))
+            .map_err(pyerr)?,
     };
     Ok(column)
 }
@@ -172,7 +169,7 @@ fn column_import_with_cap(
     standalone: bool,
     require_pyarrow_chunked: bool,
 ) -> PyResult<(ArrowColumnImport, Option<DType>)> {
-    let mut import = ArrowColumnImport::new_in(options, budget);
+    let mut import = ArrowColumnImport::new_funded(options, budget);
     if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
         let input = arrow_input(&method)?;
         if !require_pyarrow_chunked && input.rows() != obj.len()? {
@@ -196,7 +193,7 @@ fn column_import_with_cap(
         let chunk = obj.call_method1("chunk", (i,))?;
         let input = arrow_input(&chunk.getattr("__arrow_c_array__")?)?;
         rows = rows.checked_add(input.rows()).ok_or_else(|| {
-            pyerr(volas_core::materialization::capacity_overflow("Arrow chunk row count"))
+            pyerr(volas_core::budget::capacity_overflow("Arrow chunk row count"))
         })?;
         if standalone {
             import.push_standalone(input, budget).map_err(pyerr)?;

@@ -406,14 +406,15 @@ fn export_refusal_leaves_native_values_and_budget_available_for_retry() {
     initialize();
     Python::attach(|py| {
         use numpy::PyArrayMethods;
-        use volas_core::MemoryBudget;
+        use volas_core::budget::MemoryBudget;
         let values = Column::f64(vec![2.5; 4096]);
         let cols = std::slice::from_ref(&values);
-        let (failure_handle, failure_budget) = volas_core::test_support::capped_budget(256);
+        let failure_budget = volas_core::test_support::ar7_capped_budget_with_quantum(256, 1);
         let error = crate::numpy_export::matrix_to_numpy(py, cols, values.len(), None, &failure_budget)
             .unwrap_err();
         assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-        assert_eq!(failure_handle.committed(), 0);
+        assert!(failure_budget.report().refusal_count >= 1);
+        assert_eq!(failure_budget.report().reserved_bytes, 0);
         let budget = MemoryBudget::tracked();
         let result = crate::numpy_export::matrix_to_numpy(py, cols, values.len(), None, &budget).unwrap();
         let output = result.cast::<numpy::PyArray2<f64>>().unwrap().readonly();
@@ -436,7 +437,7 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let bad = 123i64.into_pyobject(py).unwrap().into_any();
-        let err = crate::export_target::flexible::admit_fill(&bad, &plain, &volas_core::MemoryBudget::tracked()).unwrap_err();
+        let err = crate::export_target::flexible::admit_fill(&bad, &plain, &volas_core::budget::MemoryBudget::tracked()).unwrap_err();
         assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py), "{err}");
 
         let kwargs = PyDict::new(py);
@@ -447,8 +448,8 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let none_val = py.None().into_bound(py);
-        assert!(crate::export_target::flexible::admit_fill(&none_val, &with_none, &volas_core::MemoryBudget::tracked()).is_ok());
-        assert!(crate::export_target::flexible::admit_fill(&bad, &with_none, &volas_core::MemoryBudget::tracked()).is_err());
+        assert!(crate::export_target::flexible::admit_fill(&none_val, &with_none, &volas_core::budget::MemoryBudget::tracked()).is_ok());
+        assert!(crate::export_target::flexible::admit_fill(&bad, &with_none, &volas_core::budget::MemoryBudget::tracked()).is_err());
 
         let kwargs_nan = PyDict::new(py);
         kwargs_nan.set_item("na_object", f64::NAN).unwrap();
@@ -458,8 +459,8 @@ fn var_text_admit_fill_accepts_na_object_and_rejects_other_non_str() {
             .cast_into::<numpy::PyArrayDescr>()
             .unwrap();
         let fresh_nan = f64::NAN.into_pyobject(py).unwrap().into_any();
-        assert!(crate::export_target::flexible::admit_fill(&fresh_nan, &with_nan, &volas_core::MemoryBudget::tracked()).is_ok());
-        assert!(crate::export_target::flexible::admit_fill(&bad, &with_nan, &volas_core::MemoryBudget::tracked()).is_err());
+        assert!(crate::export_target::flexible::admit_fill(&fresh_nan, &with_nan, &volas_core::budget::MemoryBudget::tracked()).is_ok());
+        assert!(crate::export_target::flexible::admit_fill(&bad, &with_nan, &volas_core::budget::MemoryBudget::tracked()).is_err());
     });
 }
 
@@ -471,10 +472,10 @@ fn arrow_integer_labels_keep_their_values_after_widening() {
         let array = pa.call_method1("array", (
             vec![10i32, 30i32], pa.call_method0("int32").unwrap(),
         )).unwrap();
-        let mut budget = volas_core::MemoryBudget::tracked();
+        let mut budget = volas_core::budget::MemoryBudget::tracked();
         let labels = crate::coerce::pyany_to_column_named_in(&array, None, None, &mut budget).unwrap();
-        let index = volas_core::Index::from_column_tz_in_budget(
-            &labels, volas_core::Tz::Naive, &mut budget,
+        let index = volas_core::Index::from_column_tz_funded(
+            &labels, volas_core::Tz::Naive, &budget,
         ).unwrap();
         assert_eq!(index.label_at(0), volas_core::index::Label::I64(10));
         assert_eq!(index.label_at(1), volas_core::index::Label::I64(30));

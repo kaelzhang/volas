@@ -99,26 +99,37 @@ assert table.num_rows == 2**40 and len(ipc) < 64 * 1024
 """
 
 
-# The 64-bit C descriptor layout is pinned against the independent Rust
-# constituent-layout oracle in arrow_stream_working_set.rs.
-_STREAM_ENTRY_BYTES = 176
+# The 64-bit AR7 stream working-set layout matches `stream.rs` (`consume_frame` /
+# `import_frame_stream_bytes`): `Imported` (152 B), `Batch` (`Vec<Imported>`, 3 words),
+# `Field` (112 B), and simultaneous `Storage` + `Build` directories (272 B).
+_STREAM_ENTRY_BYTES = 152
 _VECTOR_HEADER_BYTES = 3 * np.dtype(np.intp).itemsize
+_MATERIALIZE_PLAN_AND_BUILD_BYTES = 272
 
 
 def _schema_and_build_bytes(width, name_bytes, nested_type_bytes=0):
     word = np.dtype(np.intp).itemsize
+    if width == 0:
+        return 0
+    arc_header = 2 * word
     field_object = 112  # String, Arrow DataType, metadata map, ID, and flags.
-    column = 96
-    builder = 112  # C tag plus the union of Column and the writer with validity.
-    holders = 2 * word + width * (field_object + 3 * word)
-    return holders + width * (3 * word + column + builder) + 2 * name_bytes + nested_type_bytes
+    return arc_header + width * (field_object + arc_header + word) + name_bytes + nested_type_bytes
 
 
 def _stream_directory_bytes(width, batches=1, *, name_bytes=None, nested_type_bytes=0):
-    slots = 0 if batches == 0 else 1 << (batches - 1).bit_length()
-    entries = max(1, batches) * width * _STREAM_ENTRY_BYTES
-    return (slots * _VECTOR_HEADER_BYTES + entries
-            + _schema_and_build_bytes(width, width if name_bytes is None else name_bytes, nested_type_bytes))
+    if width == 0:
+        return 0
+    name_len = width if name_bytes is None else name_bytes
+    batch_slots = max(1, batches)
+    slots = 1 << (batch_slots - 1).bit_length()
+    names_total = width * _VECTOR_HEADER_BYTES + name_len
+    entries = batch_slots * width * _STREAM_ENTRY_BYTES
+    batches_live = slots * _VECTOR_HEADER_BYTES + entries
+    batches_growth = (slots + slots // 2) * _VECTOR_HEADER_BYTES
+    schema_bytes = _schema_and_build_bytes(width, name_len, nested_type_bytes)
+    phase_ingest = schema_bytes + names_total + batches_growth + entries
+    phase_materialize = names_total + batches_live + width * _MATERIALIZE_PLAN_AND_BUILD_BYTES
+    return max(phase_ingest, phase_materialize)
 
 
 def _find_exact_cap(call, hi):
@@ -136,26 +147,30 @@ def _find_exact_cap(call, hi):
 
 
 def _assert_over_max_bytes(call, cap, *, preflight=False):
-    """Assert `call()` raises a standalone Arrow `max_bytes=cap` ValueError and return reported bytes."""
+    """Assert `call()` raises a standalone Arrow `max_bytes=cap` ValueError and return reported demand."""
     import re
 
     with pytest.raises(ValueError) as exc:
         call()
     msg = str(exc.value)
-    if preflight:
-        match = re.fullmatch(rf"the Arrow import would materialize (\d+) bytes, over max_bytes={cap}", msg)
-        assert match is not None, msg
-        reported = int(match.group(1))
-    else:
-        match = re.fullmatch(
-            rf"the Arrow import (?:would materialize (\d+) bytes, over max_bytes={cap}"
-            rf"|exceeds max_bytes={cap}: cannot reserve .+: (\d+) bytes exceed the memory budget of {cap} bytes)",
-            msg,
-        )
-        assert match is not None, msg
-        reported = int(match.group(1) or match.group(2))
-    assert reported > cap, (reported, cap, msg)
-    return reported
+    over = re.fullmatch(rf"the Arrow import would materialize (\d+) bytes, over max_bytes={cap}", msg)
+    if over is not None:
+        reported = int(over.group(1))
+        assert reported > cap, (reported, cap, msg)
+        return reported
+    assert not preflight, msg
+    short = re.fullmatch(
+        rf"the Arrow import requested (\d+) bytes "
+        rf"\(requiring (\d+) additional reserved bytes, only (\d+) available under max_bytes={cap}\)",
+        msg,
+    )
+    assert short is not None, msg
+    requested, additional, available = map(int, short.groups())
+    assert 0 < requested <= cap, (requested, cap, msg)
+    assert additional > available, (additional, available, msg)
+    total = (cap - available) + additional
+    assert total > cap, (total, cap, msg)
+    return total
 
 
 def test_a_single_borrowed_stream_column_prices_its_directory():
@@ -204,18 +219,19 @@ def test_stream_accounts_for_owned_schema_and_excludes_borrowed_values(name, wit
 
         return pa.RecordBatchReader.from_batches(schema, batches())
 
+    tiny_cap = _schema_and_build_bytes(1, 1) - 1
     _assert_over_max_bytes(
-        lambda: volas.DataFrame.from_arrow(source(), max_bytes=200), 200, preflight=True
+        lambda: volas.DataFrame.from_arrow(source(), max_bytes=tiny_cap), tiny_cap, preflight=True
     )
     assert pulls == []
-    if len(name) > 200:
+    if len(name) > tiny_cap:
         _assert_over_max_bytes(
             lambda: volas.DataFrame.from_arrow(source(), max_bytes=len(name) - 1),
             len(name) - 1,
             preflight=True,
         )
         assert pulls == []
-    # Measure the exact linear name-byte rate from two minimal 1-column schemas ("x" and "xx").
+
     def _minimal_peak(col_name, n_rows):
         s = pa.schema([(col_name, pa.float64())])
         b = pa.RecordBatch.from_arrays([pa.array([3.25] * n_rows, type=pa.float64())], schema=s)
@@ -224,14 +240,13 @@ def test_stream_accounts_for_owned_schema_and_excludes_borrowed_values(name, wit
             len(col_name) * 4 + 4096,
         )
 
-    short_peak = _minimal_peak("x", rows)
-    two_byte_peak = _minimal_peak("xx", rows)
-    per_name_byte = two_byte_peak - short_peak
-    assert per_name_byte >= 1, (short_peak, two_byte_peak)
-    expected_peak = short_peak + per_name_byte * (len(name) - 1)
-    # Borrowed values (32 KB for 4000 f64s) are excluded; cap equals the exact linear schema formula.
+    expected_peak = _stream_directory_bytes(1, 1, name_bytes=len(name))
+    # Borrowed values (32 KB for 4000 f64s) are excluded; cap equals the exact AR7 stream formula.
     peak = _find_exact_cap(lambda cap: volas.DataFrame.from_arrow(source(), max_bytes=cap), expected_peak + 1024)
     assert peak == expected_peak and peak < 32_000, (name, with_rows, peak, expected_peak)
+    # Adding 1 byte to the column name charges 1 B in materialize-dominant mode and 2 B in ingest-dominant mode.
+    plus_one_peak = _minimal_peak(name + "y", rows)
+    assert plus_one_peak - peak == (1 if len(name) == 1 else 2), (name, peak, plus_one_peak)
     assert _assert_over_max_bytes(
         lambda: volas.DataFrame.from_arrow(source(), max_bytes=peak - 1), peak - 1
     ) >= peak
@@ -246,17 +261,35 @@ def test_stream_accounts_for_owned_schema_and_excludes_borrowed_values(name, wit
 def _check_early_null_stream_refusal(output):
     import re
     host = _host_memory()
+    prev_payload = 0
     for pulls in range(1, 514):
         rows = min(pulls * (2**31 - 1), 2**40)
         payload = 8 * rows + 8 * ((rows + 63) // 64)
         if payload > host:
-            match = re.search(
-                rf"refused: the Arrow import would materialize (\d+) bytes, over the host's physical memory of {host} bytes",
-                output,
-            )
-            assert match is not None, output
-            reported = int(match.group(1))
-            # Measure the exact overhead for `pulls` batches on a minimal stream of the same shape.
+            delta = payload - prev_payload
+            if delta > host:
+                match = re.search(
+                    rf"refused: the Arrow import would materialize (\d+) bytes, over the host's physical memory of {host} bytes",
+                    output,
+                )
+                assert match is not None, output
+                reported = int(match.group(1))
+                assert reported == delta, (reported, delta, payload, pulls)
+            else:
+                match = re.search(
+                    rf"refused: the Arrow import requested (\d+) bytes "
+                    rf"\(requiring (\d+) additional reserved bytes, only (\d+) available "
+                    rf"under the host's physical memory of {host} bytes\)",
+                    output,
+                )
+                assert match is not None, output
+                requested, additional, available = map(int, match.groups())
+                assert requested == delta, (requested, delta, payload, pulls)
+                assert additional == delta, (additional, delta, payload, pulls)
+                assert additional > available, (additional, available, host, pulls)
+                used = host - available
+                assert used >= prev_payload and used + delta > host, (used, prev_payload, delta, host, pulls)
+            # Verify a minimal stream of the same `pulls` batches stops at `pulls` and charges directory overhead.
             per_batch = max(1024, pulls * 128)
             schema = pa.schema([("n", pa.null())])
             sample_batch = pa.RecordBatch.from_arrays([pa.array([None] * per_batch, type=pa.null())], schema=schema)
@@ -269,19 +302,26 @@ def _check_early_null_stream_refusal(output):
                     seen.append(1)
                     yield sample_batch
 
-            sample_reported = _assert_over_max_bytes(
+            sample_demand = _assert_over_max_bytes(
                 lambda: volas.DataFrame.from_arrow(
                     pa.RecordBatchReader.from_batches(schema, _sample_batches()),
                     max_bytes=sample_payload,
                 ),
                 sample_payload,
-                preflight=True,
             )
             assert len(seen) == pulls, (len(seen), pulls)
-            overhead = sample_reported - sample_payload
-            assert overhead > 0, overhead
-            assert reported == payload + overhead, (reported, payload, overhead, pulls)
+            sample_dir = _stream_directory_bytes(1, pulls, name_bytes=1)
+            sample_peak = _find_exact_cap(
+                lambda cap: volas.DataFrame.from_arrow(
+                    pa.RecordBatchReader.from_batches(schema, [sample_batch] * pulls),
+                    max_bytes=cap,
+                ),
+                sample_payload + sample_dir + 4096,
+            )
+            assert sample_peak - sample_payload == sample_dir, (sample_peak, sample_payload, sample_dir, pulls)
+            assert sample_demand > sample_payload, (sample_demand, sample_payload)
             return
+        prev_payload = payload
     pytest.fail("expected the complete stream to exceed physical memory")
 
 
@@ -322,15 +362,16 @@ refused(lambda: volas.Series.from_arrow(_BufferlessNulls(2**40), copy={copy}))
     for sample_n in (64, 128):
         sample_payload = 8 * sample_n + 8 * ((sample_n + 63) // 64)
         sample_reported = _assert_over_max_bytes(
-            lambda n=sample_n, cap=sample_payload: volas.Series.from_arrow(
+            lambda n=sample_n, cap=sample_payload - 1: volas.Series.from_arrow(
                 pa.nulls(n), copy=copy, max_bytes=cap
             ),
-            sample_payload,
+            sample_payload - 1,
             preflight=True,
         )
+        assert len(volas.Series.from_arrow(pa.nulls(sample_n), copy=copy, max_bytes=sample_payload)) == sample_n
         overheads.append(sample_reported - sample_payload)
-    assert overheads[0] == overheads[1] > 0, overheads
-    assert reported == _NULL_BYTES + overheads[0], (reported, _NULL_BYTES, overheads)
+    assert overheads == [0, 0], overheads
+    assert reported == _NULL_BYTES, (reported, _NULL_BYTES, overheads)
 
 
 # 2**20 int8 keys over one 1 MiB string: 1 TiB of text once every key copies its value,
@@ -370,24 +411,39 @@ def test_a_small_dictionary_expanding_past_the_host_is_refused(copy, call, missi
             if missing
             else (sample_n * 10 + (sample_n + 1) * 8)
         )
-        sample_reported = _assert_over_max_bytes(
-            (
+        if is_frame:
+            _assert_over_max_bytes(
                 lambda d=sample_dict, cap=sample_payload: volas.DataFrame.from_arrow(
                     pa.table({"d": d}), copy=copy, max_bytes=cap
-                )
+                ),
+                sample_payload,
             )
-            if is_frame
-            else (
-                lambda d=sample_dict, cap=sample_payload: volas.Series.from_arrow(
+            sample_peak = _find_exact_cap(
+                lambda cap, d=sample_dict: volas.DataFrame.from_arrow(
+                    pa.table({"d": d}), copy=copy, max_bytes=cap
+                ),
+                sample_payload + 4096,
+            )
+            overheads.append(sample_peak - sample_payload)
+        else:
+            sample_reported = _assert_over_max_bytes(
+                lambda d=sample_dict, cap=sample_payload - 1: volas.Series.from_arrow(
                     d, copy=copy, max_bytes=cap
-                )
-            ),
-            sample_payload,
-            preflight=True,
-        )
-        overheads.append(sample_reported - sample_payload)
-    assert overheads[0] == overheads[1] > 0, overheads
-    assert reported == expected + overheads[0], (reported, expected, overheads)
+                ),
+                sample_payload - 1,
+                preflight=True,
+            )
+            assert len(volas.Series.from_arrow(sample_dict, copy=copy, max_bytes=sample_payload)) == sample_n
+            overheads.append(sample_reported - sample_payload)
+    if is_frame:
+        assert overheads[0] == overheads[1] > 0, overheads
+        # Stream ingest already reserved the UTF-8 offsets floor (`8 * (2**20 + 1)`);
+        # materialize_batches requests the remaining expanded text (+ optional validity).
+        offsets_floor = 8 * ((1 << 20) + 1)
+        assert reported == expected - offsets_floor, (reported, expected, offsets_floor, overheads)
+    else:
+        assert overheads == [0, 0], overheads
+        assert reported == expected, (reported, expected, overheads)
 
 
 # --- under the budget, and `max_bytes` tightening it -----------------------------------
@@ -461,7 +517,7 @@ def test_max_bytes_counts_stream_directories_values_and_masks():
         peaks[label] = peak
     assert peaks["floats_borrow"] > 0
     assert peaks["two_dense_borrow"] > peaks["floats_borrow"], peaks
-    assert peaks["two_borrow"] - peaks["two_dense_borrow"] > 128, peaks
+    assert peaks["two_borrow"] - peaks["two_dense_borrow"] == 128, peaks
     assert peaks["floats_copy"] - (base_floats_copy - 16) == 8000, peaks
     assert peaks["floats_copy"] - base_floats_copy == 998 * 8, peaks
     assert peaks["two_copy"] - base_two_copy == 998 * 16 + (128 - 8), peaks
@@ -474,7 +530,7 @@ def test_series_max_bytes_counts_offsets_text_and_mask():
     min_dense = pa.array(["a", ""], type=pa.string())   # 3 offsets (24) + 1 text = 25
     null_overhead = _find_exact_cap(lambda cap: volas.Series.from_arrow(min_null, max_bytes=cap), 2048) - 33
     dense_overhead = _find_exact_cap(lambda cap: volas.Series.from_arrow(min_dense, max_bytes=cap), 2048) - 25
-    assert null_overhead > dense_overhead > 0, (null_overhead, dense_overhead)
+    assert null_overhead == 0 and dense_overhead == 0, (null_overhead, dense_overhead)
 
     # Under M16(b), a budget below the metadata-only offsets floor is refused before scanning text/mask.
     empty_2 = pa.array(["", ""], type=pa.string())
@@ -483,9 +539,11 @@ def test_series_max_bytes_counts_offsets_text_and_mask():
     offsets_floor_3 = _find_exact_cap(lambda cap: volas.Series.from_arrow(empty_3, max_bytes=cap), 2048)
     assert offsets_floor_3 - offsets_floor_2 == 8, (offsets_floor_2, offsets_floor_3)
 
-    strings = pa.array(["ab", None, "cde"])  # 4 offsets, 5 bytes of text, one mask word + A.0 owner headers
+    strings = pa.array(["ab", None, "cde"])  # 4 offsets (32), 5 bytes of text, one mask word (8) = 45
     assert _assert_over_max_bytes(
-        lambda: volas.Series.from_arrow(strings, max_bytes=44), 44, preflight=True
+        lambda: volas.Series.from_arrow(strings, max_bytes=offsets_floor_3 - 1),
+        offsets_floor_3 - 1,
+        preflight=True,
     ) == offsets_floor_3
     assert _assert_over_max_bytes(
         lambda: volas.Series.from_arrow(strings, max_bytes=offsets_floor_3),
@@ -550,7 +608,10 @@ def test_max_bytes_is_read_by_the_integer_protocol(entry, count):
         else (lambda c: volas.DataFrame.from_arrow(pa.table({"x": [1.0]}), copy=True, max_bytes=c))
     )
     overhead = _find_exact_cap(one_call, 4096) - 8
-    assert overhead > 0, (entry, overhead)
+    if entry == "series":
+        assert overhead == 0, (entry, overhead)
+    else:
+        assert overhead > 0, (entry, overhead)
     peak = _find_exact_cap(_IMPORTS[entry], 16 + overhead + 512)
     assert peak == 16 + overhead, (entry, peak, overhead)
     assert _assert_over_max_bytes(lambda: _IMPORTS[entry](peak - 1), peak - 1) >= peak
@@ -676,10 +737,10 @@ def test_pandas_arrow_requote_reports_proven_change_before_exhausted_capacity(ho
             pdf = pd.DataFrame({"a": values.astype("float64"), "b": pd.array(bools, dtype="bool[pyarrow]")})
             return pdf, bools, Source([pa.array(bools, type=pa.bool_())])
 
-        rows, changed_chunks = 800, 64
+        rows, changed_chunks = 20_000, 2_500
         pdf, bools, original = fixture(rows)
         changed = Source([pa.array(piece, type=pa.bool_()) for piece in np.array_split(bools, changed_chunks)])
-        assert rows * 8 + changed_chunks * 192 > cap
+        assert rows * 8 + changed_chunks * 152 > cap
         calls = []
 
         def convert(self, type=None):
@@ -700,12 +761,12 @@ def test_pandas_arrow_requote_reports_proven_change_before_exhausted_capacity(ho
         assert restored["b"].to_numpy().tolist() == bools.tolist()
         assert restored["a"].to_numpy().tolist() == list(map(float, range(rows)))
 
-        too_large, _, unchanged = fixture(1950)
+        too_large, _, unchanged = fixture(60_000)
         with patch.object(pd.arrays.ArrowExtensionArray, "__arrow_array__", lambda self: unchanged):
             with pytest.raises(MemoryError):
                 volas.DataFrame.from_pandas(too_large)
-        assert too_large["a"].iloc[-1] == 1949
-    """, host_cap_library, pages=16_384 // os.sysconf("SC_PAGE_SIZE"))
+        assert too_large["a"].iloc[-1] == 59_999
+    """, host_cap_library, pages=524_288 // os.sysconf("SC_PAGE_SIZE"))
     assert status == 0 and not killed, stderr
 
 
@@ -717,18 +778,20 @@ def test_null_membership_refunds_released_chunks_but_uint64_probes_need_their_di
         import pyarrow as pa
         import pytest
 
-        # The 42 descriptors (216 B each under V-08/V-11) grow 32 -> 43 at
-        # peak 75 * 216 = 16200 <= 16384, keeping old and new directories alive
-        # before probes are built, while 43 * 216 + 7000 > 16384 proves null
-        # chunks refund before result allocation.
-        chunks, rows = 42, 25
-        frame = volas.DataFrame({"x": np.zeros(7000, dtype=np.bool_)})
+        # Under AR7 64 KiB quantization with a 512 KiB host cap, 1500 ArrowInput
+        # descriptors (152+ B each, growing 1024 -> 2048 at peak <= 512 KiB) exceed
+        # `cap` alongside either the 300_000-row result or the 300_000 B uint64 probe
+        # buffer, proving null chunks refund before result allocation while uint64
+        # probes keep their chunk directory live during extraction.
+        chunks, rows, frame_rows = 1500, 25, 300_000
+        frame = volas.DataFrame({"x": np.zeros(frame_rows, dtype=np.bool_)})
         null = pa.chunked_array([pa.nulls(rows)] * chunks)
         uint = pa.chunked_array([pa.array([0] * rows, type=pa.uint64())] * chunks)
-        assert chunks * 216 + chunks * rows * 8 > cap
+        assert chunks * 152 + chunks * rows * 8 > cap
+        assert chunks * 152 + frame_rows > cap
         for probe in (pa.nulls(chunks * rows), null):
             for result in (frame["x"].isin(probe), frame.isin(probe)["x"]):
-                assert len(result) == 7000
+                assert len(result) == frame_rows
                 endpoints = (result.iat[0], result.iat[-1])
                 assert all(isinstance(value, np.bool_) and value.item() is False for value in endpoints)
                 assert not result.any()
@@ -738,7 +801,7 @@ def test_null_membership_refunds_released_chunks_but_uint64_probes_need_their_di
             small["x"].isin(uint)
         with pytest.raises(MemoryError, match="isin values"):
             small.isin(uint)
-    """, host_cap_library, pages=16_384 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=524_288 // os.sysconf("SC_PAGE_SIZE"))
     assert status == 0 and not killed, stderr
 
 

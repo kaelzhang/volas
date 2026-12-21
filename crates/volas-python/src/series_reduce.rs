@@ -1,9 +1,8 @@
 //! Scalar and summary reductions for Series.
 
-use volas_core::index::SharedIndex;
-
 use pyo3::prelude::*;
-use volas_core::{Column, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Series};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
+use volas_core::{Column, DType, DataFrame, NanPolicy, Reduction, ReductionOptions, Scalar, Series};
 
 use crate::convert::{label_to_py, np_scalar_to_py, scalar_to_numpy};
 use crate::errors::pyerr;
@@ -15,29 +14,106 @@ fn series_args(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<()
     reduction::over(Of::Series, name, axis, numpy).map(|_| ())
 }
 
+fn reduce_paired_funded(
+    left: &Column,
+    right: &Column,
+    operation: Reduction,
+    options: ReductionOptions,
+    budget: &MemoryBudget,
+) -> volas_core::Result<Scalar> {
+    left.require_numeric()?;
+    right.require_numeric()?;
+    if left.len() != right.len() {
+        return Err(volas_core::VolasError::Shape(format!(
+            "column length mismatch: {} vs {}",
+            left.len(),
+            right.len()
+        )));
+    }
+    let n = left.len();
+    let needs_align_mask = left.dtype() == DType::I64
+        || right.dtype() == DType::I64
+        || options.nan_policy == NanPolicy::Raise;
+    let (l_col, r_col) = if !needs_align_mask {
+        (left.clone(), right.clone())
+    } else {
+        let mut res = budget.try_reserve(0, "paired reduction alignment")?;
+        let mut kept = try_alloc_exact_vec::<Option<usize>>(n, &mut res, "paired reduction alignment")?;
+        for row in 0..n {
+            if !left.is_valid(row) || !right.is_valid(row) {
+                if !options.skipna {
+                    kept.push(None);
+                }
+            } else if options.nan_policy == NanPolicy::Omit
+                && (left.is_nan_at(row) || right.is_nan_at(row))
+            {
+                // Excluded from paired evaluation.
+            } else {
+                kept.push(Some(row));
+            }
+        }
+        let l = left.optional_gather_funded(&kept, &mut res)?;
+        let r = right.optional_gather_funded(&kept, &mut res)?;
+        drop(kept);
+        drop(res);
+        (l, r)
+    };
+    let pair = DataFrame::new(vec!["a".into(), "b".into()], vec![l_col, r_col], None)?;
+    let matrix = pair.pairwise_funded(operation, options, budget)?;
+    let col = &matrix.columns()[1];
+    Ok(if col.is_valid(0) {
+        Scalar::F64(col.get_f64(0))
+    } else {
+        Scalar::NA(DType::F64)
+    })
+}
+
 impl PySeries {
     fn reduce_value(
         &self, py: Python<'_>, operation: Reduction, other: Option<&Column>, options: ReductionOptions,
     ) -> PyResult<Py<PyAny>> {
         let data = self.inner.data();
-        let result = py.detach(|| {
-            data.reduce(operation, other, options, &mut MemoryBudget::tracked())
-        }).map_err(pyerr)?;
+        let result = py
+            .detach(|| {
+                let budget = MemoryBudget::tracked();
+                match other {
+                    None => data.reduce_funded(operation, options, &budget),
+                    Some(rhs) => reduce_paired_funded(data, rhs, operation, options, &budget),
+                }
+            })
+            .map_err(pyerr)?;
         scalar_to_numpy(py, result)
+    }
+
+    fn reduce_extreme_value(
+        &self, py: Python<'_>, want_max: bool, options: ReductionOptions,
+    ) -> PyResult<Py<PyAny>> {
+        let col = self.inner.data();
+        if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
+            let selected = py
+                .detach(|| col.reduce_extreme_funded(want_max, options, &MemoryBudget::tracked()))
+                .map_err(pyerr)?;
+            return match selected {
+                Some(row) => np_scalar_to_py(py, col, row),
+                None => Ok(crate::scalar::na(py)),
+            };
+        }
+        let op = if want_max { Reduction::Max } else { Reduction::Min };
+        self.reduce_value(py, op, None, options)
     }
 
     pub(crate) fn describe_with(&self, py: Python<'_>, options: ReductionOptions) -> PyResult<PySeries> {
         let col = self.inner.data();
-        let data = py
-            .detach(|| col.describe(options, &mut MemoryBudget::tracked()))
+        col.require_numeric().map_err(pyerr)?;
+        let (data, index) = py
+            .detach(|| {
+                let frame = DataFrame::new(vec![String::new()], vec![col.clone()], None)?;
+                let described = frame.describe_funded(options, &MemoryBudget::tracked())?;
+                Ok::<_, volas_core::VolasError>((described.columns()[0].clone(), described.index().clone()))
+            })
             .map_err(pyerr)?;
-        let labels: Vec<String> = volas_core::dataframe::reduce::DESCRIBE_LABELS
-            .iter()
-            .map(|&s| s.to_string())
-            .collect();
-        let index = Index::new(None, IndexKind::Str(labels.into())).map_err(pyerr)?;
         Ok(PySeries {
-            inner: Series::new(self.inner.name().map(str::to_owned), data, SharedIndex::try_new(index).map_err(pyerr)?).map_err(pyerr)?,
+            inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)?,
         })
     }
 }
@@ -117,11 +193,7 @@ impl PySeries {
     ) -> PyResult<Py<PyAny>> {
         series_args("min", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        let col = self.inner.data();
-        let cell = py
-            .detach(|| col.reduce_extreme(false, options, &mut MemoryBudget::tracked()))
-            .map_err(pyerr)?;
-        np_scalar_to_py(py, &cell, 0)
+        self.reduce_extreme_value(py, false, options)
     }
 
     /// Find the largest participating value.
@@ -140,11 +212,7 @@ impl PySeries {
     ) -> PyResult<Py<PyAny>> {
         series_args("max", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        let col = self.inner.data();
-        let cell = py
-            .detach(|| col.reduce_extreme(true, options, &mut MemoryBudget::tracked()))
-            .map_err(pyerr)?;
-        np_scalar_to_py(py, &cell, 0)
+        self.reduce_extreme_value(py, true, options)
     }
 
     /// Compute variance with the given degrees-of-freedom correction.
@@ -365,7 +433,7 @@ impl PySeries {
     pub(crate) fn nunique(&self) -> PyResult<usize> {
         self.inner
             .data()
-            .nunique_in_budget(&mut MemoryBudget::tracked())
+            .nunique_funded(true, &MemoryBudget::tracked())
             .map_err(pyerr)
     }
 }

@@ -11,13 +11,16 @@ use crate::errors::{pyerr, service_pyerr};
 use crate::frame::PyDataFrame;
 use crate::frame_row::PyRow;
 use crate::numpy_array::from_vec;
-use crate::pickle_admit::{decode_frame, field_count, read_name, ColumnPlan, IndexPlan};
+use crate::pickle_admit::{
+    decode_frame, decode_frame_with_res, field_count, read_name, ColumnPlan, IndexPlan,
+};
 use crate::scalar::PyTimestamp;
 use crate::series::PySeries;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
+use volas_core::budget::MemoryBudget;
 use volas_core::index::SharedIndex;
-use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Series, Tz};
+use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Series, Tz};
 use volas_directive::live::LiveFrame;
 
 mod heap;
@@ -126,8 +129,8 @@ pub(crate) fn require_list_owned<'py>(
     // `__len__` raises `MemoryError` (or `TypeError` if its first item has the wrong kind).
     if let Some(declared) = crate::sequence::declared_len(&value)? {
         let bytes = (declared as u128).saturating_mul(item_bytes as u128);
-        let mut host = MemoryBudget::tracked();
-        if let Err(err) = crate::frame_budget::reserve_in_budget(&mut host, declared, bytes, role) {
+        let host = MemoryBudget::tracked();
+        if let Err(err) = crate::frame_budget::reserve_in_budget(&host, declared, bytes, role) {
             if declared > 0 {
                 if let Ok(first) = value.get_item(0) {
                     if !first_item_ok(&first) {
@@ -367,28 +370,17 @@ impl PyDataFrame {
         let frame = self.inner.frame();
         let heap = PickleHeap::new(py)?;
         let floor_bytes = pickle_frame_floor_bytes(frame);
-        let _floor_guard = crate::frame_budget::reserve_in_budget(
-            budget,
-            frame.height(),
-            floor_bytes,
-            "pickle state bytes",
-        )?;
+        let mut res = budget
+            .try_reserve(floor_bytes, "pickle state bytes")
+            .map_err(pyerr)?;
         let frame_bytes = pickle_frame_bytes(frame, heap.layout());
         let frame_delta = frame_bytes.saturating_sub(floor_bytes);
-        let _frame_delta_guard = crate::frame_budget::reserve_in_budget(
-            budget,
-            frame.height(),
-            frame_delta,
-            "pickle state bytes",
-        )?;
+        res.try_grow(frame_delta, "pickle state bytes")
+            .map_err(pyerr)?;
         let record = self.inner.encode_continuation(budget).map_err(service_pyerr)?;
         let heap_bytes = heap.frame(py, frame, record.as_bytes().len())?;
-        let _heap_guard = crate::frame_budget::reserve_in_budget(
-            budget,
-            frame.height(),
-            heap_bytes,
-            "pickle state bytes",
-        )?;
+        res.try_grow(heap_bytes, "pickle state bytes")
+            .map_err(pyerr)?;
         let state = state_of(py, "DataFrame")?;
         state.set_item("index", index_state(py, frame.index())?)?;
         let columns = PyList::empty(py);
@@ -397,19 +389,17 @@ impl PyDataFrame {
         }
         state.set_item("columns", columns)?;
         state.set_item("continuation", PyBytes::new(py, record.as_bytes()))?;
+        drop(res);
         Ok(state)
     }
 
     pub(crate) fn from_pickle_state(state: &Bound<'_, PyDict>, budget: &mut MemoryBudget) -> PyResult<Self> {
         let record = field_bytes(state, "continuation")?;
         let bytes = crate::pyheap::exact_cell_bytes(record.as_any())?;
-        let transport = crate::frame_budget::reserve_in_budget(
-            budget,
-            record.as_bytes().len(),
-            bytes,
-            "pickle continuation bytes",
-        )?;
-        let frame = decode_frame(state, Some(record.as_bytes()), budget)?;
+        let mut transport = budget
+            .try_reserve(bytes, "pickle continuation bytes")
+            .map_err(pyerr)?;
+        let frame = decode_frame_with_res(state, Some(record.as_bytes()), &mut transport, budget)?;
         let live = LiveFrame::restore(frame, record.as_bytes(), budget).map_err(service_pyerr)?;
         drop(transport);
         Ok(Self::from_live(live))
@@ -467,9 +457,9 @@ impl PySeries {
         let bytes = pickle_column_bytes(self.inner.data(), layout)
             .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len(), layout))
             .saturating_add(heap.series(&self.inner));
-        let mut host = MemoryBudget::tracked();
+        let host = MemoryBudget::tracked();
         let _transport = crate::frame_budget::reserve_in_budget(
-            &mut host,
+            &host,
             self.inner.len(),
             bytes,
             "pickle state bytes",
@@ -503,9 +493,9 @@ impl PyRow {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        let mut host = MemoryBudget::tracked();
+        let host = MemoryBudget::tracked();
         let _transport = crate::frame_budget::reserve_in_budget(
-            &mut host,
+            &host,
             self.inner.height(),
             pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
             "pickle state bytes",
@@ -524,9 +514,9 @@ impl PyTimestamp {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        let mut host = MemoryBudget::tracked();
+        let host = MemoryBudget::tracked();
         let _transport = crate::frame_budget::reserve_in_budget(
-            &mut host,
+            &host,
             1,
             heap.timestamp(self.ns, &self.tz),
             "pickle state bytes",
@@ -572,20 +562,16 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py
             Ok(Py::new(py, PyDataFrame::from_pickle_state(state, &mut budget)?)?.into_any())
         }
         "Series" => {
-            let mut total = 0u128;
-            let name = read_name(entry(state, "name")?, "series name", &mut total, &budget)?;
-            let mut index_plan = IndexPlan::admit_budget(&entry(state, "index")?, &mut total, &budget)?;
-            let col_plan = ColumnPlan::admit_budget(&entry(state, "column")?, &mut total, &budget)?;
-            index_plan.validate(&mut total, &mut budget)?;
+            let mut res = budget.try_reserve(0, "pickle series").map_err(pyerr)?;
+            let name = read_name(entry(state, "name")?, "series name", &mut res)?;
+            let mut index_plan = IndexPlan::admit_budget(&entry(state, "index")?, &mut res)?;
+            let col_plan = ColumnPlan::admit_budget(&entry(state, "column")?, &mut res)?;
+            index_plan.validate(&mut res, &budget)?;
             col_plan.validate(index_plan.len(), None)?;
-            let (index, column) = {
-                let mut scope = budget.scope();
-                let index = index_plan.materialize(&mut scope)?;
-                let column = col_plan.materialize(&mut scope)?;
-                scope.commit();
-                (index, column)
-            };
-            let shared = SharedIndex::try_new_in_budget(index, &mut budget).map_err(pyerr)?;
+            let index = index_plan.materialize(&mut res, &budget)?;
+            let column = col_plan.materialize(&mut res)?;
+            drop(res);
+            let shared = SharedIndex::try_new_funded(index).map_err(pyerr)?;
             let inner = Series::new(name, column, shared).map_err(pyerr)?;
             Ok(Py::new(py, PySeries { inner })?.into_any())
         }

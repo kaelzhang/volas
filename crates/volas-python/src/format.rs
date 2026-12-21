@@ -13,8 +13,9 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use pyo3::PyResult;
+use volas_core::budget::{MemoryBudget, MemoryReservation};
 use volas_core::datetime::{self, FractionalSeconds};
-use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Series, Tz};
+use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Series, Tz};
 use volas_io::{datetime_precision, index_label_csv, FloatFormat};
 
 /// Default text for the NA singleton across data dtypes.
@@ -285,7 +286,7 @@ fn write_float_cell(
     x: f64,
     mode: FloatColMode,
     leading_space: bool,
-    budget: &MemoryBudget,
+    res: &mut MemoryReservation,
 ) -> PyResult<()> {
     if x.is_nan() {
         buf.push_str("NaN");
@@ -296,24 +297,30 @@ fn write_float_cell(
     }
     match mode {
         FloatColMode::Explicit(ff) => {
-            let formatted = crate::frame_budget::with_shared_sink(
-                budget,
-                "formatted float",
-                |sink| ff.try_format_in(x, sink).map_err(crate::pyerr),
-            )?;
-            buf.push_str(formatted.as_str());
+            let mut formatted = String::new();
+            let status = ff.try_format_funded(x, &mut formatted, res);
+            if status.is_ok() {
+                buf.push_str(&formatted);
+            }
+            let freed = formatted.capacity() as u64;
+            drop(formatted);
+            res.shrink(freed);
+            status.map_err(crate::pyerr)?;
         }
         FloatColMode::Fixed(d) => {
             let _ = write!(buf, "{x:.d$}");
         }
         FloatColMode::Scientific => {
             let ff = FloatFormat::new(Some(6), 'e').expect("valid scientific format");
-            let formatted = crate::frame_budget::with_shared_sink(
-                budget,
-                "formatted float",
-                |sink| ff.try_format_in(x, sink).map_err(crate::pyerr),
-            )?;
-            buf.push_str(formatted.as_str());
+            let mut formatted = String::new();
+            let status = ff.try_format_funded(x, &mut formatted, res);
+            if status.is_ok() {
+                buf.push_str(&formatted);
+            }
+            let freed = formatted.capacity() as u64;
+            drop(formatted);
+            res.shrink(freed);
+            status.map_err(crate::pyerr)?;
         }
     }
     Ok(())
@@ -360,7 +367,7 @@ impl ColFmt {
         na_rep: &str,
         leading_space: bool,
         buf: &mut String,
-        budget: &MemoryBudget,
+        res: &mut MemoryReservation,
     ) -> PyResult<()> {
         buf.clear();
         if !col.is_valid(i) {
@@ -370,11 +377,11 @@ impl ColFmt {
         match col.view() {
             ColumnView::F64(v, _) => {
                 let Self::Float(mode) = self else { unreachable!() };
-                write_float_cell(buf, v[i], mode, leading_space, budget)?;
+                write_float_cell(buf, v[i], mode, leading_space, res)?;
             }
             ColumnView::F32(v, _) => {
                 let Self::Float(mode) = self else { unreachable!() };
-                write_float_cell(buf, f64::from(v[i]), mode, leading_space, budget)?;
+                write_float_cell(buf, f64::from(v[i]), mode, leading_space, res)?;
             }
             ColumnView::I64(v, _) => {
                 if leading_space && v[i] >= 0 {
@@ -419,7 +426,7 @@ impl ColFmt {
         na_rep: &str,
         na_width: &mut Option<usize>,
         scratch: &mut String,
-        budget: &MemoryBudget,
+        res: &mut MemoryReservation,
     ) -> PyResult<(usize, u128)> {
         if !col.is_valid(i) {
             let width = *na_width.get_or_insert_with(|| na_rep.chars().count());
@@ -430,7 +437,7 @@ impl ColFmt {
             let width = text.chars().count();
             return Ok((width + 1, (text.len() - width) as u128));
         }
-        self.write_cell(col, i, na_rep, true, scratch, budget)?;
+        self.write_cell(col, i, na_rep, true, scratch, res)?;
         let width = scratch.chars().count();
         Ok((width, (scratch.len() - width) as u128))
     }
@@ -459,15 +466,16 @@ pub(crate) fn render_frame_in(
     // M16(b): refuse obviously insufficient caps before scanning any cell values.
     let floor_bytes = (body_rows as u128).saturating_mul(col_pos.len() as u128);
     let metadata_bytes = col_pos.len() as u128 * size_of::<(ColFmt, usize, usize)>() as u128;
-    let mut scratch = admit_rendered_string(1, 64, budget)?;
-    let _prep_guard = crate::frame_budget::reserve_shared(
-        budget,
-        body_rows,
-        floor_bytes
-            .saturating_add(metadata_bytes)
-            .saturating_add(scratch.capacity() as u128),
-        "text render preparation",
-    )?;
+    let mut res = budget
+        .try_reserve(
+            floor_bytes
+                .saturating_add(metadata_bytes)
+                .saturating_add(64),
+            "text render preparation",
+        )
+        .map_err(crate::pyerr)?;
+    let mut scratch = String::new();
+    crate::errors::reserve_exact_string(&mut scratch, 64, "rendered text bytes")?;
     let idx_fmt = IndexFmt::plan(df.index(), &rows);
 
     let mut idx_w = 0usize;
@@ -495,7 +503,7 @@ pub(crate) fn render_frame_in(
         let fmt = ColFmt::plan(col, &rows, opts.float_format);
         let mut vw = 0usize;
         for i in rows.iter() {
-            let (chars, extra) = fmt.measure_cell(col, i, opts.na_rep, &mut na_width, &mut scratch, budget)?;
+            let (chars, extra) = fmt.measure_cell(col, i, opts.na_rep, &mut na_width, &mut scratch, &mut res)?;
             vw = vw.max(chars);
             body_utf8_extra = body_utf8_extra.saturating_add(extra);
         }
@@ -532,13 +540,14 @@ pub(crate) fn render_frame_in(
         .saturating_add(total_lines.saturating_sub(1) as u128)
         .saturating_add(footer.len() as u128);
 
-    drop(_prep_guard);
-    let _render_guard = crate::frame_budget::reserve_shared(
-        budget,
-        total_lines,
-        total_bytes + metadata_bytes + scratch.capacity() as u128 + footer.capacity() as u128,
+    res.try_resize(
+        total_bytes
+            .saturating_add(metadata_bytes)
+            .saturating_add(scratch.capacity() as u128)
+            .saturating_add(footer.capacity() as u128),
         "rendered text bytes",
-    )?;
+    )
+    .map_err(crate::pyerr)?;
     let cap = usize::try_from(total_bytes).unwrap_or(usize::MAX);
     let mut out = String::new();
     crate::errors::reserve_exact_string(&mut out, cap, "rendered text bytes")?;
@@ -567,7 +576,7 @@ pub(crate) fn render_frame_in(
         }
     }
 
-    let write_data_row = |out: &mut String, wrote_line: &mut bool, row_idx: usize, scratch: &mut String| {
+    let mut write_data_row = |out: &mut String, wrote_line: &mut bool, row_idx: usize, scratch: &mut String| {
         if *wrote_line {
             out.push('\n');
         }
@@ -584,7 +593,7 @@ pub(crate) fn render_frame_in(
                 out.push(' ');
                 push_rjust(out, values.get(row_idx), width - 1);
             } else {
-                fmt.write_cell(col, row_idx, opts.na_rep, true, scratch, budget)?;
+                fmt.write_cell(col, row_idx, opts.na_rep, true, scratch, &mut res)?;
                 push_rjust(out, scratch, width);
             }
         }
@@ -655,6 +664,9 @@ pub(crate) fn render_series_in(
     let rows = RowSlice::new(n, truncate);
     let idx_fmt = IndexFmt::plan(s.index(), &rows);
     let col_fmt = ColFmt::plan(s.data(), &rows, ff);
+    let mut res = budget
+        .try_reserve(0, "rendered text bytes")
+        .map_err(crate::pyerr)?;
     let mut scratch = String::with_capacity(64);
     let mut lw = 0usize;
     let mut l_extra = 0u128;
@@ -666,7 +678,7 @@ pub(crate) fn render_series_in(
         let lc = scratch.chars().count();
         lw = lw.max(lc);
         l_extra = l_extra.saturating_add((scratch.len() - lc) as u128);
-        let (vc, extra) = col_fmt.measure_cell(s.data(), i, na_rep, &mut na_width, &mut scratch, budget)?;
+        let (vc, extra) = col_fmt.measure_cell(s.data(), i, na_rep, &mut na_width, &mut scratch, &mut res)?;
         vw = vw.max(vc);
         v_extra = v_extra.saturating_add(extra);
     }
@@ -700,10 +712,14 @@ pub(crate) fn render_series_in(
         .saturating_add(v_extra)
         .saturating_add(body_rows.saturating_sub(1) as u128)
         .saturating_add(suffix.len() as u128);
-    let mut out = admit_rendered_string(body_rows, total_bytes, budget)?;
+    res.try_resize(total_bytes, "rendered text bytes")
+        .map_err(crate::pyerr)?;
+    let cap = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+    let mut out = String::new();
+    crate::errors::reserve_exact_string(&mut out, cap, "rendered text bytes")?;
     out.push_str(&prefix);
     let mut first = true;
-    let write_row = |out: &mut String, first: &mut bool, row_idx: usize, scratch: &mut String| {
+    let mut write_row = |out: &mut String, first: &mut bool, row_idx: usize, scratch: &mut String| {
         if !*first {
             out.push('\n');
         }
@@ -711,7 +727,7 @@ pub(crate) fn render_series_in(
         idx_fmt.write_cell(s.index(), row_idx, scratch);
         push_ljust(out, scratch, lw);
         out.push_str("   ");
-        col_fmt.write_cell(s.data(), row_idx, na_rep, true, scratch, budget)?;
+        col_fmt.write_cell(s.data(), row_idx, na_rep, true, scratch, &mut res)?;
         push_rjust(out, scratch, final_vw);
         Ok::<_, pyo3::PyErr>(())
     };

@@ -3,7 +3,8 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_core::budget::{try_alloc_exact_vec, LeaseBag, MemoryBudget};
+use volas_core::{Column, DataFrame, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::LiveFrame;
 
@@ -54,7 +55,7 @@ impl PyDataFrame {
                 ));
             }
             let _mask_guard = crate::frame_budget::reserve_in_budget(
-                &mut budget,
+                &budget,
                 mask.len(),
                 mask.scratch_bytes(),
                 "boolean selection",
@@ -68,7 +69,7 @@ impl PyDataFrame {
         let key = key.cast::<pyo3::types::PyString>().map_err(invalid_key)?;
         let bytes = crate::sequence::Utf8Counter::default().count(key)?;
         let _name_guard = crate::frame_budget::reserve_in_budget(
-            &mut budget,
+            &budget,
             1,
             bytes as u128,
             "assigned column name",
@@ -77,9 +78,9 @@ impl PyDataFrame {
             "DataFrame key must be a column name or a boolean mask",
         ))?;
         let _frame_leases = {
-            let mut scope = budget.scope();
-            this.inner.frame().admit_storage_in(&mut scope).map_err(pyerr)?;
-            scope.commit_leased()
+            let mut owners = Vec::new();
+            this.inner.frame().collect_owners(&mut owners).map_err(pyerr)?;
+            LeaseBag::admit_owners(owners, &budget, "assigned frame storage").map_err(pyerr)?
         };
         let values = if let Some(series) = borrowed::<PySeries>(value)? {
             let labels = this.meta().labels().index_in(&mut budget)?;
@@ -328,6 +329,37 @@ impl PyDataFrame {
     /// The one path every append form takes once its rows are built: delegates to
     /// [`LiveFrame::append_rows`].
     pub(crate) fn append_rows_in(&mut self, rows: &DataFrame, budget: &mut MemoryBudget) -> PyResult<()> {
+        if rows.height() > 0 && self.inner.forming_bar().is_none() {
+            let target_frame = self.inner.frame();
+            let mut convert_floor = 0u128;
+            let mut all_valid = true;
+            for (name, col) in rows.names().iter().zip(rows.columns()) {
+                let Some(pos) = target_frame.column_pos(name) else {
+                    all_valid = false;
+                    break;
+                };
+                if self.inner.is_computed_at(pos) {
+                    all_valid = false;
+                    break;
+                }
+                let target_dtype = target_frame.columns()[pos].dtype();
+                if col.dtype() != target_dtype {
+                    if !target_dtype.accepts_write_from(col.dtype()) {
+                        all_valid = false;
+                        break;
+                    }
+                    let col_bytes = (rows.height() as u128)
+                        .saturating_mul(crate::frame_transform::fixed_dtype_bytes(target_dtype));
+                    convert_floor = convert_floor.saturating_add(col_bytes);
+                }
+            }
+            if all_valid && convert_floor > 0 {
+                let preflight = budget
+                    .try_reserve(convert_floor, "converted row columns")
+                    .map_err(pyerr)?;
+                drop(preflight);
+            }
+        }
         self.inner.append_rows(rows, budget).map_err(service_pyerr)?;
         if rows.height() != 0 {
             self.record_write();
@@ -392,26 +424,25 @@ impl PyDataFrame {
         options: Option<IndicatorOptions>,
         budget: &mut MemoryBudget,
     ) -> PyResult<Self> {
-        let names = {
-            let mut scope = budget.scope();
-            let names = {
-                let mut sink = scope.sink("Python projection selectors");
-                let mut names = sink.vec(list.len()).map_err(pyerr)?;
-                for name in list {
-                    names.try_push(name.as_str(), &mut sink).map_err(pyerr)?;
-                }
-                names
-            };
-            scope.commit();
-            names
-        };
-        let mut changed = false;
-        for &name in names.as_slice() {
-            let (_, step_changed) =
-                self.inner.with_series(name, options, budget, service_pyerr, |_, _| Ok(()))?;
-            changed |= step_changed;
+        let mut names_res = budget.try_reserve(0, "Python projection selectors").map_err(pyerr)?;
+        let mut names =
+            try_alloc_exact_vec::<&str>(list.len(), &mut names_res, "Python projection selectors")
+                .map_err(pyerr)?;
+        for name in list {
+            names.push(name.as_str());
         }
-        let next = self.inner.project_columns(names.as_slice(), budget).map_err(service_pyerr)?;
+        let mut changed = false;
+        let step_result = (|| -> PyResult<LiveFrame> {
+            for &name in names.as_slice() {
+                let (_, step_changed) =
+                    self.inner.with_series(name, options, budget, service_pyerr, |_, _| Ok(()))?;
+                changed |= step_changed;
+            }
+            self.inner.project_columns(names.as_slice(), budget).map_err(service_pyerr)
+        })();
+        drop(names);
+        drop(names_res);
+        let next = step_result?;
         if changed {
             self.record_write();
         }

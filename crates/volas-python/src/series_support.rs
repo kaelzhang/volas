@@ -1,8 +1,8 @@
 //! Free helpers backing the Series surface (arith / compare / logical
 //! resolution, the typed-scalar fill, slicing, and small constructors).
 
-use volas_core::column::selection::{Keep, Replacement, Selection};
-use volas_core::materialization::{AdmittedVec, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
+use volas_core::column::selection::{Keep, Replacement};
 use volas_core::ColumnView;
 
 use pyo3::prelude::*;
@@ -13,6 +13,7 @@ use crate::cell_scalar::CellScalar;
 use crate::coerce::pyany_to_column_named_in;
 use crate::convert::{borrowed, index_integer, slice_indices};
 use crate::errors::pyerr;
+use crate::frame_derive::HeldVec;
 use crate::series::PySeries;
 
 pub(crate) type AliasSnapshot<T> = (Option<Py<T>>, Option<Py<T>>);
@@ -67,12 +68,12 @@ pub(crate) fn select_series_in(
     };
     if let Some((start, end)) = contiguous {
         let source = series_frame(series)?;
-        let frame = source.slice_rows_in_budget(start, end, volas_core::SliceMode::ReadOnly, budget)
+        let frame = source.slice_rows_funded(start, end, volas_core::SliceMode::ReadOnly, budget)
             .map_err(pyerr)?;
         return series_from_frame(series, &frame);
     }
     if let RowSel::Stride(stride) = &rows {
-        let frame = series_frame(series)?.take_data_stride_in_budget(*stride, budget).map_err(pyerr)?;
+        let frame = series_frame(series)?.take_data_stride_funded(*stride, budget).map_err(pyerr)?;
         return series_from_frame(series, &frame);
     }
     let positions = rows.checked_positions(budget)?;
@@ -82,12 +83,12 @@ pub(crate) fn select_series_in(
 /// Gather the data and index together using the table's row materialization owner.
 pub(crate) fn gather_series_in(s: &Series, rows: &[usize], budget: &mut MemoryBudget) -> PyResult<PySeries> {
     let source = series_frame(s)?;
-    let gathered = source.take_in_budget(rows, budget).map_err(pyerr)?;
+    let gathered = source.take_funded(rows, budget).map_err(pyerr)?;
     series_from_frame(s, &gathered)
 }
 
 /// Gather cells from `source` at `positions` (`None` produces NA), funding
-/// output buffers directly through `AllocSink` and `Buffer::from_admitted`.
+/// output buffers directly through AR7 `MemoryReservation` and `Buffer::try_from_vec_with_reservation`.
 pub(crate) fn optional_gather_column_in(
     source: &Column,
     positions: impl ExactSizeIterator<Item = Option<usize>> + Clone,
@@ -103,89 +104,96 @@ pub(crate) fn optional_gather_column_in(
         }
     }
     let rows = positions.len();
-    let mut scope = budget.scope();
-    let column = {
-        let mut sink = scope.sink(role);
+    let mut res = budget.try_reserve(0, role)?;
 
-        let has_missing = positions
-            .clone()
-            .any(|pos| pos.is_none_or(|i| !source.is_valid(i)));
-        let validity = if has_missing && rows > 0 {
-            let word_count = rows.div_ceil(64);
-            let mut words = sink.vec::<u64>(word_count)?;
-            for _ in 0..word_count {
-                words.try_push(0, &mut sink)?;
-            }
-            let slice = words.as_mut_slice();
-            for (idx, pos) in positions.clone().enumerate() {
-                if let Some(src) = pos {
-                    if source.is_valid(src) {
-                        slice[idx / 64] |= 1u64 << (idx % 64);
-                    }
+    let has_missing = positions
+        .clone()
+        .any(|pos| pos.is_none_or(|i| !source.is_valid(i)));
+    let validity = if has_missing && rows > 0 {
+        let word_count = rows.div_ceil(64);
+        let mut words = try_alloc_exact_vec::<u64>(word_count, &mut res, "validity words")?;
+        words.resize(word_count, 0);
+        for (idx, pos) in positions.clone().enumerate() {
+            if let Some(src) = pos {
+                if source.is_valid(src) {
+                    words[idx / 64] |= 1u64 << (idx % 64);
                 }
             }
-            volas_core::Validity::from_admitted_words(words, rows, &mut sink)?
-        } else {
-            volas_core::Validity::dense()
-        };
-
-        macro_rules! gather_fixed {
-            ($src:expr, $ty:ty, $ctor:ident) => {{
-                let mut out = sink.vec::<$ty>(rows)?;
-                for pos in positions {
-                    let value = match pos {
-                        Some(i) if source.is_valid(i) => $src[i],
-                        _ => Default::default(),
-                    };
-                    out.try_push(value, &mut sink)?;
-                }
-                Column::$ctor(volas_core::Buffer::from_admitted(out, &mut sink)?, validity)?
-            }};
         }
+        let word_bytes = (words.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<u64>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let word_res = res.carve_retained(word_bytes, "validity words")?;
+        volas_core::Validity::from_words_funded(words, rows, word_res)?
+    } else {
+        volas_core::Validity::dense()
+    };
 
-        match source.view() {
-            ColumnView::F64(values, _) => gather_fixed!(values, f64, from_f64_buffer),
-            ColumnView::F32(values, _) => gather_fixed!(values, f32, from_f32_buffer),
-            ColumnView::I64(values, _) => gather_fixed!(values, i64, from_i64_buffer),
-            ColumnView::I32(values, _) => gather_fixed!(values, i32, from_i32_buffer),
-            ColumnView::Bool(values, _) => gather_fixed!(values, bool, from_bool_buffer),
-            ColumnView::Datetime(values, _) => gather_fixed!(values, i64, from_datetime_buffer),
-            ColumnView::Str(values, _) => {
-                let mut total_bytes = 0usize;
-                for i in positions.clone().flatten() {
-                    if source.is_valid(i) {
-                        total_bytes = total_bytes
-                            .checked_add(values.get(i).len())
-                            .ok_or_else(|| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
-                    }
-                }
-                let _ = i64::try_from(total_bytes)
-                    .map_err(|_| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
-                let offset_len = rows
-                    .checked_add(1)
-                    .ok_or_else(|| volas_core::VolasError::Overflow("string offsets overflow".into()))?;
-                let mut offsets = sink.vec::<i64>(offset_len)?;
-                let mut data = sink.vec::<u8>(total_bytes)?;
-                offsets.try_push(0, &mut sink)?;
-                let mut cursor = 0i64;
-                for pos in positions {
-                    if let Some(i) = pos {
-                        if source.is_valid(i) {
-                            let bytes = values.get(i).as_bytes();
-                            data.try_extend_from_slice(bytes, &mut sink)?;
-                            cursor += bytes.len() as i64;
-                        }
-                    }
-                    offsets.try_push(cursor, &mut sink)?;
-                }
-                let offsets = volas_core::Buffer::from_admitted(offsets, &mut sink)?;
-                let data = volas_core::Buffer::from_admitted(data, &mut sink)?;
-                let str_buf = volas_core::StrBuffer::try_from_buffers(offsets, data, &validity)?;
-                Column::from_str_buffer(str_buf, validity)?
+    macro_rules! gather_fixed {
+        ($src:expr, $ty:ty, $ctor:ident) => {{
+            let mut out = try_alloc_exact_vec::<$ty>(rows, &mut res, role)?;
+            for pos in positions {
+                let value = match pos {
+                    Some(i) if source.is_valid(i) => $src[i],
+                    _ => Default::default(),
+                };
+                out.push(value);
             }
+            let bytes = (out.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<$ty>() as u128)
+                .min(u64::MAX as u128) as u64;
+            let carved = res.carve_retained(bytes, role)?;
+            Column::$ctor(volas_core::Buffer::try_from_vec_with_reservation(out, carved)?, validity)?
+        }};
+    }
+
+    let column = match source.view() {
+        ColumnView::F64(values, _) => gather_fixed!(values, f64, from_f64_buffer),
+        ColumnView::F32(values, _) => gather_fixed!(values, f32, from_f32_buffer),
+        ColumnView::I64(values, _) => gather_fixed!(values, i64, from_i64_buffer),
+        ColumnView::I32(values, _) => gather_fixed!(values, i32, from_i32_buffer),
+        ColumnView::Bool(values, _) => gather_fixed!(values, bool, from_bool_buffer),
+        ColumnView::Datetime(values, _) => gather_fixed!(values, i64, from_datetime_buffer),
+        ColumnView::Str(values, _) => {
+            let mut total_bytes = 0usize;
+            for i in positions.clone().flatten() {
+                if source.is_valid(i) {
+                    total_bytes = total_bytes
+                        .checked_add(values.get(i).len())
+                        .ok_or_else(|| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
+                }
+            }
+            let _ = i64::try_from(total_bytes)
+                .map_err(|_| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
+            let offset_len = rows
+                .checked_add(1)
+                .ok_or_else(|| volas_core::VolasError::Overflow("string offsets overflow".into()))?;
+            let mut offsets = try_alloc_exact_vec::<i64>(offset_len, &mut res, "string offsets")?;
+            let mut data = try_alloc_exact_vec::<u8>(total_bytes, &mut res, role)?;
+            offsets.push(0);
+            let mut cursor = 0i64;
+            for pos in positions {
+                if let Some(i) = pos {
+                    if source.is_valid(i) {
+                        let bytes = values.get(i).as_bytes();
+                        data.extend_from_slice(bytes);
+                        cursor += bytes.len() as i64;
+                    }
+                }
+                offsets.push(cursor);
+            }
+            let off_bytes = (offsets.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<i64>() as u128)
+                .min(u64::MAX as u128) as u64;
+            let data_bytes = (data.capacity() as u128).min(u64::MAX as u128) as u64;
+            let off_res = res.carve_retained(off_bytes, "string offsets")?;
+            let data_res = res.carve_retained(data_bytes, role)?;
+            let str_buf = volas_core::StrBuffer::try_from_vecs_with_reservations(
+                offsets, off_res, data, data_res,
+            )?;
+            Column::from_str_buffer(str_buf, validity)?
         }
     };
-    scope.commit();
     Ok(column)
 }
 
@@ -217,10 +225,8 @@ fn series_rhs(s: &Series, other: &Bound<'_, PyAny>, budget: &mut MemoryBudget) -
     if let Some(values) = array_operand_in(s, other, budget)? {
         return Ok(Rhs::Column(values));
     }
-    let cell = CellScalar::of(other)?.arithmetic_operand(s.data().dtype())?;
-    let mut scope = budget.scope();
-    cell.admit_storage_in(&mut scope).map_err(pyerr)?;
-    scope.commit();
+    let mut cell = CellScalar::of(other)?.arithmetic_operand(s.data().dtype())?;
+    cell.admit_on(budget, "arithmetic operand").map_err(pyerr)?;
     Ok(Rhs::Cell(cell))
 }
 
@@ -236,9 +242,9 @@ impl Rhs {
     /// reflected `__radd__` etc.).
     fn apply(&self, py: Python<'_>, left: &Column, swap: bool, op: ArithOp, budget: &mut MemoryBudget) -> PyResult<Column> {
         py.detach(|| match self {
-            Rhs::Column(rhs) if swap => rhs.arith_in_budget(Operand::Column(left), op, budget),
-            Rhs::Column(rhs) => left.arith_in_budget(Operand::Column(rhs), op, budget),
-            Rhs::Cell(cell) => left.arith_in_budget(
+            Rhs::Column(rhs) if swap => rhs.arith_funded(Operand::Column(left), op, budget),
+            Rhs::Column(rhs) => left.arith_funded(Operand::Column(rhs), op, budget),
+            Rhs::Cell(cell) => left.arith_funded(
                 Operand::Cell {
                     cell,
                     reflected: swap,
@@ -261,10 +267,8 @@ fn array_operand_in(
     if !crate::array_detect::is_array(other)? {
         return Ok(None);
     }
-    let values = pyany_to_column_named_in(other, None, None, budget)?;
-    let mut scope = budget.scope();
-    values.admit_storage_in(&mut scope).map_err(pyerr)?;
-    scope.commit();
+    let mut values = pyany_to_column_named_in(other, None, None, budget)?;
+    values.admit_on(budget, "array operand").map_err(pyerr)?;
     if values.len() != s.len() {
         return Err(crate::errors::val_err(format!(
             "operands have different lengths: a Series of {} and an array of {}",
@@ -294,10 +298,10 @@ pub(crate) fn require_comparable_indexes(a: &Index, b: &Index) -> PyResult<()> {
     if !std::ptr::eq(a, b)
         && matches!((a.kind(), b.kind()), (volas_core::IndexKind::Datetime(..), volas_core::IndexKind::Datetime(..)))
     {
-        let mut budget = MemoryBudget::tracked();
-        a.try_slice_in_budget(0, 0, &mut budget)
+        let budget = MemoryBudget::tracked();
+        a.slice_funded(0, 0, &budget)
             .map_err(pyerr)?
-            .require_aligned(&b.try_slice_in_budget(0, 0, &mut budget).map_err(pyerr)?)
+            .require_aligned(&b.slice_funded(0, 0, &budget).map_err(pyerr)?)
             .map_err(pyerr)?;
     }
     Ok(())
@@ -367,9 +371,9 @@ pub(crate) fn series_cmp_in(
     if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         let rhs = o.inner.data().clone();
-        py.detach(|| data.compare_in_budget(Operand::Column(&rhs), op, budget)).map_err(pyerr)
+        py.detach(|| data.compare_funded(Operand::Column(&rhs), op, budget)).map_err(pyerr)
     } else if let Some(values) = array_operand_in(s, other, budget)? {
-        py.detach(|| data.compare_in_budget(Operand::Column(&values), op, budget)).map_err(pyerr)
+        py.detach(|| data.compare_funded(Operand::Column(&values), op, budget)).map_err(pyerr)
     } else {
         CellScalar::of(other)?.compare_column_detached_in(py, data, op, budget)
     }
@@ -383,28 +387,27 @@ pub(crate) fn compare_datetime_text(
     let Some(instant) = crate::cell_scalar::locate_datetime_operand(text)? else {
         let cell = crate::cell_scalar::na_column(DType::Datetime, 1)?;
         return col
-            .compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, op, budget)
+            .compare_funded(Operand::Cell { cell: &cell, reflected: false }, op, budget)
             .map_err(pyerr);
     };
     match instant.cmp_target(op) {
         volas_core::datetime::TextInstantCmp::Exact(cmp_op, ns) => {
             let cell = Column::datetime(vec![ns]).map_err(pyerr)?;
-            col.compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, cmp_op, budget)
+            col.compare_funded(Operand::Cell { cell: &cell, reflected: false }, cmp_op, budget)
                 .map_err(pyerr)
         }
         volas_core::datetime::TextInstantCmp::Const(value) => {
-            let mut scope = budget.scope();
-            let buf = {
-                let mut sink = scope.sink("comparison result");
-                let mut values = sink.vec(col.len()).map_err(pyerr)?;
-                for _ in 0..col.len() {
-                    values.try_push(value, &mut sink).map_err(pyerr)?;
-                }
-                volas_core::Buffer::from_admitted(values, &mut sink).map_err(pyerr)?
-            };
-            let out = Column::from_bool_buffer(buf, col.validity().clone()).map_err(pyerr)?;
-            scope.commit();
-            Ok(out)
+            let mut res = budget.try_reserve(0, "comparison result").map_err(pyerr)?;
+            let mut values = try_alloc_exact_vec::<bool>(col.len(), &mut res, "comparison result")
+                .map_err(pyerr)?;
+            values.resize(col.len(), value);
+            let bytes = (values.capacity() as u128).min(u64::MAX as u128) as u64;
+            let carved = res.carve_retained(bytes, "comparison result").map_err(pyerr)?;
+            let buf = volas_core::Buffer::try_from_vec_with_reservation(values, carved)
+                .map_err(pyerr)?;
+            let mut validity = col.validity().clone();
+            validity.admit_on(budget, "comparison result").map_err(pyerr)?;
+            Column::from_bool_buffer(buf, validity).map_err(pyerr)
         }
     }
 }
@@ -449,41 +452,28 @@ impl BoolMask {
         }
     }
 
-    pub(crate) fn positions(&self, writing: bool, budget: &mut MemoryBudget) -> PyResult<AdmittedVec<usize>> {
+    pub(crate) fn positions(&self, writing: bool, budget: &mut MemoryBudget) -> PyResult<HeldVec<usize>> {
         const ROLE: &str = "boolean selection";
         if !writing {
             if let Self::Column { data, scratch } = self {
                 let _scratch = crate::frame_budget::reserve_in_budget(budget, data.len(), *scratch, ROLE)?;
-                let raw = data.true_positions(budget).map_err(pyerr)?;
-                let out = crate::frame_index::fund_positions(&raw, ROLE, budget)?;
-                return Ok(out);
+                let mut res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
+                let raw = data.true_positions_funded(&mut res).map_err(pyerr)?;
+                return HeldVec::try_from_reservation(raw, res).map_err(pyerr);
             }
         }
         let bits = self.write_values()?;
         let scratch = self.scratch_bytes();
+        let _scratch = crate::frame_budget::reserve_in_budget(budget, bits.len(), scratch, ROLE)?;
         let hits = bits.iter().filter(|&&bit| bit).count();
-        use volas_core::materialization::{AllocPlan, ExternalLayout, VecLayout};
-        let mut plan = AllocPlan::empty();
-        let scratch_tok = plan
-            .scratch(ExternalLayout::new(hits, scratch))
-            .map_err(pyerr)?;
-        let pos_tok = plan
-            .output(VecLayout::<usize>::new(hits))
-            .map_err(pyerr)?;
-        let mut scope = budget.scope();
-        let positions = {
-            let funded = plan.fund(&mut scope, ROLE, hits).map_err(pyerr)?;
-            let _scratch = funded.alloc_scratch(scratch_tok).map_err(pyerr)?;
-            let mut positions = funded.alloc(pos_tok).map_err(pyerr)?;
-            for (i, &bit) in bits.iter().enumerate() {
-                if bit {
-                    positions.push_reserved(i);
-                }
+        let mut res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
+        let mut positions = try_alloc_exact_vec::<usize>(hits, &mut res, ROLE).map_err(pyerr)?;
+        for (i, &bit) in bits.iter().enumerate() {
+            if bit {
+                positions.push(i);
             }
-            positions
-        };
-        scope.commit();
-        Ok(positions)
+        }
+        HeldVec::try_from_reservation(positions, res).map_err(pyerr)
     }
 }
 

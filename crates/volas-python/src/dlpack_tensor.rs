@@ -1,8 +1,9 @@
 //! Native DLPack metadata owner. Buffer preparation and explicit copies precede it.
-use std::any::Any;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
+
+use pyo3::PyResult;
+use volas_core::budget::{try_box, KeepAlive};
 
 /// CPU is the only supported export device.
 pub(crate) const DEVICE_CPU: (i32, i32) = (1, 0);
@@ -68,7 +69,7 @@ pub(crate) struct DLManagedTensorVersioned {
 #[repr(C)]
 pub(crate) struct ExportedTensor<T> {
     pub(crate) tensor: T,
-    pub(crate) _keepalive: Arc<dyn Any + Send + Sync>,
+    pub(crate) _keepalive: KeepAlive,
     pub(crate) shape: [i64; 1],
 }
 
@@ -81,8 +82,14 @@ pub(crate) unsafe extern "C" fn deleter_versioned(tensor: *mut DLManagedTensorVe
 }
 
 /// Allocate the complete managed-tensor metadata block, after preparing its buffer.
-pub(crate) fn managed_tensor(data: *mut c_void, dtype: DLDataType, len: usize,
-    keepalive: Arc<dyn Any + Send + Sync>, versioned: bool, do_copy: bool) -> *mut c_void {
+pub(crate) fn managed_tensor(
+    data: *mut c_void,
+    dtype: DLDataType,
+    len: usize,
+    keepalive: KeepAlive,
+    versioned: bool,
+    do_copy: bool,
+) -> PyResult<*mut c_void> {
     let dl_tensor = DLTensor {
         data,
         device: DLDevice { device_type: DEVICE_CPU.0, device_id: DEVICE_CPU.1 },
@@ -93,13 +100,21 @@ pub(crate) fn managed_tensor(data: *mut c_void, dtype: DLDataType, len: usize,
         byte_offset: 0,
     };
     if versioned {
-        let t = Box::new(ExportedTensor { tensor: DLManagedTensorVersioned {
-            version: DLPackVersion { major: 1, minor: 0 },
-            manager_ctx: ptr::null_mut(),
-            deleter: Some(deleter_versioned),
-            flags: if do_copy { DLPACK_FLAG_IS_COPIED } else { DLPACK_FLAG_READ_ONLY },
-            dl_tensor,
-        }, _keepalive: keepalive, shape: [len as i64] });
+        let t = try_box(
+            ExportedTensor {
+                tensor: DLManagedTensorVersioned {
+                    version: DLPackVersion { major: 1, minor: 0 },
+                    manager_ctx: ptr::null_mut(),
+                    deleter: Some(deleter_versioned),
+                    flags: if do_copy { DLPACK_FLAG_IS_COPIED } else { DLPACK_FLAG_READ_ONLY },
+                    dl_tensor,
+                },
+                _keepalive: keepalive,
+                shape: [len as i64],
+            },
+            "DLPack tensor metadata",
+        )
+        .map_err(crate::errors::pyerr)?;
         let raw = Box::into_raw(t);
         // SAFETY: `raw` is the live allocation the `Box` just released; `shape` and
         // `manager_ctx` are derived from it, so no later move of an owner can
@@ -108,25 +123,39 @@ pub(crate) fn managed_tensor(data: *mut c_void, dtype: DLDataType, len: usize,
             (*raw).tensor.dl_tensor.shape = (&raw mut (*raw).shape).cast();
             (*raw).tensor.manager_ctx = raw.cast();
         }
-        raw as *mut c_void
+        Ok(raw as *mut c_void)
     } else {
-        let t = Box::new(ExportedTensor {
-            tensor: DLManagedTensor { dl_tensor, manager_ctx: ptr::null_mut(), deleter: Some(deleter) },
-            _keepalive: keepalive, shape: [len as i64],
-        });
+        let t = try_box(
+            ExportedTensor {
+                tensor: DLManagedTensor { dl_tensor, manager_ctx: ptr::null_mut(), deleter: Some(deleter) },
+                _keepalive: keepalive,
+                shape: [len as i64],
+            },
+            "DLPack tensor metadata",
+        )
+        .map_err(crate::errors::pyerr)?;
         let raw = Box::into_raw(t);
         // SAFETY: as above.
         unsafe {
             (*raw).tensor.dl_tensor.shape = (&raw mut (*raw).shape).cast();
             (*raw).tensor.manager_ctx = raw.cast();
         }
-        raw as *mut c_void
+        Ok(raw as *mut c_void)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use volas_core::budget::{LeaseBag, MemoryHold};
+
     use super::*;
+
+    fn test_keepalive<T: Send + Sync + 'static>(payload: T) -> KeepAlive {
+        KeepAlive::try_new(payload, MemoryHold::empty(), LeaseBag::empty(), "test keepalive")
+            .unwrap()
+    }
 
     #[test]
     fn dlpack_metadata_budget_excludes_input_preparation_and_explicit_copies() {
@@ -144,14 +173,14 @@ mod tests {
                 } else {
                     prepared.as_ptr() as *mut c_void
                 };
-                let keepalive: Arc<dyn Any + Send + Sync> = prepared;
+                let keepalive = test_keepalive(prepared);
                 let dtype = DLDataType {
                     code: 2,
                     bits: 64,
                     lanes: 1,
                 };
                 let (pointer, calls, _) = crate::entry_budget::measure(|| {
-                    managed_tensor(data, dtype, len, keepalive, versioned, copied)
+                    managed_tensor(data, dtype, len, keepalive, versioned, copied).unwrap()
                 });
                 assert_eq!(
                     calls, 1,
@@ -198,10 +227,12 @@ mod tests {
             lanes: 1,
         };
         for versioned in [false, true] {
-            let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(());
-            let weak = Arc::downgrade(&keepalive);
+            let guard = Arc::new(());
+            let weak = Arc::downgrade(&guard);
+            let keepalive = test_keepalive(guard);
             let pointer =
-                managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false);
+                managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false)
+                    .unwrap();
             unsafe {
                 let shape = if versioned {
                     (*pointer.cast::<DLManagedTensorVersioned>())
@@ -230,10 +261,12 @@ mod tests {
             lanes: 1,
         };
         for versioned in [false, true] {
-            let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(());
-            let weak = Arc::downgrade(&keepalive);
+            let guard = Arc::new(());
+            let weak = Arc::downgrade(&guard);
+            let keepalive = test_keepalive(guard);
             let pointer =
-                managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false);
+                managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false)
+                    .unwrap();
             unsafe {
                 if versioned {
                     let tensor = &mut *pointer.cast::<DLManagedTensorVersioned>();

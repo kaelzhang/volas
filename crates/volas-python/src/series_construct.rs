@@ -2,7 +2,8 @@
 //! timezone / shape / the `.iloc`/`.loc`/`.iat`/`.at` accessors / `.dt`).
 
 use pyo3::prelude::*;
-use volas_core::{ColumnView, MemoryBudget, Tz};
+use volas_core::budget::MemoryBudget;
+use volas_core::{ColumnView, Tz};
 
 use crate::convert::index_values_in;
 use crate::errors::pyerr;
@@ -100,8 +101,8 @@ impl PySeries {
     /// — the Series-level mirror of `df.tz_localize`.
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let tzv = tz_from_py(tz)?;
-        let mut budget = MemoryBudget::tracked();
-        let inner = self.inner.tz_localize(Some(tzv), &mut budget).map_err(pyerr)?;
+        let budget = MemoryBudget::tracked();
+        let inner = self.inner.tz_localize_funded(Some(tzv), &budget).map_err(pyerr)?;
         Ok(PySeries { inner })
     }
 

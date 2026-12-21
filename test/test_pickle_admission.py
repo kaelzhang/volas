@@ -721,18 +721,18 @@ def test_pickle_moves_resident_bytes_once_without_raising_the_host_ceiling(host_
         import volas_rs
         from volas import DataFrame
 
-        values = np.arange(8_000, dtype=np.float64)
-        assert values.nbytes == 64_000 and cap == 98_304 < 2 * values.nbytes
+        values = np.arange(128_000, dtype=np.float64)
+        assert values.nbytes == 1_024_000 and cap == 1_572_864 < 2 * values.nbytes
         raw = DataFrame({"close": values})
         _, (saved,) = raw.__reduce__()
         decoded = volas_rs._unpickle(saved)
-        assert decoded.shape == (8_000, 1)
-        assert decoded.iat[0, 0] == 0.0 and decoded.iat[-1, 0] == 7_999.0
+        assert decoded.shape == (128_000, 1)
+        assert decoded.iat[0, 0] == 0.0 and decoded.iat[-1, 0] == 127_999.0
 
         # The fixture reuses the current pickle layout and replaces only the
         # two extents, so the serialized numeric buffer alone exceeds the cap.
-        oversized = np.zeros(12_289, dtype=np.float64)
-        assert oversized.nbytes == 98_312
+        oversized = np.zeros(196_609, dtype=np.float64)
+        assert oversized.nbytes == 1_572_872
         large = dict(saved, index=dict(saved["index"], len=len(oversized)),
                      columns=[("close", ("float64", oversized, None))])
         try:
@@ -741,5 +741,5 @@ def test_pickle_moves_resident_bytes_once_without_raising_the_host_ceiling(host_
             assert str(cap) in str(error)
         else:
             raise AssertionError("restore raised the host ceiling")
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=1_572_864 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]

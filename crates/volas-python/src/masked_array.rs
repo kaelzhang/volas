@@ -6,7 +6,8 @@
 
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use volas_core::{datetime, Buffer, Column, DType, FloatNaNMode, MemoryBudget, Validity};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
+use volas_core::{datetime, Buffer, Column, DType, FloatNaNMode, Validity};
 
 use crate::array_like::{Materializes, NumpyKind};
 use crate::array_like::ndarray_method;
@@ -168,8 +169,8 @@ impl<'py> MaskedArrayPlan<'py> {
             && array.get_type().is(&ma.getattr("MaskedArray")?)
             && array.getattr("_mask")?.is(&ma.getattr("nomask")?)
         {
-            let mut host = MemoryBudget::tracked();
-            let _guard = crate::frame_budget::reserve_in_budget(&mut host, rows, peak, "NumPy values")?;
+            let host = MemoryBudget::tracked();
+            let _guard = crate::frame_budget::reserve_in_budget(&host, rows, peak, "NumPy values")?;
             let data = base_ndarray(v)?.cast_into::<PyUntypedArray>()?;
             let price = object_array_bytes(&data, mode)?;
             price
@@ -211,9 +212,9 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn admit_single(&self) -> PyResult<()> {
         let budget = self.budget();
         if budget.peak > 0 {
-            let mut host = MemoryBudget::tracked();
+            let host = MemoryBudget::tracked();
             let _guard = crate::frame_budget::reserve_in_budget(
-                &mut host,
+                &host,
                 budget.rows,
                 budget.peak,
                 "NumPy values",
@@ -234,11 +235,11 @@ impl<'py> MaskedArrayPlan<'py> {
         self.admit_single()?;
         self.check_source()?;
         let plan = self.budget();
-        let peak_guard = crate::frame_budget::reserve_in_budget(budget, plan.rows, plan.peak, NUMPY_MASKED)?;
+        let mut res = budget.try_reserve(plan.peak, NUMPY_MASKED).map_err(pyerr)?;
         match self.layout {
             MaskedLayout::Cells => {
                 depth.descend()?;
-                self.build_cells(budget, column_name, peak_guard)
+                self.build_cells(budget, column_name, res)
             }
             MaskedLayout::Direct(_) => {
                 let mask = self
@@ -248,10 +249,11 @@ impl<'py> MaskedArrayPlan<'py> {
                     .map_err(|_| pyerr(volas_core::VolasError::DType(MASK_NOT_BOOL.into())))?;
                 let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
                 let rows = self.contract.rows();
-                drop(peak_guard);
-                let _mask = crate::frame_budget::reserve_in_budget(budget, rows, rows as u128, NUMPY_MASKED)?;
-                MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?
-                    .read(self.contract.mode(), budget)
+                res.try_resize(rows as u128, NUMPY_MASKED).map_err(pyerr)?;
+                let col = MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?
+                    .read_on(self.contract.mode(), &mut res);
+                drop(res);
+                col
             }
         }
     }
@@ -260,7 +262,7 @@ impl<'py> MaskedArrayPlan<'py> {
         self,
         budget: &mut MemoryBudget,
         column_name: Option<&str>,
-        peak_guard: volas_core::MemoryReservation,
+        mut res: MemoryReservation,
     ) -> PyResult<Column> {
         let rows = self.contract.rows();
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
@@ -273,10 +275,14 @@ impl<'py> MaskedArrayPlan<'py> {
         let sentinel = crate::array_like::NaSentinel::from_attr(dtype.as_any(), "na_object")?;
         let mut cells = Vec::new();
         crate::errors::reserve_exact_vec(&mut cells, rows, "unmasked NumPy values")?;
-        drop(peak_guard);
         let py = self.v.py();
+        let retained_est = self.contract.budget().retained;
         let mut held = (rows as u128).saturating_mul(2 + LIST_SLOT as u128);
-        let mut held_guard: Option<volas_core::MemoryReservation> = None;
+        crate::frame_budget::grow_reservation_to(
+            &mut res,
+            held.saturating_add(retained_est),
+            NUMPY_MASKED,
+        )?;
         for (row, masked) in missing.into_iter().enumerate() {
             let cell = if masked {
                 py.None().into_bound(py)
@@ -295,28 +301,28 @@ impl<'py> MaskedArrayPlan<'py> {
             };
             let cell = crate::cell_scalar::held_cell(cell, |bytes, payload| {
                 held = held.saturating_add(bytes).saturating_add(payload);
-                held_guard = None;
-                held_guard = Some(crate::frame_budget::reserve_in_budget(
-                    budget,
-                    rows,
-                    held.saturating_add(self.contract.budget().retained),
+                crate::frame_budget::grow_reservation_to(
+                    &mut res,
+                    held.saturating_add(retained_est),
                     NUMPY_MASKED,
-                )?);
-                Ok(())
+                )
             })?;
             cells.push(cell);
         }
-        drop(held_guard);
-        let _cells = crate::frame_budget::reserve_in_budget(budget, rows, held, NUMPY_MASKED)?;
+        // Keep `held` continuously live while building output column on `res`.
+        res.try_resize(held, NUMPY_MASKED).map_err(pyerr)?;
         let planned = self
             .contract
             .within(budget)
             .with_column_name(column_name);
-        match planned.budget().dtype() {
-            Some(dtype) => crate::sequence::declared_column(&cells, dtype, Some(&planned)),
-            None => crate::sequence::CellLayout::read_slice(&cells, planned.mode())?
-                .build_slice(&cells, Some(&planned)),
-        }
+        let result = match planned.budget().dtype() {
+            Some(dtype) => crate::sequence::declared_column_in(&cells, dtype, Some(&planned), &mut res),
+            None => crate::sequence::CellLayout::read_slice_in(&cells, planned.mode(), budget)?
+                .build_slice_in(&cells, Some(&planned), &mut res),
+        };
+        drop(cells);
+        drop(res);
+        result
     }
 }
 
@@ -396,7 +402,11 @@ impl<'py> MaskedPair<'py> {
     /// array's shape, dtype and buffer are mutable (`resize`, `dtype` assignment): the
     /// pair is checked again against what was admitted, after the last Python call and
     /// right before its buffers are read.
-    pub(crate) fn read(&self, mode: FloatNaNMode, budget: &MemoryBudget) -> PyResult<Column> {
+    pub(crate) fn read_on(
+        &self,
+        mode: FloatNaNMode,
+        res: &mut MemoryReservation,
+    ) -> PyResult<Column> {
         let unit = match self.layout {
             DirectLayout::Datetime => Some(numpy_time_dtype(&self.data.dtype().into_any())?),
             _ => None,
@@ -410,7 +420,7 @@ impl<'py> MaskedPair<'py> {
             unit,
             self.dtype,
             mode,
-            budget,
+            res,
         )
     }
 

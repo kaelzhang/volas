@@ -325,19 +325,29 @@ Commit `0226506` (`fix(core)!`).
 
 ### Memory budgets, CSV writing, and candlestick style directives
 
-- `volas::MemoryBudget` exposes `MemoryBudget::tracked()`
-  (host-bounded with live accounting), `MemoryBudget::with_cap(max_bytes: u64)`
-  (explicit cap at `min(max_bytes, host_memory)`), and `ledger()` for
-  APIs that take `&mut MemoryBudget` (such as `volas::compute::window` and
-  `volas::time::FormingBar`). `MemoryBudget` is not `Clone`; inspect accounting
-  (`limit()`, `committed()`, `report()`, `reset_peak()`) and share capacity
-  across threads or concurrent transactions via `volas::BudgetLedgerHandle`
-  (`MemoryBudget::ledger()`, `BudgetLedgerHandle::with_cap`, or
-  `BudgetLedgerHandle::tracked`, then `open_budget()`). One-shot construction
-  and edits (`DataFrame::append`, `Column::append`, `Index::new`, `scatter`,
-  and similar helpers) allocate against the host physical memory limit.
-- Stream CSV output with `volas::write_csv` or `volas::write_csv_path`,
-  configured via `volas::WriteCsvOptions` and `volas::FloatFormat`.
+- `volas::MemoryBudget` is a cloneable, thread-safe quantized capacity ledger
+  (default quantum `65_536` bytes / 64 KiB, fixed at ledger creation). It
+  exposes `MemoryBudget::tracked()` / `tracked_with_quantum(q)` (host-bounded
+  with live accounting), `MemoryBudget::with_cap(max_bytes: u64)` /
+  `with_cap_and_quantum(max_bytes, q)` (explicit cap at
+  `min(max_bytes, host_memory)`), fallible `try_tracked()` / `try_with_cap()` /
+  `try_with_cap_and_quantum()`, `ledger_id()`, `limit()`, `quantum()`,
+  `report()` (returning `volas::MemoryReport` with `limit_bytes`,
+  `reserved_bytes`, `peak_reserved_bytes`, `quantum_bytes`, `explicit_cap`, and
+  `refusal_count`), `reset_peak()`, and `try_reserve(bytes, role)` (returning a
+  mutable RAII `volas::MemoryReservation` with `try_grow`, `try_resize`,
+  `shrink`, `free`, and `into_hold` -> `volas::MemoryHold`). Clone a
+  `MemoryBudget` directly to share capacity across threads or concurrent
+  transactions (`BudgetLedgerHandle` and `MemoryBudget::ledger()` are removed).
+  One-shot construction and edits (`DataFrame::append`, `Column::append`,
+  `Index::new`, `scatter`, and similar helpers) allocate against the host
+  physical memory limit.
+- Stream CSV output with `volas::write_csv` / `volas::write_csv_in` or
+  `volas::write_csv_path` / `volas::write_csv_path_in`, configured via
+  `volas::WriteCsvOptions` and `volas::FloatFormat`. Budgeted CSV string output
+  (`volas::frame_to_csv_string_funded`) returns `volas::HeldString` (`as_str()`,
+  `Deref<Target = str>`), which frees its string buffer strictly before
+  refunding its `MemoryHold` on drop.
 - The unused `Style` enum is removed; use the `style.bullish` / `style.bearish`
   directives instead.
 
@@ -700,7 +710,7 @@ and missing-input rules.
 | Rust live selections and forming periods | Callers assembled frame selection and period state independently. | Use `LiveFrame::select_rows` and `RowSelection` for visible positions. A contiguous selection continues from its source and a discontinuous selection starts at zero. `LiveFrame::with_forming_bar` attaches a forming period. The frame and period publish together when appending fine rows. |
 | `LiveFrame` and `FormingBar` cloning | `LiveFrame` and `FormingBar` implemented `Clone` (infallible clones that could bypass caller memory budgets or panic on allocation failure). | `impl Clone for LiveFrame` and `impl Clone for FormingBar` are removed. Use `LiveFrame::try_clone(&self, budget: &mut MemoryBudget) -> Result<LiveFrame>` and `FormingBar::try_clone(&self, budget: &mut MemoryBudget) -> Result<FormingBar>` so every clone is fallible and charged to the caller's budget. |
 | `Cumulator` streaming budget | `Cumulator::append` and its streaming siblings (`frame`, `last`, `into_parts`, `into_frame`) allocated against an internal host-default memory budget. | Start with `Cumulator::from_frame_in_budget(&fine, tf, spec, &mut budget)` to use the caller's ledger from the initial batch onward. `append`, `frame`, `last`, `into_parts`, and `into_frame` take `&mut MemoryBudget` explicitly. One-shot `Cumulator::from_frame`, `cumulate`, and `aggregate_period` use the host physical memory limit. |
-| Memory-bounded allocations | Oversized allocations could be granted by an overcommitting host and kill the process when written. | Allocations whose bytes exceed the active memory budget return `VolasError::Memory` before reserving. Use `volas::MemoryBudget::{tracked, with_cap, ledger}` and `volas::BudgetLedgerHandle::{tracked, with_cap, open_budget, limit, committed, report, reset_peak}` to inspect accounting and share a ledger across threads or transactions; one-shot construction and edits allocate against the host physical memory limit. |
+| Memory-bounded allocations | Oversized allocations could be granted by an overcommitting host and kill the process when written. | Allocations whose quantized reservations exceed the active memory budget return `VolasError::Memory(Box<MemoryFailure>)` before reserving (with structured `origin: MemoryRefusalOrigin` — `ExplicitCap`, `HostCap`, or `Allocator` — plus `requested_bytes`, `additional_debit_bytes`, `available_bytes`, and `limit_bytes`). Clone `volas::MemoryBudget` (`tracked`, `with_cap`, `with_cap_and_quantum`, `try_tracked`, `try_with_cap`, `ledger_id`, `limit`, `quantum`, `report`, `reset_peak`, `try_reserve`) to share a ledger across threads or transactions; hold operator capacity in `volas::MemoryReservation`, backing-owner holds in `volas::MemoryHold`, and budgeted CSV text in `volas::HeldString`. One-shot construction and edits allocate against the host physical memory limit. |
 | Rust CSV delimiters | The Rust CSV reader accepted reserved bytes as delimiters. | `volas::read_csv`, `volas::write_csv`, and `volas::write_csv_path` return `VolasError::Value` for a quote, carriage return, or newline delimiter. |
 | Rust budgeted CSV I/O | CSV adapters assembled the index and date columns from intermediate tables. | Use `read_csv_path_in` or `read_csv_reader_in` with `CsvReadSelection` and a caller budget. Signed index positions resolve against the header width. An explicit index date parser takes precedence over a parser for that column in the date list. `write_csv_in` and `write_csv_path_in` accept a caller budget. A failed writer may have accepted bytes. |
 | Wide `mavp` period ranges | Wide `mavp` ranges could consume memory in proportion to the requested period range or copy per-period history. | `mavp` bounds state by usable periods and stores the input tail once. Recursive stages advance using their kernel state, including the three sums per TRIMA stage. Cached recursive MAVP (including expressions that contain it) skips periodic anchors and builds its full state bank when a history boundary needs it. |
@@ -802,6 +812,16 @@ and missing-input rules.
     `Shape(String)`, `Index(String)`, `Key(String)`, `Value(String)`,
     `Overflow(String)`, `PrecisionLoss(String)`, `InvalidCastValue(String)`,
     `Memory(Box<MemoryFailure>)`, and `DuplicateIndexLabel { label: String, position: usize }`.
+    `VolasError::PlanExhausted` has been removed — delete any `PlanExhausted`
+    match arm; inspect `MemoryFailure` (`message`, `explicit_cap`, `origin: MemoryRefusalOrigin`,
+    `requested_bytes`, `additional_debit_bytes`, `available_bytes`, `limit_bytes`)
+    on `VolasError::Memory`.
+  - Standalone Arrow imports (`Series.from_arrow`, `DataFrame.from_arrow`) map
+    `MemoryRefusalOrigin::ExplicitCap` and `MemoryRefusalOrigin::HostCap`
+    refusals to `ValueError` (including quantized additional-debit wording when
+    refused due to quantization or prior usage within the same import) and keep
+    `MemoryRefusalOrigin::Allocator` OOM as `MemoryError`, while borrowed
+    producer payloads (`copy=False`) charge `0` bytes.
   - Directive syntax and binding errors moved out of `VolasError` into
     `volas::directive::DirectiveError` (`Parse(String)` and `Directive(String)`).
   - File I/O errors moved out of `VolasError` (removing `VolasError::Io` and
@@ -843,7 +863,8 @@ and missing-input rules.
     replaces `LiveFrame::logical_range()`).
   - In `crates/volas`, duplicate re-exports (`directive::LiveFrame`,
     `time::CombineOp`, `time::TimeFrame`) were removed; `SharedIndex`,
-    `MemoryReport`, `IoError`, `directive::BoundedLookback`,
-    `directive::BoundedOptions`, `directive::VisibleView`,
-    `directive::ContinuationIndexKind`, and `directive::DirectiveError` are
-    formally public without `#[doc(hidden)]`.
+    `MemoryBudget`, `MemoryReservation`, `MemoryHold`, `HeldString`,
+    `MemoryReport`, `MemoryFailure`, `MemoryRefusalOrigin`, `IoError`,
+    `directive::BoundedLookback`, `directive::BoundedOptions`,
+    `directive::VisibleView`, `directive::ContinuationIndexKind`, and
+    `directive::DirectiveError` are formally public without `#[doc(hidden)]`.

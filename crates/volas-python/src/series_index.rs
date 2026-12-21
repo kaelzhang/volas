@@ -1,10 +1,12 @@
 //! Read and write Series selections using the shared row-axis resolvers.
 
 use pyo3::prelude::*;
+use volas_core::budget::MemoryBudget;
 
 use crate::array_like::DeferredError;
 use crate::convert::{norm_idx, np_scalar_to_py, Position};
 use crate::errors::pyerr;
+use crate::frame_derive::HeldVec;
 use crate::frame_index::{
     assignment_scalar, fund_positions, iloc_positions, iloc_row_axis_labels_in,
     loc_positions, loc_row_axis_labels, resolve_assignment, scalar_label_position, Labels, RowAxis,
@@ -12,7 +14,7 @@ use crate::frame_index::{
 use crate::series::PySeries;
 
 fn read_rows(
-    py: Python<'_>, series: &PySeries, rows: RowAxis, budget: &mut volas_core::MemoryBudget,
+    py: Python<'_>, series: &PySeries, rows: RowAxis, budget: &mut MemoryBudget,
 ) -> PyResult<Py<PyAny>> {
     match rows {
         RowAxis::One(pos) => np_scalar_to_py(py, series.inner.data(), pos),
@@ -26,13 +28,13 @@ fn read_rows(
 pub(crate) fn write_rows<'py>(
     parent: &Bound<'py, PySeries>,
     value: &Bound<'py, PyAny>,
-    select: impl FnOnce(&PySeries, &mut volas_core::MemoryBudget) -> Result<volas_core::AdmittedVec<usize>, DeferredError<'py>>,
+    select: impl FnOnce(&PySeries, &mut MemoryBudget) -> Result<HeldVec<usize>, DeferredError<'py>>,
     scalar: bool,
 ) -> PyResult<()> {
     let py = value.py();
     // Refuse a nested write before its selector or RHS can run Python code.
     drop(parent.try_borrow_mut()?);
-    let mut budget = volas_core::MemoryBudget::tracked();
+    let mut budget = MemoryBudget::tracked();
     // Conversion may read the parent, which can also be a selector or RHS.
     // A shared borrow refuses mutating reentry until preparation has finished.
     let prepared = (|| -> Result<_, DeferredError<'py>> {
@@ -47,7 +49,7 @@ pub(crate) fn write_rows<'py>(
         Ok((rows, values))
     })();
     let (rows, values) = prepared.map_err(|err| err.into_pyerr(py))?;
-    parent.try_borrow_mut()?.inner.scatter_in_budget(rows.as_slice(), &values, &mut budget).map_err(pyerr)
+    parent.try_borrow_mut()?.inner.scatter_funded(rows.as_slice(), &values, &budget).map_err(pyerr)
 }
 
 /// Positional Series selection and assignment.
@@ -60,7 +62,7 @@ pub struct SeriesILoc {
 impl SeriesILoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let series = self.parent.try_borrow(py)?;
-        let mut budget = volas_core::MemoryBudget::tracked();
+        let mut budget = MemoryBudget::tracked();
         let rows = iloc_row_axis_labels_in(key, &Labels::whole(series.inner.index()), false, &mut budget)?;
         read_rows(py, &series, rows, &mut budget)
     }
@@ -83,7 +85,7 @@ impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let result = (|| -> Result<_, DeferredError<'_>> {
             let series = self.parent.try_borrow(py).map_err(PyErr::from)?;
-            let mut budget = volas_core::MemoryBudget::tracked();
+            let mut budget = MemoryBudget::tracked();
             let rows = loc_row_axis_labels(
                 key, &Labels::whole(series.inner.index()), series.inner.len(), false, &mut budget,
             )?;

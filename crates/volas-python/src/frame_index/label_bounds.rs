@@ -2,9 +2,10 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PySlice, PyString};
-use volas_core::{AdmittedVec, Index, IndexKind, Label, MemoryBudget, SliceBound};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
+use volas_core::{Index, IndexKind, Label, SliceBound};
 
-use super::{as_bool_mask, selection_positions, slice_step, stepped, Labels, RowAxis, RowSel};
+use super::{as_bool_mask, selection_positions, slice_step, stepped, HeldVec, Labels, RowAxis, RowSel};
 
 use crate::errors::pyerr;
 
@@ -167,7 +168,7 @@ fn label_sequence_positions<'py>(
     sel: &Bound<'py, PyAny>,
     labels: &Labels<'_>,
     budget: &mut MemoryBudget,
-) -> Result<Option<AdmittedVec<usize>>, crate::array_like::DeferredError<'py>> {
+) -> Result<Option<HeldVec<usize>>, crate::array_like::DeferredError<'py>> {
     if !crate::sequence::is_sequence(sel)? {
         return Ok(None);
     }
@@ -220,7 +221,7 @@ pub(crate) fn loc_positions<'py>(
     labels: &Labels<'_>,
     height: usize,
     budget: &mut MemoryBudget,
-) -> Result<AdmittedVec<usize>, crate::array_like::DeferredError<'py>> {
+) -> Result<HeldVec<usize>, crate::array_like::DeferredError<'py>> {
     let row = loc_row_axis_labels(sel, labels, height, true, budget)?;
     Ok(selection_positions(row, budget)?)
 }
@@ -235,24 +236,39 @@ pub(crate) fn period_rows(
     let Ok(text) = key.extract::<String>() else {
         return Ok(None);
     };
-    let Some(selected) = labels
-        .index
-        .period_rows_in_budget(
-            &text,
-            volas_core::PeriodGranularity::YearMonth,
-            labels.rows.clone(),
-            budget,
-        )
+    let IndexKind::Datetime(stamps, tz) = labels.index.kind() else {
+        return Ok(None);
+    };
+    let Some((lo, hi)) = tz
+        .period_of_text(&text, volas_core::PeriodGranularity::YearMonth)
         .map_err(pyerr)?
     else {
         return Ok(None);
     };
-    Ok(Some(match selected {
-        volas_core::PeriodRows::Range(range) => RowSel::range(range.start, range.end),
-        volas_core::PeriodRows::Positions(positions) => {
-            RowSel::Positions(super::fund_positions(&positions, "period row positions", budget)?)
+    let slice = &stamps.as_slice()[labels.rows.clone()];
+    if labels.index.is_strict_datetime() {
+        let start = slice.partition_point(|&ns| ns < lo);
+        let end = slice.partition_point(|&ns| ns < hi);
+        if start == end {
+            return Err(pyerr(volas_core::VolasError::Key(format!("label {text:?} not found"))));
         }
-    }))
+        return Ok(Some(RowSel::range(start, end)));
+    }
+    let count = slice.iter().filter(|&&ns| ns >= lo && ns < hi).count();
+    if count == 0 {
+        return Err(pyerr(volas_core::VolasError::Key(format!("label {text:?} not found"))));
+    }
+    let mut res = budget.try_reserve(0, "period row positions").map_err(pyerr)?;
+    let mut positions =
+        try_alloc_exact_vec::<usize>(count, &mut res, "period row positions").map_err(pyerr)?;
+    for (i, &ns) in slice.iter().enumerate() {
+        if ns >= lo && ns < hi {
+            positions.push(i);
+        }
+    }
+    Ok(Some(RowSel::Positions(
+        HeldVec::try_from_reservation(positions, res).map_err(pyerr)?,
+    )))
 }
 
 /// The rows a label slice (`df.loc[lo:hi:step]`, both bounds inclusive) selects — the

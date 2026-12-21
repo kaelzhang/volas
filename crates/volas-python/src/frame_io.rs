@@ -4,7 +4,8 @@ use numpy::PyUntypedArrayMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyList, PyTuple};
 use pyo3::Borrowed;
-use volas_core::{Column, ColumnView, DataFrame, MemoryBudget, VolasError};
+use volas_core::budget::{try_alloc_exact_vec, LeaseBag, MemoryBudget};
+use volas_core::{Column, ColumnView, DataFrame, VolasError};
 use volas_compute::IndicatorOptions;
 
 use crate::convert::borrowed;
@@ -112,7 +113,7 @@ fn quiet_f32(value: f32) -> f32 {
 /// without `na_value`, no callback runs and the zero-allocation borrow suffices.
 enum FillSelection<'a, 'py> {
     Borrowed(Option<&'a FillNames<'py>>),
-    Snapshot(volas_core::AdmittedVec<usize>),
+    Snapshot(crate::frame_derive::HeldVec<usize>),
 }
 
 impl FillSelection<'_, '_> {
@@ -296,7 +297,7 @@ impl PyDataFrame {
     /// A copy of the frame — preserving the cached directive columns / cursor and
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyResult<PyDataFrame> {
-        self.copy_in(&mut volas_core::MemoryBudget::tracked())
+        self.copy_in(&mut MemoryBudget::tracked())
     }
 
     /// Convert to a `pandas.DataFrame`, keeping the index and its zone.
@@ -354,17 +355,19 @@ impl PyDataFrame {
             let view = self.data_view(&mut budget)?;
             let ff = parse_ff(float_format)?;
             let sep_byte = crate::readers::csv_delimiter(sep)?;
-            let positions = columns.as_ref().map(|(cols, _)| {
-                let mut prep = budget.scope();
-                let mut sink = prep.sink("CSV column positions");
-                let mut positions = sink.vec(cols.len()).map_err(pyerr)?;
-                for name in cols {
-                    positions.try_push(Self::column_position(&view, name)?, &mut sink).map_err(pyerr)?;
-                }
-                drop(sink);
-                prep.commit();
-                Ok::<_, PyErr>(positions)
-            }).transpose()?;
+            let positions = columns
+                .as_ref()
+                .map(|(cols, _)| -> PyResult<crate::frame_derive::HeldVec<usize>> {
+                    let mut pos_res = budget.try_reserve(0, "CSV column positions").map_err(pyerr)?;
+                    let mut positions =
+                        try_alloc_exact_vec::<usize>(cols.len(), &mut pos_res, "CSV column positions")
+                            .map_err(pyerr)?;
+                    for name in cols {
+                        positions.push(Self::column_position(&view, name)?);
+                    }
+                    crate::frame_derive::HeldVec::try_from_reservation(positions, pos_res).map_err(pyerr)
+                })
+                .transpose()?;
             drop(columns);
             (view, positions, ff, sep_byte)
         };
@@ -386,12 +389,16 @@ impl PyDataFrame {
                 }
                 None => {
                     let out =
-                        volas_io::frame_to_csv_string(df, &opts, &mut budget).map_err(pyerr)?;
+                        volas_io::frame_to_csv_string_funded(df, &opts, &budget).map_err(pyerr)?;
                     Ok(Some(out))
                 }
             }
         })?;
-        Ok(csv.map(|out| pyo3::types::PyString::new(py, out.as_str()).unbind()))
+        Ok(csv.map(|out| {
+            let py_str = pyo3::types::PyString::new(py, out.as_str()).unbind();
+            drop(out);
+            py_str
+        }))
     }
 
     /// Arrow PyCapsule stream protocol — exposes the whole frame to Arrow consumers
@@ -542,15 +549,16 @@ impl PyDataFrame {
         let mut budget = na_value.is_some().then(MemoryBudget::tracked);
         let selection = if let (Some(budget), Some(FillNames::List(_))) = (budget.as_mut(), columns) {
             let len = columns.map_or(0, FillNames::len);
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("fill_into columns");
-            let mut indices = sink.vec(len).map_err(pyerr)?;
+            let mut res = budget.try_reserve(0, "fill_into columns").map_err(pyerr)?;
+            let mut indices =
+                try_alloc_exact_vec::<usize>(len, &mut res, "fill_into columns").map_err(pyerr)?;
             visit_fill_columns(df, columns, |_, j| {
-                indices.try_push(j, &mut sink).map_err(pyerr)
+                indices.push(j);
+                Ok(())
             })?;
-            drop(sink);
-            scope.commit();
-            FillSelection::Snapshot(indices)
+            FillSelection::Snapshot(
+                crate::frame_derive::HeldVec::try_from_reservation(indices, res).map_err(pyerr)?,
+            )
         } else {
             visit_fill_columns(df, columns, |_, _| Ok(()))?;
             FillSelection::Borrowed(columns)
@@ -615,7 +623,7 @@ impl PyDataFrame {
 }
 
 impl PyDataFrame {
-    pub(crate) fn copy_in(&self, budget: &mut volas_core::MemoryBudget) -> PyResult<Self> {
+    pub(crate) fn copy_in(&self, budget: &mut MemoryBudget) -> PyResult<Self> {
         let inner = self.inner.try_clone(budget).map_err(pyerr)?;
         Ok(Self::from_live(inner))
     }
@@ -678,9 +686,9 @@ impl PyDataFrame {
     ) -> PyResult<T> {
         let inner = &self.inner;
         let _leases = {
-            let mut scope = budget.scope();
-            inner.admit_storage_in(&mut scope).map_err(pyerr)?;
-            scope.commit_leased()
+            let mut owners = Vec::new();
+            inner.collect_owners(&mut owners).map_err(pyerr)?;
+            LeaseBag::admit_owners(owners, budget, "live frame storage").map_err(pyerr)?
         };
         let col = py.detach(|| inner.evaluate_visible_in_budget(directive, bound, options, budget))
             .map_err(crate::errors::service_pyerr)?;

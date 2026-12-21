@@ -1,7 +1,8 @@
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
-use volas_core::{FloatNaNMode, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::FloatNaNMode;
 
 use super::{ColumnPlan, DType, PandasColumnPlan, PandasInspectCtx};
 
@@ -37,25 +38,17 @@ def make(dtype, rows, missing):
                 let array = samples.call_method1("make", (name, rows, missing)).unwrap();
                 let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::tracked()).unwrap();
                 let rows_usize = rows as usize;
-                use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout};
-                let value_bytes = match dtype {
-                    DType::I32 => BufferLayout::<i32>::new(rows_usize).exact_bytes().unwrap(),
-                    DType::I64 => BufferLayout::<i64>::new(rows_usize).exact_bytes().unwrap(),
-                    DType::F32 => BufferLayout::<f32>::new(rows_usize).exact_bytes().unwrap(),
-                    DType::F64 => BufferLayout::<f64>::new(rows_usize).exact_bytes().unwrap(),
-                    DType::Bool => BufferLayout::<bool>::new(rows_usize).exact_bytes().unwrap(),
-                    _ => unreachable!(),
-                };
+                let value_bytes = crate::frame_input::fixed_bytes(dtype, rows_usize, false);
                 let validity_bytes = if missing {
-                    ValidityLayout::new(rows_usize).exact_bytes().unwrap()
+                    crate::frame_input::mask_bytes(rows_usize)
                 } else {
                     0
                 };
                 let cap = (value_bytes + validity_bytes) as u64;
                 let payload_cap = rows * width + if missing { rows.div_ceil(64) * 8 } else { 0 };
-                let col = inspect().materialize(&mut volas_core::MemoryBudget::with_cap(cap), None).unwrap();
+                let col = inspect().materialize(&mut MemoryBudget::with_cap(cap), None).unwrap();
                 if cap > 0 {
-                    let error = inspect().materialize(&mut volas_core::MemoryBudget::with_cap(cap - 1), None).unwrap_err();
+                    let error = inspect().materialize(&mut MemoryBudget::with_cap(cap - 1), None).unwrap_err();
                     assert!(error.is_instance_of::<PyMemoryError>(py), "{name}: {error}");
                 }
                 let budget = inspect().budget();
@@ -109,7 +102,7 @@ arr.tolist = public_values
 
         let peak = (3 * crate::sequence::LIST_SLOT + 3 * (8 + 4) + 2 * 8) as u64;
         for (plan, cap) in [(short, peak - 1), (enough, peak)] {
-            let error = plan.build(&mut volas_core::MemoryBudget::with_cap(cap), None).unwrap_err();
+            let error = plan.build(&mut MemoryBudget::with_cap(cap), None).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py), "{error}");
             assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), "pandas masked array is missing its _mask buffer");
             assert_eq!(calls.len().unwrap(), 0);
@@ -135,16 +128,14 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
         let array = module.getattr("source").unwrap();
         let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode, &MemoryBudget::tracked()).unwrap();
 
-        use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout};
-        let dense_cap = BufferLayout::<f32>::new(2).exact_bytes().unwrap() as u64;
-        let masked_cap = (BufferLayout::<f32>::new(2).exact_bytes().unwrap()
-            + ValidityLayout::new(2).exact_bytes().unwrap()) as u64;
-        let dense = inspect(None).materialize(&mut volas_core::MemoryBudget::with_cap(dense_cap), None).unwrap();
+        let dense_cap = crate::frame_input::fixed_bytes(DType::F32, 2, false) as u64;
+        let masked_cap = crate::frame_input::fixed_bytes(DType::F32, 2, true) as u64;
+        let dense = inspect(None).materialize(&mut MemoryBudget::with_cap(dense_cap), None).unwrap();
         assert_eq!(dense.null_count(), 0);
         assert_eq!(dense.nan_count(), 1);
-        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(masked_cap - 1), None).unwrap_err();
+        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut MemoryBudget::with_cap(masked_cap - 1), None).unwrap_err();
         assert!(error.is_instance_of::<PyMemoryError>(py));
-        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut volas_core::MemoryBudget::with_cap(masked_cap), None).unwrap();
+        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(&mut MemoryBudget::with_cap(masked_cap), None).unwrap();
         assert_eq!(masked.null_count(), 1);
         assert_eq!(masked.nan_count(), 0);
         assert_eq!(masked.get_f64(1), f64::INFINITY);

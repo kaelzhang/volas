@@ -8,9 +8,10 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyFloat, PyInt, PySlice};
+use volas_core::budget::MemoryBudget;
 use volas_core::{
     datetime, Column, ColumnView, DType, Index,
-    IndexKind, MemoryBudget, Scalar, Tz,
+    IndexKind, Scalar, Tz,
 };
 
 use crate::array_like::NumpyKind;

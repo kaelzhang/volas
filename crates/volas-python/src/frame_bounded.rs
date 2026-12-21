@@ -4,7 +4,7 @@
 
 use pyo3::prelude::*;
 use volas_compute::IndicatorOptions;
-use volas_core::MemoryBudget;
+use volas_core::budget::MemoryBudget;
 use volas_directive::live::{
     BoundedError, BoundedLookback, BoundedOptions,
 };

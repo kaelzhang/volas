@@ -72,11 +72,13 @@ pub(crate) fn pyerr(error: VolasError) -> PyErr {
         VolasError::PrecisionLoss(m) => raise(|c| &c.precision_loss, m),
         VolasError::InvalidCastValue(m) => raise(|c| &c.invalid_cast_value, m),
         VolasError::Memory(failure) => PyMemoryError::new_err(failure.message),
-        VolasError::PlanExhausted { .. } => PyMemoryError::new_err(error.detail().into_owned()),
         VolasError::Index(m) => PyIndexError::new_err(m),
         VolasError::Shape(m) => PyValueError::new_err(m),
         VolasError::Value(m) => PyValueError::new_err(m),
         VolasError::DuplicateIndexLabel { .. } => PyValueError::new_err(error.detail().into_owned()),
+        // M26 Step 9/10 transition: covers legacy error variants until Step 10 Contract removes them.
+        #[allow(unreachable_patterns)]
+        _ => PyMemoryError::new_err(error.detail().into_owned()),
     }
 }
 
@@ -136,13 +138,13 @@ pub(crate) fn memory_err(message: impl Into<String>) -> PyErr {
 /// Reserve exact capacity on a plain boundary `Vec`, reporting the real element count on failure.
 pub(crate) fn reserve_exact_vec<T>(v: &mut Vec<T>, n: usize, role: &str) -> PyResult<()> {
     v.try_reserve_exact(n)
-        .map_err(|_| pyerr(volas_core::materialization::reservation_error(n, role)))
+        .map_err(|_| pyerr(volas_core::budget::reservation_error(n, role)))
 }
 
 /// Reserve exact byte capacity on a plain boundary `String`, reporting the real byte count on failure.
 pub(crate) fn reserve_exact_string(s: &mut String, n: usize, role: &str) -> PyResult<()> {
     s.try_reserve_exact(n)
-        .map_err(|_| pyerr(volas_core::materialization::reservation_error(n, role)))
+        .map_err(|_| pyerr(volas_core::budget::reservation_error(n, role)))
 }
 
 /// Explicit Python-protocol `TypeError` for non-domain argument/protocol errors

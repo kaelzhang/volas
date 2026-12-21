@@ -10,10 +10,10 @@ fn reserve_text_in(out: &mut String, bytes: usize, role: &'static str, budget: &
     }
     let old_cap = capacity as u128;
     let needed = (out.len() as u128).saturating_add(bytes as u128);
-    let report = budget.ledger().report();
+    let report = budget.report();
     let remaining = report
         .limit_bytes
-        .saturating_sub(report.committed_bytes)
+        .saturating_sub(u128::from(report.reserved_bytes))
         .min(isize::MAX as u128);
     let max_grown = remaining.saturating_sub(old_cap);
     let grown = old_cap.saturating_mul(2).min(max_grown).max(needed);
@@ -27,15 +27,14 @@ fn reserve_text_in(out: &mut String, bytes: usize, role: &'static str, budget: &
 
 #[test]
 fn reserve_text_rejects_reallocation_peak_over_budget() {
-    let handle = volas_core::BudgetLedgerHandle::with_cap(100);
-    let budget = handle.open_budget();
+    let budget = MemoryBudget::with_cap(100);
     let mut out = String::new();
     out.try_reserve_exact(60).unwrap();
     out.push_str(&"a".repeat(60));
     let err = reserve_text_in(&mut out, 1, "index text bytes", &budget)
         .expect_err("expected reallocation peak to exceed budget");
-    assert_eq!(handle.committed(), 0);
-    assert_eq!(handle.report().refusal_count, 1);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert_eq!(budget.report().refusal_count, 1);
     crate::entry_budget::initialize();
     Python::attach(|py| {
         assert!(
@@ -47,15 +46,14 @@ fn reserve_text_rejects_reallocation_peak_over_budget() {
 
 #[test]
 fn reserve_text_clamps_doubling_growth_to_transient_peak_budget() {
-    let handle = volas_core::BudgetLedgerHandle::with_cap(160);
-    let budget = handle.open_budget();
+    let budget = MemoryBudget::with_cap(160);
     let mut out = String::new();
     out.try_reserve_exact(64).unwrap();
     out.push_str(&"a".repeat(64));
     reserve_text_in(&mut out, 16, "index text bytes", &budget)
         .expect("clamped growth should fit within transient peak budget");
-    assert_eq!(handle.committed(), 0);
-    assert_eq!(handle.report().peak_committed_bytes, 160);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert_eq!(budget.report().peak_reserved_bytes, 160);
     assert!(out.capacity() >= 80);
     assert!(out.capacity() <= 96, "capacity {} exceeded clamped peak budget", out.capacity());
 }

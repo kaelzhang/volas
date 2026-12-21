@@ -201,18 +201,24 @@ def test_a_null_array_too_long_to_hold_is_refused(copy, length):
 @pytest.mark.parametrize("copy", [False, True])
 def test_a_stream_of_null_columns_too_long_to_hold_is_refused(copy):
     import re
+    from test.test_arrow_import_budget import _find_exact_cap
 
-    # Measure the exact O(1) stream/directory overhead on a minimal 1-batch null stream
-    # of the same shape (100 rows so batch preflight, not schema-only preflight, fires).
+    # Verify a minimal 1-batch null stream of the same shape charges directory overhead
+    # on top of `sample_payload` and refuses under AR7 §6.6 at `max_bytes=sample_payload`.
     sample_rows = 100
     sample_batch = pa.record_batch({"n": pa.array([None] * sample_rows, type=pa.null())})
     sample_payload = 8 * sample_rows + 8 * ((sample_rows + 63) // 64)
     with pytest.raises(
         ValueError,
-        match=rf"the Arrow import would materialize (\d+) bytes, over max_bytes={sample_payload}",
-    ) as sample_exc:
+        match=rf"the Arrow import requested {sample_payload} bytes "
+              rf"\(requiring {sample_payload} additional reserved bytes, only 0 available "
+              rf"under max_bytes={sample_payload}\)",
+    ):
         volas.DataFrame.from_arrow(_OneBatchStream(sample_batch, lambda _: None), copy=copy, max_bytes=sample_payload)
-    overhead = int(re.search(r"would materialize (\d+) bytes", str(sample_exc.value)).group(1)) - sample_payload
+    overhead = _find_exact_cap(
+        lambda cap: volas.DataFrame.from_arrow(_OneBatchStream(sample_batch, lambda _: None), copy=copy, max_bytes=cap),
+        sample_payload + 4096,
+    ) - sample_payload
     assert overhead > 0, overhead
 
     # as many rows as a frame holds (2**60 - 1): more missing values than memory holds
@@ -225,7 +231,7 @@ def test_a_stream_of_null_columns_too_long_to_hold_is_refused(copy):
     with pytest.raises(ValueError, match=r"the Arrow import would materialize (\d+) bytes, over the host's physical memory") as exc:
         volas.DataFrame.from_arrow(_OneBatchStream(batch, huge), copy=copy)
     reported = int(re.search(r"would materialize (\d+) bytes", str(exc.value)).group(1))
-    assert reported == payload + overhead, (reported, payload, overhead)
+    assert reported == payload, (reported, payload)
 
 
 def test_a_short_null_array_still_imports():

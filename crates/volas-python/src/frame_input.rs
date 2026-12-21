@@ -14,12 +14,13 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyRange, PyTuple};
 use volas_arrow::{ArrowInput, BudgetImportOptions};
-use volas_core::{Column, FloatNaNMode};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
+use volas_core::{Buffer, Column, ColumnView, FloatNaNMode, Validity};
 
 use crate::array_like::{Materializes, NumpyKind};
 use crate::coerce::{
-    column_rank_error, column_value_error, plain_ndarray_to_column, range_column, CoerceDepth,
-    ValuesRoute,
+    column_rank_error, column_value_error, plain_ndarray_to_column_in, range_column_in,
+    CoerceDepth, ValuesRoute,
 };
 use crate::convert::borrowed;
 use crate::errors::pyerr;
@@ -49,7 +50,7 @@ pub(crate) enum SequenceCells<'py> {
 }
 
 impl<'py> SequenceCells<'py> {
-    fn snapshot(&self, budget: &volas_core::MemoryBudget) -> PyResult<SequenceSnapshot<'py>> {
+    fn snapshot(&self, budget: &MemoryBudget) -> PyResult<SequenceSnapshot<'py>> {
         match self {
             Self::List(list) => SequenceSnapshot::from_list_in(list, "list", budget),
             Self::Read(list) => SequenceSnapshot::from_list_in(list, "sequence", budget),
@@ -57,20 +58,31 @@ impl<'py> SequenceCells<'py> {
         }
     }
 
-    /// The cells' classification ([`CellLayout`]): snapshotted before any item callback runs.
-    fn layout(&self, mode: FloatNaNMode) -> PyResult<CellLayout<'py>> {
-        let snap = self.snapshot(&volas_core::MemoryBudget::tracked())?;
-        CellLayout::read_snapshot(&snap, mode)
+    fn snapshot_carved(&self, res: &mut MemoryReservation) -> PyResult<SequenceSnapshot<'py>> {
+        match self {
+            Self::List(list) => SequenceSnapshot::from_list_carved(list, "list", res),
+            Self::Read(list) => SequenceSnapshot::from_list_carved(list, "sequence", res),
+            Self::Tuple(tuple) => SequenceSnapshot::from_tuple_carved(tuple, res),
+        }
     }
 
-    /// Build the column `layout` classified the cells to, from a fresh snapshot.
-    fn build(&self, layout: &CellLayout<'py>, planned: Planned) -> PyResult<Column> {
-        let budget = planned.map_or_else(
-            volas_core::MemoryBudget::tracked,
-            PlannedSource::open_budget,
-        );
-        let snap = self.snapshot(&budget)?;
-        layout.build_snapshot(&snap, planned)
+    /// The cells' classification ([`CellLayout`]): snapshotted before any item callback runs.
+    fn layout(&self, mode: FloatNaNMode, budget: &MemoryBudget) -> PyResult<CellLayout<'py>> {
+        let snap = self.snapshot(budget)?;
+        CellLayout::read_snapshot_in(&snap, mode, budget)
+    }
+
+    /// Build the column `layout` classified the cells to, from a fresh snapshot funded on `res`.
+    fn build_in(
+        &self,
+        layout: &CellLayout<'py>,
+        planned: Planned,
+        res: &mut MemoryReservation,
+    ) -> PyResult<Column> {
+        let snap = self.snapshot_carved(res)?;
+        let col = layout.build_snapshot_in(&snap, planned, res)?;
+        drop(snap);
+        Ok(col)
     }
 }
 
@@ -116,12 +128,14 @@ pub(crate) enum PyColumnPlan<'py> {
         contract: PlannedSource<'py>,
     },
     /// A list, tuple or other 1-D sequence of declared length, its cells classified
-    /// once ([`CellLayout`]): the exact column they build, and the hold of the cells no
-    /// exact builtin is.
+    /// once ([`CellLayout`]): the exact column they build, and the continuous live
+    /// reservation covering the cells read into `cells` until the column is built.
+    /// Field order is load-bearing (AR7 §5.2): `cells` & `layout` drop before `held_res`.
     Sequence {
         cells: SequenceCells<'py>,
         layout: CellLayout<'py>,
         contract: PlannedSource<'py>,
+        held_res: MemoryReservation,
     },
 }
 
@@ -137,6 +151,14 @@ pub(crate) enum Inspected<'py> {
 }
 
 impl<'py> Inspected<'py> {
+    /// Live bytes already held on `budget` by this inspected input.
+    pub(crate) fn live_reserved_bytes(&self, budget: &MemoryBudget) -> u64 {
+        match self {
+            Self::Planned(plan) => plan.live_reserved_bytes(budget),
+            Self::Pending(..) => 0,
+        }
+    }
+
     /// What the input is priced at: a pending sequence at the least it holds, a list
     /// slot a row.
     pub(crate) fn budget(&self) -> ColumnBudget {
@@ -161,7 +183,7 @@ impl<'py> Inspected<'py> {
     pub(crate) fn inspect(
         v: &Bound<'py, PyAny>,
         mode: Option<FloatNaNMode>,
-        budget: &volas_core::MemoryBudget,
+        budget: &MemoryBudget,
     ) -> PyResult<Self> {
         if let Some(s) = borrowed::<PySeries>(v)? {
             let col = s.inner.data().clone();
@@ -240,6 +262,7 @@ impl<'py> Inspected<'py> {
                 "Python list",
                 0,
                 native_mode,
+                budget,
             )?)));
         }
         if let Ok(tuple) = v.cast_exact::<PyTuple>() {
@@ -248,6 +271,7 @@ impl<'py> Inspected<'py> {
                 "Python tuple",
                 0,
                 native_mode,
+                budget,
             )?)));
         }
         if v.is_instance_of::<PyRange>() {
@@ -355,24 +379,42 @@ impl<'py> Inspected<'py> {
     }
 
     /// The input's plan: a pending sequence read, once, into the list of cells and
-    /// classified in the same single pass into its [`CellLayout`].
+    /// classified in the same single pass into its [`CellLayout`], growing `envelope`
+    /// continuously and carving the held-cell reservation straight into the plan.
     pub(crate) fn read(
-        self, peak: impl FnOnce() -> PeakEnvelope, budget: &volas_core::MemoryBudget, role: &'static str,
+        self,
+        peak: impl FnOnce() -> PeakEnvelope,
+        envelope: &mut MemoryReservation,
+        already_carved: u128,
+        budget: &MemoryBudget,
+        role: &'static str,
     ) -> PyResult<PyColumnPlan<'py>> {
         match self {
             Self::Planned(plan) => Ok(*plan),
             Self::Pending(v, rows, mode) => {
                 let peak = peak();
-                let (list, layout, held) =
-                    held_rows_with_layout(&v, rows, "sequence", mode, budget, |held, payload| {
-                        peak.reserve(held, payload, budget, role)
-                    })?;
+                let (list, layout, held) = held_rows_with_layout(
+                    &v,
+                    rows,
+                    "sequence",
+                    mode,
+                    envelope,
+                    budget,
+                    |res, held, payload| {
+                        peak.grow_reservation(res, held, payload, already_carved, role)
+                    },
+                )?;
+                let carve = held
+                    .min(u128::from(envelope.logical_bytes()))
+                    .min(u64::MAX as u128) as u64;
+                let held_res = envelope.carve_retained(carve, role).map_err(pyerr)?;
                 Ok(PyColumnPlan::from_sequence_layout(
                     SequenceCells::Read(list),
                     layout,
                     "sequence",
                     held,
                     mode,
+                    held_res,
                 ))
             }
         }
@@ -383,9 +425,22 @@ impl<'py> PyColumnPlan<'py> {
     /// A sequence plan of `cells` (`source` names them in a refusal), each classified
     /// once: priced at the exact column they build, holding `held` bytes already read
     /// and the hold of their normalized cells until the column is built.
-    fn sequence(cells: SequenceCells<'py>, source: &'static str, held: u128, mode: FloatNaNMode) -> PyResult<Self> {
-        let layout = cells.layout(mode)?;
-        Ok(Self::from_sequence_layout(cells, layout, source, held, mode))
+    fn sequence(
+        cells: SequenceCells<'py>,
+        source: &'static str,
+        held: u128,
+        mode: FloatNaNMode,
+        budget: &MemoryBudget,
+    ) -> PyResult<Self> {
+        let layout = cells.layout(mode, budget)?;
+        Ok(Self::from_sequence_layout(
+            cells,
+            layout,
+            source,
+            held,
+            mode,
+            MemoryReservation::empty(),
+        ))
     }
 
     fn from_sequence_layout(
@@ -394,17 +449,17 @@ impl<'py> PyColumnPlan<'py> {
         source: &'static str,
         held: u128,
         mode: FloatNaNMode,
+        held_res: MemoryReservation,
     ) -> Self {
         let rows = layout.rows();
         let retained = layout.column_bytes();
-        // `SequenceCells::build` holds a row-sized `SequenceSnapshot` handle table
+        // `SequenceCells::build_in` holds a row-sized `SequenceSnapshot` handle table
         // while materializing the output column; charge it in the sequential peak.
         let snapshot_bytes =
             (rows as u128).saturating_mul(std::mem::size_of::<Bound<'py, PyAny>>() as u128);
         let peak = retained.saturating_add(snapshot_bytes);
-        let budget =
-            ColumnBudget::owned(rows, peak, retained, Materializes::To(layout.dtype()))
-                .holding(held.saturating_add(layout.held_bytes()));
+        let budget = ColumnBudget::owned(rows, peak, retained, Materializes::To(layout.dtype()))
+            .holding(held.saturating_add(layout.held_bytes()));
         let contract = PlannedSource::new(source, Layout::Any, budget)
             .with_mode(mode)
             .with_text(retained);
@@ -412,6 +467,7 @@ impl<'py> PyColumnPlan<'py> {
             cells,
             layout,
             contract,
+            held_res,
         }
     }
 }
@@ -461,14 +517,18 @@ impl<'py> PyColumnPlan<'py> {
     }
 
     pub(crate) fn read_text_price(&mut self) -> PyResult<()> {
-        if let Self::PlainNdarray { array, contract, .. } = self {
-            if let Some(price) = crate::numpy_input::numpy_text_price(array.as_any(), contract.mode())? {
+        if let Self::PlainNdarray {
+            array, contract, ..
+        } = self
+        {
+            if let Some(price) =
+                crate::numpy_input::numpy_text_price(array.as_any(), contract.mode())?
+            {
                 contract.set_cast_text(price);
             }
         }
         Ok(())
     }
-
 }
 
 /// The refusal of an input no [`PyColumnPlan`] holds: what converting it would raise —
@@ -490,6 +550,68 @@ fn unplannable(v: &Bound<'_, PyAny>) -> PyResult<PyErr> {
         ));
     }
     Ok(column_value_error())
+}
+
+/// Remask present NaNs in a float column as missing directly on `res`, carving
+/// both values and validity holds together so no rounding slack is trapped.
+fn remask_float_nans_funded(col: &Column, res: &mut MemoryReservation) -> PyResult<Column> {
+    let n = col.len();
+    let words_len = if n == 0 { 0 } else { n.div_ceil(64) };
+    let mut words = try_alloc_exact_vec::<u64>(words_len, res, "validity words").map_err(pyerr)?;
+    words.resize(words_len, 0);
+    let words_bytes = (words.capacity() as u128).saturating_mul(8);
+    let build = || -> PyResult<Column> {
+        match col.view() {
+            ColumnView::F64(vals, val) => {
+                let mut out = try_alloc_exact_vec::<f64>(n, res, "column values").map_err(pyerr)?;
+                for (i, &x) in vals.iter().enumerate() {
+                    if val.is_valid(i) && !x.is_nan() {
+                        words[i / 64] |= 1u64 << (i % 64);
+                        out.push(x);
+                    } else {
+                        out.push(0.0);
+                    }
+                }
+                let out_bytes = (out.capacity() as u128).saturating_mul(8);
+                let out_res = res
+                    .carve_retained(out_bytes.min(u64::MAX as u128) as u64, "column values")
+                    .map_err(pyerr)?;
+                let words_res = res
+                    .carve_retained(words_bytes.min(u64::MAX as u128) as u64, "validity words")
+                    .map_err(pyerr)?;
+                let buf = Buffer::try_from_vec_with_reservation_no_nan(out, out_res).map_err(pyerr)?;
+                let validity = Validity::from_words_funded(words, n, words_res).map_err(pyerr)?;
+                Column::from_f64_buffer(buf, validity).map_err(pyerr)
+            }
+            ColumnView::F32(vals, val) => {
+                let mut out = try_alloc_exact_vec::<f32>(n, res, "column values").map_err(pyerr)?;
+                for (i, &x) in vals.iter().enumerate() {
+                    if val.is_valid(i) && !x.is_nan() {
+                        words[i / 64] |= 1u64 << (i % 64);
+                        out.push(x);
+                    } else {
+                        out.push(0.0);
+                    }
+                }
+                let out_bytes = (out.capacity() as u128).saturating_mul(4);
+                let out_res = res
+                    .carve_retained(out_bytes.min(u64::MAX as u128) as u64, "column values")
+                    .map_err(pyerr)?;
+                let words_res = res
+                    .carve_retained(words_bytes.min(u64::MAX as u128) as u64, "validity words")
+                    .map_err(pyerr)?;
+                let buf = Buffer::try_from_vec_with_reservation_no_nan(out, out_res).map_err(pyerr)?;
+                let validity = Validity::from_words_funded(words, n, words_res).map_err(pyerr)?;
+                Column::from_f32_buffer(buf, validity).map_err(pyerr)
+            }
+            _ => {
+                drop(words);
+                res.shrink(words_bytes.min(u64::MAX as u128) as u64);
+                Ok(col.clone())
+            }
+        }
+    };
+    build()
 }
 
 impl ColumnPlan for PyColumnPlan<'_> {
@@ -532,6 +654,22 @@ impl ColumnPlan for PyColumnPlan<'_> {
         }
     }
 
+    fn live_reserved_bytes(&self, budget: &MemoryBudget) -> u64 {
+        match self {
+            Self::Sequence {
+                layout, held_res, ..
+            } => {
+                let from_plan = if held_res.ledger_id() == Some(budget.ledger_id()) {
+                    held_res.held_bytes()
+                } else {
+                    0
+                };
+                from_plan.saturating_add(layout.live_reserved_bytes(budget))
+            }
+            _ => 0,
+        }
+    }
+
     fn unpriced(&self) -> bool {
         match self {
             Self::Masked(plan) => plan.unpriced(),
@@ -549,7 +687,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
     }
 
     fn admit_single(&self) -> PyResult<()> {
-        let mut host = volas_core::MemoryBudget::tracked();
+        let host = MemoryBudget::tracked();
         match self {
             Self::Masked(plan) => plan.admit_single(),
             Self::Pandas(plan) => plan.admit_single(),
@@ -564,7 +702,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                     let _ = admit_cells(Some(budget.rows), LIST_SLOT, "NumPy values", &host)?;
                 }
                 crate::frame_budget::reserve_in_budget(
-                    &mut host,
+                    &host,
                     budget.rows,
                     budget.peak,
                     "NumPy values",
@@ -577,7 +715,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                     let _ = admit_cells(Some(budget.rows), 8, "NumPy values", &host)?;
                 }
                 crate::frame_budget::reserve_in_budget(
-                    &mut host,
+                    &host,
                     budget.rows,
                     budget.peak,
                     "NumPy values",
@@ -590,13 +728,8 @@ impl ColumnPlan for PyColumnPlan<'_> {
             | Self::Arrow { .. }
             | Self::ChunkedArrow { .. } => {
                 let b = self.budget();
-                crate::frame_budget::reserve_in_budget(
-                    &mut host,
-                    b.rows,
-                    b.peak,
-                    "column values",
-                )
-                .map(drop)
+                crate::frame_budget::reserve_in_budget(&host, b.rows, b.peak, "column values")
+                    .map(drop)
             }
         }
     }
@@ -643,31 +776,39 @@ impl ColumnPlan for PyColumnPlan<'_> {
 
     fn materialize(
         self,
-        budget: &mut volas_core::MemoryBudget,
+        budget: &mut MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column> {
+        let mut envelope = budget.try_reserve(0, "column values").map_err(pyerr)?;
+        self.materialize_in_envelope(&mut envelope, budget, column_name)
+    }
+
+    fn materialize_in_envelope(
+        self,
+        envelope: &mut MemoryReservation,
+        budget: &mut MemoryBudget,
         column_name: Option<&str>,
     ) -> PyResult<Column> {
         match self {
             Self::Borrowed(col) => Ok(col),
-            Self::RemaskSeries(col) => col
-                .fill_nan_in_budget(volas_core::Replacement::Missing, budget)
-                .map_err(pyerr),
-            Self::Masked(plan) => {
-                plan.build(crate::coerce::CoerceDepth::ROOT, budget, column_name)
-            }
-            Self::Pandas(plan) => (*plan).materialize(budget, column_name),
-            Self::Arrow { py, input, options, .. } => {
+            Self::RemaskSeries(col) => remask_float_nans_funded(&col, envelope),
+            Self::Masked(plan) => plan.build(CoerceDepth::ROOT, budget, column_name),
+            Self::Pandas(plan) => (*plan).materialize_in_envelope(envelope, budget, column_name),
+            Self::Arrow {
+                py, input, options, ..
+            } => {
                 let mut import = volas_arrow::ArrowColumnImport::new_in(options, budget);
                 import.push(input).map_err(pyerr)?;
-                let column = py.detach(|| {
-                    let mut scope = budget.scope();
-                    let col = import.finish(&mut scope)?;
-                    scope.commit();
-                    Ok(col)
-                }).map_err(pyerr)?;
+                let column = py.detach(|| import.finish_funded(budget)).map_err(pyerr)?;
                 Ok(column)
             }
-            Self::ChunkedArrow { value, contract, .. } => {
-                let options = BudgetImportOptions { copy: true, nan_to_na: contract.mode() };
+            Self::ChunkedArrow {
+                value, contract, ..
+            } => {
+                let options = BudgetImportOptions {
+                    copy: true,
+                    nan_to_na: contract.mode(),
+                };
                 crate::arrow::column_from_arrow_obj_in_budget(&value, options, budget)
             }
             Self::PlainNdarray {
@@ -680,30 +821,59 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 } else {
                     0
                 };
-                let _scratch = crate::frame_budget::reserve_in_budget(budget, array.len(), slots, contract.source())?;
+                if slots > 0 {
+                    envelope.try_grow(slots, contract.source()).map_err(pyerr)?;
+                }
                 let contract = contract.within(budget).with_column_name(column_name);
-                plain_ndarray_to_column(&array, CoerceDepth::ROOT.descend()?, Some(&contract))
+                let result = plain_ndarray_to_column_in(
+                    &array,
+                    CoerceDepth::ROOT.descend()?,
+                    Some(&contract),
+                    envelope,
+                );
+                if slots > 0 {
+                    envelope.shrink(slots.min(u64::MAX as u128) as u64);
+                }
+                result
             }
             Self::ArrayLike { v, route, contract } => {
                 let route = route.ok_or_else(column_value_error)?;
                 let col_budget = contract.budget();
                 let scratch = col_budget.peak.saturating_sub(col_budget.retained);
-                let _scratch = crate::frame_budget::reserve_in_budget(budget, col_budget.rows, scratch, contract.source())?;
-                route.read(
-                    &v,
-                    CoerceDepth::ROOT,
-                    Some(&contract.within(budget).with_column_name(column_name)),
-                )
+                if scratch > 0 {
+                    envelope
+                        .try_grow(scratch, contract.source())
+                        .map_err(pyerr)?;
+                }
+                let contract = contract.within(budget).with_column_name(column_name);
+                let result = route.read_in(&v, CoerceDepth::ROOT, Some(&contract), envelope);
+                if scratch > 0 {
+                    envelope.shrink(scratch.min(u64::MAX as u128) as u64);
+                }
+                result
             }
             Self::Sequence {
                 cells,
                 layout,
                 contract,
-            } => cells.build(
-                &layout,
-                Some(&contract.within(budget).with_column_name(column_name)),
-            ),
-            Self::Range { v, .. } => range_column(&v, budget),
+                mut held_res,
+            } => {
+                let contract = contract.within(budget).with_column_name(column_name);
+                // AR7 §6.2: carry the continuous `held_res` directly from normalization
+                // through column construction when on the serving ledger; otherwise use `envelope`.
+                let same_ledger = held_res.ledger_id() == Some(budget.ledger_id());
+                let result = if same_ledger {
+                    cells.build_in(&layout, Some(&contract), &mut held_res)
+                } else {
+                    cells.build_in(&layout, Some(&contract), envelope)
+                };
+                // Drop `cells` & `layout` strictly BEFORE `held_res` refunds.
+                drop(cells);
+                drop(layout);
+                drop(held_res);
+                result
+            }
+            Self::Range { v, .. } => range_column_in(&v, envelope, budget),
         }
     }
 }

@@ -72,7 +72,7 @@ impl CachedScalar {
 impl PyDataFrame {
     /// Resolve every target value before the existing atomic cell-write owner runs.
     pub(crate) fn assign_columns(
-        &mut self, columns: AssignmentColumns, positions: AdmittedVec<usize>, value: &Bound<'_, PyAny>,
+        &mut self, columns: AssignmentColumns, positions: HeldVec<usize>, value: &Bound<'_, PyAny>,
         budget: &mut MemoryBudget,
     ) -> PyResult<()> {
         let frame = self.inner.frame();
@@ -96,10 +96,19 @@ impl PyDataFrame {
             return Err(crate::errors::type_err("array assignment requires a single selected column"));
         }
 
+        if count > 1 && !positions.is_empty() {
+            let extra_pos_bytes = ((count - 1) as u128)
+                .saturating_mul(positions.len() as u128)
+                .saturating_mul(std::mem::size_of::<usize>() as u128);
+            let preflight = budget
+                .try_reserve(extra_pos_bytes, "cell-write positions")
+                .map_err(pyerr)?;
+            drop(preflight);
+        }
         let mut scalar_cache = CachedScalar::new();
         let mut remaining = Some(positions);
         let mut writes = Vec::new();
-        let mut owners = Vec::new();
+        let mut owners: Vec<MemoryHold> = Vec::new();
         crate::errors::reserve_exact_vec(&mut writes, count, "cell writes")?;
         crate::errors::reserve_exact_vec(&mut owners, count, "cell-write position owners")?;
         for i in 0..count {
@@ -127,28 +136,68 @@ pub(super) fn row_at_in(df: &DataFrame, i: usize, budget: &mut MemoryBudget) -> 
     // A 1-row frame already holds row 0 in place: materialize only the index label
     // and share the column buffers without copying every column.
     if df.height() == 1 && i == 0 {
-        let index = df.index().take_in_budget(&[0], budget).map_err(pyerr)?;
-        let mut scope = budget.scope();
-        let (names, columns) = {
-            let mut sink = scope.sink("row frame parts");
-            let mut names = sink.vec(df.width()).map_err(pyerr)?;
-            for name in df.names() {
-                names.try_push(name.clone(), &mut sink).map_err(pyerr)?;
-            }
-            let mut columns = sink.vec(df.width()).map_err(pyerr)?;
-            for col in df.columns() {
-                columns.try_push(col.clone(), &mut sink).map_err(pyerr)?;
-            }
-            (names, columns)
-        };
-        let inner = DataFrame::from_admitted_parts(names, columns, index, &mut scope).map_err(pyerr)?;
-        scope.commit();
+        let index = df.index().take_funded(&[0], budget).map_err(pyerr)?;
+        let shared_index = volas_core::index::SharedIndex::try_new_funded(index).map_err(pyerr)?;
+        let mut names_res = budget.try_reserve(0, "row frame parts").map_err(pyerr)?;
+        let mut names =
+            try_alloc_exact_vec::<String>(df.width(), &mut names_res, "row frame parts")
+                .map_err(pyerr)?;
+        for name in df.names() {
+            let mut owned =
+                try_alloc_exact_string(name.len(), &mut names_res, "row frame parts")
+                    .map_err(pyerr)?;
+            owned.push_str(name);
+            names.push(owned);
+        }
+        let mut cols_res = budget.try_reserve(0, "row frame parts").map_err(pyerr)?;
+        let mut columns =
+            try_alloc_exact_vec::<Column>(df.width(), &mut cols_res, "row frame parts")
+                .map_err(pyerr)?;
+        for col in df.columns() {
+            columns.push(col.clone());
+        }
+        let cols_hold = cols_res.into_hold().map_err(pyerr)?;
+        let inner = DataFrame::try_from_funded_parts(
+            names,
+            columns,
+            cols_hold,
+            shared_index,
+            Some(1),
+            &mut names_res,
+            budget,
+        )
+        .map_err(pyerr)?;
+        drop(names_res);
         return Ok(PyRow { inner });
+    }
+    // Upfront O(1)-per-column aggregate floor for 1-row gather across all columns
+    // before column 0 allocates (zero double-charging via drop before take_funded).
+    if i < df.height() {
+        let total_floor = df.columns().iter().fold(0u128, |acc, col| {
+            let col_bytes = match col.view() {
+                volas_core::ColumnView::Str(sb, valid) => {
+                    let cell = if valid.is_valid(i) {
+                        sb.get(i).len() as u128
+                    } else {
+                        0
+                    };
+                    16u128.saturating_add(cell)
+                }
+                _ => crate::frame_transform::fixed_dtype_bytes(col.dtype()),
+            };
+            acc.saturating_add(col_bytes)
+        });
+        if total_floor > 0 {
+            let preflight = budget
+                .try_reserve(total_floor, "selected frame columns")
+                .map_err(pyerr)?;
+            drop(preflight);
+        }
     }
     // `take` materializes the index label (Range -> Int64([i])) and preserves
     // every column's dtype — a faithful 1-row frame.
     Ok(PyRow {
-        inner: df.take_in_budget(&[i], budget).map_err(pyerr)?,
+        inner: df.take_funded(&[i], budget).map_err(pyerr)?,
     })
 }
 

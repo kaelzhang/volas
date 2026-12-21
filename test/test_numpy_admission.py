@@ -879,11 +879,11 @@ def test_flexible_dtype_refusal_precedes_any_numpy_probe_with_visible_data_live(
         import pytest
         from unittest.mock import patch
 
-        values = np.arange(5000, dtype=np.float64)
+        values = np.arange(70_000, dtype=np.float64)
         values[33] = np.nan
-        frame = volas.DataFrame({"x": values}, window=4968, max_lookback=32, nan_to_na=True)
-        fill = "a" * 1800
-        assert 4968 * 8 < cap < 4968 * 8 + 8 * (2 * 4 * len(fill))
+        frame = volas.DataFrame({"x": values}, window=69_968, max_lookback=32, nan_to_na=True)
+        fill = "a" * 30_000
+        assert 69_968 * 8 < cap < 69_968 * 8 + 8 * (2 * 4 * len(fill))
         calls = []
         orig_empty, orig_result_type = np.empty, np.result_type
 
@@ -902,5 +902,5 @@ def test_flexible_dtype_refusal_precedes_any_numpy_probe_with_visible_data_live(
                 with pytest.raises(MemoryError, match="NumPy dtype probe"):
                     run()
             assert calls == []
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=1_572_864 // os.sysconf("SC_PAGE_SIZE"))
     assert status == 0 and not killed, stderr

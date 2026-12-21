@@ -3,7 +3,8 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyString};
 
-use volas_core::{FloatNaNMode, MemoryBudget, Tz};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::{FloatNaNMode, Tz};
 use volas_io::{CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse};
 
 use crate::errors::pyerr;
@@ -137,7 +138,7 @@ pub fn read_csv(
     // The path stays live with the reader. Each argument sequence is refused
     // before by its own items, as every argument sequence is.
     let _path_guard = crate::frame_budget::reserve_in_budget(
-        &mut budget, 1, path.capacity() as u128, "CSV path",
+        &budget, 1, path.capacity() as u128, "CSV path",
     )?;
 
     // Validate static options before reading the file from disk.
@@ -200,11 +201,11 @@ pub fn read_csv(
     let selection = CsvReadSelection { dates: &dates, index };
     let frame = py.detach(|| volas_io::read_csv_path_in(&path, &opts, selection, &mut budget))
         .map_err(crate::errors::io_pyerr)?;
-    PyDataFrame::plain_in(frame, &mut budget)
+    PyDataFrame::plain_in(frame, &budget)
 }
 
 enum IndexColArg {
-    Name(String, #[allow(dead_code)] volas_core::MemoryReservation),
+    Name(String, #[allow(dead_code)] MemoryReservation),
     Position(isize),
 }
 

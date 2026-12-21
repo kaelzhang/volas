@@ -29,7 +29,7 @@ overhead_a = _find_exact_cap(
 overhead_b = _find_exact_cap(
     lambda limit: volas.Series.from_arrow(probe_b, copy=False, max_bytes=limit), 2048
 ) - 16
-assert overhead_a == overhead_b > 0, (overhead_a, overhead_b)
+assert overhead_a == overhead_b == 0, (overhead_a, overhead_b)
 bitmap_bytes = ((n + 63) // 64) * 8 + overhead_a
 arrow_data = pa.array(data, mask=missing)
 try:
@@ -53,7 +53,7 @@ for name, run in operations.items():
     except MemoryError as exc:
         assert "physical memory" in str(exc), (name, exc)
         if name == "dropna":
-            assert "drop missing series bytes" in str(exc), exc
+            assert "drop missing series" in str(exc), exc
         print("REFUSED " + name)
     else:
         print("ACCEPTED " + name)
@@ -192,18 +192,12 @@ overhead = _find_exact_cap(
 overhead_wide = _find_exact_cap(
     lambda limit: volas.Series.from_arrow(probe_wide, copy=False, max_bytes=limit), 2048
 )
-assert overhead == overhead_wide > 0, (overhead, overhead_wide)
+assert overhead == overhead_wide == 0, (overhead, overhead_wide)
 positive_arr = pa.array(values)
-try:
-    volas.Series.from_arrow(positive_arr, copy=False, max_bytes=overhead - 1)
-except ValueError:
-    pass
-else:
-    raise AssertionError("borrowed series succeeded below its exact O(1) cap")
-positive = volas.Series.from_arrow(positive_arr, copy=False, max_bytes=overhead)
+positive = volas.Series.from_arrow(positive_arr, copy=False, max_bytes=0)
 gapped_values = values.copy()
 gapped_values[n // 2] = np.nan
-gapped = volas.Series.from_arrow(pa.array(gapped_values), copy=False, max_bytes=overhead)
+gapped = volas.Series.from_arrow(pa.array(gapped_values), copy=False, max_bytes=0)
 for name, run in (("interpolate", gapped.interpolate), ("sqrt", positive.sqrt)):
     try:
         run()

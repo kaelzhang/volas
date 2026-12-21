@@ -1,5 +1,5 @@
 //! Python sequences and dicts read into Rust: the one way this crate turns a sequence
-//! into a `Vec` (PyO3's own `Vec<T>` extraction is not used — see [`sequence_with`]
+//! into a `Vec` (PyO3's own `Vec<T>` extraction is not used — see [`sequence_with_in`]
 //! and [`string_items`]), the one place a declared length or aliased string sequence
 //! meets host physical memory ([`admit_cells`], [`string_items`],
 //! [`numpy_str_column`]), and the one snapshot reader for Python dicts
@@ -12,22 +12,29 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::string::PyStringData;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
+};
 use pyo3::PyTypeInfo;
-use volas_core::{Column, StrBufferBuilder, Validity};
+use volas_core::budget::{
+    try_alloc_exact_vec, try_grow_exact_vec, FundedStrBuilder, MemoryBudget, MemoryReservation,
+};
+use volas_core::{Column, Validity};
 
+use crate::errors::pyerr;
 use crate::frame_input::Planned;
 
 mod cells;
-pub(crate) use cells::{declared_column, CellLayout};
+pub(crate) use cells::{declared_column_in, CellLayout};
 
 /// Owned snapshot of a Python sequence's item handles, copied under the GIL before any
 /// item-level callback (`__index__`, `__float__`, `__str__`, `__eq__`, `extract`, etc.)
 /// runs. Length is validated against the snapshot; any inconsistency is a `ValueError`.
+/// Field order is load-bearing (AR7 §5.2): `items` drops strictly before `_reservation`.
 pub(crate) struct SequenceSnapshot<'py> {
     items: Vec<Bound<'py, PyAny>>,
     source: Option<(Bound<'py, PyList>, &'static str)>,
-    _reservation: volas_core::MemoryReservation,
+    _reservation: MemoryReservation,
 }
 
 impl<'py> SequenceSnapshot<'py> {
@@ -35,22 +42,20 @@ impl<'py> SequenceSnapshot<'py> {
     pub(crate) fn from_list_in(
         list: &Bound<'py, PyList>,
         source: &'static str,
-        budget: &volas_core::MemoryBudget,
+        budget: &MemoryBudget,
     ) -> PyResult<Self> {
+        let mut reservation = budget.try_reserve(0, source).map_err(pyerr)?;
         let len = list.len();
-        let reservation = admit_cells(
-            Some(len),
-            std::mem::size_of::<Bound<'py, PyAny>>(),
-            source,
-            budget,
-        )?;
-        let mut items = Vec::new();
-        crate::errors::reserve_exact_vec(&mut items, len, source)?;
+        let mut items =
+            try_alloc_exact_vec::<Bound<'py, PyAny>>(len, &mut reservation, source)
+                .map_err(pyerr)?;
         items.extend(list.iter());
         if items.len() != len {
+            let actual = items.len();
+            drop(items);
+            drop(reservation);
             return Err(crate::errors::val_err(format!(
-                "{source} changed from {len} to {} rows during snapshot",
-                items.len()
+                "{source} changed from {len} to {actual} rows during snapshot",
             )));
         }
         Ok(Self {
@@ -60,25 +65,53 @@ impl<'py> SequenceSnapshot<'py> {
         })
     }
 
+    /// Snapshot an exact `PyList` carving its exact hold from an active `res`.
+    pub(crate) fn from_list_carved(
+        list: &Bound<'py, PyList>,
+        source: &'static str,
+        res: &mut MemoryReservation,
+    ) -> PyResult<Self> {
+        let len = list.len();
+        let mut items =
+            try_alloc_exact_vec::<Bound<'py, PyAny>>(len, res, source).map_err(pyerr)?;
+        let bytes = (items.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Bound<'py, PyAny>>() as u128);
+        items.extend(list.iter());
+        if items.len() != len {
+            let actual = items.len();
+            drop(items);
+            res.shrink(bytes.min(u64::MAX as u128) as u64);
+            return Err(crate::errors::val_err(format!(
+                "{source} changed from {len} to {actual} rows during snapshot",
+            )));
+        }
+        let carved = res
+            .carve_retained(bytes.min(u64::MAX as u128) as u64, source)
+            .map_err(pyerr)?;
+        Ok(Self {
+            items,
+            source: Some((list.clone(), source)),
+            _reservation: carved,
+        })
+    }
+
     /// Snapshot an exact `PyTuple` under the GIL.
     pub(crate) fn from_tuple_in(
         tuple: &Bound<'py, PyTuple>,
-        budget: &volas_core::MemoryBudget,
+        budget: &MemoryBudget,
     ) -> PyResult<Self> {
+        let mut reservation = budget.try_reserve(0, "sequence snapshot").map_err(pyerr)?;
         let len = tuple.len();
-        let reservation = admit_cells(
-            Some(len),
-            std::mem::size_of::<Bound<'py, PyAny>>(),
-            "sequence snapshot",
-            budget,
-        )?;
-        let mut items = Vec::new();
-        crate::errors::reserve_exact_vec(&mut items, len, "sequence snapshot")?;
+        let mut items =
+            try_alloc_exact_vec::<Bound<'py, PyAny>>(len, &mut reservation, "sequence snapshot")
+                .map_err(pyerr)?;
         items.extend(tuple.iter());
         if items.len() != len {
+            let actual = items.len();
+            drop(items);
+            drop(reservation);
             return Err(crate::errors::val_err(format!(
-                "tuple changed from {len} to {} rows during snapshot",
-                items.len()
+                "tuple changed from {len} to {actual} rows during snapshot",
             )));
         }
         Ok(Self {
@@ -88,11 +121,41 @@ impl<'py> SequenceSnapshot<'py> {
         })
     }
 
+    /// Snapshot an exact `PyTuple` carving its exact hold from an active `res`.
+    pub(crate) fn from_tuple_carved(
+        tuple: &Bound<'py, PyTuple>,
+        res: &mut MemoryReservation,
+    ) -> PyResult<Self> {
+        let len = tuple.len();
+        let mut items =
+            try_alloc_exact_vec::<Bound<'py, PyAny>>(len, res, "sequence snapshot")
+                .map_err(pyerr)?;
+        let bytes = (items.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Bound<'py, PyAny>>() as u128);
+        items.extend(tuple.iter());
+        if items.len() != len {
+            let actual = items.len();
+            drop(items);
+            res.shrink(bytes.min(u64::MAX as u128) as u64);
+            return Err(crate::errors::val_err(format!(
+                "tuple changed from {len} to {actual} rows during snapshot",
+            )));
+        }
+        let carved = res
+            .carve_retained(bytes.min(u64::MAX as u128) as u64, "sequence snapshot")
+            .map_err(pyerr)?;
+        Ok(Self {
+            items,
+            source: None,
+            _reservation: carved,
+        })
+    }
+
     /// Snapshot `obj` if it is an exact `PyList` or `PyTuple`.
     pub(crate) fn try_from_container_in(
         obj: &Bound<'py, PyAny>,
         source: &'static str,
-        budget: &volas_core::MemoryBudget,
+        budget: &MemoryBudget,
     ) -> PyResult<Option<Self>> {
         if let Ok(list) = obj.cast_exact::<PyList>() {
             return Self::from_list_in(list, source, budget).map(Some);
@@ -107,7 +170,7 @@ impl<'py> SequenceSnapshot<'py> {
         &self.items
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<Bound<'py, PyAny>>, volas_core::MemoryReservation) {
+    pub(crate) fn into_parts(self) -> (Vec<Bound<'py, PyAny>>, MemoryReservation) {
         (self.items, self._reservation)
     }
 
@@ -161,15 +224,10 @@ pub(crate) fn admit_cells(
     count: Option<usize>,
     size: usize,
     storage: &'static str,
-    budget: &volas_core::MemoryBudget,
-) -> PyResult<volas_core::MemoryReservation> {
+    budget: &MemoryBudget,
+) -> PyResult<MemoryReservation> {
     let count = count.unwrap_or(0);
-    crate::frame_budget::reserve_shared(
-        budget,
-        count,
-        count as u128 * size as u128,
-        storage,
-    )
+    crate::frame_budget::reserve_shared(budget, count, count as u128 * size as u128, storage)
 }
 
 /// The cells of the sequence `v` as a Python list, read one item at a time, their count
@@ -184,7 +242,7 @@ pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>, planned: Planned) -> PyResult<B
             let budget = planned.open_budget();
             listed_rows(v, Some(planned.rows()), planned.source(), &budget)
         }
-        None => listed_rows(v, declared_cells(v)?, "sequence", &volas_core::MemoryBudget::tracked()),
+        None => listed_rows(v, declared_cells(v)?, "sequence", &MemoryBudget::tracked()),
     }
 }
 
@@ -194,10 +252,14 @@ fn listed_rows<'py>(
     v: &Bound<'py, PyAny>,
     rows: Option<usize>,
     source: &str,
-    budget: &volas_core::MemoryBudget,
+    budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyList>> {
-    let storage = if v.is_instance_of::<numpy::PyUntypedArray>() { "NumPy values" } else { "column values" };
-    let mut _admitted = admit_cells(rows, LIST_SLOT, storage, budget)?;
+    let storage = if v.is_instance_of::<numpy::PyUntypedArray>() {
+        "NumPy values"
+    } else {
+        "column values"
+    };
+    let mut admitted = admit_cells(rows, LIST_SLOT, storage, budget)?;
     let list = PyList::empty(v.py());
     match rows {
         Some(rows) => {
@@ -207,7 +269,8 @@ fn listed_rows<'py>(
         }
         None => {
             for item in v.try_iter()? {
-                _admitted = admit_cells(Some(list.len() + 1), LIST_SLOT, storage, budget)?;
+                let target = ((list.len() + 1) as u128).saturating_mul(LIST_SLOT as u128);
+                crate::frame_budget::grow_reservation_to(&mut admitted, target, storage)?;
                 list.append(item?)?;
             }
         }
@@ -215,35 +278,33 @@ fn listed_rows<'py>(
     Ok(list)
 }
 
-/// Single-pass sequence intake: reads `rows` items from `v`, normalizes each cell via
-/// `held_cell`, holds a live [`volas_core::MemoryReservation`] across each append, and
-/// classifies it into `CellLayout` in the same pass so `Inspected::read` does not re-scan
-/// the resulting list.
+/// Single-pass sequence intake (AR7 §6.2): reads `rows` items from `v`, normalizes each
+/// cell via `held_cell`, grows the caller's single continuous live `envelope`
+/// [`MemoryReservation`] in place (zero drop-and-reacquire gap), and classifies cells into
+/// `CellLayout` in the same pass so `Inspected::read` does not re-scan the resulting list.
 pub(crate) fn held_rows_with_layout<'py>(
     v: &Bound<'py, PyAny>,
     rows: usize,
     source: &str,
     mode: volas_core::FloatNaNMode,
-    _budget: &volas_core::MemoryBudget,
-    mut reserve: impl FnMut(u128, u128) -> PyResult<volas_core::MemoryReservation>,
+    envelope: &mut MemoryReservation,
+    budget: &MemoryBudget,
+    mut grow: impl FnMut(&mut MemoryReservation, u128, u128) -> PyResult<()>,
 ) -> PyResult<(Bound<'py, PyList>, CellLayout<'py>, u128)> {
     let mut held = (rows as u128).saturating_mul(LIST_SLOT as u128);
     let mut min_payload = 0u128;
-    let mut peak_guard = Some(reserve(held, min_payload)?);
+    grow(envelope, held, min_payload)?;
     let list = PyList::empty(v.py());
-    let mut acc = cells::CellLayoutAccumulator::new(mode);
+    let mut acc = cells::CellLayoutAccumulator::new_in(mode, budget)?;
     for item in bounded_items(v, rows, source)? {
         let cell = crate::cell_scalar::held_cell(item?, |bytes, payload| {
             held = held.saturating_add(bytes);
             min_payload = min_payload.saturating_add(payload);
-            peak_guard = None;
-            peak_guard = Some(reserve(held, min_payload)?);
-            Ok(())
+            grow(envelope, held, min_payload)
         })?;
         acc.push(&cell)?;
         list.append(cell)?;
     }
-    drop(peak_guard);
     if list.len() != rows {
         return Err(crate::errors::val_err(format!(
             "{source} changed from {rows} to {} rows after admission",
@@ -279,7 +340,7 @@ where
 }
 
 /// The items of the Python sequence `obj`, each read as a fixed-size `Copy` value `T`
-/// (`storage` names them in a refusal) — [`sequence_with`] converting each item by its
+/// (`storage` names them in a refusal) — [`sequence_with_in`] converting each item by its
 /// own extraction. Heap-owning strings never go through single-pass extraction; use
 /// [`string_items`] or the `StrBuffer` column builders below so aliased UTF-8 bytes are
 /// summed and admitted before any copy.
@@ -287,8 +348,12 @@ pub(crate) fn sequence_items<'py, T: FromPyObjectOwned<'py> + Copy>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
 ) -> PyResult<Vec<T>> {
-    let read = |item: Bound<'py, PyAny>| Ok(ControlFlow::Continue(Some(item.extract::<T>().map_err(Into::into)?)));
-    sequence_with_in(obj, storage, &volas_core::MemoryBudget::tracked(), read).map(Option::unwrap_or_default)
+    let read = |item: Bound<'py, PyAny>| {
+        Ok(ControlFlow::Continue(Some(
+            item.extract::<T>().map_err(Into::into)?,
+        )))
+    };
+    sequence_with_in(obj, storage, &MemoryBudget::tracked(), read).map(Option::unwrap_or_default)
 }
 
 /// Whether `obj` is a binary buffer object (`bytes`, `bytearray`, or `memoryview`).
@@ -340,87 +405,108 @@ fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     // SAFETY: `obj` is a live Python object, borrowed for the call; the check runs no
     // Python code and cannot fail.
     if unsafe { pyo3::ffi::PySequence_Check(obj.as_ptr()) } == 0 {
-        return Err(pyo3::CastError::new(obj.as_borrowed(), PySequence::type_object(obj.py()).into_any()).into());
+        return Err(
+            pyo3::CastError::new(obj.as_borrowed(), PySequence::type_object(obj.py()).into_any())
+                .into(),
+        );
     }
     Ok(())
 }
 
 /// Iterate the Python sequence `obj` (refusing `str`, `bytes`, `bytearray`,
 /// `memoryview`, and non-sequences, without reserving by declared length).
-pub(crate) fn sequence_iter<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
+pub(crate) fn sequence_iter<'py>(
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
     sequence_check(obj)?;
     obj.try_iter()
 }
 
-/// The items of the Python sequence `obj` as `read` converts them into fixed-size `Copy`
-/// values, one at a time — no item is kept as a Python object — `storage` naming them in
-/// a refusal. `read` keeps an item (`Continue(Some)`), skips it (`Continue(None)`), or
-/// finds `obj` no sequence of what is read (`Break`: the result is `None`); its error
-/// propagates. Read like PyO3's `Vec<T>` extraction — a `str` is no sequence of
-/// characters, an object failing `PySequence_Check` is no sequence — but never trusting
-/// the declared length with memory:
-/// - the first item is read before the output is reserved; an exact list or tuple
-///   is snapshotted so item callbacks cannot change the objects being read;
-/// - a declared length ([`declared_len`]) whose slots would exceed the host's physical
-///   memory is refused with `MemoryError` before anything is reserved;
-/// - stable snapshots have an exact size; other sequences start with at most
-///   [`INITIAL_ITEMS`] and grow fallibly within the remaining budget.
-///
 /// Read the sequence while admitting its snapshot and output against the caller's
-/// remaining budget. The result's capacity belongs to the caller after the snapshot drops.
+/// remaining budget.
 pub(crate) fn sequence_with_in<'py, T: Copy>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
-    budget: &volas_core::MemoryBudget,
+    budget: &MemoryBudget,
+    read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
+) -> PyResult<Option<Vec<T>>> {
+    let mut res = budget.try_reserve(0, storage).map_err(pyerr)?;
+    sequence_with_funded(obj, storage, &mut res, budget, read)
+}
+
+/// Read the sequence into an exact-capacity `Vec<T>` funded on `res`, keeping its
+/// bytes charged on `res` on success so the caller can carve a retained hold.
+pub(crate) fn sequence_with_funded<'py, T: Copy>(
+    obj: &Bound<'py, PyAny>,
+    storage: &'static str,
+    res: &mut MemoryReservation,
+    budget: &MemoryBudget,
     read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
 ) -> PyResult<Option<Vec<T>>> {
     sequence_check(obj)?;
     if let Some(snapshot) = SequenceSnapshot::try_from_container_in(obj, "list", budget)? {
-        let result = sequence_values_in(
-            snapshot.items.iter().cloned().map(Ok), snapshot.items.len(), true,
-            storage, budget, read,
+        let result = sequence_values_funded(
+            snapshot.items.iter().cloned().map(Ok),
+            snapshot.items.len(),
+            true,
+            storage,
+            res,
+            read,
         )?;
         snapshot.check_source_unchanged()?;
         Ok(result)
     } else {
         let declared = declared_len(obj)?.unwrap_or(0);
-        sequence_values_in(obj.try_iter()?, declared, false, storage, budget, read)
+        sequence_values_funded(obj.try_iter()?, declared, false, storage, res, read)
     }
 }
 
-fn sequence_values_in<'py, T: Copy>(
+fn sequence_values_funded<'py, T: Copy>(
     items: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
     declared: usize,
     has_snapshot: bool,
     storage: &'static str,
-    budget: &volas_core::MemoryBudget,
+    res: &mut MemoryReservation,
     mut read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
 ) -> PyResult<Option<Vec<T>>> {
-    let mut values = Vec::new();
-    let mut out_guard: Option<volas_core::MemoryReservation> = None;
+    let mut values: Vec<T> = Vec::new();
+    let drop_values = |v: Vec<T>, res: &mut MemoryReservation| {
+        let bytes = (v.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+        drop(v);
+        res.shrink(bytes.min(u64::MAX as u128) as u64);
+    };
     for item in items {
-        let ControlFlow::Continue(item) = read(item?)? else { return Ok(None) };
-        if values.is_empty() && values.capacity() == 0 {
-            let initial = if has_snapshot { declared } else { declared.clamp(1, INITIAL_ITEMS) };
-            let decl_guard = crate::frame_budget::reserve_shared(
-                budget,
-                declared,
-                declared as u128 * size_of::<T>() as u128,
-                storage,
-            )?;
-            values = Vec::new();
-            crate::errors::reserve_exact_vec(&mut values, initial, storage)?;
-            if initial == declared {
-                out_guard = Some(decl_guard);
-            } else {
-                drop(decl_guard);
-                out_guard = Some(crate::frame_budget::reserve_shared(
-                    budget,
-                    initial,
-                    initial as u128 * size_of::<T>() as u128,
-                    storage,
-                )?);
+        let item = match item {
+            Ok(item) => item,
+            Err(err) => {
+                drop_values(values, res);
+                return Err(err);
             }
+        };
+        let item = match read(item) {
+            Ok(ControlFlow::Continue(item)) => item,
+            Ok(ControlFlow::Break(())) => {
+                drop_values(values, res);
+                return Ok(None);
+            }
+            Err(err) => {
+                drop_values(values, res);
+                return Err(err);
+            }
+        };
+        if values.is_empty() && values.capacity() == 0 {
+            let initial = if has_snapshot {
+                declared
+            } else {
+                declared.clamp(1, INITIAL_ITEMS)
+            };
+            let decl_bytes = (declared as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+            // Prove declared length fits before allocating `initial`.
+            if decl_bytes > 0 {
+                res.try_grow(decl_bytes, storage).map_err(pyerr)?;
+                res.shrink(decl_bytes.min(u64::MAX as u128) as u64);
+            }
+            values = try_alloc_exact_vec::<T>(initial, res, storage).map_err(pyerr)?;
         }
         let Some(item) = item else { continue };
         if values.len() == values.capacity() {
@@ -431,30 +517,20 @@ fn sequence_values_in<'py, T: Copy>(
             } else {
                 old.saturating_mul(2).max(min_capacity)
             };
-            let (new_capacity, grow_guard) = match crate::frame_budget::reserve_shared(
-                budget,
-                min_capacity,
-                target_capacity as u128 * size_of::<T>() as u128,
-                storage,
-            ) {
-                Ok(guard) => (target_capacity, guard),
-                Err(_) if !has_snapshot && target_capacity > min_capacity => {
-                    let guard = crate::frame_budget::reserve_shared(
-                        budget,
-                        min_capacity,
-                        min_capacity as u128 * size_of::<T>() as u128,
-                        storage,
-                    )?;
-                    (min_capacity, guard)
+            if let Err(err) = try_grow_exact_vec(&mut values, target_capacity, res, storage) {
+                if !has_snapshot && target_capacity > min_capacity {
+                    if let Err(err2) = try_grow_exact_vec(&mut values, min_capacity, res, storage) {
+                        drop_values(values, res);
+                        return Err(pyerr(err2));
+                    }
+                } else {
+                    drop_values(values, res);
+                    return Err(pyerr(err));
                 }
-                Err(err) => return Err(err),
-            };
-            crate::errors::reserve_exact_vec(&mut values, new_capacity - old, storage)?;
-            out_guard = Some(grow_guard);
+            }
         }
         values.push(item);
     }
-    drop(out_guard);
     Ok(Some(values))
 }
 
@@ -474,21 +550,16 @@ pub(crate) fn string_items(obj: &Bound<'_, PyAny>, storage: &'static str) -> PyR
     if obj.is_instance_of::<PyString>() {
         sequence_check(obj)?;
     }
-    let mut budget = volas_core::MemoryBudget::tracked();
+    let mut budget = MemoryBudget::tracked();
     string_items_in_budget(obj, &mut budget, 0, storage, |s| s)
 }
 
 /// The strings of `obj` — a list, a tuple, another sequence, or one `str` (a single
 /// label) — as `convert` keeps each, within the caller's `budget` beside `spare` more
-/// slots the caller fills: every string's UTF-8 bytes are counted from its code points
-/// (aliased strings per occurrence, no UTF-8 copy cached on any of them), the slots and
-/// text admitted against `budget` and charged to it, and only then each string copied,
-/// once, from its code points into the admitted Rust buffer. A sequence of no declared
-/// container type is read once into admitted handles first, each growth admitted
-/// (`role` names the storage in a refusal).
+/// slots the caller fills.
 pub(crate) fn string_items_in_budget<'py, T>(
     obj: &Bound<'py, PyAny>,
-    budget: &mut volas_core::MemoryBudget,
+    budget: &mut MemoryBudget,
     spare: usize,
     role: &'static str,
     convert: impl Fn(String) -> T,
@@ -498,13 +569,20 @@ pub(crate) fn string_items_in_budget<'py, T>(
 
 pub(crate) fn string_items_held<'py, T>(
     obj: &Bound<'py, PyAny>,
-    budget: &mut volas_core::MemoryBudget,
+    budget: &mut MemoryBudget,
     spare: usize,
     role: &'static str,
     convert: impl Fn(String) -> T,
-) -> PyResult<(Vec<T>, volas_core::MemoryReservation)> {
+) -> PyResult<(Vec<T>, MemoryReservation)> {
     if let Ok(text) = obj.cast::<PyString>() {
-        return budgeted_strings(1, budget, spare, role, || std::iter::once(text.clone().into_any()), convert);
+        return budgeted_strings(
+            1,
+            budget,
+            spare,
+            role,
+            || std::iter::once(text.clone().into_any()),
+            convert,
+        );
     }
     if let Ok(list) = obj.cast_exact::<PyList>() {
         return budgeted_strings(list.len(), budget, spare, role, || list.iter(), convert);
@@ -515,57 +593,65 @@ pub(crate) fn string_items_held<'py, T>(
     let items = sequence_iter(obj)?;
     let declared = declared_len(obj)?.unwrap_or(0);
     let slot = std::mem::size_of::<T>() as u128;
-    let handle = std::mem::size_of::<Bound<'_, PyAny>>() as u128;
     let mut utf8 = Utf8Counter::default();
     let mut held = 0u128;
     let mut handles: Vec<Bound<'py, PyAny>> = Vec::new();
-    let mut handles_guard: Option<volas_core::MemoryReservation> = None;
-    let mut output_guard: Option<volas_core::MemoryReservation> = None;
-    for item in items {
-        let item = item?;
-        let len = utf8.count(item.cast::<PyString>()?)? as u128;
-        held = held.saturating_add(len);
-        if handles.is_empty() {
-            let repeated = obj.cast::<numpy::PyUntypedArray>().ok().map_or(1, |array| {
-                use numpy::PyUntypedArrayMethods;
-                if array.len() > 1 && array.strides()[0] == 0 { array.len() } else { 1 }
-            });
-            // the declared length is refused at the shared string-slot price; each read
-            // item is then charged in full below
-            let declared_slot = std::mem::size_of::<String>() as u128;
-            let _decl = crate::frame_budget::reserve_in_budget(
-                budget,
-                declared,
-                (declared as u128).saturating_mul(declared_slot).saturating_add(len.saturating_mul(repeated as u128)),
-                role,
-            )?;
+    let mut handles_res = budget.try_reserve(0, role).map_err(pyerr)?;
+    let mut output_res = budget.try_reserve(0, role).map_err(pyerr)?;
+    let collect: PyResult<()> = (|| {
+        for item in items {
+            let item = item?;
+            let len = utf8.count(item.cast::<PyString>()?)? as u128;
+            held = held.saturating_add(len);
+            if handles.is_empty() {
+                let repeated = obj.cast::<numpy::PyUntypedArray>().ok().map_or(1, |array| {
+                    use numpy::PyUntypedArrayMethods;
+                    if array.len() > 1 && array.strides()[0] == 0 {
+                        array.len()
+                    } else {
+                        1
+                    }
+                });
+                let declared_slot = std::mem::size_of::<String>() as u128;
+                let decl_bytes = (declared as u128)
+                    .saturating_mul(declared_slot)
+                    .saturating_add(len.saturating_mul(repeated as u128));
+                crate::frame_budget::grow_reservation_to(&mut output_res, decl_bytes, role)?;
+            }
+            let count = handles.len() + 1;
+            let output = ((count + spare) as u128)
+                .saturating_mul(slot)
+                .saturating_add(held);
+            if count > handles.capacity() {
+                let capacity = count.max(handles.capacity().saturating_mul(2));
+                // Release pre-check output reservation so growth covers old + new handles.
+                output_res.try_resize(0, role).map_err(pyerr)?;
+                try_grow_exact_vec(&mut handles, capacity, &mut handles_res, role)
+                    .map_err(pyerr)?;
+            }
+            output_res.try_resize(output, role).map_err(pyerr)?;
+            handles.push(item);
         }
-        let count = handles.len() + 1;
-        let output = ((count + spare) as u128).saturating_mul(slot).saturating_add(held);
-        if count > handles.capacity() {
-            let capacity = count.max(handles.capacity().saturating_mul(2));
-            // Drop the previous output reservation so the growth peak holds
-            // resident handles + new handle buffer simultaneously.
-            drop(output_guard.take());
-            let next_handles = crate::frame_budget::reserve_in_budget(
-                budget,
-                count,
-                (capacity as u128).saturating_mul(handle),
-                role,
-            )?;
-            let additional = capacity - handles.len();
-            crate::errors::reserve_exact_vec(&mut handles, additional, role)?;
-            handles_guard = Some(next_handles);
-            output_guard = Some(crate::frame_budget::reserve_in_budget(budget, count, output, role)?);
-        } else {
-            drop(output_guard.take());
-            output_guard = Some(crate::frame_budget::reserve_in_budget(budget, count, output, role)?);
-        }
-        handles.push(item);
+        Ok(())
+    })();
+    if let Err(err) = collect {
+        drop(handles);
+        drop(output_res);
+        drop(handles_res);
+        return Err(err);
     }
-    drop(output_guard);
-    let result = budgeted_strings(handles.len(), budget, spare, role, || handles.iter().cloned(), convert);
-    drop(handles_guard);
+    drop(output_res);
+    let result = budgeted_strings(
+        handles.len(),
+        budget,
+        spare,
+        role,
+        || handles.iter().cloned(),
+        convert,
+    );
+    // Drop `handles` strictly BEFORE refunding `handles_res` (AR7 §5.2).
+    drop(handles);
+    drop(handles_res);
     result
 }
 
@@ -573,23 +659,29 @@ pub(crate) fn string_items_held<'py, T>(
 /// against `budget`, charge them, then copy each string once from its code points.
 fn budgeted_strings<'py, T, I: Iterator<Item = Bound<'py, PyAny>>>(
     count: usize,
-    budget: &mut volas_core::MemoryBudget,
+    budget: &mut MemoryBudget,
     spare: usize,
     role: &'static str,
     items: impl Fn() -> I,
     convert: impl Fn(String) -> T,
-) -> PyResult<(Vec<T>, volas_core::MemoryReservation)> {
+) -> PyResult<(Vec<T>, MemoryReservation)> {
     let capacity = count + spare;
     let mut utf8 = Utf8Counter::default();
-    let mut bytes = (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+    let mut str_bytes = 0u128;
     for item in items() {
-        bytes = bytes.saturating_add(utf8.count(item.cast::<PyString>()?)? as u128);
+        str_bytes = str_bytes.saturating_add(utf8.count(item.cast::<PyString>()?)? as u128);
     }
-    let guard = crate::frame_budget::reserve_in_budget(budget, capacity, bytes, role)?;
-    let mut out = Vec::new();
-    crate::errors::reserve_exact_vec(&mut out, capacity, role)?;
+    let mut guard = budget.try_reserve(str_bytes, role).map_err(pyerr)?;
+    let mut out = try_alloc_exact_vec::<T>(capacity, &mut guard, role).map_err(pyerr)?;
     for item in items() {
-        out.push(convert(code_point_copy(item.cast::<PyString>()?, role)?));
+        match code_point_copy(item.cast::<PyString>()?, role) {
+            Ok(s) => out.push(convert(s)),
+            Err(err) => {
+                drop(out);
+                drop(guard);
+                return Err(err);
+            }
+        }
     }
     Ok((out, guard))
 }

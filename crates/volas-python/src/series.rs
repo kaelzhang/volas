@@ -36,7 +36,7 @@ impl PySeries {
         crate::series_support::select_series_in(
             &self.inner,
             crate::frame_derive::RowSel::range(start, end),
-            &mut volas_core::MemoryBudget::tracked(),
+            &mut volas_core::budget::MemoryBudget::tracked(),
         )
     }
 
@@ -45,7 +45,13 @@ impl PySeries {
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PySeries> {
         col_to_series(
             &self.inner,
-            self.inner.data().fill_dir(forward).map_err(pyerr)?,
+            self.inner
+                .data()
+                .unary_funded(
+                    volas_core::UnaryOp::FillDir { forward },
+                    &volas_core::budget::MemoryBudget::tracked(),
+                )
+                .map_err(pyerr)?,
         )
     }
 }

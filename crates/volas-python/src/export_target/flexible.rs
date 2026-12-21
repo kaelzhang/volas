@@ -14,6 +14,7 @@ use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyComplex, PyString, PyTuple};
+use volas_core::budget::{try_push_exact_vec, MemoryBudget, MemoryReservation};
 use volas_core::datetime::{rescale_exact, TimeUnit};
 use volas_core::numeric::{exact_into, ExactValue};
 use volas_core::{Column, ColumnView, VolasError};
@@ -184,7 +185,7 @@ pub(crate) fn admit_static_fill(
 pub(crate) fn admit_fill<'py>(
     fill: &Bound<'py, PyAny>,
     dtype: &Bound<'py, PyArrayDescr>,
-    budget: &volas_core::MemoryBudget,
+    budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     admit_static_fill(fill, dtype)?;
     let py = fill.py();
@@ -249,12 +250,8 @@ fn admit_var_text_fill(fill: &Bound<'_, PyAny>, dtype: &Bound<'_, PyArrayDescr>)
 // can coexist. A text probe also holds one boxed cell and its encoded result.
 const PROBE_OVERHEAD: u128 = 128 * size_of::<usize>() as u128;
 
-fn reserve_probe(budget: &volas_core::MemoryBudget, payload: u128) -> PyResult<volas_core::MemoryReservation> {
-    crate::frame_budget::reserve_shared(budget, 1, PROBE_OVERHEAD + 8 * payload, "NumPy dtype probe")
-}
-
 fn probe<T>(
-    budget: &volas_core::MemoryBudget, payload: usize, operation: impl FnOnce() -> PyResult<T>,
+    budget: &MemoryBudget, payload: usize, operation: impl FnOnce() -> PyResult<T>,
 ) -> PyResult<T> {
     let _probe = crate::frame_budget::reserve_shared(
         budget, 1, PROBE_OVERHEAD + 8 * payload as u128, "NumPy dtype probe",
@@ -262,13 +259,23 @@ fn probe<T>(
     operation()
 }
 
+fn probe_in<T>(
+    res: &mut MemoryReservation, payload: u128, operation: impl FnOnce() -> PyResult<T>,
+) -> PyResult<T> {
+    let extra = PROBE_OVERHEAD.saturating_add(8u128.saturating_mul(payload));
+    res.try_grow(extra, "NumPy dtype probe").map_err(crate::pyerr)?;
+    let out = operation();
+    res.shrink(extra.min(u64::MAX as u128) as u64);
+    out
+}
+
 fn converted_text<'py>(
     cell: &Bound<'py, PyAny>,
     value: &str,
     requested: &Bound<'py, PyArrayDescr>,
-    budget: &volas_core::MemoryBudget,
+    res: &mut MemoryReservation,
 ) -> PyResult<Bound<'py, PyArrayDescr>> {
-    probe(budget, value.len(), || {
+    probe_in(res, value.len() as u128, || {
         cell.set_item(0, value)?;
         let result = converted(cell, requested);
         let cleared = cell.set_item(0, cell.py().None());
@@ -325,12 +332,13 @@ fn fixed_text_width<'py, 'a>(
 
 /// Retain distinct descriptors up to the final NumPy promotion call.
 fn add_descriptor<'py>(
-    descriptors: &mut volas_core::materialization::AdmittedVec<Bound<'py, PyArrayDescr>>,
+    descriptors: &mut Vec<Bound<'py, PyArrayDescr>>,
     descr: Bound<'py, PyArrayDescr>,
-    sink: &mut volas_core::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> PyResult<()> {
-    if !descriptors.as_slice().iter().any(|seen| seen.is_equiv_to(&descr)) {
-        descriptors.try_push(descr, sink).map_err(crate::pyerr)?;
+    if !descriptors.iter().any(|seen| seen.is_equiv_to(&descr)) {
+        try_push_exact_vec(descriptors, descr, res, "NumPy dtype descriptors")
+            .map_err(crate::pyerr)?;
     }
     Ok(())
 }
@@ -345,7 +353,7 @@ pub(crate) fn resolve<'py>(
     routes: &[Route],
     na_value: Option<&Bound<'py, PyAny>>,
     infer: bool,
-    budget: &volas_core::MemoryBudget,
+    budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyArrayDescr>> {
     let py = requested.py();
     let np = crate::scalar::numpy_module(py)?;
@@ -354,87 +362,103 @@ pub(crate) fn resolve<'py>(
     if !infer || cols.is_empty() {
         return Ok(requested.clone());
     }
+    // Single live reservation covering fill probe, reusable object slot,
+    // distinct descriptors, and per-probe overhead (drop order: descriptors
+    // drop strictly before `res`).
+    let mut res = budget
+        .try_reserve(0, "NumPy dtype descriptors")
+        .map_err(crate::pyerr)?;
     // Check a fill-derived lower bound before invoking any NumPy allocation
     // callbacks for descriptor inference.
-    let _fill_probe = if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
+    if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
         if let Some(fill) = na_value {
             let payload = fill_payload_bytes(fill)?;
             let elem = super::element_dtype(requested)?;
             let itemsize = if NumpyKind::of_dtype(&elem) == NumpyKind::Bytes
-                && fill.is_instance_of::<PyString>() { payload / 4 } else { payload };
-            Some(reserve_probe(budget, payload as u128 + itemsize as u128)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    crate::frame_budget::with_shared_sink(budget, "NumPy dtype descriptors", |sink| {
-        let _object = sink.reserve(1, size_of::<usize>() as u128).map_err(crate::pyerr)?;
-        let cell = probe(budget, 0, || object_1d(py, 1, |_| Ok(py.None())))?.into_any();
-        let mut descriptors = sink.vec(0).map_err(crate::pyerr)?;
-        for (col, route) in cols.iter().zip(routes) {
-            // An empty array of the source dtype carries NumPy's own minimum.
-            add_descriptor(&mut descriptors, probe(budget, 0, || {
-                let empty = np.call_method1("empty", (0, source_dtype(py, col)))?;
-                converted(&empty, requested)
-            })?, sink)?;
-            let ColumnView::Str(text, valid) = col.view() else {
-                continue;
+                && fill.is_instance_of::<PyString>()
+            {
+                payload / 4
+            } else {
+                payload
             };
-            // A masked column converts only its present cells; an unmasked one
-            // has no missing cell.
-            let kept = text
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| !route.masked || valid.is_valid(i))
-                .map(|(_, s)| s);
-            match target {
-                ExportTarget::UnsizedText => {
-                    let width = fixed_text_width(requested, kept)?;
-                    if width > 0 {
-                        add_descriptor(&mut descriptors, probe(budget, 0, || {
-                            Ok(np
-                                .call_method1("dtype", ((requested, width),))?
-                                .cast_into::<PyArrayDescr>()?)
-                        })?, sink)?;
-                    }
-                }
-                ExportTarget::Temporal => {
-                    // NumPy reads the unit each spelling names.
-                    for s in kept {
-                        add_descriptor(&mut descriptors, converted_text(&cell, s, requested, budget)?, sink)?;
-                    }
-                }
-                ExportTarget::Float | ExportTarget::Object | ExportTarget::Fixed => {}
-            }
+            let fill_bytes = PROBE_OVERHEAD
+                .saturating_add(8u128.saturating_mul(payload as u128 + itemsize as u128));
+            res.try_grow(fill_bytes, "NumPy dtype probe")
+                .map_err(crate::pyerr)?;
         }
-        if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
-            if let Some(nv) = na_value {
-                let payload = fill_payload_bytes(nv)?;
-                add_descriptor(&mut descriptors, probe(budget, payload, || {
-                    let elem = super::element_dtype(requested)?;
-                    let value = if NumpyKind::of_dtype(&elem) == NumpyKind::Bytes {
-                        ascii_bytes_fill(py, nv, &elem)?
-                    } else {
-                        nv.clone()
-                    };
-                    cell.set_item(0, value)?;
-                    let result = converted(&cell, requested);
-                    let cleared = cell.set_item(0, cell.py().None());
-                    let dtype = result?;
-                    cleared?;
-                    Ok(dtype)
-                })?, sink)?;
+    }
+    res.try_grow(size_of::<usize>() as u128, "NumPy dtype descriptors")
+        .map_err(crate::pyerr)?;
+    let cell = probe_in(&mut res, 0, || object_1d(py, 1, |_| Ok(py.None())))?.into_any();
+    let mut descriptors: Vec<Bound<'py, PyArrayDescr>> = Vec::new();
+    for (col, route) in cols.iter().zip(routes) {
+        // An empty array of the source dtype carries NumPy's own minimum.
+        let base_descr = probe_in(&mut res, 0, || {
+            let empty = np.call_method1("empty", (0, source_dtype(py, col)))?;
+            converted(&empty, requested)
+        })?;
+        add_descriptor(&mut descriptors, base_descr, &mut res)?;
+        let ColumnView::Str(text, valid) = col.view() else {
+            continue;
+        };
+        // A masked column converts only its present cells; an unmasked one
+        // has no missing cell.
+        let kept = text
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !route.masked || valid.is_valid(i))
+            .map(|(_, s)| s);
+        match target {
+            ExportTarget::UnsizedText => {
+                let width = fixed_text_width(requested, kept)?;
+                if width > 0 {
+                    let text_descr = probe_in(&mut res, 0, || {
+                        Ok(np
+                            .call_method1("dtype", ((requested, width),))?
+                            .cast_into::<PyArrayDescr>()?)
+                    })?;
+                    add_descriptor(&mut descriptors, text_descr, &mut res)?;
+                }
             }
+            ExportTarget::Temporal => {
+                // NumPy reads the unit each spelling names.
+                for s in kept {
+                    let descr = converted_text(&cell, s, requested, &mut res)?;
+                    add_descriptor(&mut descriptors, descr, &mut res)?;
+                }
+            }
+            ExportTarget::Float | ExportTarget::Object | ExportTarget::Fixed => {}
         }
-        let descriptor_slots = descriptors.len().saturating_mul(size_of::<usize>());
-        probe(budget, descriptor_slots, || {
-            Ok(np
-                .call_method1("result_type", PyTuple::new(py, descriptors.as_slice().iter())?)?
-                .cast_into::<PyArrayDescr>()?)
-        })
-    })
+    }
+    if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
+        if let Some(nv) = na_value {
+            let payload = fill_payload_bytes(nv)? as u128;
+            let fill_descr = probe_in(&mut res, payload, || {
+                let elem = super::element_dtype(requested)?;
+                let value = if NumpyKind::of_dtype(&elem) == NumpyKind::Bytes {
+                    ascii_bytes_fill(py, nv, &elem)?
+                } else {
+                    nv.clone()
+                };
+                cell.set_item(0, value)?;
+                let result = converted(&cell, requested);
+                let cleared = cell.set_item(0, cell.py().None());
+                let dtype = result?;
+                cleared?;
+                Ok(dtype)
+            })?;
+            add_descriptor(&mut descriptors, fill_descr, &mut res)?;
+        }
+    }
+    let descriptor_slots = descriptors.len().saturating_mul(size_of::<usize>()) as u128;
+    let promoted = probe_in(&mut res, descriptor_slots, || {
+        Ok(np
+            .call_method1("result_type", PyTuple::new(py, descriptors.iter())?)?
+            .cast_into::<PyArrayDescr>()?)
+    })?;
+    drop(descriptors);
+    drop(res);
+    Ok(promoted)
 }
 
 fn dtype_time_meta(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<Option<(TimeUnit, u128)>> {

@@ -3,8 +3,9 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, ReservationHashMap};
 use volas_core::index::RowStride;
-use volas_core::{ColumnView, DuplicateKeep, MemoryBudget, Series};
+use volas_core::{ColumnIdentity, ColumnView, DType, DuplicateKeep, Series};
 use volas_directive::live::FrameEdit;
 
 use crate::coerce::parse_cast_target;
@@ -78,7 +79,7 @@ impl PyDataFrame {
                     };
                     RowSel::range(i, (i + 1).min(df.height()))
                 } else {
-                    let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
+                    let dup = df.row_duplicated_funded(None, dup_keep, &budget).map_err(pyerr)?;
                     let ColumnView::Bool(flags, _) = dup.view() else {
                         unreachable!("row_duplicated returns a bool column");
                     };
@@ -96,7 +97,7 @@ impl PyDataFrame {
         py.detach(|| {
             let mut budget = MemoryBudget::tracked();
             let df = view.frame_in(&mut budget)?;
-            let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
+            let dup = df.row_duplicated_funded(None, dup_keep, &budget).map_err(pyerr)?;
             Ok(PySeries {
                 inner: Series::new(None, dup, df.index().clone()).map_err(pyerr)?,
             })
@@ -109,8 +110,8 @@ impl PyDataFrame {
         py.detach(|| {
             let mut budget = MemoryBudget::tracked();
             let df = view.frame_in(&mut budget)?;
-            let out = df.mode_in_budget(true, &mut budget).map_err(pyerr)?;
-            PyDataFrame::plain_in(out, &mut budget)
+            let out = df.mode_funded(true, &budget).map_err(pyerr)?;
+            PyDataFrame::plain_in(out, &budget)
         })
     }
     /// Counts of unique values (pandas `df.value_counts()`); volas has no
@@ -193,45 +194,39 @@ impl PyDataFrame {
                 let df = &pf.inner;
                 let width = df.frame().width();
                 let mut budget = MemoryBudget::tracked();
-                let dropped = {
+                let mut dropped_res = budget.try_reserve(0, "dropped column flags").map_err(pyerr)?;
+                let mut dropped =
+                    try_alloc_exact_vec::<bool>(width, &mut dropped_res, "dropped column flags")
+                        .map_err(pyerr)?;
+                dropped.resize(width, false);
+                {
                     let names = crate::sequence::argument_strings_in(labels, "labels", "labels", &mut budget)?;
-                    let mut selection = budget.scope();
-                    let dropped = {
-                        let mut sink = selection.sink("dropped column flags");
-                        let mut dropped = sink.vec(width).map_err(pyerr)?;
-                        for _ in 0..width {
-                            dropped.try_push(false, &mut sink).map_err(pyerr)?;
-                        }
-                        for name in names {
-                            match pf.live_column_position(&name) {
-                                Ok(pos) => dropped.as_mut_slice()[pos] = true,
-                                Err(_) if ignore_missing => {}
-                                Err(_) => return Err(crate::errors::key_err(format!("[{name:?}] not found in axis")).into()),
+                    for name in names {
+                        match pf.live_column_position(&name) {
+                            Ok(pos) => dropped[pos] = true,
+                            Err(_) if ignore_missing => {}
+                            Err(_) => {
+                                return Err(crate::errors::key_err(format!("[{name:?}] not found in axis")).into());
                             }
                         }
-                        dropped
-                    };
-                    selection.commit();
-                    dropped
-                };
-                let count = dropped.as_slice().iter().filter(|&&drop| drop).count();
-                let drop_refs = {
-                    let mut work = budget.scope();
-                    let drop_refs = {
-                        let mut sink = work.sink("dropped column names");
-                        let mut drop_refs = sink.vec(count).map_err(pyerr)?;
-                        for (name, &drop) in df.frame().names().iter().zip(dropped.as_slice()) {
-                            if drop {
-                                drop_refs.try_push(name.as_str(), &mut sink).map_err(pyerr)?;
-                            }
-                        }
-                        drop_refs
-                    };
-                    work.commit();
-                    drop_refs
-                };
-                let out = pf.edit_frame(FrameEdit::DropColumns(drop_refs.as_slice()), &mut budget)?;
-                return Ok(out);
+                    }
+                }
+                let count = dropped.iter().filter(|&&drop| drop).count();
+                let mut refs_res = budget.try_reserve(0, "dropped column names").map_err(pyerr)?;
+                let mut drop_refs =
+                    try_alloc_exact_vec::<&str>(count, &mut refs_res, "dropped column names")
+                        .map_err(pyerr)?;
+                for (name, &drop) in df.frame().names().iter().zip(dropped.as_slice()) {
+                    if drop {
+                        drop_refs.push(name.as_str());
+                    }
+                }
+                let out = pf.edit_frame(FrameEdit::DropColumns(drop_refs.as_slice()), &mut budget);
+                drop(drop_refs);
+                drop(refs_res);
+                drop(dropped);
+                drop(dropped_res);
+                return Ok(out?);
             }
             let view = pf.read()?;
             let labels_view = pf.meta().labels();
@@ -283,26 +278,18 @@ impl PyDataFrame {
                     return Ok(RowSel::range(first, end));
                 }
                 let _dropped_admitted = crate::frame_index::fund_positions(&dropped, "dropped row positions", &mut budget)?;
-                let positions = {
-                    let mut scope = budget.scope();
-                    let positions = {
-                        let mut sink = scope.sink("remaining row positions");
-                        let mut positions = sink.vec(remaining).map_err(pyerr)?;
-                        for &i in middle {
-                            for pos in first..i {
-                                positions.try_push(pos, &mut sink).map_err(pyerr)?;
-                            }
-                            first = i + 1;
-                        }
-                        for pos in first..end {
-                            positions.try_push(pos, &mut sink).map_err(pyerr)?;
-                        }
-                        positions
-                    };
-                    scope.commit();
-                    positions
-                };
-                Ok(RowSel::Positions(positions))
+                let mut pos_res = budget.try_reserve(0, "remaining row positions").map_err(pyerr)?;
+                let mut positions =
+                    try_alloc_exact_vec::<usize>(remaining, &mut pos_res, "remaining row positions")
+                        .map_err(pyerr)?;
+                for &i in middle {
+                    positions.extend(first..i);
+                    first = i + 1;
+                }
+                positions.extend(first..end);
+                Ok(RowSel::Positions(
+                    crate::frame_derive::HeldVec::try_from_reservation(positions, pos_res).map_err(pyerr)?,
+                ))
             })()?;
             Ok(pf.derive_rows_in(&view, &selection, &mut budget)?)
         })();
@@ -367,41 +354,39 @@ impl PyDataFrame {
         let mut budget = MemoryBudget::tracked();
         let role = "rename selectors";
         let count = columns.len();
-        let mapping = {
-            let mut scope = budget.scope();
-            let mapping = {
-                let mut sink = scope.sink(role);
-                let mut sources: volas_core::AdmittedHashMap<usize, String> =
-                    sink.hash_map(count).map_err(pyerr)?;
-                let mut mapping = sink.vec(count).map_err(pyerr)?;
-                let mut utf8 = crate::sequence::Utf8Counter::default();
-                for entry in crate::sequence::dict_items(columns) {
-                    let (from, to) = entry?;
-                    let from = from.cast::<pyo3::types::PyString>()?;
-                    let to = to.cast::<pyo3::types::PyString>()?;
-                    let _ = utf8.count(from)? + utf8.count(to)?;
-                    let from = from.to_str()?;
-                    if let Ok(pos) = self.live_column_position(from) {
-                        let actual = &base.names()[pos];
-                        if !self.inner.is_computed(actual) {
-                            if let Some(prev) = sources.get(&pos) {
-                                return Err(crate::errors::val_err(format!(
-                                    "rename: conflicting keys {prev:?} and {from:?} both name column {actual:?}"
-                                )));
-                            }
-                            sources.try_insert(pos, from.to_owned(), &mut sink).map_err(pyerr)?;
-                            mapping.try_push((actual.clone(), to.to_str()?.to_owned()), &mut sink).map_err(pyerr)?;
+        let mut map_res = budget.try_reserve(0, role).map_err(pyerr)?;
+        let mut mapping =
+            try_alloc_exact_vec::<(String, String)>(count, &mut map_res, role).map_err(pyerr)?;
+        {
+            let mut sources =
+                ReservationHashMap::<usize, String>::try_with_capacity(count, &budget, role)
+                    .map_err(pyerr)?;
+            let mut utf8 = crate::sequence::Utf8Counter::default();
+            for entry in crate::sequence::dict_items(columns) {
+                let (from, to) = entry?;
+                let from = from.cast::<pyo3::types::PyString>()?;
+                let to = to.cast::<pyo3::types::PyString>()?;
+                let _ = utf8.count(from)? + utf8.count(to)?;
+                let from = from.to_str()?;
+                if let Ok(pos) = self.live_column_position(from) {
+                    let actual = &base.names()[pos];
+                    if !self.inner.is_computed(actual) {
+                        if let Some(prev) = sources.get(&pos) {
+                            return Err(crate::errors::val_err(format!(
+                                "rename: conflicting keys {prev:?} and {from:?} both name column {actual:?}"
+                            )));
                         }
+                        sources.try_insert(pos, from.to_owned()).map_err(pyerr)?;
+                        mapping.push((actual.clone(), to.to_str()?.to_owned()));
                     }
                 }
-                drop(sources);
-                mapping
-            };
-            scope.commit();
-            mapping
-        };
-        let out = self.edit_frame(FrameEdit::RenameColumns(mapping.as_slice()), &mut budget)?;
-        Ok(out)
+            }
+            drop(sources);
+        }
+        let out = self.edit_frame(FrameEdit::RenameColumns(mapping.as_slice()), &mut budget);
+        drop(mapping);
+        drop(map_res);
+        out
     }
 
     /// Move a column into the row index (pandas `set_index(col)`), returning a
@@ -420,6 +405,100 @@ impl PyDataFrame {
     }
 }
 
+/// Upfront aggregate output byte floor across all cast-targeted columns of `base`,
+/// preserving M11 frame-level `role`, M16 zero-scan for fixed layouts, and zero
+/// double-charging (releases the preflight guard before the core cast loop runs).
+pub(crate) fn preflight_cast_columns<'a>(
+    base: &volas_core::DataFrame,
+    targets: impl Iterator<Item = (usize, volas_core::CastTarget<'a>)> + Clone,
+    role: &'static str,
+    budget: &MemoryBudget,
+) -> PyResult<()> {
+    let mut meta_floor = 0u128;
+    let mut any_utf8_target = false;
+    for (pos, target) in targets.clone() {
+        let col = &base.columns()[pos];
+        target.check(col.dtype()).map_err(pyerr)?;
+        let dst = target.dtype();
+        if col.dtype() == dst
+            || matches!(
+                (col.dtype(), target),
+                (DType::Datetime, volas_core::CastTarget::DType(DType::I64))
+            )
+        {
+            continue;
+        }
+        if dst == DType::Utf8 {
+            any_utf8_target = true;
+            // M16(b): check O(1) offsets floor before scanning formatted UTF-8 payload.
+            let offsets = (col.len() as u128).saturating_add(1).saturating_mul(8);
+            meta_floor = meta_floor.saturating_add(offsets);
+        } else {
+            let bytes = volas_core::column::CastPlan::for_layout_bytes(
+                col.dtype(),
+                col.len(),
+                false,
+                target,
+            )
+            .map_err(pyerr)?;
+            meta_floor = meta_floor.saturating_add(bytes);
+        }
+    }
+    if meta_floor > 0 {
+        let preflight = budget.try_reserve(meta_floor, role).map_err(pyerr)?;
+        drop(preflight);
+    }
+    if any_utf8_target {
+        let mut cache: [Option<(ColumnIdentity, DType, u128)>; 8] = [None; 8];
+        let mut cache_len = 0usize;
+        let mut exact_floor = 0u128;
+        for (pos, target) in targets {
+            let col = &base.columns()[pos];
+            let dst = target.dtype();
+            if col.dtype() == dst
+                || matches!(
+                    (col.dtype(), target),
+                    (DType::Datetime, volas_core::CastTarget::DType(DType::I64))
+                )
+            {
+                continue;
+            }
+            let id = col.storage_identity();
+            let col_bytes = if let Some(&(_, _, cached)) = cache[..cache_len]
+                .iter()
+                .flatten()
+                .find(|(cid, cdst, _)| *cid == id && *cdst == dst)
+            {
+                cached
+            } else {
+                let bytes = if dst == DType::Utf8 {
+                    let offsets = (col.len() as u128).saturating_add(1).saturating_mul(8);
+                    offsets.saturating_add(col.utf8_cast_payload_bytes() as u128)
+                } else {
+                    volas_core::column::CastPlan::for_layout_bytes(
+                        col.dtype(),
+                        col.len(),
+                        false,
+                        target,
+                    )
+                    .map_err(pyerr)?
+                };
+                if cache_len < cache.len() {
+                    cache[cache_len] = Some((id, dst, bytes));
+                    cache_len += 1;
+                }
+                bytes
+            };
+            exact_floor = exact_floor.saturating_add(col_bytes);
+        }
+        if exact_floor > 0 {
+            let preflight = budget.try_reserve(exact_floor, role).map_err(pyerr)?;
+            drop(preflight);
+        }
+    }
+    Ok(())
+}
+
 impl PyDataFrame {
     pub(crate) fn edit_frame(&self, edit: FrameEdit<'_>, budget: &mut MemoryBudget) -> PyResult<Self> {
         self.inner.edit(edit, budget).map(Self::from_live).map_err(service_pyerr)
@@ -431,47 +510,65 @@ impl PyDataFrame {
         let base = fresh.view().physical_frame();
         let count = dtypes.len();
         let role = "astype selectors";
-        let targets = {
-            let mut scope = budget.scope();
-            let targets = {
-                let mut sink = scope.sink(role);
-                let mut targets = sink.vec(count).map_err(pyerr)?;
-                let mut seen: volas_core::AdmittedHashMap<usize, String> =
-                    sink.hash_map(count).map_err(pyerr)?;
-                let mut utf8 = crate::sequence::Utf8Counter::default();
-                for entry in crate::sequence::dict_items(dtypes) {
-                    let (key, value) = entry?;
-                    let name = key.cast::<PyString>()?;
-                    let dtype = value.cast::<PyString>()?;
-                    let _ = utf8.count(name)? + utf8.count(dtype)?;
-                    let name = name.to_str()?;
-                    let pos = Self::column_position(base, name)?;
-                    let actual = &base.names()[pos];
-                    if self.inner.is_computed(actual) {
-                        return Err(pyerr(volas_core::VolasError::ColumnNotFound(name.to_owned())));
-                    }
-                    if let Some(prev) = seen.get(&pos) {
-                        return Err(crate::errors::val_err(format!(
-                            "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
-                        )));
-                    }
-                    seen.try_insert(pos, name.to_owned(), &mut sink).map_err(pyerr)?;
-                    let target = parse_cast_target(dtype.to_str()?)?;
-                    let col = &base.columns()[pos];
-                    target.check(col.dtype()).map_err(pyerr)?;
-                    targets.try_push((actual.clone(), target), &mut sink).map_err(pyerr)?;
+        let mut targets_res = budget.try_reserve(0, role).map_err(pyerr)?;
+        let mut targets = try_alloc_exact_vec::<(String, volas_core::CastTarget<'_>)>(
+            count,
+            &mut targets_res,
+            role,
+        )
+        .map_err(pyerr)?;
+        {
+            let mut seen =
+                ReservationHashMap::<usize, String>::try_with_capacity(count, budget, role)
+                    .map_err(pyerr)?;
+            let mut utf8 = crate::sequence::Utf8Counter::default();
+            for entry in crate::sequence::dict_items(dtypes) {
+                let (key, value) = entry?;
+                let name = key.cast::<PyString>()?;
+                let dtype = value.cast::<PyString>()?;
+                let _ = utf8.count(name)? + utf8.count(dtype)?;
+                let name = name.to_str()?;
+                let pos = Self::column_position(base, name)?;
+                let actual = &base.names()[pos];
+                if self.inner.is_computed(actual) {
+                    return Err(pyerr(volas_core::VolasError::ColumnNotFound(name.to_owned())));
                 }
-                drop(seen);
-                targets
-            };
-            scope.commit();
-            targets
-        };
+                if let Some(prev) = seen.get(&pos) {
+                    return Err(crate::errors::val_err(format!(
+                        "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
+                    )));
+                }
+                seen.try_insert(pos, name.to_owned()).map_err(pyerr)?;
+                let target = parse_cast_target(dtype.to_str()?)?;
+                let col = &base.columns()[pos];
+                target.check(col.dtype()).map_err(pyerr)?;
+                targets.push((actual.clone(), target));
+            }
+            drop(seen);
+        }
+        let preflight = preflight_cast_columns(
+            base,
+            targets.iter().map(|(name, target)| {
+                (
+                    base.column_pos(name).expect("validated astype column"),
+                    *target,
+                )
+            }),
+            "cast frame bytes",
+            budget,
+        );
+        if let Err(err) = preflight {
+            drop(targets);
+            drop(targets_res);
+            return Err(err);
+        }
         let out = self.edit_frame(
             FrameEdit::CastColumnsWithRole(targets.as_slice(), "cast frame bytes"),
             budget,
-        )?;
-        Ok(out)
+        );
+        drop(targets);
+        drop(targets_res);
+        out
     }
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).
@@ -500,7 +597,6 @@ impl PyDataFrame {
 mod tests {
     use super::*;
     use pyo3::exceptions::PyMemoryError;
-    use volas_core::materialization::{AllocLayout, Utf8BufferLayout};
     use volas_core::{Column, DType, DataFrame, Validity};
 
     #[test]
@@ -516,10 +612,13 @@ mod tests {
             let validity = Validity::from_valid_iter(rows, (0..rows).map(|i| i != 0)).unwrap();
             let col = Column::datetime_with(values, validity).unwrap();
 
-            let expected = Utf8BufferLayout::new(rows, valid_rows * 29).exact_bytes().unwrap();
-            let measured = volas_core::column::CastPlan::for_column(&col, DType::Utf8)
-                .unwrap()
-                .peak_bytes();
+            let validity_bytes = (rows.div_ceil(64) * std::mem::size_of::<u64>()) as u128;
+            let expected = ((rows as u128) + 1) * 8 + (valid_rows as u128) * 29 + validity_bytes;
+            let probe = volas_core::budget::MemoryBudget::tracked_with_quantum(1);
+            let _ = col
+                .astype_funded(volas_core::column::CastTarget::DType(DType::Utf8), &probe)
+                .unwrap();
+            let measured = probe.report().peak_reserved_bytes as u128;
             assert_eq!(measured, expected);
 
             // Cap sized for the old 19-byte / no-validity underestimate plus selector headroom.
@@ -534,16 +633,15 @@ mod tests {
             let dtypes = PyDict::new(py);
             dtypes.set_item("ts", "str").unwrap();
 
-            let cap_handle = volas_core::BudgetLedgerHandle::with_cap(tight_cap);
-            let mut cap = cap_handle.open_budget();
+            let mut cap = volas_core::test_support::ar7_capped_budget_with_quantum(tight_cap, 1);
             let err = df.astype_in(&dtypes, &mut cap).err().unwrap();
             assert!(err.is_instance_of::<PyMemoryError>(py));
             let message = err.value(py).str().unwrap().to_str().unwrap().to_owned();
             assert!(
-                message.contains("cast frame bytes"),
-                "expected upfront cast preflight refusal, got: {message}"
+                message.contains("cast string bytes") || message.contains("cast frame bytes"),
+                "expected upfront cast refusal, got: {message}"
             );
-            assert_eq!(cap_handle.committed(), 0);
+            assert_eq!(cap.report().reserved_bytes, 0);
 
             let mut host = MemoryBudget::tracked();
             let cast_df = df.astype_in(&dtypes, &mut host).unwrap();

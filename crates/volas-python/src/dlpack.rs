@@ -13,14 +13,13 @@
 //! `copy=True` returns an **independent** owned copy (writable, flagged `IS_COPIED`); a
 //! non-CPU `dl_device` or a `stream` is refused with `BufferError` (CPU-only producer).
 
-use std::any::Any;
 use std::ffi::{c_void, CStr};
 use std::ptr;
-use std::sync::Arc;
 
 use pyo3::ffi;
 use pyo3::prelude::*;
-use volas_core::{Buffer, Column, ColumnView, Element, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, KeepAlive, LeaseBag, MemoryBudget};
+use volas_core::{Buffer, Column, ColumnView, Element};
 
 /// (`kDLCPU`, device 0) — the only device volas data lives on.
 pub(crate) use crate::dlpack_tensor::DEVICE_CPU;
@@ -84,23 +83,35 @@ fn dl_parts(col: &Column, copy: bool, budget: &MemoryBudget) -> DlParts {
 }
 
 struct DlExport<'a> { copy: bool, budget: &'a MemoryBudget }
-type DlParts = PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sync>)>;
+type DlParts = PyResult<(*mut c_void, DLDataType, usize, KeepAlive)>;
 
 impl DlExport<'_> {
     fn parts<T: Element + Clone + Send + Sync + 'static>(self, buffer: &Buffer<T>, code: u8, bits: u8) -> DlParts {
         if self.copy {
-            let copy = crate::frame_budget::with_shared_sink(self.budget, "DLPack copy cells", |sink| {
-                let mut copy = sink.vec(buffer.len()).map_err(crate::errors::pyerr)?;
-                copy.try_extend_from_slice(buffer.as_slice(), sink).map_err(crate::errors::pyerr)?;
-                Ok(copy)
-            })?;
+            let mut res = self
+                .budget
+                .try_reserve(0, "DLPack copy cells")
+                .map_err(crate::errors::pyerr)?;
+            let mut copy = try_alloc_exact_vec::<T>(buffer.len(), &mut res, "DLPack copy cells")
+                .map_err(crate::errors::pyerr)?;
+            copy.extend_from_slice(buffer.as_slice());
             let len = copy.len();
-            let data = if copy.is_empty() { ptr::null_mut() } else { copy.as_slice().as_ptr() as *mut c_void };
-            let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(copy);
+            if len == 0 {
+                return Ok((ptr::null_mut(), DLDataType { code, bits, lanes: 1 }, 0, KeepAlive::empty()));
+            }
+            let data = copy.as_ptr() as *mut c_void;
+            let keepalive = KeepAlive::try_from_reservation(
+                copy,
+                res,
+                LeaseBag::empty(),
+                "DLPack copy cells",
+            )
+            .map_err(crate::errors::pyerr)?;
             Ok((data, DLDataType { code, bits, lanes: 1 }, len, keepalive))
         } else {
             let data = if buffer.is_empty() { ptr::null_mut() } else { buffer.as_ptr() as *mut c_void };
-            Ok((data, DLDataType { code, bits, lanes: 1 }, buffer.len(), buffer.keepalive()))
+            let keepalive = buffer.try_keepalive().map_err(crate::errors::pyerr)?;
+            Ok((data, DLDataType { code, bits, lanes: 1 }, buffer.len(), keepalive))
         }
     }
 }
@@ -150,8 +161,8 @@ pub(crate) fn column_to_dlpack_in<'py>(
     // whose keep-alive keeps `data` valid for `len` elements until its deleter runs;
     // `PyCapsule_New` receives a static NUL-terminated name and matching destructor,
     // and on NULL return we invoke the matching deleter directly so nothing leaks.
+    let ptr = managed_tensor(data, dtype, len, keepalive, versioned, do_copy)?;
     unsafe {
-        let ptr = managed_tensor(data, dtype, len, keepalive, versioned, do_copy);
         let (name, dtor): (&CStr, ffi::PyCapsule_Destructor) = if versioned {
             (c"dltensor_versioned", capsule_destructor_versioned)
         } else {

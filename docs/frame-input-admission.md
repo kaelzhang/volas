@@ -113,18 +113,28 @@ column. Inputs on a public route use that route's callbacks. Nullable `Series` a
 An untyped empty list, tuple, sequence or `range` given as `index=` is an empty integer
 index; an empty float or bool array is refused as labels by its dtype.
 
-One budget prices the frame: building each column while the inputs after it hold what
-they hold, building the index, and the cast of the columns built (a `dtype=` cast, or
-`to_datetime`'s ingestion: one cast target) — the frame is admitted at the most of them
-before its first column is built, and each column and the index is then built within
-what the frame leaves it. The cast is priced by the one rule an `astype` is (the
+One quantized memory budget prices the frame through a single live reservation
+envelope: building each column while the inputs after it hold what they hold,
+building the index, and the cast of the columns built (a `dtype=` cast, or
+`to_datetime`'s ingestion: one cast target) — the frame is admitted at the most
+of them before its first column is built, growing the live reservation as
+pending normalized cells are retained and carving retained holds into each
+materialized column and the index without releasing and reacquiring capacity
+between phases. The cast is priced by the one rule an `astype` is (the
 core's), for columns not yet built: a `dtype=str` of values the plan reads in place (a
 NumPy array of a width volas reads, an Arrow array, the cells of a list or tuple of
 numbers) at the exact text the cast's own formatter writes for them; of any other values
 at the most text their dtype formats to (a `float64` cell up to 327 bytes), any cell
 possibly missing. So a cast the host cannot hold beside the columns is refused before
-the first of them is built; the cast of the built columns is admitted again at its
-exact bytes.
+the first of them is built; the cast of the built columns executes directly on the
+live frame reservation.
+
+Unpickling (`DataFrame`, `Series`, `Row`) follows the same continuous-reservation
+model: cumulative index, columns, validity masks, and frame fields are admitted onto
+one live reservation before semantic validation and payload copying, and retained holds
+are carved directly from that reservation as buffers materialize. For `DataFrame`
+restoration, continuation transport bytes remain admitted across both frame decoding
+and live-state restoration until the transport is dropped.
 
 ## Building: the contract, verified
 

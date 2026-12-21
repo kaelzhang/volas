@@ -72,7 +72,7 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
                 crate::sequence::declared_cells(v)?,
                 8,
                 "NumPy values",
-                &volas_core::MemoryBudget::tracked(),
+                &volas_core::budget::MemoryBudget::tracked(),
             )?;
             let arr = array_fn.call0()?;
             if let Ok(array) = arr.cast::<PyUntypedArray>() {

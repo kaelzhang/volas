@@ -3,9 +3,9 @@
 
 
 use pyo3::prelude::*;
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
 use volas_core::column::selection::Keep;
-use volas_core::materialization::MemoryBudget;
-use volas_core::{BoolOp, CellKey, CmpOp, Column, DType, RankMethod, Series};
+use volas_core::{BoolOp, CellKey, CmpOp, Column, DType, MembershipInput, RankMethod, Series};
 
 use crate::cell_scalar::CellScalar;
 use crate::coerce::parse_cast_target;
@@ -31,9 +31,39 @@ impl PySeries {
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let mut budget = MemoryBudget::tracked();
         let out = crate::isin::with_membership(values, &mut budget, |inputs, budget| {
-            py.detach(|| self.inner.data().isin_many(inputs, budget))
+            py.detach(|| isin_inputs_funded(self.inner.data(), inputs, budget))
         })?;
         col_to_series(&self.inner, out)
+    }
+}
+
+fn clone_membership_input<'a>(input: &MembershipInput<'a>) -> MembershipInput<'a> {
+    match input {
+        MembershipInput::Column(col) => MembershipInput::Column(col),
+        MembershipInput::Values(vals) => MembershipInput::Values(vals),
+        MembershipInput::U64s { values, has_na } => MembershipInput::U64s {
+            values,
+            has_na: *has_na,
+        },
+    }
+}
+
+fn isin_inputs_funded(
+    col: &Column,
+    inputs: &[MembershipInput<'_>],
+    budget: &MemoryBudget,
+) -> volas_core::Result<Column> {
+    match inputs {
+        [] => col.isin_many_funded(MembershipInput::Values(&[]), budget),
+        [one] => col.isin_many_funded(clone_membership_input(one), budget),
+        [first, rest @ ..] => {
+            let mut acc = col.isin_many_funded(clone_membership_input(first), budget)?;
+            for next in rest {
+                let part = col.isin_many_funded(clone_membership_input(next), budget)?;
+                acc = acc.logical_funded(volas_core::Operand::Column(&part), BoolOp::Or, budget)?;
+            }
+            Ok(acc)
+        }
     }
 }
 
@@ -65,11 +95,9 @@ impl<'s, 'a, 'py> ReplacedCells<'s, 'a, 'py> {
     ) -> PyResult<Option<Column>> {
         let operand = self.operand;
         self.matched.get_or_try_init(dtype, || {
-            let cell = replaced_cell(operand, dtype, budget)?;
-            if let Some(cell) = &cell {
-                let mut scope = budget.scope();
-                cell.admit_storage_in(&mut scope).map_err(pyerr)?;
-                scope.commit();
+            let mut cell = replaced_cell(operand, dtype, budget)?;
+            if let Some(cell) = &mut cell {
+                cell.admit_on(budget, "replace operand").map_err(pyerr)?;
             }
             Ok(cell)
         }).cloned()
@@ -81,10 +109,8 @@ impl<'s, 'a, 'py> ReplacedCells<'s, 'a, 'py> {
     ) -> PyResult<Column> {
         let replacement = self.replacement;
         self.written.get_or_try_init(dtype, || {
-            let cell = replacement.write_in_budget(dtype, budget)?;
-            let mut scope = budget.scope();
-            cell.admit_storage_in(&mut scope).map_err(pyerr)?;
-            scope.commit();
+            let mut cell = replacement.write_in_budget(dtype, budget)?;
+            cell.admit_on(budget, "replace value").map_err(pyerr)?;
             Ok(cell)
         }).cloned()
     }
@@ -127,7 +153,7 @@ fn replaced_cell(
         let text = operand.text()?.expect("a text operand has text");
         return crate::sequence::repeated_str_column_in(text, 1, None, budget).map(Some);
     }
-    let mut sub = budget.ledger().open_budget();
+    let mut sub = budget.clone();
     operand.comparison_in(dtype, &mut sub).map(Some)
 }
 
@@ -181,19 +207,12 @@ impl PySeries {
             }
         };
         let mut budget = MemoryBudget::tracked();
-        let above = series_cmp_in(&self.inner, left, lo, &mut budget)?;
-        {
-            let mut scope = budget.scope();
-            above.admit_storage_in(&mut scope).map_err(pyerr)?;
-            scope.commit();
-        }
-        let below = series_cmp_in(&self.inner, right, hi, &mut budget)?;
-        {
-            let mut scope = budget.scope();
-            below.admit_storage_in(&mut scope).map_err(pyerr)?;
-            scope.commit();
-        }
-        let both = above.logical_in_budget(volas_core::Operand::Column(&below), BoolOp::And, &mut budget)
+        let mut above = series_cmp_in(&self.inner, left, lo, &mut budget)?;
+        above.admit_on(&budget, "between mask").map_err(pyerr)?;
+        let mut below = series_cmp_in(&self.inner, right, hi, &mut budget)?;
+        below.admit_on(&budget, "between mask").map_err(pyerr)?;
+        let both = above
+            .logical_funded(volas_core::Operand::Column(&below), BoolOp::And, &budget)
             .map_err(pyerr)?;
         col_to_series(&self.inner, both)
     }
@@ -221,13 +240,15 @@ impl PySeries {
         let planned = col
             .plan_replace(|i| replacement_key(col, i) == key, || cells.written(col.dtype(), &mut budget))
             .map_err(pyerr)??;
-        col_to_series(&self.inner, planned.run_in_budget(&mut budget).map_err(pyerr)?)
+        col_to_series(&self.inner, planned.run_funded(&budget).map_err(pyerr)?)
     }
 
     /// Linear interpolation across interior missing values (pandas
     /// `interpolate(method='linear')`); leading/trailing gaps stay missing.
     pub(crate) fn interpolate(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().interpolate(&mut MemoryBudget::tracked())).map_err(pyerr)?;
+        let data = py
+            .detach(|| self.inner.data().interpolate_funded_ar7(None, &MemoryBudget::tracked()))
+            .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
@@ -325,7 +346,7 @@ impl PySeries {
             .detach(|| {
                 self.inner
                     .data()
-                    .unary_in_budget(volas_core::UnaryOp::Shift { n }, &mut MemoryBudget::tracked())
+                    .unary_funded(volas_core::UnaryOp::Shift { n }, &MemoryBudget::tracked())
             })
             .map_err(pyerr)?;
         col_to_series(&self.inner, data)
@@ -345,7 +366,7 @@ impl PySeries {
             .detach(|| {
                 self.inner
                     .data()
-                    .unary_in_budget(volas_core::UnaryOp::Diff { n }, &mut MemoryBudget::tracked())
+                    .unary_funded(volas_core::UnaryOp::Diff { n }, &MemoryBudget::tracked())
             })
             .map_err(pyerr)?;
         col_to_series(&self.inner, data)
@@ -370,13 +391,13 @@ impl PySeries {
 
     /// Identify valid IEEE NaN cells.
     pub(crate) fn isnan(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().isnan_in_budget(&mut MemoryBudget::tracked())).map_err(pyerr)?;
+        let data = py.detach(|| self.inner.data().isnan_funded(&MemoryBudget::tracked())).map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
     /// Identify valid finite cells.
     pub(crate) fn isfinite(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let data = py.detach(|| self.inner.data().isfinite_in_budget(&mut MemoryBudget::tracked())).map_err(pyerr)?;
+        let data = py.detach(|| self.inner.data().isfinite_funded(&MemoryBudget::tracked())).map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }
 
@@ -384,12 +405,16 @@ impl PySeries {
     pub(crate) fn fill_nan(&self, value: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let col = self.inner.data();
         let fill = Fill::of(Some(value), &self.inner)?;
-        let mut budget = MemoryBudget::tracked();
+        let budget = MemoryBudget::tracked();
         let data = match fill {
-            Fill::Na => col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget).map_err(pyerr)?,
-            Fill::Series(other) => col.fill_nan_in_budget(volas_core::Replacement::Aligned(&other), &mut budget).map_err(pyerr)?,
+            Fill::Na => crate::series_support::fill_nan_selection_funded(
+                col, volas_core::Replacement::Missing, &budget,
+            ).map_err(pyerr)?,
+            Fill::Series(other) => crate::series_support::fill_nan_selection_funded(
+                col, volas_core::Replacement::Aligned(&other), &budget,
+            ).map_err(pyerr)?,
             Fill::Scalar(scalar) => scalar.with_replacement(col.dtype(), |replacement| {
-                col.fill_nan_in_budget(replacement, &mut budget).map_err(pyerr)
+                crate::series_support::fill_nan_selection_funded(col, replacement, &budget).map_err(pyerr)
             })?,
         };
         col_to_series(&self.inner, data)
@@ -423,9 +448,9 @@ impl PySeries {
     pub(crate) fn isna(&self, py: Python<'_>) -> PyResult<PySeries> {
         let data = py
             .detach(|| {
-                self.inner.data().unary_in_budget(
+                self.inner.data().unary_funded(
                     volas_core::UnaryOp::NaMask { present: false },
-                    &mut MemoryBudget::tracked(),
+                    &MemoryBudget::tracked(),
                 )
             })
             .map_err(pyerr)?;
@@ -436,9 +461,9 @@ impl PySeries {
     pub(crate) fn notna(&self, py: Python<'_>) -> PyResult<PySeries> {
         let data = py
             .detach(|| {
-                self.inner.data().unary_in_budget(
+                self.inner.data().unary_funded(
                     volas_core::UnaryOp::NaMask { present: true },
-                    &mut MemoryBudget::tracked(),
+                    &MemoryBudget::tracked(),
                 )
             })
             .map_err(pyerr)?;
@@ -447,7 +472,7 @@ impl PySeries {
 
     /// Drop NA elements (carries their index labels with them).
     pub(crate) fn dropna(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let inner = py.detach(|| self.inner.drop_missing(&mut MemoryBudget::tracked())).map_err(pyerr)?;
+        let inner = py.detach(|| self.inner.drop_missing_funded(&MemoryBudget::tracked())).map_err(pyerr)?;
         Ok(PySeries { inner })
     }
 
@@ -455,8 +480,8 @@ impl PySeries {
     /// `'datetime64[ns]'` / ...), pandas `astype`.
     pub(crate) fn astype(&self, py: Python<'_>, dtype: &str) -> PyResult<PySeries> {
         let target = parse_cast_target(dtype)?;
-        let mut budget = MemoryBudget::tracked();
-        let col = py.detach(|| self.inner.data().astype_in_budget(target, &mut budget)).map_err(pyerr)?;
+        let budget = MemoryBudget::tracked();
+        let col = py.detach(|| self.inner.data().astype_funded(target, &budget)).map_err(pyerr)?;
         Ok(PySeries {
             inner: Series::new(self.inner.name().map(str::to_owned), col, self.inner.index().clone()).map_err(pyerr)?,
         })
@@ -522,9 +547,9 @@ impl PySeries {
         let decimals = decimals.0;
         let data = py
             .detach(|| {
-                self.inner.data().unary_in_budget(
+                self.inner.data().unary_funded(
                     volas_core::UnaryOp::Round { decimals },
-                    &mut MemoryBudget::tracked(),
+                    &MemoryBudget::tracked(),
                 )
             })
             .map_err(pyerr)?;
@@ -542,9 +567,9 @@ impl PySeries {
         // datetime order. The rank VALUES are always float64 (pandas).
         let data = py
             .detach(|| {
-                self.inner.data().unary_in_budget(
+                self.inner.data().unary_funded(
                     volas_core::UnaryOp::Rank { method, ascending, pct },
-                    &mut MemoryBudget::tracked(),
+                    &MemoryBudget::tracked(),
                 )
             })
             .map_err(pyerr)?;
@@ -557,7 +582,7 @@ impl PySeries {
             .detach(|| {
                 self.inner
                     .data()
-                    .unary_in_budget(volas_core::UnaryOp::Abs, &mut MemoryBudget::tracked())
+                    .unary_funded(volas_core::UnaryOp::Abs, &MemoryBudget::tracked())
             })
             .map_err(pyerr)?;
         col_to_series(&self.inner, data)
@@ -577,9 +602,9 @@ impl PySeries {
         let (lower, upper) = crate::convert::clip_limits(lower, upper, || data.dtype() == volas_core::DType::Bool)?;
         let out = py
             .detach(|| {
-                data.unary_in_budget(
+                data.unary_funded(
                     volas_core::UnaryOp::Clip { lower, upper },
-                    &mut MemoryBudget::tracked(),
+                    &MemoryBudget::tracked(),
                 )
             })
             .map_err(pyerr)?;
@@ -702,15 +727,35 @@ impl PySeries {
             .detach(|| {
                 self.inner
                     .data()
-                    .cumulatively_reduce(operation, options, &mut MemoryBudget::tracked())
+                    .cumulatively_reduce_funded(operation, options, &MemoryBudget::tracked())
             })
             .map_err(pyerr)?;
         col_to_series(&self.inner, result)
     }
 
-    fn math_transform(&self, py: Python<'_>, map: impl Fn(f64) -> f64 + Send) -> PyResult<PySeries> {
+    fn math_transform(&self, py: Python<'_>, map: impl Fn(f64) -> f64 + Send + Sync) -> PyResult<PySeries> {
         let data = py
-            .detach(|| self.inner.data().math_transform(map, &mut MemoryBudget::tracked()))
+            .detach(|| {
+                let col = self.inner.data();
+                col.require_numeric()?;
+                col.check_f64_domain("a math transform")?;
+                let budget = MemoryBudget::tracked();
+                let mut res = budget.try_reserve(0, "math transform bytes")?;
+                let mut out =
+                    try_alloc_exact_vec::<f64>(col.len(), &mut res, "math transform bytes")?;
+                for i in 0..col.len() {
+                    let v = if col.is_valid(i) { map(col.get_f64(i)) } else { 0.0 };
+                    out.push(v);
+                }
+                let bytes = (out.capacity() as u128)
+                    .saturating_mul(std::mem::size_of::<f64>() as u128)
+                    .min(u64::MAX as u128) as u64;
+                let carved = res.carve_retained(bytes, "math transform bytes")?;
+                let buf = volas_core::Buffer::try_from_vec_with_reservation(out, carved)?;
+                let mut validity = col.validity().clone();
+                validity.admit_on(&budget, "math transform bytes")?;
+                Column::from_f64_buffer(buf, validity)
+            })
             .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }

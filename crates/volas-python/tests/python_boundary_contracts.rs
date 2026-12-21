@@ -2,16 +2,20 @@
 //! - `DuplicateIndexLabel::detail()` carries no redundant `"value error: "` prefix.
 //! - `DuplicateKeep::from_name("none")` is accepted alongside `"first"` / `"last"`.
 //! - Arrow text export flows through `volas-arrow` under a `MemoryBudget` and refunds on drop.
-//! - DLPack copy allocations via `AllocSink::vec` obey `MemoryBudget` and refund on drop.
+//! - DLPack copy allocations via AR7 `MemoryReservation` obey `MemoryBudget` and refund on drop.
 //! - `ContinuationIndexKind` and `VisibleView` provide typed boundaries without raw wire tags or offsets.
 
 mod support;
 
-use support::{assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget};
-use volas_core::materialization::{
-    AllocLayout, AllocPlan, BufferLayout, ExternalLayout, Utf8BufferLayout,
+use support::{
+    ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
+    assert_ar7_reclaimed,
 };
-use volas_core::{Column, DataFrame, DuplicateKeep, Index, IndexKind, StrBufferBuilder, Validity, VolasError};
+use volas_core::budget::{try_alloc_exact_vec, FundedStrBuilder, MemoryBudget};
+use volas_core::{
+    Buffer, Column, DataFrame, DuplicateKeep, Index, IndexKind, StrBufferBuilder, Validity,
+    VolasError,
+};
 use volas_directive::live::{ContinuationIndexKind, LiveFrame, VisRow};
 
 #[test]
@@ -44,38 +48,36 @@ fn arrow_text_export_runs_through_volas_arrow_and_refunds_budget() {
     builder.push("beta");
     let validity = Validity::from_valid_iter(3, [true, false, true]).unwrap();
     let col = Column::from_str_buffer(builder.finish(), validity).unwrap();
-    let (handle, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     let exported = volas_arrow::column_to_c_data_in(&col, &mut budget).unwrap();
     drop(exported);
-    assert_eq!(handle.report().committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn dlpack_copy_sink_obeys_memory_budget_and_refunds_on_drop() {
-    let (tight_handle, mut tight) = capped_budget(64);
+    let tight = ar7_capped_budget_with_quantum(64, 1);
     {
-        let mut scope = tight.scope();
-        let mut sink = scope.sink("DLPack copy cells");
-        let err = sink.vec::<f64>(1024).unwrap_err();
+        let mut res = tight.try_reserve(0, "DLPack copy cells").unwrap();
+        let err = try_alloc_exact_vec::<f64>(1024, &mut res, "DLPack copy cells").unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
     }
-    assert_eq!(tight_handle.report().committed_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
+    assert_eq!(tight.report().reserved_bytes, 0);
 
-    let (ample_handle, mut ample) = tracked_budget();
+    let ample = MemoryBudget::tracked_with_quantum(1);
     let buf = {
-        let mut scope = ample.scope();
-        let buf = {
-            let mut sink = scope.sink("DLPack copy cells");
-            let mut buf = sink.vec::<f64>(16).unwrap();
-            buf.try_extend_from_slice(&[1.5; 16], &mut sink).unwrap();
-            buf
-        };
-        scope.commit();
-        buf
+        let mut res = ample.try_reserve(0, "DLPack copy cells").unwrap();
+        let mut vec = try_alloc_exact_vec::<f64>(16, &mut res, "DLPack copy cells").unwrap();
+        vec.extend_from_slice(&[1.5; 16]);
+        let bytes = (vec.capacity() * std::mem::size_of::<f64>()) as u64;
+        let carved = res.carve_retained(bytes, "DLPack copy cells").unwrap();
+        Buffer::try_from_vec_with_reservation(vec, carved).unwrap()
     };
-    assert!(ample_handle.report().committed_bytes > 0);
+    assert!(ample.report().reserved_bytes > 0);
     drop(buf);
-    assert_reclaimed(&ample_handle, 16 * std::mem::size_of::<f64>() as u128);
+    assert_eq!(ample.report().reserved_bytes, 0);
+    assert_ar7_reclaimed(&ample, (16 * std::mem::size_of::<f64>()) as u64);
 }
 
 #[test]
@@ -113,8 +115,8 @@ fn multi_column_unary_transforms_enforce_shared_memory_budget() {
     .unwrap();
 
     // Each column is >30% of the cap (cap fits 2 columns, not 4).
-    let per_col = BufferLayout::<f64>::new(ROWS).exact_bytes().unwrap();
-    let tight_cap = (per_col * 2) as u64;
+    let per_col = (ROWS * std::mem::size_of::<f64>()) as u64;
+    let tight_cap = per_col * 2;
 
     let ops = [
         UnaryOp::Clip {
@@ -131,12 +133,8 @@ fn multi_column_unary_transforms_enforce_shared_memory_budget() {
     ];
 
     for op in ops {
-        let (tight_handle, mut tight) = capped_budget(tight_cap);
-        let res = {
-            let mut scope = tight.scope();
-            let mut sink = scope.sink("unary frame op");
-            df.map_columns_in(&mut sink, |_, col, sink| col.unary_in(op, sink))
-        };
+        let tight = ar7_capped_budget_with_quantum(tight_cap, 1);
+        let res = df.map_columns_funded(&tight, |_, col, b| col.unary_funded(op, b));
         let err = match res {
             Err(e) | Ok(Err(e)) => e,
             Ok(Ok(_)) => panic!("expected Memory refusal for {op:?} under tight cap {tight_cap}"),
@@ -145,52 +143,37 @@ fn multi_column_unary_transforms_enforce_shared_memory_budget() {
             matches!(err, VolasError::Memory(_)),
             "expected VolasError::Memory for {op:?}, got {err:?}"
         );
-        assert_eq!(tight_handle.report().committed_bytes, 0);
+        assert!(tight.report().refusal_count >= 1);
+        assert_eq!(tight.report().reserved_bytes, 0);
 
-        let (ample_handle, mut ample) = tracked_budget();
-        let cols = {
-            let mut scope = ample.scope();
-            let cols = {
-                let mut sink = scope.sink("unary frame op");
-                df.map_columns_in(&mut sink, |_, col, sink| col.unary_in(op, sink))
-                    .unwrap()
-                    .unwrap()
-            };
-            scope.commit();
-            cols
-        };
-        assert_eq!(cols.len(), 4);
-        drop(cols);
-        assert_reclaimed(&ample_handle, per_col * 4);
+        let ample = MemoryBudget::tracked_with_quantum(1);
+        let out_df = df
+            .map_columns_funded(&ample, |_, col, b| col.unary_funded(op, b))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out_df.width(), 4);
+        drop(out_df);
+        assert_eq!(ample.report().reserved_bytes, 0);
+        assert_ar7_reclaimed(&ample, per_col * 4);
     }
 }
 
 #[test]
 fn python_ingress_and_html_hold_reservations_under_cap() {
     let cap = 2048u64;
-    let (handle, mut budget) = capped_budget(cap);
-    let prior = {
-        let mut scope = budget.scope();
-        let guard = {
-            let mut sink = scope.sink("existing committed bytes");
-            sink.reserve(1, 1536).unwrap()
-        };
-        scope.commit();
-        guard
-    };
-    assert_eq!(handle.committed(), 1536);
+    let budget = ar7_capped_budget_with_quantum(cap, 1);
+    let prior = budget.try_reserve(1536, "existing committed bytes").unwrap();
+    assert_eq!(budget.report().reserved_bytes, 1536);
 
-    // Any additional reservation whose committed + next > limit must be refused even when next < limit.
-    {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("formatted HTML");
-        let err = sink.reserve(1, 1024).unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)), "expected Memory refusal, got {err:?}");
-    }
-    assert_eq!(handle.committed(), 1536);
+    // Any additional reservation whose reserved + next > limit must be refused even when next < limit.
+    let err = budget.try_reserve(1024, "formatted HTML").unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory refusal, got {err:?}");
+    assert!(budget.report().refusal_count >= 1);
+    assert_eq!(budget.report().reserved_bytes, 1536);
 
     drop(prior);
-    assert_reclaimed(&handle, 1536);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert_ar7_reclaimed(&budget, 1536);
 }
 
 #[test]
@@ -199,40 +182,27 @@ fn frame_budget_holds_pending_guard_mid_build() {
     // shared ledger while the active column builds, so simultaneous peak
     // `pending + active` is enforced without a TOCTOU drop gap.
     const ROWS: usize = 256;
-    let col_bytes = BufferLayout::<f64>::new(ROWS).exact_bytes().unwrap();
-    let cap = (col_bytes * 2 - 1) as u64;
-    let (handle, mut budget) = capped_budget(cap);
+    let col_bytes = (ROWS * std::mem::size_of::<f64>()) as u64;
+    let cap = col_bytes * 2 - 1;
+    let budget = ar7_capped_budget_with_quantum(cap, 1);
 
-    let pending = {
-        let mut plan = AllocPlan::empty();
-        let tok = plan
-            .output(ExternalLayout::new(ROWS, col_bytes))
-            .unwrap();
-        let mut scope = budget.scope();
-        let funded = plan.fund(&mut scope, "frame input bytes", ROWS).unwrap();
-        let guard = funded.alloc(tok).unwrap();
-        drop(funded);
-        scope.commit();
-        guard
-    };
-    assert_eq!(handle.committed(), col_bytes);
+    let pending = budget.try_reserve(u128::from(col_bytes), "frame input bytes").unwrap();
+    assert_eq!(budget.report().reserved_bytes, col_bytes);
 
     // Building the active column while `pending` is held must refuse under 2x - 1.
     {
-        let mut plan = AllocPlan::empty();
-        let _tok = plan.output(BufferLayout::<f64>::new(ROWS)).unwrap();
-        let mut scope = budget.scope();
-        let err = plan
-            .fund(&mut scope, "frame input bytes", ROWS)
-            .unwrap_err();
+        let mut res = budget.try_reserve(0, "frame input bytes").unwrap();
+        let err = try_alloc_exact_vec::<f64>(ROWS, &mut res, "frame input bytes").unwrap_err();
         assert!(
             matches!(err, VolasError::Memory(_)),
             "expected Memory refusal while pending guard is held, got {err:?}"
         );
     }
-    assert_eq!(handle.committed(), col_bytes);
+    assert!(budget.report().refusal_count >= 1);
+    assert_eq!(budget.report().reserved_bytes, col_bytes);
     drop(pending);
-    assert_reclaimed(&handle, col_bytes);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert_ar7_reclaimed(&budget, col_bytes);
 }
 
 #[test]
@@ -242,21 +212,38 @@ fn planned_source_admit_cells_and_text_refuse_under_tight_cap() {
     const ROWS: usize = 128;
     const PAYLOAD: usize = 1024;
     let held_slots = (ROWS * std::mem::size_of::<usize>()) as u128;
-    assert_exact_cap_boundary(|budget| {
-        let mut plan = AllocPlan::empty();
-        let held_tok = plan.scratch(ExternalLayout::new(ROWS, held_slots))?;
-        let text_tok = plan.output(Utf8BufferLayout::new(ROWS, PAYLOAD))?;
-        let mut scope = budget.scope();
-        let funded = plan.fund(&mut scope, "str values", ROWS)?;
-        let _held = funded.alloc_scratch(held_tok)?;
-        let mut builder = funded.alloc(text_tok)?;
+    let run = |budget: &MemoryBudget| -> volas_core::Result<volas_core::StrBuffer> {
+        let _held = budget.try_reserve(held_slots, "str values")?;
+        let mut res = budget.try_reserve(0, "str values")?;
+        let mut builder = FundedStrBuilder::try_with_capacity(ROWS, PAYLOAD, &mut res)?;
         for _ in 0..ROWS {
-            builder.push("abcdefgh")?;
+            builder.try_push("abcdefgh")?;
         }
         let buf = builder.finish()?;
         drop(_held);
-        drop(funded);
-        scope.commit();
+        drop(res);
         Ok(buf)
-    });
+    };
+
+    let track = MemoryBudget::tracked_with_quantum(1);
+    let buf = run(&track).unwrap();
+    let peak = track.report().peak_reserved_bytes;
+    assert_eq!(buf.len(), ROWS);
+    drop(buf);
+    assert_eq!(track.report().reserved_bytes, 0);
+    assert_ar7_reclaimed(&track, peak);
+
+    let exact = ar7_capped_budget_with_quantum(peak, 1);
+    let exact_buf = run(&exact).unwrap();
+    assert_eq!(exact_buf.len(), ROWS);
+    drop(exact_buf);
+    assert_eq!(exact.report().reserved_bytes, 0);
+    assert_ar7_cap_bounded(&exact);
+    assert_ar7_reclaimed(&exact, peak);
+
+    let tight = ar7_capped_budget_with_quantum(peak - 1, 1);
+    let err = run(&tight).unwrap_err();
+    assert!(tight.is_explicit_cap_refusal(&err));
+    assert!(tight.report().refusal_count >= 1);
+    assert_eq!(tight.report().reserved_bytes, 0);
 }

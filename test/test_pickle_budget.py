@@ -525,7 +525,7 @@ MEMORY_BEFORE_SHAPE_CASES = [
         """
 st = dict(volas.DataFrame({'a': [1.0, 2.0]})['a'].__reduce__()[1][0])
 st['column'] = ('float64', F, None)
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -533,7 +533,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
         """
 st = dict(volas.DataFrame({'a': [1, 2]})['a'].__reduce__()[1][0])
 st['column'] = ('int64', np.array([1], dtype=np.int64), M)
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -541,7 +541,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
         """
 st = dict(volas.DataFrame({'a': ['x', 'y']})['a'].__reduce__()[1][0])
 st['column'] = ('str', Lying('a'), None)
-run_expect(st, MemoryError, f'cannot reserve {N_SEQ} pickle strings', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve pickle strings: {N_SEQ * np.dtype(np.intp).itemsize} bytes requested', roundtrip=False)
 text = 'a' * 4_000_000
 n = host_bytes() // len(text) + 2
 st['column'] = ('str', [text] * n, None)
@@ -553,7 +553,7 @@ run_expect(st, MemoryError, 'physical memory', roundtrip=False)
         """
 st = dict(volas.DataFrame({'a': [1.0, 2.0]}, index=[10, 20])['a'].__reduce__()[1][0])
 st['index'] = dict(st['index'], labels=B)
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -562,7 +562,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
 ts = np.array(['2024-01-01', '2024-01-02'], dtype='datetime64[ns]')
 st = dict(volas.DataFrame({'a': [1.0, 2.0]}, index=ts)['a'].__reduce__()[1][0])
 st['index'] = dict(st['index'], labels=B, tz='Not/A_Zone')
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -571,7 +571,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
 st = dict(volas.DataFrame({'a': [1.0]}).iloc[0].__reduce__()[1][0])
 st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': 2}
 st['columns'] = [('float64', F, None)]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -579,7 +579,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
         """
 st = dict(volas.DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]}).__reduce__()[1][0])
 st['columns'] = [('a', ('float64', np.array([1.0]), None)), ('b', ('float64', F, None))]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -587,7 +587,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
         """
 st = dict(volas.DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]}).__reduce__()[1][0])
 st['columns'] = [('a', ('float64', F, None)), ('a', ('float64', F, None))]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -595,7 +595,7 @@ run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=Fa
         """
 st = dict(volas.DataFrame({'a': [True, False]}).__reduce__()[1][0])
 st['columns'] = [('a', ('bool', M, None))]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR} bytes requested', roundtrip=False)
 """,
     ),
     # Forged lead/checkpoint_raw/state_words/time_frame.open/window.declared budget checks are pinned in
@@ -609,7 +609,7 @@ st = dict(volas.DataFrame({'a': [1.0, 2.0]}).__reduce__()[1][0])
 st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': N_ARR}
 st['columns'] = [('a', ('float64', F, None))]
 st['continuation'] = st['continuation'][:-1]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -620,7 +620,7 @@ st = dict(volas.DataFrame({'a': np.array([1.0, 2.0], dtype=np.float32)}).__reduc
 st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': N_ARR}
 st['columns'] = [('a', ('float32', f32, None))]
 st['continuation'] = st['continuation'][:-1]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 4} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -630,7 +630,7 @@ st = dict(volas.DataFrame({'a': [1, 2]}).__reduce__()[1][0])
 st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': N_ARR}
 st['columns'] = [('a', ('int64', B, None))]
 st['continuation'] = st['continuation'][:-1]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -640,7 +640,7 @@ ts = np.array(['2024-01-01'], dtype='datetime64[ns]')
 st = dict(volas.DataFrame({'close': [1.0]}, index=ts).cumulate('5m').__reduce__()[1][0])
 st['index'] = {'kind': 'range', 'name': None, 'start': 0, 'len': N_ARR}
 st['columns'] = [('other', ('float64', F, None))]
-run_expect(st, MemoryError, f'cannot reserve {N_ARR} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {N_ARR * 8} bytes requested', roundtrip=False)
 """,
     ),
     (
@@ -652,7 +652,7 @@ idx = as_strided(np.zeros(1, dtype=np.int64), (n,), (0,))
 st = dict(volas.DataFrame({'close': [1.0, 2.0]}).__reduce__()[1][0])
 st['columns'] = [('close', ('float64', col, None))]
 st['index'] = {'kind': 'int64', 'name': None, 'labels': idx}
-run_expect(st, MemoryError, f'cannot reserve {n} NumPy values', roundtrip=False)
+run_expect(st, MemoryError, f'cannot reserve NumPy values: {n * 8} bytes requested', roundtrip=False)
 """,
     ),
 ]

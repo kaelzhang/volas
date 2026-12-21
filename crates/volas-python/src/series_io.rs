@@ -3,9 +3,8 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
-use volas_core::{
-    Series,
-};
+use volas_core::budget::MemoryBudget;
+use volas_core::Series;
 
 use crate::convert::{borrowed, label_to_py, scalar_to_py};
 use crate::errors::pyerr;
@@ -119,7 +118,7 @@ impl PySeries {
             dl_device,
             copy,
             stream.is_some(),
-            &volas_core::MemoryBudget::tracked(),
+            &MemoryBudget::tracked(),
         )
     }
 
@@ -131,7 +130,7 @@ impl PySeries {
     /// `{label: value}` (pandas `to_dict`); a missing value is `volas.NA`.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let n = self.inner.len();
-        let mut build = self.dict_plan(py)?.admit_in("dict cells", &volas_core::MemoryBudget::tracked())?;
+        let mut build = self.dict_plan(py)?.admit_in("dict cells", &MemoryBudget::tracked())?;
         let d = build.dict(py, n)?;
         build.boxes(&[Planned::Objects(n), Planned::Objects(n)], n, |i| {
             d.set_item(label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?)
@@ -143,7 +142,7 @@ impl PySeries {
     /// `[(label, value), ...]` (pandas `items()`, materialised).
     pub(crate) fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
-        let mut build = self.items_plan(py)?.admit_in("item cells", &volas_core::MemoryBudget::tracked())?;
+        let mut build = self.items_plan(py)?.admit_in("item cells", &MemoryBudget::tracked())?;
         let list = build.list(py, n)?;
         build.boxes(&[Planned::Objects(n), Planned::Objects(n), Planned::Pairs(n)], n, |i| {
             list.set_item(i, (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?))
@@ -155,7 +154,7 @@ impl PySeries {
     /// Return the values in order as a Python list. Index labels are omitted.
     pub(crate) fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
-        let mut build = self.list_plan(py)?.admit_in("list cells", &volas_core::MemoryBudget::tracked())?;
+        let mut build = self.list_plan(py)?.admit_in("list cells", &MemoryBudget::tracked())?;
         let list = build.list(py, n)?;
         build.boxes(&[Planned::Objects(n)], n, |i| list.set_item(i, scalar_to_py(py, self.inner.data(), i)?))?;
         build.finish()?;
@@ -169,7 +168,7 @@ impl PySeries {
             std::slice::from_ref(self.inner.data()),
             self.inner.len(),
             false,
-            &volas_core::MemoryBudget::tracked(),
+            &MemoryBudget::tracked(),
         )
     }
 

@@ -6,7 +6,11 @@ use super::*;
 /// so the footer never claims one.
 pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     let budget = MemoryBudget::tracked();
+    let mut res = budget
+        .try_reserve(0, "rendered text bytes")
+        .map_err(crate::pyerr)?;
     let labels = df.names();
+    let n = labels.len();
     let first = df.columns().first().map(|c| c.dtype());
     let uniform_float = first
         .filter(|d| matches!(d, volas_core::DType::F64 | volas_core::DType::F32))
@@ -26,14 +30,57 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     let mut l_extra = 0u128;
     let mut vw = 0usize;
     let mut v_extra = 0u128;
+    let na_chars = NA_REPR.chars().count();
+    let na_extra = (NA_REPR.len() - na_chars) as u128;
+    let mut last_str: Option<(*const u8, usize, usize, u128)> = None;
+    let mut admitted_floor = 0u128;
     for (label, col) in labels.iter().zip(df.columns()) {
         let lc = label.chars().count();
+        let prev_lw = lw;
         lw = lw.max(lc);
         l_extra = l_extra.saturating_add((label.len() - lc) as u128);
-        write_row_value(col, uniform_float, &one, &mut scratch, &budget)?;
-        let vc = scratch.chars().count();
+        let (vc, extra) = match col.view() {
+            ColumnView::Str(values, valid) => {
+                if !valid.is_valid(0) {
+                    (na_chars, na_extra)
+                } else {
+                    let text = values.get(0);
+                    let (chars, extra) = match last_str {
+                        Some((ptr, len, c, e)) if ptr == text.as_ptr() && len == text.len() => {
+                            (c, e)
+                        }
+                        _ => {
+                            let c = text.chars().count();
+                            let e = (text.len() - c) as u128;
+                            last_str = Some((text.as_ptr(), text.len(), c, e));
+                            (c, e)
+                        }
+                    };
+                    (chars + 1, extra)
+                }
+            }
+            _ => {
+                write_row_value(col, uniform_float, &one, &mut scratch, &mut res)?;
+                let vc = scratch.chars().count();
+                (vc, (scratch.len() - vc) as u128)
+            }
+        };
+        let prev_vw = vw;
         vw = vw.max(vc);
-        v_extra = v_extra.saturating_add((scratch.len() - vc) as u128);
+        v_extra = v_extra.saturating_add(extra);
+        if vw > prev_vw || lw > prev_lw {
+            let row_chars = (lw as u128).saturating_add(3).saturating_add(vw as u128);
+            let floor = (n as u128)
+                .saturating_mul(row_chars)
+                .saturating_add(l_extra)
+                .saturating_add(v_extra)
+                .saturating_add(n.saturating_sub(1) as u128);
+            if floor > admitted_floor {
+                res.try_resize(floor, "rendered text bytes")
+                    .map_err(crate::pyerr)?;
+                admitted_floor = floor;
+            }
+        }
     }
     let suffix = if footer {
         let label = index_label_csv(df.index(), 0);
@@ -41,7 +88,6 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     } else {
         String::new()
     };
-    let n = labels.len();
     let row_chars = (lw as u128).saturating_add(3).saturating_add(vw as u128);
     let total_bytes = (n as u128)
         .saturating_mul(row_chars)
@@ -49,15 +95,30 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
         .saturating_add(v_extra)
         .saturating_add(n.saturating_sub(1) as u128)
         .saturating_add(suffix.len() as u128);
-    let mut out = admit_rendered_string(n, total_bytes, &budget)?;
+    res.try_resize(total_bytes, "rendered text bytes")
+        .map_err(crate::pyerr)?;
+    let cap = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+    let mut out = String::new();
+    crate::errors::reserve_exact_string(&mut out, cap, "rendered text bytes")?;
     for (i, (label, col)) in labels.iter().zip(df.columns()).enumerate() {
         if i > 0 {
             out.push('\n');
         }
         push_ljust(&mut out, label, lw);
         out.push_str("   ");
-        write_row_value(col, uniform_float, &one, &mut scratch, &budget)?;
-        push_rjust(&mut out, &scratch, vw);
+        if let ColumnView::Str(values, valid) = col.view() {
+            if !valid.is_valid(0) {
+                push_rjust(&mut out, NA_REPR, vw);
+            } else {
+                let text = values.get(0);
+                let chars = text.chars().count();
+                push_spaces(&mut out, vw.saturating_sub(chars));
+                out.push_str(text);
+            }
+        } else {
+            write_row_value(col, uniform_float, &one, &mut scratch, &mut res)?;
+            push_rjust(&mut out, &scratch, vw);
+        }
     }
     out.push_str(&suffix);
     debug_assert_eq!(out.len() as u128, total_bytes);
@@ -69,19 +130,19 @@ pub(super) fn write_row_value(
     uniform_float: Option<FloatColMode>,
     one: &RowSlice,
     buf: &mut String,
-    budget: &MemoryBudget,
+    res: &mut MemoryReservation,
 ) -> PyResult<()> {
     buf.clear();
     if let Some(mode) = uniform_float {
         if !col.is_valid(0) {
             buf.push_str(NA_REPR);
         } else {
-            write_float_cell(buf, col.get_f64(0), mode, true, budget)?;
+            write_float_cell(buf, col.get_f64(0), mode, true, res)?;
         }
         return Ok(());
     }
     let fmt = ColFmt::plan(col, one, None);
-    fmt.write_cell(col, 0, NA_REPR, true, buf, budget)
+    fmt.write_cell(col, 0, NA_REPR, true, buf, res)
 }
 
 // --- HTML (Jupyter) --------------------------------------------------------
@@ -129,16 +190,15 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
     let rows = RowSlice::new(n, repr_row_truncation(n));
     let idx_fmt = IndexFmt::plan(df.index(), &rows);
     let metadata_bytes = width as u128 * size_of::<ColFmt>() as u128;
-    let _prep_guard = crate::frame_budget::reserve_shared(
-        budget,
-        width,
-        metadata_bytes + 64,
-        "HTML render preparation",
-    )?;
+    let prep_bytes = metadata_bytes.saturating_add(64);
+    let mut res = budget
+        .try_reserve(prep_bytes, "HTML render preparation")
+        .map_err(crate::pyerr)?;
     let mut col_fmts = Vec::new();
     crate::errors::reserve_exact_vec(&mut col_fmts, width, "HTML render preparation")?;
     col_fmts.extend(df.columns().iter().map(|col| ColFmt::plan(col, &rows, None)));
-    let mut scratch = admit_rendered_string(1, 64, budget)?;
+    let mut scratch = String::new();
+    crate::errors::reserve_exact_string(&mut scratch, 64, "rendered text bytes")?;
 
     let mut total = HTML_PREFIX.len() as u128;
     for name in df.names() {
@@ -153,20 +213,14 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
             .saturating_add(10);
     }
     total = total.saturating_add(21);
-    // Hold a live reservation covering the growing HTML output bound so
-    // committed + pending HTML bytes never exceed the active cap.
-    let mut html_guard: Option<volas_core::MemoryReservation> = None;
+    // Hold one live reservation covering prep + growing HTML output bound so
+    // reserved + pending HTML bytes never exceed the active cap.
     let mut html_reserved = 0u128;
-    let mut reserve_html = |needed: u128| -> PyResult<()> {
-        if needed > html_reserved {
-            html_guard = None;
-            html_guard = Some(crate::frame_budget::reserve_shared(
-                budget,
-                rows.body_rows(),
-                needed,
-                "formatted HTML",
-            )?);
-            html_reserved = needed;
+    let reserve_html = |needed: u128, html_reserved: &mut u128, res: &mut MemoryReservation| -> PyResult<()> {
+        if needed > *html_reserved {
+            res.try_resize(prep_bytes.saturating_add(needed), "formatted HTML")
+                .map_err(crate::pyerr)?;
+            *html_reserved = needed;
         }
         Ok(())
     };
@@ -182,10 +236,10 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
             };
             raw_lower = raw_lower.saturating_add(16).saturating_add(cell_min);
             if cell_min >= 4096 {
-                reserve_html(raw_lower)?;
+                reserve_html(raw_lower, &mut html_reserved, &mut res)?;
             }
         }
-        reserve_html(raw_lower)?;
+        reserve_html(raw_lower, &mut html_reserved, &mut res)?;
     }
     let mut last_text = None;
     for i in rows.iter() {
@@ -209,16 +263,16 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
                     }
                 }
                 _ => {
-                    fmt.write_cell(col, i, NA_REPR, false, &mut scratch, budget)?;
+                    fmt.write_cell(col, i, NA_REPR, false, &mut scratch, &mut res)?;
                     html_escaped_len(&scratch)
                 }
             };
             total = total.saturating_add(16).saturating_add(cell_bytes);
             if cell_bytes >= 4096 {
-                reserve_html(total)?;
+                reserve_html(total, &mut html_reserved, &mut res)?;
             }
         }
-        reserve_html(total)?;
+        reserve_html(total, &mut html_reserved, &mut res)?;
     }
     if rows.truncated {
         total = total
@@ -235,12 +289,14 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
         .saturating_add(footer.len() as u128)
         .saturating_add(6);
 
-    reserve_html(
+    res.try_resize(
         total
+            .saturating_add(metadata_bytes)
             .saturating_add(scratch.capacity() as u128)
             .saturating_add(footer.capacity() as u128),
-    )?;
-    let _render_guard = html_guard;
+        "formatted HTML",
+    )
+    .map_err(crate::pyerr)?;
     let cap = usize::try_from(total).unwrap_or(usize::MAX);
     let mut s = String::new();
     crate::errors::reserve_exact_string(&mut s, cap, "rendered text bytes")?;
@@ -261,7 +317,7 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
         s.push_str("    </tr>\n");
     }
     s.push_str("  </thead>\n  <tbody>\n");
-    let write_html_row = |s: &mut String, i: usize, scratch: &mut String| {
+    let mut write_html_row = |s: &mut String, i: usize, scratch: &mut String| {
         s.push_str("    <tr>\n      <th>");
         push_html_escaped(s, frame_label(idx_fmt, df.index(), i, scratch));
         s.push_str("</th>\n");
@@ -272,7 +328,7 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
             } else if let ColumnView::Str(values, _) = col.view() {
                 push_html_escaped(s, values.get(i));
             } else {
-                fmt.write_cell(col, i, NA_REPR, false, scratch, budget)?;
+                fmt.write_cell(col, i, NA_REPR, false, scratch, &mut res)?;
                 push_html_escaped(s, scratch);
             }
             s.push_str("</td>\n");

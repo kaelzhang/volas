@@ -3,7 +3,8 @@
 
 use pyo3::prelude::*;
 use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{DataFrame, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::DataFrame;
 
 use crate::convert::PyCount;
 use crate::errors::pyerr;
@@ -35,7 +36,7 @@ fn frame_window(py: Python<'_>, frame: &DataFrame, request: WindowRequest) -> Py
     let output = py
         .detach(|| request.run_frame(frame, &mut budget))
         .map_err(pyerr)?;
-    PyDataFrame::plain_in(output, &mut budget)
+    PyDataFrame::plain_in(output, &budget)
 }
 
 impl PyRollingFrame {

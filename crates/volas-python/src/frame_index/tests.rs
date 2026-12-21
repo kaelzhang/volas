@@ -10,8 +10,7 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
     Python::attach(|py| {
         let values = [2., 3., 5., 7., 11.];
         let labels = [10_i64, 11, 20, 40, 45];
-        let source_handle = volas_core::BudgetLedgerHandle::tracked();
-        let mut source = source_handle.open_budget();
+        let mut source = MemoryBudget::tracked_with_quantum(1);
         let data = DataFrame::new(
             vec!["price".into(), "volume".into()],
             vec![Column::f64(values.to_vec()), Column::i32(vec![1; values.len()])],
@@ -25,14 +24,12 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
                 ColumnAxis::Projection(cols), budget,
             )
         };
-        let before = source_handle.committed();
-        let refused_handle = volas_core::BudgetLedgerHandle::with_cap(0);
-        let mut refused = refused_handle.open_budget();
+        let before = source.report().reserved_bytes;
+        let mut refused = volas_core::test_support::ar7_capped_budget_with_quantum(0, 1);
         assert!(select(&mut refused).unwrap_err().is_instance_of::<PyMemoryError>(py));
-        assert_eq!(source_handle.committed(), before);
-        assert_eq!(refused_handle.committed(), 0);
-        let budget_handle = volas_core::BudgetLedgerHandle::tracked();
-        let mut budget = budget_handle.open_budget();
+        assert_eq!(source.report().reserved_bytes, before);
+        assert_eq!(refused.report().reserved_bytes, 0);
+        let mut budget = MemoryBudget::tracked_with_quantum(1);
         let child = select(&mut budget).unwrap();
         drop(parent);
         {
@@ -43,7 +40,7 @@ fn rows_and_columns_transfer_shared_storage_to_the_result() {
             }
         }
         drop(child);
-        assert_eq!(budget_handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     });
 }
 
@@ -137,44 +134,42 @@ fn iloc_selector_positions_stay_charged_through_derive_rows_and_refund_on_drop()
         let sel = pyo3::types::PyList::new(py, (0..ROWS).step_by(2)).unwrap();
 
         // Measure peak through the actual volas-python selector + derive_rows_in path.
-        let tracked_handle = volas_core::BudgetLedgerHandle::tracked();
-        let mut tracked = tracked_handle.open_budget();
+        let mut tracked = MemoryBudget::tracked_with_quantum(1);
         let sample_positions = iloc_positions(sel.as_any(), &pf.meta().labels(), &mut tracked).unwrap();
         assert_eq!(sample_positions.len(), COUNT);
-        assert_eq!(tracked_handle.report().committed_bytes, pos_bytes);
+        assert_eq!(u128::from(tracked.report().reserved_bytes), pos_bytes);
         let sample_derived = pf
             .derive_rows_in(&pf.read().unwrap(), &RowSel::Positions(sample_positions), &mut tracked)
             .unwrap();
-        let derive_peak = tracked_handle.report().peak_committed_bytes;
-        assert!(derive_peak > pos_bytes);
+        let derive_peak = tracked.report().peak_reserved_bytes;
+        assert!(u128::from(derive_peak) > pos_bytes);
         drop(sample_derived);
-        assert_eq!(tracked_handle.report().committed_bytes, 0);
+        assert_eq!(tracked.report().reserved_bytes, 0);
 
         // Under a tight cap equal to `derive_peak`, positions stay charged until dropped.
-        let tight_handle = volas_core::BudgetLedgerHandle::with_cap(derive_peak as u64);
-        let mut tight = tight_handle.open_budget();
+        let mut tight = volas_core::test_support::ar7_capped_budget_with_quantum(derive_peak, 1);
         let positions = iloc_positions(sel.as_any(), &pf.meta().labels(), &mut tight).unwrap();
-        assert_eq!(tight_handle.report().committed_bytes, pos_bytes);
+        assert_eq!(u128::from(tight.report().reserved_bytes), pos_bytes);
 
-        let headroom = (derive_peak - pos_bytes) as usize;
+        let headroom = (u128::from(derive_peak) - pos_bytes) as usize;
         {
-            let mut scope = tight.scope();
-            let mut sink = scope.sink("concurrent scratch");
-            let err = sink.vec::<u8>(headroom + 1).unwrap_err();
+            let mut res = tight.try_reserve(0, "concurrent scratch").unwrap();
+            let err =
+                try_alloc_exact_vec::<u8>(headroom + 1, &mut res, "concurrent scratch").unwrap_err();
             assert!(matches!(err, VolasError::Memory(_)), "expected Memory refusal, got {err:?}");
         }
-        assert_eq!(tight_handle.report().committed_bytes, pos_bytes);
+        assert_eq!(u128::from(tight.report().reserved_bytes), pos_bytes);
 
         let row_sel = RowSel::Positions(positions);
         let derived = pf.derive_rows_in(&pf.read().unwrap(), &row_sel, &mut tight).unwrap();
         assert_eq!(derived.inner.visible_view().height(), COUNT);
-        let live_with_positions = tight_handle.report().committed_bytes;
+        let live_with_positions = u128::from(tight.report().reserved_bytes);
         assert!(live_with_positions >= pos_bytes);
 
         drop(row_sel);
-        assert_eq!(tight_handle.report().committed_bytes, live_with_positions - pos_bytes);
+        assert_eq!(u128::from(tight.report().reserved_bytes), live_with_positions - pos_bytes);
         drop(derived);
-        assert_eq!(tight_handle.report().committed_bytes, 0);
+        assert_eq!(tight.report().reserved_bytes, 0);
     });
 }
 
@@ -189,17 +184,15 @@ fn row_at_single_row_frame_admits_via_from_admitted_parts_and_refunds() {
         )
         .unwrap();
 
-        let tight_handle = volas_core::BudgetLedgerHandle::with_cap(0);
-        let mut tight = tight_handle.open_budget();
+        let mut tight = volas_core::test_support::ar7_capped_budget_with_quantum(0, 1);
         let err = super::accessors::row_at_in(&df, 0, &mut tight).err().unwrap();
         assert!(err.is_instance_of::<PyMemoryError>(py));
-        assert_eq!(tight_handle.report().committed_bytes, 0);
+        assert_eq!(tight.report().reserved_bytes, 0);
 
-        let tracked_handle = volas_core::BudgetLedgerHandle::tracked();
-        let mut tracked = tracked_handle.open_budget();
+        let mut tracked = MemoryBudget::tracked_with_quantum(1);
         let row = super::accessors::row_at_in(&df, 0, &mut tracked).unwrap();
-        assert!(tracked_handle.report().committed_bytes > 0);
+        assert!(tracked.report().reserved_bytes > 0);
         drop(row);
-        assert_eq!(tracked_handle.report().committed_bytes, 0);
+        assert_eq!(tracked.report().reserved_bytes, 0);
     });
 }

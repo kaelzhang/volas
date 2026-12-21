@@ -16,7 +16,8 @@ use crate::series_support::{col_to_series, require_aligned};
 use pyo3::prelude::*;
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
 use volas_compute::{Clock, ObsCount, RowSpan, WindowSpan};
-use volas_core::{MemoryBudget, NanPolicy, QuantileMethod, RankMethod, ReductionOptions, Series};
+use volas_core::budget::MemoryBudget;
+use volas_core::{NanPolicy, QuantileMethod, RankMethod, ReductionOptions, Series};
 
 /// Single owner of `rolling(window, min_periods, center, skipna, min_count, nan_policy)`
 /// argument validation shared by `Series.rolling` and `DataFrame.rolling`.

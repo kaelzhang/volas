@@ -6,6 +6,7 @@ use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt};
+use volas_core::budget::MemoryBudget;
 use volas_core::{
     Buffer as ColumnBuffer, Column, ColumnExport, ColumnView, DType, Scalar, StrBuffer, Validity,
 };
@@ -26,7 +27,7 @@ pub(super) type Instant = Datetime<Nanoseconds>;
 
 /// Move a fresh result into NumPy, encoding missing float cells in its owned buffer.
 pub(crate) fn column_into_numpy<'py>(
-    py: Python<'py>, col: Column, budget: &volas_core::MemoryBudget,
+    py: Python<'py>, col: Column, budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     let dtype = col.dtype();
     if !consumes_native(&col) {
@@ -47,7 +48,7 @@ pub(crate) fn column_to_numpy_in<'py>(
     py: Python<'py>,
     col: &Column,
     fill: Option<&Bound<'py, PyAny>>,
-    budget: &volas_core::MemoryBudget,
+    budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     let cols = std::slice::from_ref(col);
     let target = DefaultTarget::resolve(cols, fill, BareAdmission::Check)?;
@@ -547,7 +548,7 @@ pub(crate) fn matrix_to_numpy<'py>(
     cols: &[Column],
     height: usize,
     fill: Option<&Bound<'py, PyAny>>,
-    budget: &volas_core::MemoryBudget,
+    budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     let MatrixPlan { target, cells, buffers } = MatrixPlan::new(py, cols, height, fill, false)?;
     let mut build = buffers.admit_in("NumPy matrix cells", budget)?;
@@ -559,7 +560,7 @@ pub(crate) fn matrix_to_numpy<'py>(
 mod masked;
 pub(crate) use masked::*;
 
-struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build, &'a volas_core::MemoryBudget);
+struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build, &'a MemoryBudget);
 
 impl<'py> ColumnExport for NumpyExport<'py, '_> {
     type Output = PyResult<Bound<'py, PyAny>>;
@@ -595,12 +596,14 @@ impl<'py> NumpyExport<'py, '_> {
         nan: T,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
-        let mut admitted =
-            crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
-                v.into_admitted_vec(sink).map_err(pyerr)
-            })?;
-        valid.fill_missing(admitted.as_mut_slice(), nan);
-        let (values, _owner) = admitted.into_parts();
+        let mut res = self.2.try_reserve(0, "NumPy array cells").map_err(pyerr)?;
+        let (_hold, mut values) = {
+            let (values, hold) = v
+                .try_into_vec_funded(&mut res, "NumPy array cells")
+                .map_err(pyerr)?;
+            (hold, values)
+        };
+        valid.fill_missing(values.as_mut_slice(), nan);
         self.1.values(self.0, || Ok(values), n)
     }
 
@@ -609,11 +612,13 @@ impl<'py> NumpyExport<'py, '_> {
         v: ColumnBuffer<T>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
-        let admitted =
-            crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
-                v.into_admitted_vec(sink).map_err(pyerr)
-            })?;
-        let (values, _owner) = admitted.into_parts();
+        let mut res = self.2.try_reserve(0, "NumPy array cells").map_err(pyerr)?;
+        let (_hold, values) = {
+            let (values, hold) = v
+                .try_into_vec_funded(&mut res, "NumPy array cells")
+                .map_err(pyerr)?;
+            (hold, values)
+        };
         self.1.values(self.0, || Ok(values), n)
     }
 }

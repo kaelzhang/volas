@@ -2,12 +2,13 @@ use std::cmp::Ordering;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
-use volas_core::{datetime::NAT, BudgetScope, Index, IndexKind, MemoryBudget, Tz, Validity};
+use volas_core::budget::{capacity_overflow, HeldString, MemoryBudget, MemoryReservation};
+use volas_core::{datetime::NAT, Index, IndexKind, Tz, Validity};
 use volas_directive::live::ContinuationIndexKind;
 
 use super::{
-    admit_bytes_total, admit_numpy_bytes, field_count, read_admitted_buffer,
-    read_strings_checked, require_unchanged, StrScan,
+    admit_numpy_bytes, field_count, read_funded_buffer, read_strings_checked, require_unchanged,
+    StrScan,
 };
 use crate::errors::pyerr;
 use crate::numpy_input::NumpyInput;
@@ -27,17 +28,32 @@ enum IndexPlanKind<'py> {
 }
 
 pub(crate) struct IndexPlan<'py> {
-    name: Option<String>,
+    name: Option<HeldString>,
     kind: IndexPlanKind<'py>,
 }
 
+fn hash_set_table_bytes<T>(len: usize) -> PyResult<u128> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let buckets = (len as u128)
+        .saturating_mul(8)
+        .div_ceil(7)
+        .max(8)
+        .checked_next_power_of_two()
+        .ok_or_else(|| pyerr(capacity_overflow("index label uniqueness table")))?;
+    let stride = (size_of::<T>() as u128).saturating_add(1);
+    buckets
+        .checked_mul(stride)
+        .ok_or_else(|| pyerr(capacity_overflow("index label uniqueness table")))
+}
+
 impl<'py> IndexPlan<'py> {
-    /// Phase 1a: validate structure and admit all index payload bytes to `total` / `budget`
-    /// without allocating label storage or running value-invariant checks.
+    /// Phase 1a: validate structure and admit all index payload bytes onto the
+    /// single live `res` without allocating label storage or running value-invariant checks.
     pub(crate) fn admit_budget(
         state: &Bound<'py, PyAny>,
-        total: &mut u128,
-        budget: &MemoryBudget,
+        res: &mut MemoryReservation,
     ) -> PyResult<Self> {
         let state = require_dict(state, "index")?;
         let kind = field_str(state, "kind")?;
@@ -55,8 +71,15 @@ impl<'py> IndexPlan<'py> {
         } else {
             let text = require_str(&name_val, "index name")?;
             let bytes = Utf8Counter::default().count(text)? as u128;
-            admit_bytes_total(1, bytes, "pickle index name", total, budget)?;
-            Some(code_point_copy(text, "pickle index name")?)
+            res.try_grow(bytes, "pickle index name").map_err(pyerr)?;
+            let raw = code_point_copy(text, "pickle index name")?;
+            let cap = raw.capacity() as u64;
+            if u128::from(cap) > bytes {
+                res.try_grow(u128::from(cap) - bytes, "pickle index name")
+                    .map_err(pyerr)?;
+            }
+            let carved = res.carve_retained(cap, "pickle index name").map_err(pyerr)?;
+            Some(HeldString::try_from_reservation(raw, carved).map_err(pyerr)?)
         };
         let kind = match kind {
             "range" => IndexPlanKind::Range {
@@ -72,10 +95,12 @@ impl<'py> IndexPlan<'py> {
                 let labels = entry(state, "labels")?;
                 let len = NumpyInput::<i64>::inspect(&labels)?
                     .ok_or_else(|| {
-                        malformed("pickle index labels must be a one-dimensional array of the declared dtype")
+                        malformed(
+                            "pickle index labels must be a one-dimensional array of the declared dtype",
+                        )
                     })?
                     .len();
-                admit_numpy_bytes(len, size_of::<i64>(), total, budget)?;
+                admit_numpy_bytes(len, size_of::<i64>(), res)?;
                 IndexPlanKind::Int64 { array: labels, len }
             }
             "str" => {
@@ -86,17 +111,19 @@ impl<'py> IndexPlan<'py> {
                     size_of::<usize>(),
                     |item| item.is_exact_instance_of::<PyString>(),
                 )?;
-                let scan = StrScan::admit(labels, "pickle strings", total, budget)?;
+                let scan = StrScan::admit(labels, "pickle strings", res)?;
                 IndexPlanKind::Str { scan }
             }
             "datetime" => {
                 let labels = entry(state, "labels")?;
                 let len = NumpyInput::<i64>::inspect(&labels)?
                     .ok_or_else(|| {
-                        malformed("pickle datetime labels must be a one-dimensional array of the declared dtype")
+                        malformed(
+                            "pickle datetime labels must be a one-dimensional array of the declared dtype",
+                        )
                     })?
                     .len();
-                admit_numpy_bytes(len, size_of::<i64>(), total, budget)?;
+                admit_numpy_bytes(len, size_of::<i64>(), res)?;
                 let tz_obj = entry(state, "tz")?;
                 IndexPlanKind::Datetime {
                     array: labels,
@@ -112,31 +139,40 @@ impl<'py> IndexPlan<'py> {
 
     /// Phase 1b: validate index invariants (row limits, monotonicity/duplicates, NaT,
     /// timezone, and unordered hashset budget) without materializing label buffers.
-    pub(crate) fn validate(&mut self, total: &mut u128, budget: &mut MemoryBudget) -> PyResult<()> {
+    pub(crate) fn validate(
+        &mut self,
+        res: &mut MemoryReservation,
+        budget: &MemoryBudget,
+    ) -> PyResult<()> {
         match &mut self.kind {
             IndexPlanKind::Range { start, len } => {
                 let idx = Index::new(
-                    self.name.clone(),
+                    None,
                     IndexKind::Range {
                         start: *start,
                         len: *len,
                     },
                 )
+                .map_err(pyerr)?
+                .with_held_name(self.name.take())
                 .map_err(pyerr)?;
                 self.kind = IndexPlanKind::Ready(idx);
             }
             IndexPlanKind::IntRange { start, step, len } => {
-                let idx = Index::integer_range(self.name.clone(), *start, *step, *len)
+                let idx = Index::integer_range(None, *start, *step, *len)
+                    .map_err(pyerr)?
+                    .with_held_name(self.name.take())
                     .map_err(pyerr)?;
                 self.kind = IndexPlanKind::Ready(idx);
             }
             IndexPlanKind::Ready(_) => {}
             IndexPlanKind::Int64 { array, len } => {
                 volas_core::admit_rows(*len).map_err(pyerr)?;
-                let view = NumpyInput::<i64>::inspect(array)?
-                    .ok_or_else(|| {
-                        malformed("pickle index labels must be a one-dimensional array of the declared dtype")
-                    })?;
+                let view = NumpyInput::<i64>::inspect(array)?.ok_or_else(|| {
+                    malformed(
+                        "pickle index labels must be a one-dimensional array of the declared dtype",
+                    )
+                })?;
                 require_unchanged(view.len(), *len)?;
                 let order = match view.as_slice() {
                     Some(slice) => scan_order(slice.iter().copied()),
@@ -145,28 +181,13 @@ impl<'py> IndexPlan<'py> {
                 match order {
                     LabelScan::Monotonic => {}
                     LabelScan::AdjacentDuplicate => {
-                        let mut scope = budget.scope();
-                        let mut sink = scope.sink("pickle index validation");
-                        Index::validate_i64_slice(&[0, 0], &mut sink).map_err(pyerr)?;
+                        Index::validate_i64_slice_funded(&[0, 0], budget).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
-                        let table = {
-                            use volas_core::materialization::{AllocLayout, HashSetLayout};
-                            HashSetLayout::<&i64>::new(*len)
-                                .exact_bytes()
-                                .map_err(pyerr)?
-                        };
-                        let peak = total.checked_add(table).ok_or_else(|| {
-                            pyerr(volas_core::materialization::capacity_overflow(
-                                "index label uniqueness table",
-                            ))
-                        })?;
-                        let _table = crate::frame_budget::reserve_in_budget(
-                            budget,
-                            *len,
-                            peak,
-                            "index label uniqueness table",
-                        )?;
+                        let table = hash_set_table_bytes::<&i64>(*len)?;
+                        res.try_grow(table, "index label uniqueness table")
+                            .map_err(pyerr)?;
+                        res.shrink(table.min(u64::MAX as u128) as u64);
                     }
                 }
             }
@@ -176,28 +197,13 @@ impl<'py> IndexPlan<'py> {
                 match scan_str_order(&scan.list)? {
                     LabelScan::Monotonic => {}
                     LabelScan::AdjacentDuplicate => {
-                        let mut scope = budget.scope();
-                        let mut sink = scope.sink("pickle index validation");
-                        Index::validate_str_slice(&["a", "a"], &mut sink).map_err(pyerr)?;
+                        Index::validate_str_slice_funded(&["a", "a"], budget).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
-                        let table = {
-                            use volas_core::materialization::{AllocLayout, HashSetLayout};
-                            HashSetLayout::<&str>::new(scan.len)
-                                .exact_bytes()
-                                .map_err(pyerr)?
-                        };
-                        let peak = total.checked_add(table).ok_or_else(|| {
-                            pyerr(volas_core::materialization::capacity_overflow(
-                                "index label uniqueness table",
-                            ))
-                        })?;
-                        let _table = crate::frame_budget::reserve_in_budget(
-                            budget,
-                            scan.len,
-                            peak,
-                            "index label uniqueness table",
-                        )?;
+                        let table = hash_set_table_bytes::<&str>(scan.len)?;
+                        res.try_grow(table, "index label uniqueness table")
+                            .map_err(pyerr)?;
+                        res.shrink(table.min(u64::MAX as u128) as u64);
                     }
                 }
             }
@@ -209,19 +215,18 @@ impl<'py> IndexPlan<'py> {
             } => {
                 volas_core::admit_rows(*len).map_err(pyerr)?;
                 let parsed_tz = tz_from_state(tz_obj.py(), tz_obj)?;
-                let view = NumpyInput::<i64>::inspect(array)?
-                    .ok_or_else(|| {
-                        malformed("pickle datetime labels must be a one-dimensional array of the declared dtype")
-                    })?;
+                let view = NumpyInput::<i64>::inspect(array)?.ok_or_else(|| {
+                    malformed(
+                        "pickle datetime labels must be a one-dimensional array of the declared dtype",
+                    )
+                })?;
                 require_unchanged(view.len(), *len)?;
                 let invalid = match view.as_slice() {
                     Some(slice) => first_invalid_datetime(slice.iter().copied()),
                     None => first_invalid_datetime(view.iter()),
                 };
                 if let Some(witness) = invalid {
-                    let mut scope = budget.scope();
-                    let mut sink = scope.sink("pickle index validation");
-                    Index::validate_datetime_slice(&witness, &parsed_tz, &mut sink).map_err(pyerr)?;
+                    Index::validate_datetime_slice_funded(&witness, budget).map_err(pyerr)?;
                 }
                 *tz = Some(parsed_tz);
             }
@@ -256,7 +261,10 @@ impl<'py> IndexPlan<'py> {
     }
 
     pub(crate) fn name_str(&self) -> Option<&str> {
-        self.name.as_deref()
+        match &self.kind {
+            IndexPlanKind::Ready(idx) => idx.name(),
+            _ => self.name.as_deref(),
+        }
     }
 
     pub(crate) fn tz_name(&self) -> Option<String> {
@@ -270,21 +278,28 @@ impl<'py> IndexPlan<'py> {
         }
     }
 
-    /// Phase 2: materialize the admitted, validated index into physical Rust storage.
-    pub(crate) fn materialize(self, scope: &mut BudgetScope<'_>) -> PyResult<Index> {
+    /// Phase 2: materialize the admitted, validated index by carving retained
+    /// holds directly from the live `res`.
+    pub(crate) fn materialize(
+        self,
+        res: &mut MemoryReservation,
+        budget: &MemoryBudget,
+    ) -> PyResult<Index> {
         let kind = match self.kind {
             IndexPlanKind::Ready(idx) => return Ok(idx),
             IndexPlanKind::Range { start, len } => IndexKind::Range { start, len },
             IndexPlanKind::IntRange { start, step, len } => {
-                return Index::integer_range(self.name, start, step, len).map_err(pyerr);
+                return Index::integer_range(None, start, step, len)
+                    .map_err(pyerr)?
+                    .with_held_name(self.name)
+                    .map_err(pyerr);
             }
             IndexPlanKind::Int64 { array, len } => {
-                let labels =
-                    read_admitted_buffer::<i64>(&array, len, "pickle index labels", scope)?;
+                let labels = read_funded_buffer::<i64>(&array, len, "pickle index labels", res)?;
                 IndexKind::Int64(labels)
             }
             IndexPlanKind::Str { scan } => {
-                let labels = read_strings_checked(scan, &Validity::dense(), scope)?;
+                let labels = read_strings_checked(scan, &Validity::dense(), res)?;
                 IndexKind::Str(labels)
             }
             IndexPlanKind::Datetime {
@@ -298,23 +313,23 @@ impl<'py> IndexPlan<'py> {
                     None => tz_from_state(tz_obj.py(), &tz_obj)?,
                 };
                 let labels =
-                    read_admitted_buffer::<i64>(&array, len, "pickle datetime labels", scope)?;
+                    read_funded_buffer::<i64>(&array, len, "pickle datetime labels", res)?;
                 IndexKind::Datetime(labels, tz)
             }
         };
-        Index::new_in(self.name, kind, &mut scope.sink("index label uniqueness table")).map_err(pyerr)
+        Index::new_funded(None, kind, budget)
+            .map_err(pyerr)?
+            .with_held_name(self.name)
+            .map_err(pyerr)
     }
 }
 
 #[cfg(test)]
 pub(crate) fn read_index(state: &Bound<'_, PyAny>, budget: &mut MemoryBudget) -> PyResult<Index> {
-    let mut total = 0u128;
-    let mut plan = IndexPlan::admit_budget(state, &mut total, budget)?;
-    plan.validate(&mut total, budget)?;
-    let mut scope = budget.scope();
-    let idx = plan.materialize(&mut scope)?;
-    scope.commit();
-    Ok(idx)
+    let mut res = budget.try_reserve(0, "pickle index labels").map_err(pyerr)?;
+    let mut plan = IndexPlan::admit_budget(state, &mut res)?;
+    plan.validate(&mut res, budget)?;
+    plan.materialize(&mut res, budget)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

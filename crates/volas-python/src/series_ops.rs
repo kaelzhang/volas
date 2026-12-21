@@ -3,7 +3,8 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{BinOp, BoolOp, CmpOp, Column};
+use volas_core::budget::MemoryBudget;
+use volas_core::{BinOp, BoolOp, CmpOp, Column, UnaryOp};
 
 use crate::errors::pyerr;
 use crate::convert::{norm_idx, np_scalar_to_py, position_key, scalar_to_py};
@@ -112,13 +113,21 @@ impl PySeries {
     }
     pub(crate) fn __invert__(&self, py: Python<'_>) -> PyResult<PySeries> {
         let data = self.inner.data();
-        col_to_series(&self.inner, py.detach(|| data.not()).map_err(pyerr)?)
+        col_to_series(
+            &self.inner,
+            py.detach(|| data.unary_funded(UnaryOp::Not, &MemoryBudget::tracked()))
+                .map_err(pyerr)?,
+        )
     }
 
     /// `-s`: element-wise negation, dtype-preserving ([`Column::neg`]).
     pub(crate) fn __neg__(&self, py: Python<'_>) -> PyResult<PySeries> {
         let data = self.inner.data();
-        col_to_series(&self.inner, py.detach(|| data.neg()).map_err(pyerr)?)
+        col_to_series(
+            &self.inner,
+            py.detach(|| data.unary_funded(UnaryOp::Neg, &MemoryBudget::tracked()))
+                .map_err(pyerr)?,
+        )
     }
 
     fn __contains__(&self, key: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -172,7 +181,7 @@ impl PySeries {
         let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
             let this = this;
             // boolean mask -> the True rows, as a new Series (pandas `s[bool_mask]`)
-            let mut budget = volas_core::MemoryBudget::tracked();
+            let mut budget = MemoryBudget::tracked();
             if let Some(mask) =
                 bool_mask_key(key, &mut budget, |_| {
                     Ok(std::borrow::Cow::Borrowed(this.inner.index()))

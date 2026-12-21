@@ -8,18 +8,21 @@
 //! length — and read by its public conversions; private backing reads are checked
 //! against the admitted plan before allocating.
 
-use numpy::{PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{
+    PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyType};
-use volas_core::{Column, DType, FloatNaNMode, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
+use volas_core::{Buffer, Column, ColumnView, DType, FloatNaNMode, Validity};
 
 use crate::array_like::{Materializes, NumpyKind};
 use crate::arrow::arrow_materializes;
-use crate::coerce::{expect_list, plain_ndarray_to_column, CoerceDepth};
+use crate::coerce::{expect_list, plain_ndarray_to_column_in, CoerceDepth};
 use crate::errors::pyerr;
 use crate::frame_input::{
-    fixed_bytes, mask_bytes,
-    object_array_bytes, object_values, ColumnBudget, ColumnPlan, Layout, PlannedSource,
+    fixed_bytes, mask_bytes, object_array_bytes, object_values, ColumnBudget, ColumnPlan, Layout,
+    PlannedSource,
 };
 use crate::masked_array::{MaskedPair, PANDAS_MASKED};
 use crate::sequence::{admit_cells, declared_cells, CellLayout, SequenceSnapshot, LIST_SLOT};
@@ -62,10 +65,15 @@ pub(crate) fn pandas_array<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, 
     Ok(obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone()))
 }
 
-fn checked_pandas_array<'py>(obj: &Bound<'py, PyAny>, planned: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
+fn checked_pandas_array<'py>(
+    obj: &Bound<'py, PyAny>,
+    planned: &Bound<'py, PyType>,
+) -> PyResult<Bound<'py, PyAny>> {
     let array = pandas_array(obj)?;
     if !array.get_type().is(planned) {
-        return Err(crate::errors::val_err("pandas backing array changed type after admission"));
+        return Err(crate::errors::val_err(
+            "pandas backing array changed type after admission",
+        ));
     }
     Ok(array)
 }
@@ -97,25 +105,49 @@ enum PandasRead<'py> {
         planned_peak: u128,
         planned_retained: u128,
     },
-    Categorical { categories: Box<PandasColumnPlan<'py>> },
-    SparseMissing { values: Bound<'py, PyUntypedArray>, count: usize, materializes: Materializes, fill_nan: bool },
+    Categorical {
+        categories: Box<PandasColumnPlan<'py>>,
+    },
+    SparseMissing {
+        values: Bound<'py, PyUntypedArray>,
+        count: usize,
+        materializes: Materializes,
+        fill_nan: bool,
+    },
     Datetime,
     /// The checked backing of an exact pandas nullable numeric or boolean array.
-    DirectMasked { array_type: Bound<'py, PyType>, dtype: DType, layout: (NumpyKind, usize) },
+    DirectMasked {
+        array_type: Bound<'py, PyType>,
+        dtype: DType,
+        layout: (NumpyKind, usize),
+    },
     /// The checked backing of an exact pandas StringArray.
-    DirectText { array_type: Bound<'py, PyType> },
+    DirectText {
+        array_type: Bound<'py, PyType>,
+    },
     /// Public conversion, with the object's missing flags when it supplies them.
-    PublicList { declared: Option<usize>, dtype: DType, public_mask: bool },
-    ObjectList { empty_index: bool, declared: Option<usize> },
+    PublicList {
+        declared: Option<usize>,
+        dtype: DType,
+        public_mask: bool,
+    },
+    ObjectList {
+        empty_index: bool,
+        declared: Option<usize>,
+    },
     ToNumpy,
 }
 
 impl<'py> PandasColumnPlan<'py> {
     /// Plan a pandas Series, Index or extension array through the same reader in every entry point.
     pub(crate) fn for_array_like(
-        obj: &Bound<'py, PyAny>, mode: Option<FloatNaNMode>, budget: &MemoryBudget,
+        obj: &Bound<'py, PyAny>,
+        mode: Option<FloatNaNMode>,
+        budget: &MemoryBudget,
     ) -> PyResult<Option<Self>> {
-        let Some(pd) = crate::array_like::loaded_module(obj.py(), "pandas")? else { return Ok(None) };
+        let Some(pd) = crate::array_like::loaded_module(obj.py(), "pandas")? else {
+            return Ok(None);
+        };
         if !is_pandas_input(&pd, obj)? {
             return Ok(None);
         }
@@ -124,14 +156,21 @@ impl<'py> PandasColumnPlan<'py> {
     }
 
     fn inspect(
-        ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, is_index: bool, mode: Option<FloatNaNMode>,
+        ctx: &PandasInspectCtx<'py>,
+        obj: &Bound<'py, PyAny>,
+        is_index: bool,
+        mode: Option<FloatNaNMode>,
         budget: &MemoryBudget,
     ) -> PyResult<Self> {
         Self::inspect_at(ctx, obj, is_index, mode, CoerceDepth::ROOT, budget)
     }
 
     fn inspect_at(
-        ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, is_index: bool, mode: Option<FloatNaNMode>, depth: CoerceDepth,
+        ctx: &PandasInspectCtx<'py>,
+        obj: &Bound<'py, PyAny>,
+        is_index: bool,
+        mode: Option<FloatNaNMode>,
+        depth: CoerceDepth,
         budget: &MemoryBudget,
     ) -> PyResult<Self> {
         let source = if is_index {
@@ -145,22 +184,43 @@ impl<'py> PandasColumnPlan<'py> {
         // StringArray also derives from NumpyExtensionArray, but its StringDtype
         // must take the nullable string route.
         let read_dtype = if obj.is_instance(&ctx.numpy_array_cls)? {
-            dtype.getattr_opt("numpy_dtype")?.unwrap_or_else(|| dtype.clone())
+            dtype
+                .getattr_opt("numpy_dtype")?
+                .unwrap_or_else(|| dtype.clone())
         } else {
             dtype.clone()
         };
-        let mode = mode.unwrap_or(if read_dtype.is_instance_of::<PyArrayDescr>() || dtype.is_instance(&ctx.sparse_dtype_cls)? {
-            FloatNaNMode::AsNA
-        } else {
-            FloatNaNMode::Preserve
-        });
-        let (budget, read, text, layout) = Self::inspect_read(ctx, obj, &read_dtype, (source, is_index), mode, depth, budget)?;
-        let contract = PlannedSource::new(source, layout, budget).typed(obj).with_mode(mode);
+        let mode = mode.unwrap_or(
+            if read_dtype.is_instance_of::<PyArrayDescr>()
+                || dtype.is_instance(&ctx.sparse_dtype_cls)?
+            {
+                FloatNaNMode::AsNA
+            } else {
+                FloatNaNMode::Preserve
+            },
+        );
+        let (budget, read, text, layout) = Self::inspect_read(
+            ctx,
+            obj,
+            &read_dtype,
+            (source, is_index),
+            mode,
+            depth,
+            budget,
+        )?;
+        let contract = PlannedSource::new(source, layout, budget)
+            .typed(obj)
+            .with_mode(mode);
         let contract = match text {
             Some(text) => contract.with_text(text),
             None => contract,
         };
-        Ok(Self { obj: obj.clone(), dtype, contract, read })
+        Ok(Self {
+            obj: obj.clone(),
+            dtype,
+            contract,
+            read,
+        })
     }
 
     /// The price of `obj` of dtype `dtype`, how it is read, the bytes of the column built
@@ -195,7 +255,9 @@ impl<'py> PandasColumnPlan<'py> {
             }
         } else {
             dtype.getattr_opt("storage")?.is_some_and(|storage| {
-                storage.extract::<String>().is_ok_and(|storage| storage == "pyarrow")
+                storage
+                    .extract::<String>()
+                    .is_ok_and(|storage| storage == "pyarrow")
             })
         };
         if is_arrow_dtype || arrow_string {
@@ -213,7 +275,8 @@ impl<'py> PandasColumnPlan<'py> {
                     DType::Bool => n,
                 })
             };
-            let decl_guard = crate::frame_budget::reserve_shared(budget, len, declared_min, "column values")?;
+            let decl_guard =
+                crate::frame_budget::reserve_shared(budget, len, declared_min, "column values")?;
             let values = pandas_array(obj)?.call_method0("__arrow_array__")?;
             drop(decl_guard);
             let actual_type = values.getattr("type")?;
@@ -222,15 +285,23 @@ impl<'py> PandasColumnPlan<'py> {
                 None => arrow_materializes(&actual_type)?.dtype() != Some(DType::Utf8),
             };
             if changed_dtype {
-                return Err(crate::errors::val_err(format!("{source} Arrow values have a different dtype")));
+                return Err(crate::errors::val_err(format!(
+                    "{source} Arrow values have a different dtype"
+                )));
             }
             let actual = values.len()?;
             if actual != len {
-                return Err(crate::errors::val_err(format!("{source} has {actual} Arrow rows but declares {len}")));
+                return Err(crate::errors::val_err(format!(
+                    "{source} has {actual} Arrow rows but declares {len}"
+                )));
             }
             let materializes = arrow_materializes(&actual_type)?;
-            let options = volas_arrow::BudgetImportOptions { copy: true, nan_to_na: mode };
-            let (import, empty) = crate::arrow::column_import_pandas_arrow(&values, options, budget)?;
+            let options = volas_arrow::BudgetImportOptions {
+                copy: true,
+                nan_to_na: mode,
+            };
+            let (import, empty) =
+                crate::arrow::column_import_pandas_arrow(&values, options, budget)?;
             let ((peak, retained), (payload_peak, _)) = if empty.is_some() {
                 ((0, 0), (0, 0))
             } else {
@@ -257,20 +328,38 @@ impl<'py> PandasColumnPlan<'py> {
 
         if dtype.is_instance(&ctx.categorical_dtype_cls)? {
             let categories = dtype.getattr("categories")?;
-            let categories = Box::new(Self::inspect_at(ctx, &categories, true, Some(mode), depth.descend()?, budget)?);
+            let categories = Box::new(Self::inspect_at(
+                ctx,
+                &categories,
+                true,
+                Some(mode),
+                depth.descend()?,
+                budget,
+            )?);
             let category = categories.budget();
-            let retained = category.dtype().map_or(n + mask_bytes(len), |dtype| nullable_bytes(dtype, len));
-            let peak = gather_slots(len).saturating_add(category.peak.max(category.retained.saturating_add(retained)));
+            let retained = category
+                .dtype()
+                .map_or(n + mask_bytes(len), |dtype| nullable_bytes(dtype, len));
+            let peak = gather_slots(len)
+                .saturating_add(category.peak.max(category.retained.saturating_add(retained)));
             let mut budget = ColumnBudget::owned(len, peak, retained, category.materializes);
             budget.held = category.held;
-            return Ok((budget, PandasRead::Categorical { categories }, None, Layout::Any));
+            return Ok((
+                budget,
+                PandasRead::Categorical { categories },
+                None,
+                Layout::Any,
+            ));
         }
 
         if dtype.is_instance(&ctx.sparse_dtype_cls)? {
             let fill = dtype.getattr("fill_value")?;
             if ctx.pd.call_method1("isna", (&fill,))?.is_truthy()? {
-                let fill_nan = mode == FloatNaNMode::Preserve && crate::array_like::is_float_nan(&fill);
-                let values = pandas_array(obj)?.getattr("sp_values")?.cast_into::<PyUntypedArray>()?;
+                let fill_nan =
+                    mode == FloatNaNMode::Preserve && crate::array_like::is_float_nan(&fill);
+                let values = pandas_array(obj)?
+                    .getattr("sp_values")?
+                    .cast_into::<PyUntypedArray>()?;
                 let descr = dtype.getattr("subtype")?.cast_into::<PyArrayDescr>()?;
                 let layout = (NumpyKind::of_dtype(&descr), descr.itemsize());
                 let out = Materializes::numpy(layout.0, layout.1);
@@ -283,41 +372,72 @@ impl<'py> PandasColumnPlan<'py> {
                 } else {
                     0
                 };
-                let gather_peak = retained.saturating_add(compact).saturating_add(gather_slots(len))
+                let gather_peak = retained
+                    .saturating_add(compact)
+                    .saturating_add(gather_slots(len))
                     .saturating_add(list.max(count as u128 * size_of::<i32>() as u128));
-                let peak = if fill_nan { gather_peak.max(retained.saturating_mul(2)) } else { gather_peak };
+                let peak = if fill_nan {
+                    gather_peak.max(retained.saturating_mul(2))
+                } else {
+                    gather_peak
+                };
                 let budget = ColumnBudget::owned(len, peak, retained, out);
-                return Ok((budget, PandasRead::SparseMissing { values, count, materializes: out, fill_nan }, None, Layout::of(&descr)));
+                return Ok((
+                    budget,
+                    PandasRead::SparseMissing {
+                        values,
+                        count,
+                        materializes: out,
+                        fill_nan,
+                    },
+                    None,
+                    Layout::of(&descr),
+                ));
             }
         }
 
         // Datetime arrays expose their UTC values at the native resolution.
-        if ctx.types.call_method1("is_datetime64_any_dtype", (dtype,))?.extract::<bool>()? {
+        if ctx
+            .types
+            .call_method1("is_datetime64_any_dtype", (dtype,))?
+            .extract::<bool>()?
+        {
             let retained = nullable_bytes(DType::Datetime, len);
-            let budget = ColumnBudget::owned(len, retained, retained, Materializes::To(DType::Datetime));
-            return Ok((budget, PandasRead::Datetime, None, Layout::Exact(NumpyKind::Instant, 8)));
+            let budget =
+                ColumnBudget::owned(len, retained, retained, Materializes::To(DType::Datetime));
+            return Ok((
+                budget,
+                PandasRead::Datetime,
+                None,
+                Layout::Exact(NumpyKind::Instant, 8),
+            ));
         }
 
-        if ctx.types.call_method1("is_extension_array_dtype", (dtype,))?.extract::<bool>()? {
+        if ctx
+            .types
+            .call_method1("is_extension_array_dtype", (dtype,))?
+            .extract::<bool>()?
+        {
             let is_sparse = dtype.is_instance(&ctx.sparse_dtype_cls)?;
-            let predicate = |name: &str| -> PyResult<bool> { ctx.types.call_method1(name, (dtype,))?.extract() };
+            let predicate = |name: &str| -> PyResult<bool> {
+                ctx.types.call_method1(name, (dtype,))?.extract()
+            };
             if !is_sparse {
                 let nullable = if predicate("is_string_dtype")? {
                     Some((DType::Utf8, None))
                 } else if predicate("is_bool_dtype")? {
                     Some((DType::Bool, Some((NumpyKind::Bool, 1))))
                 } else if predicate("is_integer_dtype")? || predicate("is_float_dtype")? {
-                    // the width its public NumPy dtype keeps, as a NumPy array of it reads
                     resolve_numpy_descr(dtype)?.and_then(|descr| {
                         let layout = (NumpyKind::of_dtype(&descr), descr.itemsize());
-                        Materializes::numpy(layout.0, layout.1).dtype().map(|dtype| (dtype, Some(layout)))
+                        Materializes::numpy(layout.0, layout.1)
+                            .dtype()
+                            .map(|dtype| (dtype, Some(layout)))
                     })
                 } else {
                     None
                 };
                 if let Some((out, layout)) = nullable {
-                    // A compatible object or a Series or Index subclass may supply its own
-                    // public missing mask and must see its conversion callbacks.
                     let ty = obj.get_type();
                     let public_mask = !is_pandas_input(&ctx.pd, obj)?
                         || (obj.is_instance(&ctx.series_cls)? && !ty.is(&ctx.series_cls))
@@ -329,7 +449,7 @@ impl<'py> PandasColumnPlan<'py> {
                             let array_type = arr.get_type();
                             (array_type.is(&ctx.pd.getattr("arrays")?.getattr("StringArray")?)
                                 && arr.hasattr("_ndarray")?)
-                                .then_some(PandasRead::DirectText { array_type })
+                            .then_some(PandasRead::DirectText { array_type })
                         }
                         _ => None,
                     };
@@ -342,8 +462,16 @@ impl<'py> PandasColumnPlan<'py> {
                     };
                     let (peak, read) = direct.map_or_else(
                         || {
-                            let peak = retained.saturating_add(public_list_scratch(out, len, public_mask));
-                            (peak, PandasRead::PublicList { declared, dtype: out, public_mask })
+                            let peak =
+                                retained.saturating_add(public_list_scratch(out, len, public_mask));
+                            (
+                                peak,
+                                PandasRead::PublicList {
+                                    declared,
+                                    dtype: out,
+                                    public_mask,
+                                },
+                            )
                         },
                         |read| {
                             let extra = if matches!(read, PandasRead::DirectText { .. }) {
@@ -360,19 +488,26 @@ impl<'py> PandasColumnPlan<'py> {
             }
 
             // A sparse array with a present fill or another extension may expand in to_numpy().
-            // Price the larger of its published layouts alongside the final column.
             let (src_bytes, retained, out, layout) = match resolve_numpy_descr(dtype)? {
                 Some(descr) => {
                     let kind = NumpyKind::of_dtype(&descr);
                     Materializes::numpy(kind, descr.itemsize()).refuse()?;
                     let (plain, filled) = to_numpy_layouts(ctx, dtype)?;
                     let width = plain.1.max(filled.1) as u128;
-                    let listed = [plain, filled].iter().any(|&(kind, _)| kind == NumpyKind::Object);
-                    let slots = if listed { n.saturating_mul(LIST_SLOT as u128) } else { 0 };
-                    let retained = converted_bytes(plain, len).max(converted_bytes(filled, len));
-                    // the dtype is decided when both layouts pandas hands back materialize to it
-                    let (plain_out, filled_out) =
-                        (Materializes::numpy(plain.0, plain.1), Materializes::numpy(filled.0, filled.1));
+                    let listed = [plain, filled]
+                        .iter()
+                        .any(|&(kind, _)| kind == NumpyKind::Object);
+                    let slots = if listed {
+                        n.saturating_mul(LIST_SLOT as u128)
+                    } else {
+                        0
+                    };
+                    let retained =
+                        converted_bytes(plain, len).max(converted_bytes(filled, len));
+                    let (plain_out, filled_out) = (
+                        Materializes::numpy(plain.0, plain.1),
+                        Materializes::numpy(filled.0, filled.1),
+                    );
                     let out = if kind == NumpyKind::Instant {
                         Materializes::To(DType::Datetime)
                     } else if plain_out == filled_out {
@@ -380,43 +515,77 @@ impl<'py> PandasColumnPlan<'py> {
                     } else {
                         Materializes::Undecided
                     };
-                    (n.saturating_mul(width).saturating_add(slots), retained, out, Layout::Either(plain, filled))
+                    (
+                        n.saturating_mul(width).saturating_add(slots),
+                        retained,
+                        out,
+                        Layout::Either(plain, filled),
+                    )
                 }
-                None => (n.saturating_mul(8), n.saturating_mul(8), Materializes::Undecided, Layout::Any),
+                None => (
+                    n.saturating_mul(8),
+                    n.saturating_mul(8),
+                    Materializes::Undecided,
+                    Layout::Any,
+                ),
             };
             let peak = src_bytes.saturating_add(retained);
             let budget = ColumnBudget::owned(len, peak, retained, out);
             return Ok((budget, PandasRead::ToNumpy, None, layout));
         }
 
-        // 3. Plain `object` dtype -> `tolist()` + `list_to_column`, the cells of its
-        //    `object` values read in place.
+        // 3. Plain `object` dtype -> `tolist()` + `list_to_column`.
         let descr = dtype.cast::<PyArrayDescr>()?;
         let kind = NumpyKind::of_dtype(descr);
         if kind == NumpyKind::Object {
-            let price = object_values(obj, len)?.map(|values| object_array_bytes(&values, mode)).transpose()?;
+            let price = object_values(obj, len)?
+                .map(|values| object_array_bytes(&values, mode))
+                .transpose()?;
             let retained = price.map_or(n.saturating_add(mask_bytes(len)), |price| price.bytes);
             let text = price.filter(|price| price.read).map(|price| price.bytes);
-            let peak = n.saturating_mul(2 * LIST_SLOT as u128).saturating_add(retained);
+            let peak = n
+                .saturating_mul(2 * LIST_SLOT as u128)
+                .saturating_add(retained);
             let empty_index = is_index && len == 0;
-            let out = if empty_index { Materializes::To(DType::Utf8) } else { Materializes::Undecided };
+            let out = if empty_index {
+                Materializes::To(DType::Utf8)
+            } else {
+                Materializes::Undecided
+            };
             let budget = ColumnBudget::owned(len, peak, retained, out);
-            return Ok((budget, PandasRead::ObjectList { empty_index, declared }, text, Layout::Any));
+            return Ok((
+                budget,
+                PandasRead::ObjectList {
+                    empty_index,
+                    declared,
+                },
+                text,
+                Layout::Any,
+            ));
         }
 
         // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
         let out = Materializes::numpy(kind, descr.itemsize());
         out.refuse()?;
         let mask = if kind == NumpyKind::Float && mode == FloatNaNMode::AsNA
-            || kind == NumpyKind::VarText { mask_bytes(len) } else { 0 };
-        let retained = out.retained_bytes((kind, descr.itemsize()), len).saturating_add(mask);
+            || kind == NumpyKind::VarText
+        {
+            mask_bytes(len)
+        } else {
+            0
+        };
+        let retained = out
+            .retained_bytes((kind, descr.itemsize()), len)
+            .saturating_add(mask);
         let budget = ColumnBudget::owned(len, retained, retained, out);
-        // a NumPy-backed object's `to_numpy()` is its own values
         Ok((budget, PandasRead::ToNumpy, None, Layout::of(descr)))
     }
 
     fn direct_masked(
-        ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, dtype: DType, layout: (NumpyKind, usize),
+        ctx: &PandasInspectCtx<'py>,
+        obj: &Bound<'py, PyAny>,
+        dtype: DType,
+        layout: (NumpyKind, usize),
     ) -> PyResult<Option<PandasRead<'py>>> {
         let class = match dtype {
             DType::Bool => "BooleanArray",
@@ -432,7 +601,11 @@ impl<'py> PandasColumnPlan<'py> {
         {
             return Ok(None);
         }
-        Ok(Some(PandasRead::DirectMasked { array_type, dtype, layout }))
+        Ok(Some(PandasRead::DirectMasked {
+            array_type,
+            dtype,
+            layout,
+        }))
     }
 }
 
@@ -447,66 +620,120 @@ impl ColumnPlan for PandasColumnPlan<'_> {
 
     fn admit_single(&self) -> PyResult<()> {
         let budget = &self.contract.budget();
-        let mut host = MemoryBudget::tracked();
+        let host = MemoryBudget::tracked();
         match &self.read {
             PandasRead::Arrow { .. } | PandasRead::Datetime | PandasRead::ToNumpy => {
-                let _ = crate::frame_budget::reserve_in_budget(&mut host, budget.rows, budget.peak, "NumPy values")?;
+                let _ = crate::frame_budget::reserve_in_budget(
+                    &host,
+                    budget.rows,
+                    budget.peak,
+                    "NumPy values",
+                )?;
                 Ok(())
             }
-            PandasRead::DirectMasked { .. } | PandasRead::DirectText { .. } | PandasRead::Categorical { .. } | PandasRead::SparseMissing { .. } => {
-                let _ = crate::frame_budget::reserve_in_budget(&mut host, budget.rows, budget.peak, "column values")?;
+            PandasRead::DirectMasked { .. }
+            | PandasRead::DirectText { .. }
+            | PandasRead::Categorical { .. }
+            | PandasRead::SparseMissing { .. } => {
+                let _ = crate::frame_budget::reserve_in_budget(
+                    &host,
+                    budget.rows,
+                    budget.peak,
+                    "column values",
+                )?;
                 Ok(())
             }
             PandasRead::PublicList { declared, .. } | PandasRead::ObjectList { declared, .. } => {
                 let _admitted = admit_cells(*declared, LIST_SLOT, "column values", &host)?;
                 if let Some(n) = *declared {
-                    let _guard = crate::frame_budget::reserve_in_budget(&mut host, n, budget.peak, "column values")?;
+                    let _guard = crate::frame_budget::reserve_in_budget(
+                        &host,
+                        n,
+                        budget.peak,
+                        "column values",
+                    )?;
                 }
                 Ok(())
             }
         }
     }
 
-    /// The object still of the planned type and dtype, its own length still the planned
-    /// rows. A private backing is checked by the build adapter that reads it.
     fn check_source(&self) -> PyResult<()> {
         self.contract.check_type(&self.obj)?;
         if !self.obj.getattr("dtype")?.eq(&self.dtype)? {
             return Err(self.contract.changed_dtype());
         }
-        if matches!(self.read, PandasRead::DirectMasked { .. }
-            | PandasRead::DirectText { .. }
-            | PandasRead::PublicList { public_mask: false, .. }) {
-            // These readers check the source's rows as they validate their inputs.
+        if matches!(
+            self.read,
+            PandasRead::DirectMasked { .. }
+                | PandasRead::DirectText { .. }
+                | PandasRead::PublicList {
+                    public_mask: false,
+                    ..
+                }
+        ) {
             return Ok(());
         }
-        self.contract.check_rows(declared_cells(&self.obj)?.unwrap_or(0))
+        self.contract
+            .check_rows(declared_cells(&self.obj)?.unwrap_or(0))
     }
 
-    fn materialize(self, budget: &mut MemoryBudget, column_name: Option<&str>) -> PyResult<Column> {
-        let peak_guard = if !matches!(self.read, PandasRead::DirectMasked { .. }) {
+    fn materialize(
+        self,
+        budget: &mut MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column> {
+        let mut envelope = budget.try_reserve(0, "column values").map_err(pyerr)?;
+        self.materialize_in_envelope(&mut envelope, budget, column_name)
+    }
+
+    fn materialize_in_envelope(
+        self,
+        envelope: &mut MemoryReservation,
+        budget: &mut MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column> {
+        let pre_peak = if !matches!(self.read, PandasRead::DirectMasked { .. }) {
             self.admit_single()?;
             let plan = self.contract.budget();
-            Some(crate::frame_budget::reserve_in_budget(budget, plan.rows, plan.peak, self.contract.source())?)
+            if plan.peak > 0 {
+                envelope
+                    .try_grow(plan.peak, self.contract.source())
+                    .map_err(pyerr)?;
+            }
+            plan.peak
         } else {
-            None
+            0
+        };
+        let release_pre = |envelope: &mut MemoryReservation| {
+            if pre_peak > 0 {
+                envelope.shrink(pre_peak.min(u64::MAX as u128) as u64);
+            }
         };
         let contract = self.contract.within(budget).with_column_name(column_name);
         let planned = Some(&contract);
         match self.read {
-            PandasRead::Arrow { values, arrow_type, import, empty, planned_peak, planned_retained } => {
+            PandasRead::Arrow {
+                values,
+                arrow_type,
+                import,
+                empty,
+                planned_peak,
+                planned_retained,
+            } => {
                 let current = pandas_array(&self.obj)?.call_method0("__arrow_array__")?;
-                drop(peak_guard);
+                release_pre(envelope);
                 if current.is(&values) {
                     let column = match (empty, import) {
                         (Some(dtype), _) => crate::cell_scalar::na_column(dtype, 0)?,
-                        (None, Some(import)) => self.obj.py().detach(|| {
-                            let mut scope = budget.scope();
-                            let col = import.finish(&mut scope)?;
-                            scope.commit();
-                            Ok(col)
-                        }).map_err(pyerr)?,
-                        (None, None) => unreachable!("non-empty Arrow import always has a snapshot"),
+                        (None, Some(import)) => self
+                            .obj
+                            .py()
+                            .detach(|| import.finish_funded(budget))
+                            .map_err(pyerr)?,
+                        (None, None) => {
+                            unreachable!("non-empty Arrow import always has a snapshot")
+                        }
                     };
                     return Ok(column);
                 }
@@ -536,8 +763,12 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                     }
                 }
                 drop(import);
-                let options = volas_arrow::BudgetImportOptions { copy: true, nan_to_na: contract.mode() };
-                let (import, empty) = crate::arrow::column_import_pandas_arrow(&current, options, budget)?;
+                let options = volas_arrow::BudgetImportOptions {
+                    copy: true,
+                    nan_to_na: contract.mode(),
+                };
+                let (import, empty) =
+                    crate::arrow::column_import_pandas_arrow(&current, options, budget)?;
                 let (actual_peak, actual_retained) = if empty.is_some() {
                     (0, 0)
                 } else {
@@ -551,12 +782,11 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 }
                 let column = match empty {
                     Some(dtype) => crate::cell_scalar::na_column(dtype, 0)?,
-                    None => self.obj.py().detach(|| {
-                        let mut scope = budget.scope();
-                        let col = import.finish(&mut scope)?;
-                        scope.commit();
-                        Ok(col)
-                    }).map_err(pyerr)?,
+                    None => self
+                        .obj
+                        .py()
+                        .detach(|| import.finish_funded(budget))
+                        .map_err(pyerr)?,
                 };
                 Ok(column)
             }
@@ -565,71 +795,60 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 let codes = array.getattr("codes")?.cast_into::<PyUntypedArray>()?;
                 contract.check_rows(codes.len())?;
                 let positions = category_positions(codes.as_any(), categories.budget().rows)?;
-                drop(peak_guard);
+                release_pre(envelope);
                 let bytes = gather_slots(positions.len());
-                let position_credit = crate::frame_budget::reserve_in_budget(budget, positions.len(), bytes, contract.source())?;
-                let categories = (*categories).build(budget, column_name)?;
-                drop(position_credit);
-                gather(categories, &positions, bytes, budget)
-            }
-            PandasRead::SparseMissing { values, count, materializes, fill_nan } => {
-                let rows = contract.rows();
-                let array = pandas_array(&self.obj)?;
-                if !array.getattr("sp_values")?.is(values.as_any()) {
-                    return Err(contract.changed_dtype());
+                if bytes > 0 {
+                    envelope
+                        .try_grow(bytes, contract.source())
+                        .map_err(pyerr)?;
                 }
-                let indices = array.getattr("sp_index")?.call_method0("to_int_index")?.getattr("indices")?;
-                let indices = crate::numpy_input::numpy_input::<i32>(&indices)?
-                    .ok_or_else(|| crate::errors::type_err("sparse indices must be a 1-D int32 array"))?;
-                if values.ndim() != 1 || values.len() != count || indices.len() != count {
-                    return Err(crate::errors::val_err("sparse values and indices have different lengths"));
-                }
-                let mut positions: Vec<Option<usize>> = Vec::new();
-                crate::errors::reserve_exact_vec(&mut positions, rows, "sparse positions")?;
-                positions.resize(rows, None);
-                let mut place = |at: usize, row: i32| -> PyResult<()> {
-                    let row = usize::try_from(row).ok().and_then(|row| positions.get_mut(row))
-                        .ok_or_else(|| crate::errors::val_err("sparse index is outside the column"))?;
-                    if row.replace(at).is_some() {
-                        return Err(crate::errors::val_err("sparse indices must be unique"));
+                let categories = match (*categories).build_in_envelope(envelope, budget, column_name)
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        drop(positions);
+                        if bytes > 0 {
+                            envelope.shrink(bytes.min(u64::MAX as u128) as u64);
+                        }
+                        return Err(err);
                     }
-                    Ok(())
                 };
-                match indices.values() {
-                    crate::numpy_input::NumpyValues::Regular(values) =>
-                        values.iter().copied().enumerate().try_for_each(|(i, row)| place(i, row))?,
-                    crate::numpy_input::NumpyValues::Strided(values) =>
-                        values.enumerate().try_for_each(|(i, row)| place(i, row))?,
-                }
-                drop(indices);
-                let layout = (NumpyKind::of_dtype(&values.dtype()), values.dtype().itemsize());
-                contract.check_layout(Some(layout))?;
-                let retained = converted_bytes(layout, count);
-                let values_budget = ColumnBudget::owned(count, retained, retained, materializes);
-                let bytes = gather_slots(rows);
-                let scratch = if sparse_values_need_list(materializes, layout) {
-                    count as u128 * LIST_SLOT as u128
-                } else {
-                    0
-                };
-                drop(peak_guard);
-                let scratch_credit = crate::frame_budget::reserve_in_budget(budget, count, bytes.saturating_add(scratch), "sparse values")?;
-                let source = PlannedSource::of_array("sparse values", &values, values_budget)
-                    .with_mode(contract.mode()).within(budget);
-                let values = plain_ndarray_to_column(&values, CoerceDepth::ROOT.descend()?, Some(&source))?;
-                drop(scratch_credit);
-                let col = gather(values, &positions, bytes, budget)?;
+                let out = gather(categories, &positions, envelope, budget);
                 drop(positions);
-                if !fill_nan || !col.has_missing() { return Ok(col); }
-                let cell = if col.dtype() == DType::F32 { Column::f32(vec![f32::NAN]) } else { Column::f64(vec![f64::NAN]) };
-                let keep = volas_core::column::selection::Keep::ValidOrBeyondLimit { limit: None };
-                volas_core::column::selection::Selection::new(&col, keep, volas_core::column::selection::Replacement::Cell(&cell))
-                    .and_then(|s| s.execute(budget)).map_err(pyerr)
+                if bytes > 0 {
+                    envelope.shrink(bytes.min(u64::MAX as u128) as u64);
+                }
+                out
             }
-            PandasRead::Datetime => crate::coerce::datetime_array_like_column(&self.obj, planned),
-            PandasRead::DirectMasked { array_type, dtype, layout } => {
+            PandasRead::SparseMissing {
+                values,
+                count,
+                materializes,
+                fill_nan,
+            } => {
+                release_pre(envelope);
+                materialize_sparse_missing(
+                    &self.obj,
+                    values,
+                    count,
+                    materializes,
+                    fill_nan,
+                    &contract,
+                    envelope,
+                    budget,
+                )
+            }
+            PandasRead::Datetime => {
+                release_pre(envelope);
+                crate::coerce::datetime_array_like_column_in(&self.obj, planned, envelope)
+            }
+            PandasRead::DirectMasked {
+                array_type,
+                dtype,
+                layout,
+            } => {
                 let array = checked_pandas_array(&self.obj, &array_type)?;
-                read_masked(&array, &self.obj, &contract, dtype, layout, budget)
+                read_masked(&array, &self.obj, &contract, dtype, layout, envelope)
             }
             PandasRead::DirectText { array_type } => {
                 let array = checked_pandas_array(&self.obj, &array_type)?;
@@ -638,46 +857,92 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 let cells = cells.cast::<numpy::PyArray1<Py<PyAny>>>()?;
                 let py = self.obj.py();
                 let sentinel = crate::array_like::NaSentinel::from_attr(&self.dtype, "na_value")?;
-                let mut cells_vec = Vec::new();
-                crate::errors::reserve_exact_vec(&mut cells_vec, contract.rows(), "pandas string cells")?;
+                release_pre(envelope);
+                let mut cells_vec = try_alloc_exact_vec::<Bound<'_, PyAny>>(
+                    contract.rows(),
+                    envelope,
+                    "pandas string cells",
+                )
+                .map_err(pyerr)?;
+                let cells_bytes = (cells_vec.capacity() as u128)
+                    .saturating_mul(size_of::<Bound<'_, PyAny>>() as u128);
                 for i in 0..contract.rows() {
-                    let cell = cells.get_owned([i]).ok_or_else(|| {
-                        crate::errors::val_err("pandas string values changed length during conversion")
-                    })?.into_bound(py);
-                    cells_vec.push(if sentinel.matches(&cell) { py.None().into_bound(py) } else { cell });
+                    let Some(cell) = cells.get_owned([i]) else {
+                        drop(cells_vec);
+                        envelope.shrink(cells_bytes.min(u64::MAX as u128) as u64);
+                        return Err(crate::errors::val_err(
+                            "pandas string values changed length during conversion",
+                        ));
+                    };
+                    let cell = cell.into_bound(py);
+                    cells_vec.push(if sentinel.matches(&cell) {
+                        py.None().into_bound(py)
+                    } else {
+                        cell
+                    });
                 }
-                drop(peak_guard);
-                crate::sequence::declared_column(&cells_vec, DType::Utf8, planned)
+                let result =
+                    crate::sequence::declared_column_in(&cells_vec, DType::Utf8, planned, envelope);
+                drop(cells_vec);
+                envelope.shrink(cells_bytes.min(u64::MAX as u128) as u64);
+                result
             }
-            PandasRead::PublicList { dtype, public_mask, .. } => {
-                drop(peak_guard);
-                public_nullable_column(&self.obj, dtype, contract, public_mask, budget)
+            PandasRead::PublicList {
+                dtype, public_mask, ..
+            } => {
+                release_pre(envelope);
+                public_nullable_column(&self.obj, dtype, contract, public_mask, envelope, budget)
             }
             PandasRead::ObjectList { empty_index, .. } => {
-                drop(peak_guard);
+                release_pre(envelope);
                 if empty_index {
                     return Ok(Column::str(Vec::new()));
                 }
                 let raw = self.obj.call_method0("tolist")?;
                 let list = expect_list(&raw, "pandas object column tolist()")?;
                 contract.check_rows(list.len())?;
-                // pandas spells a missing cell of an `object` column as a float `NaN` too
-                let scratch = (list.len() as u128).saturating_mul(2 * LIST_SLOT as u128);
-                let _scratch = crate::frame_budget::reserve_in_budget(budget, list.len(), scratch, contract.source())?;
-                let snap = SequenceSnapshot::from_list_in(list, contract.source(), &contract.open_budget())?;
-                CellLayout::read_snapshot(&snap, contract.mode())?.build_snapshot(&snap, Some(&contract))
+                let list_slots = (list.len() as u128).saturating_mul(LIST_SLOT as u128);
+                if list_slots > 0 {
+                    envelope
+                        .try_grow(list_slots, contract.source())
+                        .map_err(pyerr)?;
+                }
+                let result = (|| {
+                    let snap =
+                        SequenceSnapshot::from_list_carved(list, contract.source(), envelope)?;
+                    CellLayout::read_snapshot_in(&snap, contract.mode(), budget)?
+                        .build_snapshot_in(&snap, Some(&contract), envelope)
+                })();
+                if list_slots > 0 {
+                    envelope.shrink(list_slots.min(u64::MAX as u128) as u64);
+                }
+                result
             }
             PandasRead::ToNumpy => {
-                // the route reads a NumPy `ndarray` (never a subclass, a masked array, an
-                // Arrow array or a list) of the planned layout and rows, pandas' own
-                // values where it holds NumPy ones
                 let kwargs = PyDict::new(self.obj.py());
                 kwargs.set_item("copy", false)?;
                 let values = self.obj.call_method("to_numpy", (), Some(&kwargs))?;
                 let array = contract.check_values("to_numpy()", &values)?;
-                let scratch = contract.budget().peak.saturating_sub(contract.budget().retained);
-                let _scratch = crate::frame_budget::reserve_in_budget(budget, contract.rows(), scratch, contract.source())?;
-                plain_ndarray_to_column(array, CoerceDepth::ROOT.descend()?, Some(&contract))
+                let scratch = contract
+                    .budget()
+                    .peak
+                    .saturating_sub(contract.budget().retained);
+                release_pre(envelope);
+                if scratch > 0 {
+                    envelope
+                        .try_grow(scratch, contract.source())
+                        .map_err(pyerr)?;
+                }
+                let result = plain_ndarray_to_column_in(
+                    array,
+                    CoerceDepth::ROOT.descend()?,
+                    Some(&contract),
+                    envelope,
+                );
+                if scratch > 0 {
+                    envelope.shrink(scratch.min(u64::MAX as u128) as u64);
+                }
+                result
             }
         }
     }

@@ -151,7 +151,11 @@ impl ExportPlan {
     }
 
     /// Admit the plan against the caller's export budget.
-    pub(crate) fn admit_in(self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<Build> {
+    pub(crate) fn admit_in(
+        self,
+        role: &'static str,
+        budget: &volas_core::budget::MemoryBudget,
+    ) -> PyResult<Build> {
         let credit = crate::frame_budget::reserve_shared(budget, self.cells, self.peak(), role)?;
         let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
         let mut listed = Vec::new();
@@ -170,7 +174,7 @@ pub(crate) struct Build {
     listed: Vec<Buffer>,
     /// The next listed buffer: every earlier one is built.
     next: usize,
-    _credit: volas_core::MemoryReservation,
+    _credit: volas_core::budget::MemoryReservation,
 }
 
 /// The error of an export that departs from its plan: a defect, never data.
@@ -244,7 +248,7 @@ mod tests {
             let mut plan = ExportPlan::new(3);
             plan.hold(Buffer::Mask(3));
             plan.hold(Buffer::Values { cells: 3, itemsize: 8 });
-            let mut build = plan.admit_in("test cells", &volas_core::MemoryBudget::tracked()).unwrap();
+            let mut build = plan.admit_in("test cells", &volas_core::budget::MemoryBudget::tracked()).unwrap();
             // the listed mask, allocated
             let built = build.matrix(py, &mask, &[3]).unwrap();
             assert_eq!(built.len().unwrap(), 3);
@@ -260,11 +264,11 @@ mod tests {
             // a listed buffer left unbuilt is refused
             let mut plan = ExportPlan::new(1);
             plan.hold(Buffer::Pointers(1));
-            assert!(plan.admit_in("test cells", &volas_core::MemoryBudget::tracked()).unwrap().finish().unwrap_err().to_string().contains("never builds"));
+            assert!(plan.admit_in("test cells", &volas_core::budget::MemoryBudget::tracked()).unwrap().finish().unwrap_err().to_string().contains("never builds"));
             // a plan past the host is refused before anything is built
             let mut plan = ExportPlan::new(1);
             plan.priced(Buffer::Objects(1), u128::MAX);
-            assert!(plan.admit_in("test cells", &volas_core::MemoryBudget::tracked()).is_err());
+            assert!(plan.admit_in("test cells", &volas_core::budget::MemoryBudget::tracked()).is_err());
         });
     }
 

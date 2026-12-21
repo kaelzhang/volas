@@ -116,7 +116,10 @@ def _planned_bytes_per_row(kind: str, operation: str) -> float:
     assert code == 0 and not killed, (kind, operation, code, stdout, stderr, peak)
     out = stdout.splitlines()[0]
     rows, message = out.split(" ", 1)
-    planned = re.search(r": (\d+) bytes exceed the host's physical memory", message)
+    planned = re.search(
+        r"cannot reserve .+?: (\d+) bytes requested \(\d+ additional reserved bytes needed, \d+ available under the host's physical memory of \d+ bytes\)",
+        message,
+    )
     assert planned, message
     return int(planned.group(1)) / int(rows)
 

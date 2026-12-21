@@ -28,7 +28,7 @@ pub(crate) fn to_masked_in<'py>(
     cols: &[Column],
     height: usize,
     frame: bool,
-    budget: &volas_core::MemoryBudget,
+    budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (data, mask) = if frame {
         let MatrixPlan { target, cells, buffers } = MatrixPlan::new(py, cols, height, None, true)?;

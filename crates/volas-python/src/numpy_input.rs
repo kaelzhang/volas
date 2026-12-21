@@ -314,6 +314,7 @@ impl<'py, T: Plain> NumpyInput<'py, T> {
     }
 
     /// The values as an owned vector: the one copy, admitted first.
+    #[cfg(test)]
     pub(crate) fn into_vec(self) -> PyResult<Vec<T>> {
         numpy_values(self.len(), "NumPy values", |out| match self.values() {
             NumpyValues::Regular(values) => out.extend_from_slice(values),

@@ -1,7 +1,7 @@
 //! Python boundary for cached directive refresh.
 
 use pyo3::prelude::*;
-use volas_core::MemoryBudget;
+use volas_core::budget::MemoryBudget;
 
 use crate::errors::service_pyerr;
 use crate::frame::PyDataFrame;

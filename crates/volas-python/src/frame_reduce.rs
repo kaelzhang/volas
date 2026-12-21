@@ -3,9 +3,8 @@
 use volas_core::index::SharedIndex;
 
 use pyo3::prelude::*;
-use volas_core::{
-    Column, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Series,
-};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Index, IndexKind, Reduction, ReductionOptions, Series};
 
 use crate::convert::scalar_to_numpy;
 use crate::errors::pyerr;
@@ -40,7 +39,7 @@ impl PyDataFrame {
                 let mut budget = MemoryBudget::tracked();
                 let view = self.data_view(&mut budget)?;
                 let value = py
-                    .detach(|| view.reduce_all(operation, options, &mut budget))
+                    .detach(|| view.reduce_all_funded(operation, options, &budget))
                     .map_err(pyerr)?;
                 scalar_to_numpy(py, value)
             }
@@ -51,7 +50,7 @@ impl PyDataFrame {
         let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
-            .detach(|| view.reduce_columns(operation, options, &mut budget))
+            .detach(|| view.reduce_columns_funded(operation, options, &budget))
             .map_err(pyerr)?;
         Ok(PySeries { inner })
     }
@@ -80,7 +79,7 @@ impl PyDataFrame {
             }
             Over::EachColumn => {
                 let inner = py
-                    .detach(|| view.reduce_bool_columns(op, skipna, &mut budget))
+                    .detach(|| view.reduce_bool_columns_funded(op, skipna, &budget))
                     .map_err(pyerr)?;
                 boxed(py, PySeries { inner })
             }
@@ -92,7 +91,7 @@ impl PyDataFrame {
         let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
-            .detach(|| view.idx_extreme(want_max, options, &mut budget))
+            .detach(|| view.idx_extreme_funded(want_max, options, &budget))
             .map_err(pyerr)?;
         Ok(PySeries { inner })
     }
@@ -101,9 +100,9 @@ impl PyDataFrame {
         let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
-            .detach(|| view.pairwise(operation, options, &mut budget))
+            .detach(|| view.pairwise_funded(operation, options, &budget))
             .map_err(pyerr)?;
-        PyDataFrame::plain_in(inner, &mut budget)
+        PyDataFrame::plain_in(inner, &budget)
     }
 }
 
@@ -389,9 +388,9 @@ impl PyDataFrame {
         let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
         let inner = py
-            .detach(|| view.describe(options, &mut budget))
+            .detach(|| view.describe_funded(options, &budget))
             .map_err(pyerr)?;
-        PyDataFrame::plain_in(inner, &mut budget)
+        PyDataFrame::plain_in(inner, &budget)
     }
 
 
@@ -437,7 +436,7 @@ impl PyDataFrame {
         per_column("nunique", &axis)?;
         let mut budget = MemoryBudget::tracked();
         let view = self.data_view(&mut budget)?;
-        let inner = py.detach(|| view.nunique(&mut budget)).map_err(pyerr)?;
+        let inner = py.detach(|| view.nunique_funded(&budget)).map_err(pyerr)?;
         Ok(PySeries { inner })
     }
 }

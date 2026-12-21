@@ -7,9 +7,8 @@ use numpy::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple, PyType};
-use volas_core::{
-    CastTarget, Column, DType, FloatNaNMode,
-};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::{CastTarget, Column, DType, FloatNaNMode};
 
 use crate::array_like::{Materializes, NumpyKind};
 use crate::coerce::column_rank_error;
@@ -20,15 +19,13 @@ use crate::series::PySeries;
 
 /// Value bytes plus the word-aligned validity bound for a nullable fixed-width output.
 pub(crate) fn fixed_bytes(dtype: DType, rows: usize, nullable: bool) -> u128 {
-    use volas_core::materialization::{AllocLayout, BufferLayout};
-    let values = match dtype {
-        DType::F64 => BufferLayout::<f64>::new(rows).exact_bytes().unwrap_or(u128::MAX),
-        DType::I64 | DType::Datetime => BufferLayout::<i64>::new(rows).exact_bytes().unwrap_or(u128::MAX),
-        DType::F32 => BufferLayout::<f32>::new(rows).exact_bytes().unwrap_or(u128::MAX),
-        DType::I32 => BufferLayout::<i32>::new(rows).exact_bytes().unwrap_or(u128::MAX),
-        DType::Bool => BufferLayout::<bool>::new(rows).exact_bytes().unwrap_or(u128::MAX),
+    let elem: u128 = match dtype {
+        DType::F64 | DType::I64 | DType::Datetime => 8,
+        DType::F32 | DType::I32 => 4,
+        DType::Bool => 1,
         DType::Utf8 => 0,
     };
+    let values = (rows as u128).saturating_mul(elem);
     let validity = if nullable { mask_bytes(rows) } else { 0 };
     values.saturating_add(validity)
 }
@@ -244,7 +241,7 @@ impl Layout {
 ///   subclass), and a pandas masked array's `(values, mask)` pair is read as admitted;
 /// - the bytes it is priced at ([`ColumnBudget`]): its text, when the plan read the
 ///   cells' text; and the bytes the plan already holds;
-/// - once the frame is admitted, the bytes the frame's budget leaves the column
+/// - once the frame is admitted, the serving [`MemoryBudget`] handle
 ///   ([`PlannedSource::within`]).
 ///
 /// Python code runs between planning an input and reading it (another input's
@@ -259,7 +256,7 @@ pub(crate) struct PlannedSource<'py> {
     layout: Layout,
     text: Option<u128>,
     budget: ColumnBudget,
-    ledger: Option<volas_core::BudgetLedgerHandle>,
+    serving: Option<MemoryBudget>,
     mode: FloatNaNMode,
     column_name: Option<String>,
 }
@@ -274,7 +271,7 @@ impl<'py> PlannedSource<'py> {
             layout,
             text: None,
             budget,
-            ledger: None,
+            serving: None,
             mode: FloatNaNMode::Preserve,
             column_name: None,
         }
@@ -298,29 +295,11 @@ impl<'py> PlannedSource<'py> {
         self.mode
     }
 
-    pub(crate) fn open_budget(&self) -> volas_core::MemoryBudget {
-        match &self.ledger {
-            Some(handle) => handle.open_budget(),
-            None => volas_core::MemoryBudget::tracked(),
+    pub(crate) fn open_budget(&self) -> MemoryBudget {
+        match &self.serving {
+            Some(budget) => budget.clone(),
+            None => MemoryBudget::tracked(),
         }
-    }
-
-    pub(crate) fn admit_cells(
-        &self,
-        rows: usize,
-        bytes: u128,
-        held: u128,
-        is_text: bool,
-    ) -> PyResult<volas_core::MemoryReservation> {
-        self.check_text_price(rows, bytes)?;
-        let total = bytes.saturating_add(held.max(self.budget.held));
-        let mut budget = self.open_budget();
-        let role = if is_text && self.text.is_none() {
-            "str values"
-        } else {
-            self.source
-        };
-        crate::frame_budget::reserve_in_budget(&mut budget, rows, total, role)
     }
 
     /// Whether this source's output bytes were not known at planning time (unpriced
@@ -357,10 +336,10 @@ impl<'py> PlannedSource<'py> {
         self.budget.text = Some(price);
     }
 
-    /// Use the serving ledger for this source’s interpreter allocations.
-    pub(crate) fn within(self, budget: &volas_core::MemoryBudget) -> Self {
+    /// Use the serving ledger for this source's interpreter allocations.
+    pub(crate) fn within(self, budget: &MemoryBudget) -> Self {
         Self {
-            ledger: Some(budget.ledger()),
+            serving: Some(budget.clone()),
             ..self
         }
     }
@@ -482,7 +461,8 @@ impl<'py> PlannedSource<'py> {
         )))
     }
 
-    fn check_text_price(&self, _rows: usize, bytes: u128) -> PyResult<()> {
+    /// Refuse a source whose realized column footprint grew past its admitted text price.
+    pub(crate) fn check_text_price(&self, _rows: usize, bytes: u128) -> PyResult<()> {
         match self.text {
             Some(priced) if bytes > priced => Err(crate::errors::val_err(format!(
                 "{} values changed from {priced} to {bytes} bytes after admission",
@@ -490,25 +470,6 @@ impl<'py> PlannedSource<'py> {
             ))),
             _ => Ok(()),
         }
-    }
-
-    /// Admit a string column of `rows` rows holding `bytes` (offsets, text, validity),
-    /// built from this source, before it is allocated. Returns any live reservation held
-    /// on the serving ledger so callers keep it alive across construction.
-    pub(crate) fn admit_text(
-        &self,
-        rows: usize,
-        bytes: u128,
-    ) -> PyResult<Option<volas_core::MemoryReservation>> {
-        self.check_text_price(rows, bytes)?;
-        if self.text.is_none() {
-            if let Some(handle) = &self.ledger {
-                let mut budget = handle.open_budget();
-                return crate::frame_budget::reserve_in_budget(&mut budget, rows, bytes, "str values")
-                    .map(Some);
-            }
-        }
-        Ok(None)
     }
 }
 
@@ -535,12 +496,30 @@ pub(crate) trait ColumnPlan: Sized {
     fn check_source(&self) -> PyResult<()>;
 
     /// Materialize the column following the exact plan inspected at construction; only
-    /// reached through [`ColumnPlan::build`], once the source was checked.
+    /// reached through [`ColumnPlan::build`] / [`ColumnPlan::build_in_envelope`], once
+    /// the source was checked.
     fn materialize(
         self,
-        budget: &mut volas_core::MemoryBudget,
+        budget: &mut MemoryBudget,
         column_name: Option<&str>,
     ) -> PyResult<Column>;
+
+    /// Materialize the column using the caller's live frame `envelope` reservation so
+    /// owned buffers carve their holds continuously from `envelope`.
+    fn materialize_in_envelope(
+        self,
+        _envelope: &mut MemoryReservation,
+        budget: &mut MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column> {
+        self.materialize(budget, column_name)
+    }
+
+    /// Live bytes already held by this plan on `budget` (e.g. a normalized sequence's
+    /// continuous reservation carried from planning to construction).
+    fn live_reserved_bytes(&self, _budget: &MemoryBudget) -> u64 {
+        0
+    }
 
     /// Whether this plan's output bytes were not known at planning time and must be
     /// checked against remaining columns' retained bytes as it builds.
@@ -551,29 +530,42 @@ pub(crate) trait ColumnPlan: Sized {
     /// Build using the headroom left by the enclosing operation.
     fn build_in_budget(
         self,
-        budget: &mut volas_core::MemoryBudget,
+        budget: &mut MemoryBudget,
         column_name: Option<&str>,
         role: &'static str,
     ) -> PyResult<Column> {
         let price = self.budget();
         self.check_source()?;
-        let pre_admitted =
-            crate::frame_budget::reserve_in_budget(budget, price.rows, price.peak, role)?;
-        drop(pre_admitted);
-        let column = self.materialize(budget, column_name)?;
+        let already = u128::from(self.live_reserved_bytes(budget));
+        let mut envelope = budget
+            .try_reserve(price.peak.saturating_sub(already), role)
+            .map_err(pyerr)?;
+        envelope.try_resize(0, role).map_err(pyerr)?;
+        let mut column = self.materialize_in_envelope(&mut envelope, budget, column_name)?;
+        drop(envelope);
         if !price.borrowed {
-            let mut scope = budget.scope();
-            column.admit_storage_in(&mut scope).map_err(pyerr)?;
-            scope.commit();
+            column.admit_on(budget, role).map_err(pyerr)?;
         }
         Ok(column)
     }
 
+    /// Build the column inside the frame's live `envelope` reservation.
+    fn build_in_envelope(
+        self,
+        envelope: &mut MemoryReservation,
+        budget: &mut MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column> {
+        self.check_source()?;
+        self.materialize_in_envelope(envelope, budget, column_name)
+    }
+
     /// Build the column: every allocation from a planned source first checks that the
     /// source still has the extent it was admitted at.
+    #[cfg(test)]
     fn build(
         self,
-        budget: &mut volas_core::MemoryBudget,
+        budget: &mut MemoryBudget,
         column_name: Option<&str>,
     ) -> PyResult<Column> {
         self.check_source()?;
@@ -583,8 +575,10 @@ pub(crate) trait ColumnPlan: Sized {
 
 /// Word-aligned byte footprint of a validity bitmap covering `rows` cells.
 pub(crate) fn mask_bytes(rows: usize) -> u128 {
-    use volas_core::materialization::{AllocLayout, ValidityLayout};
-    ValidityLayout::new(rows).exact_bytes().unwrap_or(u128::MAX)
+    if rows == 0 {
+        return 0;
+    }
+    (rows.div_ceil(64) as u128).saturating_mul(8)
 }
 
 /// Guaranteed lower-bound retained bytes for a sequence of `len` Python objects given its

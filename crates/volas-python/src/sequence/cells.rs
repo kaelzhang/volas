@@ -12,12 +12,14 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
-use volas_core::numeric::{exact_into, i64_to_f64_exact, ExactConverted, ExactTarget, ExactValue};
-use volas_core::{
-    Column, DType, FloatNaNMode, Validity,
+use volas_core::budget::{
+    capacity_overflow, try_alloc_exact_vec, try_push_exact_vec, FundedStrBuilder, MemoryBudget,
+    MemoryReservation,
 };
+use volas_core::numeric::{exact_into, i64_to_f64_exact, ExactConverted, ExactTarget, ExactValue};
+use volas_core::{Buffer, Column, DType, FloatNaNMode, Validity};
 
-use super::{admit_str_column_builder, str_column_bytes, SequenceSnapshot, Utf8Counter};
+use super::{str_column_bytes, SequenceSnapshot, Utf8Counter};
 use crate::array_like::{py_int_range, PyIntRange};
 use crate::cell_scalar::{normalize_cell, NormalizedCell};
 use crate::errors::pyerr;
@@ -86,6 +88,7 @@ struct Seen {
 
 /// The cells of one sequence, classified once: the column they build, and the hold of
 /// the cells no exact builtin is.
+/// Field order is load-bearing (AR7 §5.2): `held` drops strictly before `_held_res`.
 pub(crate) struct CellLayout<'py> {
     rows: usize,
     dtype: DType,
@@ -94,6 +97,7 @@ pub(crate) struct CellLayout<'py> {
     mode: FloatNaNMode,
     text_bytes: u128,
     held: Vec<HeldCell<'py>>,
+    _held_res: MemoryReservation,
 }
 
 impl Class {
@@ -174,12 +178,7 @@ impl Seen {
         }
     }
 
-    /// The column the cells build, inferred as pandas / NumPy infer a list: datetime
-    /// scalars (`NaT` evidence too, any other missing cell among them) a datetime
-    /// column; text (missing cells among it) a string column; bools a bool column,
-    /// integers (bools among them) an int64 column, any float a float64 column (an
-    /// integer it does not hold exactly refused), and no present cell a float64 column
-    /// with missing cells stored in its validity bitmap.
+    /// The column the cells build, inferred as pandas / NumPy infer a list.
     fn select(self) -> PyResult<(DType, bool)> {
         let numbers = self.bools || self.ints || self.floats || self.nan || self.wide;
         let none = self.missing || self.nat;
@@ -213,8 +212,9 @@ impl Seen {
 }
 
 /// Incremental single-pass accumulator for [`CellLayout`], used both by
-/// [`CellLayout::read`] and by [`super::held_rows_with_layout`] so pending
+/// [`CellLayout::read_slice_in`] and by [`super::held_rows_with_layout`] so pending
 /// sequences are classified in the same pass that reads them.
+/// Field order is load-bearing (AR7 §5.2): `held` drops strictly before `res`.
 pub(crate) struct CellLayoutAccumulator<'py> {
     rows: usize,
     mode: FloatNaNMode,
@@ -222,18 +222,23 @@ pub(crate) struct CellLayoutAccumulator<'py> {
     utf8: Utf8Counter<'py>,
     text_bytes: u128,
     held: Vec<HeldCell<'py>>,
+    res: MemoryReservation,
 }
 
 impl<'py> CellLayoutAccumulator<'py> {
-    pub(crate) fn new(mode: FloatNaNMode) -> Self {
-        Self {
+    pub(crate) fn new_in(mode: FloatNaNMode, budget: &MemoryBudget) -> PyResult<Self> {
+        let res = budget
+            .try_reserve(0, "normalized column cells")
+            .map_err(pyerr)?;
+        Ok(Self {
             rows: 0,
             mode,
             seen: Seen::default(),
             utf8: Utf8Counter::default(),
             text_bytes: 0,
             held: Vec::new(),
-        }
+            res,
+        })
     }
 
     pub(crate) fn push(&mut self, item: &Bound<'py, PyAny>) -> PyResult<()> {
@@ -245,26 +250,17 @@ impl<'py> CellLayoutAccumulator<'py> {
         }
         let (class, normalized) = normalize(item, &mut self.utf8, &mut self.text_bytes)?;
         self.seen.add(class, self.mode);
-        if self.held.len() == self.held.capacity() {
-            let count = self.held.len() + 1;
-            let bytes =
-                (count as u128).saturating_mul(2 * std::mem::size_of::<HeldCell<'_>>() as u128);
-            let mut budget = volas_core::MemoryBudget::tracked();
-            let _guard = crate::frame_budget::reserve_in_budget(
-                &mut budget,
-                count,
-                bytes,
-                "normalized column cells",
-            )?;
-            let additional = count.max(self.held.capacity());
-            crate::errors::reserve_exact_vec(&mut self.held, additional, "normalized column cells")?;
-        }
-        self.held.push(HeldCell {
-            at,
-            item: item.clone(),
-            held: normalized,
-        });
-        Ok(())
+        try_push_exact_vec(
+            &mut self.held,
+            HeldCell {
+                at,
+                item: item.clone(),
+                held: normalized,
+            },
+            &mut self.res,
+            "normalized column cells",
+        )
+        .map_err(pyerr)
     }
 
     pub(crate) fn finish(self) -> PyResult<CellLayout<'py>> {
@@ -276,18 +272,73 @@ impl<'py> CellLayoutAccumulator<'py> {
             mode: self.mode,
             text_bytes: self.text_bytes,
             held: self.held,
+            _held_res: self.res,
         })
     }
 }
 
 fn row_count_changed(expected: usize, actual: usize) -> PyErr {
-    crate::errors::val_err(format!("list changed from {expected} to {actual} rows after admission"))
+    crate::errors::val_err(format!(
+        "list changed from {expected} to {actual} rows after admission"
+    ))
+}
+
+fn alloc_validity_words(
+    rows: usize,
+    masked: bool,
+    res: &mut MemoryReservation,
+) -> PyResult<Option<Vec<u64>>> {
+    if !masked || rows == 0 {
+        return Ok(None);
+    }
+    let word_count = rows.div_ceil(64);
+    let mut words = try_alloc_exact_vec::<u64>(word_count, res, "validity words").map_err(pyerr)?;
+    words.resize(word_count, 0);
+    Ok(Some(words))
+}
+
+fn finish_validity_words(
+    words: Option<Vec<u64>>,
+    rows: usize,
+    res: &mut MemoryReservation,
+) -> PyResult<Validity> {
+    let Some(words) = words else {
+        return Ok(Validity::dense());
+    };
+    let bytes = (words.capacity() as u128).saturating_mul(8);
+    let carved = res
+        .carve_retained(bytes.min(u64::MAX as u128) as u64, "validity words")
+        .map_err(pyerr)?;
+    Validity::from_words_funded(words, rows, carved).map_err(pyerr)
+}
+
+fn finish_vec_carved<T: volas_core::Element>(
+    out: Vec<T>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> PyResult<Buffer<T>> {
+    let bytes = (out.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+    let carved = res
+        .carve_retained(bytes.min(u64::MAX as u128) as u64, role)
+        .map_err(pyerr)?;
+    Buffer::try_from_vec_with_reservation(out, carved).map_err(pyerr)
+}
+
+fn shrink_back(res: &mut MemoryReservation, before_logical: u64) {
+    let cur = res.logical_bytes();
+    if cur > before_logical {
+        res.shrink(cur - before_logical);
+    }
 }
 
 impl<'py> CellLayout<'py> {
     /// Classify a snapshotted slice of cells, each once, and decide their column.
-    pub(crate) fn read_slice(cells: &[Bound<'py, PyAny>], mode: FloatNaNMode) -> PyResult<Self> {
-        let (seen, text_bytes, held) = classify(cells, mode)?;
+    pub(crate) fn read_slice_in(
+        cells: &[Bound<'py, PyAny>],
+        mode: FloatNaNMode,
+        budget: &MemoryBudget,
+    ) -> PyResult<Self> {
+        let (seen, text_bytes, held, res) = classify(cells, mode, budget)?;
         let (dtype, masked) = seen.select()?;
         Ok(Self {
             rows: cells.len(),
@@ -296,14 +347,28 @@ impl<'py> CellLayout<'py> {
             mode,
             text_bytes,
             held,
+            _held_res: res,
         })
     }
 
     /// Classify a [`SequenceSnapshot`] and verify any mutable source list did not change length.
-    pub(crate) fn read_snapshot(snap: &SequenceSnapshot<'py>, mode: FloatNaNMode) -> PyResult<Self> {
-        let layout = Self::read_slice(snap.as_slice(), mode)?;
+    pub(crate) fn read_snapshot_in(
+        snap: &SequenceSnapshot<'py>,
+        mode: FloatNaNMode,
+        budget: &MemoryBudget,
+    ) -> PyResult<Self> {
+        let layout = Self::read_slice_in(snap.as_slice(), mode, budget)?;
         snap.check_source_unchanged()?;
         Ok(layout)
+    }
+
+    /// Live bytes reserved on `budget` for normalized non-builtin cells.
+    pub(crate) fn live_reserved_bytes(&self, budget: &MemoryBudget) -> u64 {
+        if self._held_res.ledger_id() == Some(budget.ledger_id()) {
+            self._held_res.held_bytes()
+        } else {
+            0
+        }
     }
 
     /// Number of rows classified.
@@ -353,198 +418,291 @@ impl<'py> CellLayout<'py> {
         })
     }
 
-    /// Build the column from a [`SequenceSnapshot`], validating snapshot length and
-    /// verifying any mutable source list did not change length across callbacks.
-    pub(crate) fn build_snapshot(
+    /// Build the column from a [`SequenceSnapshot`] directly on `res`, validating
+    /// snapshot length and verifying any mutable source list did not change length.
+    pub(crate) fn build_snapshot_in(
         &self,
         snap: &SequenceSnapshot<'py>,
         planned: Planned,
+        res: &mut MemoryReservation,
     ) -> PyResult<Column> {
-        let col = self.build_slice(snap.as_slice(), planned)?;
+        let col = self.build_slice_in(snap.as_slice(), planned, res)?;
         snap.check_source_unchanged()?;
         Ok(col)
     }
 
-    /// Build the column the cells were classified to from a snapshotted slice, admitting
-    /// a string column against the `planned` source's priced bytes. Cells of a mutable
-    /// list replaced in place since classification are re-classified against the snapshot.
-    pub(crate) fn build_slice(
+    /// Build the column the cells were classified to from a snapshotted slice on `res`,
+    /// carving exact retained holds into the output column.
+    pub(crate) fn build_slice_in(
         &self,
         cells: &[Bound<'py, PyAny>],
         planned: Planned,
+        res: &mut MemoryReservation,
     ) -> PyResult<Column> {
         if cells.len() != self.rows {
             return Err(row_count_changed(self.rows, cells.len()));
         }
-        let admitted = planned
-            .map(|planned| {
-                planned.admit_cells(
-                    self.rows,
-                    self.column_bytes(),
-                    self.held_bytes(),
-                    self.dtype == DType::Utf8,
-                )
-            })
-            .transpose()?;
-        if let Some(col) = self.build_planned(cells, planned)? {
-            drop(admitted);
+        if let Some(planned) = planned {
+            planned.check_text_price(self.rows, self.column_bytes())?;
+        }
+        if let Some(col) = self.build_planned(cells, planned, res)? {
             return Ok(col);
         }
-        drop(admitted);
-        let changed = Self::read_slice(cells, self.mode)?;
-        let _admitted = planned
-            .map(|planned| {
-                let held = planned.budget().held.saturating_add(changed.held_bytes());
-                planned.admit_cells(
-                    changed.rows,
-                    changed.column_bytes(),
-                    held,
-                    changed.dtype == DType::Utf8,
-                )
-            })
-            .transpose()?;
+        let budget = res
+            .budget()
+            .or_else(|| planned.map(crate::frame_input::PlannedSource::open_budget))
+            .unwrap_or_else(MemoryBudget::tracked);
+        let changed = Self::read_slice_in(cells, self.mode, &budget)?;
+        if let Some(planned) = planned {
+            planned.check_text_price(changed.rows, changed.column_bytes())?;
+        }
         changed
-            .build_planned(cells, planned)?
+            .build_planned(cells, planned, res)?
             .ok_or_else(crate::coerce::column_value_error)
     }
 
-    /// [`build_slice`](Self::build_slice) by the classification made; `None` once a cell is
-    /// not what it was classified as.
+    /// [`build_slice_in`](Self::build_slice_in) by the classification made; `None` once a
+    /// cell is not what it was classified as.
     fn build_planned(
         &self,
         cells: &[Bound<'py, PyAny>],
         planned: Planned,
+        res: &mut MemoryReservation,
     ) -> PyResult<Option<Column>> {
         let n = self.rows;
         if cells.len() != n {
             return Err(row_count_changed(n, cells.len()));
         }
-        let valid = || -> PyResult<Option<Validity>> {
-            if !self.masked {
-                return Ok(Some(Validity::dense()));
+        if self.dtype == DType::Utf8 {
+            return self.build_text(cells, planned, res);
+        }
+        let before = res.logical_bytes();
+        // Allocate both values and validity words on `res` BEFORE carving either hold
+        // so no rounding slack is ever trapped on an early buffer.
+        let mut words = alloc_validity_words(n, self.masked, res)?;
+        let mark_valid = |words: &mut Option<Vec<u64>>, at: usize| {
+            if let Some(w) = words.as_mut() {
+                w[at / 64] |= 1u64 << (at % 64);
             }
-            let mut outcome: PyResult<bool> = Ok(true);
-            let validity = Validity::from_valid_iter(
-                n,
-                self.values(cells).map(|value| match value {
-                    Ok(Some(class)) => !self.is_missing(class),
-                    Ok(None) => {
-                        outcome = Ok(false);
-                        false
-                    }
-                    Err(error) => {
-                        outcome = Err(error);
-                        false
-                    }
-                }),
-            )
-            .map_err(pyerr)?;
-            Ok(outcome?.then_some(validity))
         };
         match self.dtype {
-            DType::Utf8 => self.build_text(cells, planned),
             DType::Datetime => {
-                let mut out = Vec::<i64>::new();
-                crate::errors::reserve_exact_vec(&mut out, n, "datetime values")?;
-                for value in self.values(cells) {
-                    if out.len() >= n {
-                        return Err(row_count_changed(n, out.len() + 1));
+                let mut out = match try_alloc_exact_vec::<i64>(n, res, "datetime values") {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(pyerr(err));
                     }
-                    out.push(match value? {
-                        Some(Class::Instant(ns)) => ns,
-                        Some(class) if self.masked && self.is_missing(class) => 0,
-                        _ => return Ok(None),
-                    });
+                };
+                for (at, value) in self.values(cells).enumerate() {
+                    if out.len() >= n {
+                        let actual = out.len() + 1;
+                        drop(out);
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(row_count_changed(n, actual));
+                    }
+                    let v = match value {
+                        Ok(Some(Class::Instant(ns))) => {
+                            mark_valid(&mut words, at);
+                            ns
+                        }
+                        Ok(Some(class)) if self.masked && self.is_missing(class) => 0,
+                        Ok(_) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Err(err);
+                        }
+                    };
+                    out.push(v);
                 }
                 if out.len() != n {
-                    return Err(row_count_changed(n, out.len()));
+                    let actual = out.len();
+                    drop(out);
+                    drop(words);
+                    shrink_back(res, before);
+                    return Err(row_count_changed(n, actual));
                 }
-                let Some(validity) = valid()? else {
-                    return Ok(None);
-                };
-                Column::datetime_with(out, validity)
-                    .map(Some)
-                    .map_err(pyerr)
+                let validity = finish_validity_words(words, n, res)?;
+                let buf = finish_vec_carved(out, res, "datetime values")?;
+                Column::from_datetime_buffer(buf, validity).map(Some).map_err(pyerr)
             }
             DType::Bool => {
-                let mut out = Vec::<bool>::new();
-                crate::errors::reserve_exact_vec(&mut out, n, "bool values")?;
-                for value in self.values(cells) {
-                    if out.len() >= n {
-                        return Err(row_count_changed(n, out.len() + 1));
+                let mut out = match try_alloc_exact_vec::<bool>(n, res, "bool values") {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(pyerr(err));
                     }
-                    out.push(match value? {
-                        Some(class) if self.masked && self.is_missing(class) => false,
-                        Some(Class::Bool(b)) => b,
-                        _ => return Ok(None),
-                    });
+                };
+                for (at, value) in self.values(cells).enumerate() {
+                    if out.len() >= n {
+                        let actual = out.len() + 1;
+                        drop(out);
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(row_count_changed(n, actual));
+                    }
+                    let v = match value {
+                        Ok(Some(class)) if self.masked && self.is_missing(class) => false,
+                        Ok(Some(Class::Bool(b))) => {
+                            mark_valid(&mut words, at);
+                            b
+                        }
+                        Ok(_) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Err(err);
+                        }
+                    };
+                    out.push(v);
                 }
                 if out.len() != n {
-                    return Err(row_count_changed(n, out.len()));
+                    let actual = out.len();
+                    drop(out);
+                    drop(words);
+                    shrink_back(res, before);
+                    return Err(row_count_changed(n, actual));
                 }
-                if !self.masked {
-                    return Ok(Some(Column::bool(out)));
-                }
-                let Some(validity) = valid()? else {
-                    return Ok(None);
-                };
-                Column::from_bool_buffer(volas_core::Buffer::from_vec(out), validity)
-                    .map(Some)
-                    .map_err(pyerr)
+                let validity = finish_validity_words(words, n, res)?;
+                let buf = finish_vec_carved(out, res, "bool values")?;
+                Column::from_bool_buffer(buf, validity).map(Some).map_err(pyerr)
             }
             DType::I64 => {
-                let mut out = Vec::<i64>::new();
-                crate::errors::reserve_exact_vec(&mut out, n, "int64 values")?;
-                for value in self.values(cells) {
-                    if out.len() >= n {
-                        return Err(row_count_changed(n, out.len() + 1));
+                let mut out = match try_alloc_exact_vec::<i64>(n, res, "int64 values") {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(pyerr(err));
                     }
-                    out.push(match value? {
-                        Some(class) if self.masked && self.is_missing(class) => 0,
-                        Some(Class::Int(x)) => x,
-                        Some(Class::Bool(b)) => i64::from(b),
-                        _ => return Ok(None),
-                    });
+                };
+                for (at, value) in self.values(cells).enumerate() {
+                    if out.len() >= n {
+                        let actual = out.len() + 1;
+                        drop(out);
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(row_count_changed(n, actual));
+                    }
+                    let v = match value {
+                        Ok(Some(class)) if self.masked && self.is_missing(class) => 0,
+                        Ok(Some(Class::Int(x))) => {
+                            mark_valid(&mut words, at);
+                            x
+                        }
+                        Ok(Some(Class::Bool(b))) => {
+                            mark_valid(&mut words, at);
+                            i64::from(b)
+                        }
+                        Ok(_) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Err(err);
+                        }
+                    };
+                    out.push(v);
                 }
                 if out.len() != n {
-                    return Err(row_count_changed(n, out.len()));
+                    let actual = out.len();
+                    drop(out);
+                    drop(words);
+                    shrink_back(res, before);
+                    return Err(row_count_changed(n, actual));
                 }
-                if !self.masked {
-                    return Ok(Some(Column::i64(out)));
-                }
-                let Some(validity) = valid()? else {
-                    return Ok(None);
-                };
-                Column::from_i64_buffer(volas_core::Buffer::from_vec(out), validity)
-                    .map(Some)
-                    .map_err(pyerr)
+                let validity = finish_validity_words(words, n, res)?;
+                let buf = finish_vec_carved(out, res, "int64 values")?;
+                Column::from_i64_buffer(buf, validity).map(Some).map_err(pyerr)
             }
             DType::F64 | DType::F32 | DType::I32 => {
-                let mut out = Vec::<f64>::new();
-                crate::errors::reserve_exact_vec(&mut out, n, "float64 values")?;
-                for value in self.values(cells) {
-                    if out.len() >= n {
-                        return Err(row_count_changed(n, out.len() + 1));
+                let mut out = match try_alloc_exact_vec::<f64>(n, res, "float64 values") {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(pyerr(err));
                     }
-                    out.push(match value? {
-                        Some(class) if self.masked && self.is_missing(class) => 0.0,
-                        Some(Class::Float(x)) => x,
-                        Some(Class::Int(x)) => match i64_to_f64_exact(x) {
-                            Some(x) => x,
-                            None => return Ok(None),
+                };
+                for (at, value) in self.values(cells).enumerate() {
+                    if out.len() >= n {
+                        let actual = out.len() + 1;
+                        drop(out);
+                        drop(words);
+                        shrink_back(res, before);
+                        return Err(row_count_changed(n, actual));
+                    }
+                    let v = match value {
+                        Ok(Some(class)) if self.masked && self.is_missing(class) => 0.0,
+                        Ok(Some(Class::Float(x))) => {
+                            mark_valid(&mut words, at);
+                            x
+                        }
+                        Ok(Some(Class::Int(x))) => match i64_to_f64_exact(x) {
+                            Some(x) => {
+                                mark_valid(&mut words, at);
+                                x
+                            }
+                            None => {
+                                drop(out);
+                                drop(words);
+                                shrink_back(res, before);
+                                return Ok(None);
+                            }
                         },
-                        Some(Class::Bool(b)) => f64::from(u8::from(b)),
-                        _ => return Ok(None),
-                    });
+                        Ok(Some(Class::Bool(b))) => {
+                            mark_valid(&mut words, at);
+                            f64::from(u8::from(b))
+                        }
+                        Ok(_) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            drop(out);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Err(err);
+                        }
+                    };
+                    out.push(v);
                 }
                 if out.len() != n {
-                    return Err(row_count_changed(n, out.len()));
+                    let actual = out.len();
+                    drop(out);
+                    drop(words);
+                    shrink_back(res, before);
+                    return Err(row_count_changed(n, actual));
                 }
-                let Some(validity) = valid()? else {
-                    return Ok(None);
-                };
-                Column::f64_with(out, validity).map(Some).map_err(pyerr)
+                let validity = finish_validity_words(words, n, res)?;
+                let buf = finish_vec_carved(out, res, "float64 values")?;
+                Column::from_f64_buffer(buf, validity).map(Some).map_err(pyerr)
             }
+            DType::Utf8 => unreachable!("handled above"),
         }
     }
 
@@ -580,11 +738,12 @@ impl<'py> CellLayout<'py> {
     }
 
     /// A string column: its text counted again (a mutable list's cells may have
-    /// changed), admitted against the priced bytes, then copied once.
+    /// changed), checked against the priced bytes, then built directly on `res`.
     fn build_text(
         &self,
         cells: &[Bound<'py, PyAny>],
         planned: Planned,
+        res: &mut MemoryReservation,
     ) -> PyResult<Option<Column>> {
         if cells.len() != self.rows {
             return Err(row_count_changed(self.rows, cells.len()));
@@ -598,45 +757,97 @@ impl<'py> CellLayout<'py> {
                 None => return Ok(None),
             }
         }
-        let mut builder = admit_str_column_builder(
-            self.rows, data, nulls, planned, &volas_core::MemoryBudget::tracked(),
-        )?;
-        let mut held = self.held.iter().peekable();
-        for (at, item) in cells.iter().enumerate() {
-            match self.text_of(item, at, &mut held) {
-                Some(Some(s)) => builder.push(s.to_str()?),
-                Some(None) => builder.push(""),
-                None => return Ok(None),
-            }
-        }
-        let validity = if nulls {
-            let mut held = self.held.iter().peekable();
-            let mut changed = false;
-            let validity = Validity::from_valid_iter(
+        check_str_column_bounds(self.rows, data, nulls, planned)?;
+        let before = res.logical_bytes();
+        let mut words = alloc_validity_words(self.rows, nulls, res)?;
+        let strbuf = {
+            let mut builder = match FundedStrBuilder::try_with_capacity(
                 self.rows,
-                cells
-                    .iter()
-                    .enumerate()
-                    .map(|(at, item)| match self.text_of(item, at, &mut held) {
-                        Some(text) => text.is_some(),
-                        None => {
-                            changed = true;
-                            false
+                data as usize,
+                res,
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    drop(words);
+                    shrink_back(res, before);
+                    return Err(pyerr(err));
+                }
+            };
+            let mut held = self.held.iter().peekable();
+            for (at, item) in cells.iter().enumerate() {
+                match self.text_of(item, at, &mut held) {
+                    Some(Some(s)) => {
+                        if let Some(w) = words.as_mut() {
+                            w[at / 64] |= 1u64 << (at % 64);
                         }
-                    }),
-            )
-            .map_err(pyerr)?;
-            if changed {
-                return Ok(None);
+                        let text = match s.to_str() {
+                            Ok(t) => t,
+                            Err(err) => {
+                                drop(builder);
+                                drop(words);
+                                shrink_back(res, before);
+                                return Err(err);
+                            }
+                        };
+                        if let Err(err) = builder.try_push(text) {
+                            drop(builder);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Err(pyerr(err));
+                        }
+                    }
+                    Some(None) => {
+                        if let Err(err) = builder.try_push("") {
+                            drop(builder);
+                            drop(words);
+                            shrink_back(res, before);
+                            return Err(pyerr(err));
+                        }
+                    }
+                    None => {
+                        drop(builder);
+                        drop(words);
+                        shrink_back(res, before);
+                        return Ok(None);
+                    }
+                }
             }
-            validity
-        } else {
-            Validity::dense()
+            match builder.finish() {
+                Ok(sb) => sb,
+                Err(err) => {
+                    drop(words);
+                    shrink_back(res, before);
+                    return Err(pyerr(err));
+                }
+            }
         };
-        Column::from_str_buffer(builder.finish(), validity)
+        let validity = finish_validity_words(words, self.rows, res)?;
+        Column::from_str_buffer(strbuf, validity)
             .map(Some)
             .map_err(pyerr)
     }
+}
+
+pub(super) fn check_str_column_bounds(
+    len: usize,
+    data_bytes: u128,
+    has_nulls: bool,
+    planned: Planned,
+) -> PyResult<u128> {
+    let limit = isize::MAX as u128;
+    let offsets_ok = (len as u128)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<i64>() as u128))
+        .is_some_and(|bytes| bytes <= limit);
+    let validity_ok = !has_nulls || crate::frame_input::mask_bytes(len) <= limit;
+    if !offsets_ok || data_bytes > limit || !validity_ok {
+        return Err(pyerr(capacity_overflow("string bytes")));
+    }
+    let total = str_column_bytes(len, data_bytes, has_nulls);
+    if let Some(planned) = planned {
+        planned.check_text_price(len, total)?;
+    }
+    Ok(total)
 }
 
 mod declared;

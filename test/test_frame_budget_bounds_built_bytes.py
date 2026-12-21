@@ -199,13 +199,13 @@ def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
     import re
     host = _host_memory_bytes()
     filler_rows = (host - SPARE) // 8
-    setup = BUDGET.format(filler_rows=filler_rows, setup='col = pd.Series(["x" * 1000] * n, dtype="string[python]")')
+    setup = BUDGET.format(filler_rows=filler_rows, setup='col = pd.Series(["x" * 20_000] * n, dtype="string[python]")')
     refused = outcome(setup, 'volas.DataFrame({"a": col, "b": filler})')
     match = re.fullmatch(
-        rf"MemoryError: cannot reserve {N} str values: (\d+) bytes exceed the host's physical memory of {host} bytes",
+        rf"MemoryError: cannot reserve string bytes: (\d+) bytes requested \((\d+) additional reserved bytes needed, (\d+) available under the host's physical memory of {host} bytes\)",
         refused,
     )
-    assert match is not None and int(match.group(1)) > host, refused
+    assert match is not None and int(match.group(1)) == N * 20_000 and int(match.group(2)) > int(match.group(3)), refused
 
 
 LONGER = '''
@@ -284,7 +284,7 @@ def test_unchanged_pandas_string_columns_are_built_from_pandas():
 # that much room; it is never built: the string column is refused first.
 # 2048 bytes covers the O(1) frame directory, owner headers, 6-row offsets/validity, and
 # DirectText slot table while staying well below the 6000-byte text payload each test refuses.
-SPARE = 2048
+SPARE = 69_632
 
 BUDGET = UNREADABLE + '''
 filler = Unreadable({filler_rows})
@@ -301,9 +301,9 @@ class Values:
     def __len__(self):
         return n
     def tolist(self):
-        return ["x" * 1000] * n
+        return ["x" * 20_000] * n
 col = Values()''',
-    'NumPy array': 'col = np.array(["x" * 1000] * n, dtype=np.dtypes.StringDType())',
+    'NumPy array': 'col = np.array(["x" * 20_000] * n, dtype=np.dtypes.StringDType())',
 }
 
 
@@ -315,18 +315,24 @@ def test_text_a_conversion_makes_past_the_frame_budget_is_refused_before_it_is_b
     setup = BUDGET.format(filler_rows=filler_rows, setup=UNPRICED[source])
     refused = outcome(setup, 'volas.DataFrame({"a": col, "b": filler})')
     match = re.fullmatch(
-        rf"MemoryError: cannot reserve {N} str values: (\d+) bytes exceed the host's physical memory of {host} bytes",
+        rf"MemoryError: cannot reserve string bytes: (\d+) bytes requested \((\d+) additional reserved bytes needed, (\d+) available under the host's physical memory of {host} bytes\)",
         refused,
     )
-    assert match is not None and int(match.group(1)) > host, refused
+    assert match is not None and int(match.group(1)) == N * 20_000 and int(match.group(2)) > int(match.group(3)), refused
 
 
 def test_an_arrow_column_is_priced_with_the_frame():
     # the Arrow text is taken while planning and counted in the frame's admission
-    filler_rows = (_host_memory_bytes() - SPARE) // 8
-    setup = BUDGET.format(filler_rows=filler_rows, setup='col = pa.array(["x" * 1000] * n)')
+    import re
+    host = _host_memory_bytes()
+    filler_rows = (host - SPARE) // 8
+    setup = BUDGET.format(filler_rows=filler_rows, setup='col = pa.array(["x" * 20_000] * n)')
     refused = outcome(setup, 'volas.DataFrame({"a": col, "b": filler})')
-    assert refused.startswith(f'MemoryError: cannot reserve {filler_rows} frame input bytes: '), refused
+    match = re.fullmatch(
+        rf"MemoryError: cannot reserve frame input bytes: (\d+) bytes requested \((\d+) additional reserved bytes needed, (\d+) available under the host's physical memory of {host} bytes\)",
+        refused,
+    )
+    assert match is not None and int(match.group(1)) >= filler_rows * 8 and int(match.group(2)) > int(match.group(3)), refused
 
 
 # -- inputs no plan can price: refused while the frame is planned ------------------------------
@@ -509,9 +515,9 @@ def test_bounded_construction_moves_the_admitted_column_to_its_final_holder(stor
     body = """
         import numpy as np
         from volas import DataFrame
-        values = np.arange(8_000, dtype=np.float64)
-        assert values.nbytes == 64_000
-        assert values.nbytes < cap == 98_304 < 2 * values.nbytes
+        values = np.arange(128_000, dtype=np.float64)
+        assert values.nbytes == 1_024_000
+        assert values.nbytes < cap == 1_572_864 < 2 * values.nbytes
     """
     if storage == "arrow":
         body += """
@@ -519,14 +525,14 @@ def test_bounded_construction_moves_the_admitted_column_to_its_final_holder(stor
         values = pa.array(values)
         """
     body += """
-        frame = DataFrame({"x": values}, window=4_000, max_lookback=4_000)
-        assert frame.shape == (4_000, 1)
-        assert frame.iat[0, 0] == 4_000
-        assert frame.iat[-1, 0] == 7_999
-        assert frame.iloc[50:53, [0]]["x"].to_list() == [4050.0, 4051.0, 4052.0]
-        assert frame.loc[4_050:4_052, ["x"]]["x"].to_list() == [4050.0, 4051.0, 4052.0]
+        frame = DataFrame({"x": values}, window=64_000, max_lookback=64_000)
+        assert frame.shape == (64_000, 1)
+        assert frame.iat[0, 0] == 64_000
+        assert frame.iat[-1, 0] == 127_999
+        assert frame.iloc[50:53, [0]]["x"].to_list() == [64_050.0, 64_051.0, 64_052.0]
+        assert frame.loc[64_050:64_052, ["x"]]["x"].to_list() == [64_050.0, 64_051.0, 64_052.0]
     """
-    result = run_capped(body, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    result = run_capped(body, host_cap_library, pages=1_572_864 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 
@@ -539,12 +545,12 @@ def test_label_and_position_lists_share_the_ledger_with_their_gather(host_cap_li
         import numpy as np
         from volas import DataFrame
 
-        assert cap == 98_304
-        df = DataFrame({"close": np.arange(8000, dtype=np.float64)})
-        large = list(range(6999, -1, -1))
-        assert 56_000 < cap < 56_000 + 56_000
+        assert cap == 1_572_864
+        df = DataFrame({"close": np.arange(128_000, dtype=np.float64)})
+        large = list(range(111_999, -1, -1))
+        assert 896_000 < cap < 896_000 + 896_000
         for indexer, column in ((df.iloc, 0), (df.loc, "close")):
-            for request in (large, range(6999, -1, -1)):
+            for request in (large, range(111_999, -1, -1)):
                 for selected in (slice(None), column):
                     try:
                         indexer[request, selected]
@@ -556,7 +562,7 @@ def test_label_and_position_lists_share_the_ledger_with_their_gather(host_cap_li
             assert indexer[rows, column].to_list() == [725.0, 1.0, 4095.0]
             assert indexer[rows, :]["close"].to_list() == [725.0, 1.0, 4095.0]
             assert indexer[725, column] == 725.0
-        assert df.shape == (8000, 1)
-        assert df.iat[7999, 0] == 7999.0
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+        assert df.shape == (128_000, 1)
+        assert df.iat[127_999, 0] == 127_999.0
+    """, host_cap_library, pages=1_572_864 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]

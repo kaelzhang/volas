@@ -14,8 +14,9 @@
 use numpy::PyArrayDescr;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
+use volas_core::budget::MemoryBudget;
 use volas_core::{
-    Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Series, StrBuffer, Tz, Validity,
+    Column, ColumnView, DataFrame, Index, IndexKind, Series, StrBuffer, Tz, Validity,
 };
 
 use crate::export_plan::{Buffer, Build, ExportPlan};
@@ -614,7 +615,7 @@ pub(crate) fn frame_to_pandas<'py>(
     py: Python<'py>,
     df: &DataFrame,
     dtype_backend: &str,
-    budget: &mut volas_core::MemoryBudget,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
     let pandas = Pandas::new(py, parse_backend(dtype_backend)?, df.columns(), df.index())?;
     let plan = pandas.frame_plan(py, df)?;

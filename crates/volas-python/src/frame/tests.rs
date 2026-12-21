@@ -17,8 +17,7 @@ fn visible_slice_refusal_preserves_data_capacity_and_budget() {
         let live = LiveFrame::new(frame).unwrap()
             .into_bounded_in_budget(options, &mut MemoryBudget::tracked()).unwrap();
         let frame = PyDataFrame::from_live(live);
-        let handle = volas_core::BudgetLedgerHandle::tracked();
-        let mut budget = handle.open_budget();
+        let mut budget = MemoryBudget::tracked_with_quantum(1);
         let original = frame.inner.frame();
         let identity = original.columns()[0].storage_identity();
         let retained = original.columns().iter().map(Column::allocated_bytes).sum::<u128>()
@@ -28,7 +27,7 @@ fn visible_slice_refusal_preserves_data_capacity_and_budget() {
         );
         assert!(fired);
         assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-        assert_eq!(handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
         assert_eq!(frame.revision(), 0);
         assert_eq!(
             original.columns().iter().map(Column::allocated_bytes).sum::<u128>()
@@ -39,10 +38,10 @@ fn visible_slice_refusal_preserves_data_capacity_and_budget() {
         let visible = frame.data_view(&mut budget).unwrap();
         assert_eq!(visible.columns()[0].as_f64().unwrap()[0], 3921.0);
         let descriptor = size_of::<Column>() as u128;
-        assert!(handle.committed() >= 32_632 + descriptor);
+        assert!(u128::from(budget.report().reserved_bytes) >= 32_632 + descriptor);
         drop(visible);
         drop(frame);
-        assert_eq!(handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     });
 }
 

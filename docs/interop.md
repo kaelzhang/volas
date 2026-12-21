@@ -241,9 +241,13 @@ constructor to share its column.
 
 **Zero-copy export contract.** Native numeric and ns-datetime columns export shared,
 read-only data buffers; strings also export zero-copy.
-Frame export repacks boolean and null bitmaps once per shared column storage.
-Export raises `MemoryError` when the new buffers and stream metadata exceed the
-host's physical memory.
+Frame export repacks boolean values and non-borrowable validity bitmaps once per
+shared column storage under the active memory budget, attaching fallible keepalives
+that retain backing owners, packed bitmaps, and any active cross-ledger serving
+leases until the consumer invokes the release callback (DLPack copies similarly use
+fallible budgeted keepalives). Export raises `MemoryError` when the new buffers,
+packed bitmaps, and stream metadata exceed the active budget or the allocator
+refuses the request.
 
 **A held Series or export is a snapshot.** `df['close']`, `np.from_dlpack(df['close'])`
 and `to_arrow()` share the column's storage and hold the rows the frame had at that
@@ -341,18 +345,28 @@ aligned to 8 bytes (Arrow aligns a buffer to the width of its items, at most 8 b
 no buffers at all, and a dictionary-encoded column copies its value into every cell its
 keys name. A few kilobytes of valid Arrow can declare terabytes this way, and an
 operating system that overcommits memory grants such an allocation, then kills the
-process as it is filled. Before it allocates column storage, an import counts the bytes
-it would materialize, over every column of every batch: 8 bytes a cell (4 for `int32`
-and `float32`, 1 for `bool`), a `str` column's text plus 8 bytes of offset a cell and
-one more, and a validity bitmap with one bit per cell, rounded up to 8-byte words. A column
-imported by borrowing counts only the mask it builds, and a buffer copied to read it in
-place counts its window's bytes (see buffer alignment above). Standalone
-`Series.from_arrow` and `DataFrame.from_arrow` raise `ValueError` when the peak
-exceeds the effective limit (`the Arrow import would materialize N bytes, over …`).
-The limit is the host's physical memory, lowered by `max_bytes` if supplied.
-Arrow ingestion within another operation, such as DataFrame construction from a
-mapping of column inputs, uses that operation's shared budget and raises
-`MemoryError` on refusal. An allocation within the budget that the host still refuses raises `MemoryError`.
+process as it is filled. Before it allocates column storage, an import reserves its
+materialized working set on a quantized memory budget (`MemoryBudget`, default 64 KiB
+quantum), over every column of every batch: 8 bytes a cell (4 for `int32` and `float32`,
+1 for `bool`), a `str` column's text plus 8 bytes of offset a cell and one more, and a
+validity bitmap with one bit per cell, rounded up to 8-byte words. Borrowed producer
+payloads (`copy=False` on compatible single-chunk aligned buffers) are excluded from the
+budget and charge **0 bytes** regardless of row count while retaining a fallible producer
+keepalive through the last consumer; newly allocated structures on the import route
+(generated validity masks such as `nan_to_na` NaN-to-null masks, alignment copies,
+expanded dictionaries or null layouts, owned schemas, and batch/column directories)
+remain charged. Standalone `Series.from_arrow` and `DataFrame.from_arrow` map budget-cap
+refusals (`ExplicitCap` / `HostCap`) to `ValueError` against the effective limit (the
+host's physical memory, lowered by `max_bytes` if supplied): when the logical request
+itself exceeds the limit, the message reads `the Arrow import would materialize N bytes,
+over max_bytes=L` (or `the host's physical memory of L bytes`); when refused due to
+quantized reservation rounding or prior usage within the same import, it reads `the
+Arrow import requested R bytes (requiring D additional reserved bytes, only A available
+under max_bytes=L)` (or `under the host's physical memory of L bytes`). Arrow ingestion
+within another operation, such as DataFrame construction from a mapping of column
+inputs, uses that operation's shared budget and raises `MemoryError` on refusal. An OS
+allocator refusal (`Allocator` OOM, including during keepalive creation) always raises
+`MemoryError`.
 
 A stream import includes its Volas-owned schema and the allocated capacity of
 its batch and per-batch column directories in the same limit. A schema that

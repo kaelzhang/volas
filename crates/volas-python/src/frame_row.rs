@@ -3,7 +3,8 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{DataFrame, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::DataFrame;
 
 use crate::convert::{borrowed, label_to_py, np_scalar_to_py, scalar_to_py};
 use crate::export_plan::{Buffer, ExportPlan};
@@ -163,7 +164,7 @@ impl PyRow {
                 fill,
                 true,
             )?,
-            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill, &volas_core::MemoryBudget::tracked())?,
+            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill, &MemoryBudget::tracked())?,
         };
         matrix.get_item(0)
     }
@@ -175,7 +176,27 @@ impl PyRow {
         let mut plan = ExportPlan::new(width);
         plan.priced(Buffer::Tables(width), crate::pyheap::dict_peak(py, width, 0, true)?);
         plan.priced(Buffer::Objects(width), crate::pyheap::name_objects(py, self.inner.names())?);
-        let values = self.inner.columns().iter().map(|col| crate::pyheap::cell_objects(py, col)).sum::<PyResult<u128>>()?;
+        let mut cache: [Option<(volas_core::ColumnIdentity, u128)>; 16] = [None; 16];
+        let mut cache_len = 0usize;
+        let mut values = 0u128;
+        for col in self.inner.columns() {
+            let id = col.storage_identity();
+            let cost = if let Some(&(_, cached)) = cache[..cache_len]
+                .iter()
+                .flatten()
+                .find(|(cid, _)| *cid == id)
+            {
+                cached
+            } else {
+                let computed = crate::pyheap::cell_objects(py, col)?;
+                if cache_len < cache.len() {
+                    cache[cache_len] = Some((id, computed));
+                    cache_len += 1;
+                }
+                computed
+            };
+            values = values.saturating_add(cost);
+        }
         plan.priced(Buffer::Objects(width), values);
         Ok(plan)
     }
@@ -203,10 +224,9 @@ fn a_wide_row_with_short_names_fits_as_numbers_but_exceeds_the_dict_budget() {
         let names = (0..width).map(|j| format!("c{j}")).collect();
         let columns = (0..width).map(|j| Column::f64(vec![j as f64 + 0.5])).collect();
         let row = PyRow::from_frame(DataFrame::new(names, columns, None).unwrap()).unwrap();
-        let handle = volas_core::BudgetLedgerHandle::with_cap(cap as u64);
-        let budget = handle.open_budget();
-        assert_eq!(handle.limit(), cap as u128);
-        assert_eq!(handle.committed(), 0);
+        let budget = volas_core::test_support::ar7_capped_budget_with_quantum(cap as u64, 1);
+        assert_eq!(budget.limit(), cap as u64);
+        assert_eq!(budget.report().reserved_bytes, 0);
         let matrix = crate::numpy_export::matrix_to_numpy(py, row.inner.columns(), 1, None, &budget).unwrap();
         let matrix = matrix.cast::<numpy::PyArray2<f64>>().unwrap().readonly();
         let values = matrix.as_slice().unwrap();

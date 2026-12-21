@@ -341,7 +341,7 @@ pub(crate) fn prepare_fill<'py>(
     dtype: &Bound<'py, PyArrayDescr>,
     fill: Option<&Bound<'py, PyAny>>,
     infer: bool,
-    budget: &volas_core::MemoryBudget,
+    budget: &volas_core::budget::MemoryBudget,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Some(fill) = fill else { return Ok(None) };
     if infer {

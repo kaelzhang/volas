@@ -4,7 +4,8 @@
 use numpy::{PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, ColumnView, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, ColumnView};
 
 use crate::convert::scalar_to_py;
 use crate::export_plan::{Buffer, Build, ExportPlan};
@@ -134,7 +135,7 @@ pub(crate) fn column_to_numpy_with<'py>(
         );
     }
     // The default NA model is independent of explicit target conversion.
-    column_to_numpy_in(py, col, na_value, &volas_core::MemoryBudget::tracked())
+    column_to_numpy_in(py, col, na_value, &MemoryBudget::tracked())
 }
 
 /// Refuse a missing cell the target cannot represent when no fill replaces it.
@@ -422,7 +423,7 @@ impl<'py> ExplicitExport<'py> {
         py: Python<'py>,
         cols: &[Column],
         names: ColumnNames<'_>,
-        budget: &volas_core::MemoryBudget,
+        budget: &MemoryBudget,
     ) -> PyResult<Bound<'py, PyAny>> {
         let na_value = self.fill.as_ref();
         let role = self.capacity_role();

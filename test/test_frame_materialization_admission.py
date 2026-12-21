@@ -760,18 +760,18 @@ def _run_with_byte_cap(body, library, capacity):
     assert rc == 0 and not killed, stderr
 
 
-@pytest.mark.parametrize("capacity", [98_304, 196_608])
+@pytest.mark.parametrize("capacity", [1_572_864, 3_145_728])
 def test_datetime_index_slice_and_numpy_output_share_admission(host_cap_library, capacity):
     _run_with_byte_cap(f"""
         import numpy as np
         import pytest
 
         assert cap == {capacity}
-        labels = np.arange(8000, dtype=np.int64).view("datetime64[ns]")
-        frame = volas.DataFrame({{}}, index=labels, window=7000, max_lookback=1000)
-        assert frame.shape == (7000, 0)
-        assert labels.itemsize * len(frame) == 56_000
-        if cap < 2 * 56_000:
+        labels = np.arange(128_000, dtype=np.int64).view("datetime64[ns]")
+        frame = volas.DataFrame({{}}, index=labels, window=112_000, max_lookback=16_000)
+        assert frame.shape == (112_000, 0)
+        assert labels.itemsize * len(frame) == 896_000
+        if cap < 2 * 896_000:
             with pytest.raises(MemoryError):
                 _ = frame.index
             with pytest.raises(MemoryError):
@@ -779,13 +779,13 @@ def test_datetime_index_slice_and_numpy_output_share_admission(host_cap_library,
         else:
             actual = frame.index
             assert actual.dtype == np.dtype("datetime64[ns]")
-            np.testing.assert_array_equal(actual.view("int64"), np.arange(1000, 8000))
-            assert actual.view("int64")[[0, 1, -1]].tolist() == [1000, 1001, 7999]
+            np.testing.assert_array_equal(actual.view("int64"), np.arange(16_000, 128_000))
+            assert actual.view("int64")[[0, 1, -1]].tolist() == [16_000, 16_001, 127_999]
 
         borrowed = volas.DataFrame({{}}, index=labels)
         absolute = borrowed.index
         assert absolute.dtype == np.dtype("datetime64[ns]")
-        assert absolute.view("int64")[[0, -1]].tolist() == [0, 7999]
+        assert absolute.view("int64")[[0, -1]].tolist() == [0, 127_999]
         string = volas.DataFrame({{"x": [2, 3, 5]}}, index=["sky", "sea", "sun"],
                                  window=2, max_lookback=1)
         assert string.index.dtype == np.dtype("object")
@@ -797,7 +797,7 @@ def test_list_projection_keeps_selector_names_through_the_projection(host_cap_li
     _run_with_byte_cap("""
         import pytest
 
-        name = "v" * 6000
+        name = "v" * 600_000
         frame = volas.DataFrame({name: [2, 3, 5]}, window=2, max_lookback=1)
         assert 2 * len(name) < cap < 3 * len(name)
         with pytest.raises(MemoryError):
@@ -811,7 +811,7 @@ def test_list_projection_keeps_selector_names_through_the_projection(host_cap_li
         assert selected.index.tolist() == [1, 2]
         assert selected["y"].to_list() == [11, 13]
         assert selected["x"].to_list() == [3, 5]
-    """, host_cap_library, 16_384)
+    """, host_cap_library, 1_572_864)
 
 
 def test_whole_column_input_shares_admission_with_live_values(host_cap_library):
@@ -819,21 +819,21 @@ def test_whole_column_input_shares_admission_with_live_values(host_cap_library):
         import numpy as np
         import pytest
 
-        large = volas.DataFrame({"value": np.arange(9000, dtype=np.float64)})
-        assert 2 * 9000 * 8 > cap
+        large = volas.DataFrame({"value": np.arange(104_000, dtype=np.float64)})
+        assert 2 * 104_000 * 8 > cap
         with pytest.raises(MemoryError):
-            large["extra"] = np.full(9000, 5.0)
+            large["extra"] = np.full(104_000, 5.0)
         assert large.columns == ["value"]
-        assert large.iat[0, 0] == 0 and large.iat[-1, 0] == 8999
-        assert large.index[[0, -1]].tolist() == [0, 8999]
+        assert large.iat[0, 0] == 0 and large.iat[-1, 0] == 103_999
+        assert large.index[[0, -1]].tolist() == [0, 103_999]
 
-        text = volas.DataFrame({"original": ["a" * 70_000]})
-        fill = "b" * 70_000
+        text = volas.DataFrame({"original": ["a" * 832_000]})
+        fill = "b" * 832_000
         assert 2 * len(fill) > cap
         with pytest.raises(MemoryError):
             text["new"] = fill
         assert text.columns == ["original"]
-        assert text.iat[0, 0] == "a" * 70_000
+        assert text.iat[0, 0] == "a" * 832_000
         assert text.index.tolist() == [0]
         broadcast = volas.DataFrame({"original": [3]})
         broadcast["new"] = fill
@@ -845,7 +845,7 @@ def test_whole_column_input_shares_admission_with_live_values(host_cap_library):
         assert bounded.index.tolist() == [1, 2, 3]
         assert bounded["value"].to_list() == [11., 13., 17.]
         assert bounded["label"].to_list() == ["bar", "bar", "bar"]
-    """, host_cap_library, 131_072)
+    """, host_cap_library, 1_572_864)
 
 
 def test_bounded_replace_funds_a_visible_copy_and_new_values_only_on_hit(host_cap_library):
@@ -853,40 +853,40 @@ def test_bounded_replace_funds_a_visible_copy_and_new_values_only_on_hit(host_ca
         import numpy as np
         import pytest
 
-        values = np.arange(6032, dtype=np.float64)
-        assert 2 * 6000 * 8 < cap
-        labels = np.arange(6032, dtype=np.int64) * 3
-        frame = volas.DataFrame({"value": values}, index=labels, window=6000, max_lookback=32)
-        assert 3 * 6000 * 8 > cap
+        values = np.arange(90_032, dtype=np.float64)
+        assert 2 * 90_000 * 8 < cap
+        labels = np.arange(90_032, dtype=np.int64) * 3
+        frame = volas.DataFrame({"value": values}, index=labels, window=90_000, max_lookback=32)
+        assert 3 * 90_000 * 8 > cap
         with pytest.raises(MemoryError):
             frame.replace(32.0, -5.0)
         missed = frame.replace(-9.0, "unused")
-        assert missed.iat[0, 0] == 32.0 and missed.iat[-1, 0] == 6031.0
-        assert missed.index[[0, -1]].tolist() == [96, 18093]
+        assert missed.iat[0, 0] == 32.0 and missed.iat[-1, 0] == 90_031.0
+        assert missed.index[[0, -1]].tolist() == [96, 270_093]
         assert frame.iat[0, 0] == 32.0
         small = volas.DataFrame({"value": [2, 3, 2]}, index=[11, 19, 29])
         assert small.replace(2, 7)["value"].to_list() == [7, 3, 7]
-    """, host_cap_library, 131_072)
+    """, host_cap_library, 2_097_152)
 
 
 def test_mask_and_row_reorders_release_scan_buffers_before_gather(host_cap_library):
     _run_with_byte_cap("""
         import numpy as np
 
-        physical = np.arange(6000, dtype=np.int64)
+        physical = np.arange(96_000, dtype=np.int64)
         labels = 5 + 7 * physical + physical % 3
         frame = volas.DataFrame({"x": physical.astype("float64")}, index=labels,
-                                window=5968, max_lookback=32)
+                                window=95_968, max_lookback=32)
         visible = physical[32:]
         mask = volas.DataFrame({"keep": visible % 5 < 3}, index=labels[32:])["keep"]
         selected = frame[mask]
-        expected = [i for i in range(32, 6000) if i % 5 < 3]
+        expected = [i for i in range(32, 96_000) if i % 5 < 3]
         assert selected.index.tolist() == [5 + 7 * i + i % 3 for i in expected]
         np.testing.assert_array_equal(selected["x"].to_numpy(), expected)
         for result in (frame.dropna(), frame.drop_nans()):
-            assert result.index[[0, -1]].tolist() == [231, 42000]
-            assert result.iat[0, 0] == 32 and result.iat[-1, 0] == 5999
-        assert frame.nlargest(1, "x").index.tolist() == [42000]
+            assert result.index[[0, -1]].tolist() == [231, 672_000]
+            assert result.iat[0, 0] == 32 and result.iat[-1, 0] == 95_999
+        assert frame.nlargest(1, "x").index.tolist() == [672_000]
         assert frame.nsmallest(1, "x").index.tolist() == [231]
         small = volas.DataFrame({"x": [99, 7, None, 5, 7]}, index=[3, 41, 17, 29, 23],
                                 window=4, max_lookback=1)
@@ -900,7 +900,7 @@ def test_mask_and_row_reorders_release_scan_buffers_before_gather(host_cap_libra
                                    index=[41, 17, 29, 23])["mask"]
         assert small[nullable].index.tolist() == [41, 23]
         assert small[nullable]["x"].to_list() == [7, 7]
-    """, host_cap_library, 131_072)
+    """, host_cap_library, 2_097_152)
 
 
 def test_set_index_keeps_widened_labels_while_building_the_schema(host_cap_library):
@@ -908,15 +908,15 @@ def test_set_index_keeps_widened_labels_while_building_the_schema(host_cap_libra
         import numpy as np
         import pytest
 
-        name = "v" * 4300
-        labels = np.arange(1000, dtype=np.int32) * 3 + 11
-        frame = volas.DataFrame({"label": labels, name: np.full(1000, True, dtype="bool")})
-        assert labels.size * 8 + 2 * len(name) == 16_600 > cap
+        name = "v" * 275_200
+        labels = np.arange(64_000, dtype=np.int32) * 3 + 11
+        frame = volas.DataFrame({"label": labels, name: np.full(64_000, True, dtype="bool")})
+        assert labels.size * 8 + 2 * len(name) == 1_062_400 > cap
         with pytest.raises(MemoryError):
             frame.set_index("label")
         assert frame.columns == ["label", name]
-        assert frame.iat[0, 0] == 11 and frame.iat[-1, 0] == 3008
-    """, host_cap_library, 16_384)
+        assert frame.iat[0, 0] == 11 and frame.iat[-1, 0] == 192_008
+    """, host_cap_library, 1_048_576)
 
 
 def test_frame_cast_holds_selector_and_visible_output_admission(host_cap_library):
@@ -924,15 +924,15 @@ def test_frame_cast_holds_selector_and_visible_output_admission(host_cap_library
         import numpy as np
         import pytest
 
-        values = np.arange(5000, dtype=np.float64)
-        name = "z" * 20_000
-        frame = volas.DataFrame({name: values}, window=4968, max_lookback=32)
-        assert 2 * 4968 * values.itemsize < cap < 2 * 4968 * values.itemsize + len(name)
+        values = np.arange(80_000, dtype=np.float64)
+        name = "z" * 320_000
+        frame = volas.DataFrame({name: values}, window=79_968, max_lookback=32)
+        assert 2 * 79_968 * values.itemsize < cap < 2 * 79_968 * values.itemsize + len(name)
         with pytest.raises(MemoryError):
             frame.astype({name: "int64"})
         assert frame.columns == [name]
-        assert frame.iat[0, 0] == 32.0 and frame.iat[-1, 0] == 4999.0
-    """, host_cap_library, 98_304)
+        assert frame.iat[0, 0] == 32.0 and frame.iat[-1, 0] == 79_999.0
+    """, host_cap_library, 1_572_864)
 
 
 def test_timezone_conversion_adopts_a_visible_slice_once(host_cap_library):
@@ -942,26 +942,26 @@ def test_timezone_conversion_adopts_a_visible_slice_once(host_cap_library):
 
         import pandas as pd
 
-        labels = pd.date_range("1970-01-01", periods=6000, freq="ns", tz="UTC")
-        frame = volas.DataFrame({"close": np.arange(6000, dtype="float64")}, index=labels,
-                                window=5968, max_lookback=32)
-        assert 5968 * 16 < cap < 2 * 5968 * 16
+        labels = pd.date_range("1970-01-01", periods=96_000, freq="ns", tz="UTC")
+        frame = volas.DataFrame({"close": np.arange(96_000, dtype="float64")}, index=labels,
+                                window=95_968, max_lookback=32)
+        assert 95_968 * 16 < cap < 2 * 95_968 * 16
         output = frame.tz_convert("+08:00")
         assert output.tz == "+08:00" and frame.tz == "UTC"
         assert output.index.dtype == np.dtype("datetime64[ns]")
-        assert output.index.view("int64")[[0, 1, -1]].tolist() == [32, 33, 5999]
+        assert output.index.view("int64")[[0, 1, -1]].tolist() == [32, 33, 95_999]
         first = output.iloc[0].name
         assert first.hour == 8
         assert first.utcoffset() == dt.timedelta(hours=8)
-        assert output.iat[0, 0] == 32.0 and output.iat[-1, 0] == 5999.0
-    """, host_cap_library, 131_072)
+        assert output.iat[0, 0] == 32.0 and output.iat[-1, 0] == 95_999.0
+    """, host_cap_library, 2_097_152)
 
 
 def test_repeated_drop_labels_do_not_allocate_a_second_name_per_occurrence(host_cap_library):
     _run_with_byte_cap("""
         label = "x" * 60
         frame = volas.DataFrame({label: [2, 3], "kept": [5, 7]}, index=[11, 17])
-        wanted = [label] * 3000
+        wanted = [label] * 18_000
         parser_bytes = len(wanted) * (len(label) + 24)
         assert parser_bytes < cap < parser_bytes + len(wanted) * len(label)
         selected = frame.drop(wanted, axis=1)
@@ -969,7 +969,7 @@ def test_repeated_drop_labels_do_not_allocate_a_second_name_per_occurrence(host_
         assert selected.index.tolist() == [11, 17]
         assert selected["kept"].to_list() == [5, 7]
         assert frame.columns == [label, "kept"]
-    """, host_cap_library, 262_144)
+    """, host_cap_library, 2_097_152)
 
 
 def test_new_column_name_and_array_operand_share_preparation_admission(host_cap_library):
@@ -977,15 +977,15 @@ def test_new_column_name_and_array_operand_share_preparation_admission(host_cap_
         import numpy as np
         import pytest
 
-        frame = volas.DataFrame({"base": np.zeros(1000, dtype="bool")})
-        name = "a" * 9000
-        rhs = np.arange(1000, dtype="float64")
+        frame = volas.DataFrame({"base": np.zeros(64_000, dtype="bool")})
+        name = "a" * 576_000
+        rhs = np.arange(64_000, dtype="float64")
         assert rhs.nbytes < cap < rhs.nbytes + len(name)
         with pytest.raises(MemoryError):
             frame[name] = rhs
         assert frame.columns == ["base"]
         assert frame.iat[0, 0] == False and frame.iat[-1, 0] == False
-        assert frame.index[[0, -1]].tolist() == [0, 999]
+        assert frame.index[[0, -1]].tolist() == [0, 63_999]
         frame["values"] = rhs
-        assert frame.iat[0, 1] == 0. and frame.iat[-1, 1] == 999.
-    """, host_cap_library, 16_384)
+        assert frame.iat[0, 1] == 0. and frame.iat[-1, 1] == 63_999.
+    """, host_cap_library, 1_048_576)

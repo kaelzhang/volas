@@ -595,4 +595,4 @@ try:
 except MemoryError as error:
     print("variable", str(error).split(":")[0])
 ''')
-    assert lines == ['fixed admitted', 'fixed refused', 'variable cannot reserve 6 str values'], lines
+    assert lines == ['fixed admitted', 'fixed refused', 'variable cannot reserve string bytes'], lines
