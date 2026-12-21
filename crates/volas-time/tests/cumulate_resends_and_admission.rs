@@ -1,9 +1,10 @@
 //! Resend (last-wins) and admission (NaT, disorder, malformed schema) tests for Cumulator.
 
 mod support;
-use support::capped_budget;
+use support::{ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed};
 
-use volas_core::{datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, Result, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Result, Tz, VolasError};
 use volas_time::{AggSpec, Cumulator, TimeFrame};
 
 fn ohlcv_frame(
@@ -174,22 +175,43 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
 
 #[test]
 fn refusal_during_resend_preserves_the_published_frame_and_allows_retry() {
-    let (handle, mut budget) = capped_budget(64 * 1024);
+    let mut budget = ar7_capped_budget_with_quantum(64 * 1024, 64);
     let seed = volume_frame(vec![0, 1], vec![10, 20]).unwrap();
-    let mut cum = Cumulator::from_frame_in_budget(&seed, TimeFrame::Sec1, AggSpec::ohlcv(), &mut budget).unwrap();
+    let mut cum =
+        Cumulator::from_frame_in_budget(&seed, TimeFrame::Sec1, AggSpec::ohlcv(), &mut budget)
+            .unwrap();
     let prior = cum.frame(&mut budget).unwrap();
-    let remaining = handle.limit() - handle.committed();
-    let pressure = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("held snapshot capacity");
-        sink.reserve(1, remaining).unwrap()
-    };
+    let remaining = budget.limit() - budget.report().reserved_bytes;
+    let pressure = budget
+        .try_reserve(u128::from(remaining), "held snapshot capacity")
+        .unwrap();
     let resend = volume_frame(vec![1, 2], vec![30, 40]).unwrap();
-    assert!(matches!(cum.append(&resend, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))));
-    assert_eq!(handle.committed(), handle.limit());
-    assert_eq!(cum.forming_bar().unwrap().bars().unwrap().columns()[0].as_i64().unwrap(), [10, 20]);
+    assert!(matches!(
+        cum.append(&resend, &mut budget),
+        Err(volas_time::TimeError::Core(VolasError::Memory(_)))
+    ));
+    assert_eq!(budget.report().reserved_bytes, budget.limit());
+    assert!(budget.report().refusal_count >= 1);
+    assert_ar7_cap_bounded(&budget);
+    assert_eq!(
+        cum.forming_bar()
+            .unwrap()
+            .bars()
+            .unwrap()
+            .columns()[0]
+            .as_i64()
+            .unwrap(),
+        [10, 20]
+    );
     drop(pressure);
     cum.append(&resend, &mut budget).unwrap();
     assert_eq!(prior.columns()[0].as_i64().unwrap(), [30]);
-    assert_eq!(cum.last(&mut budget).unwrap().unwrap().columns()[0].as_i64().unwrap(), [80]);
+    assert_eq!(
+        cum.last(&mut budget).unwrap().unwrap().columns()[0]
+            .as_i64()
+            .unwrap(),
+        [80]
+    );
+    drop((prior, cum, seed, resend));
+    assert_ar7_reclaimed(&budget, 1);
 }

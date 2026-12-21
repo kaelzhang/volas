@@ -5,9 +5,10 @@
 //! `FormingBar::restore` returns the expected `TimeError` without leaking budget.
 
 mod support;
+use support::ar7_tracked_budget;
 use support::forming_record::{encode_forming, FormingRecord};
-use support::tracked_budget;
-use volas_core::{Column, CombineOp, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, CombineOp, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{cumulate, AggSpec, Cumulator, FormingBar, TimeError, TimeFrame};
 
 const BASE_NS: i64 = 1_767_225_600_000_000_000; // 2026-01-01T00:00:00Z
@@ -44,15 +45,15 @@ fn assert_restore_refused_budget_neutral(
     _budget: &mut MemoryBudget,
     check: impl FnOnce(&TimeError),
 ) {
-    let (handle, mut restore_budget) = tracked_budget();
+    let mut restore_budget = ar7_tracked_budget();
     let err = match FormingBar::restore(display, bytes, &mut restore_budget) {
         Ok(_) => panic!("expected FormingBar::restore to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
-        handle.committed(),
+        restore_budget.report().reserved_bytes,
         0,
-        "failed restore must not leak committed budget"
+        "failed restore must not leak reserved budget"
     );
     check(&err);
 }

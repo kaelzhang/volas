@@ -1,9 +1,10 @@
 //! Refused appends preserve the committed cumulator state.
 
 mod support;
-use support::capped_budget;
+use support::{ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed};
 
-use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{AggSpec, CombineOp, Cumulator, TimeFrame};
 
 #[test]
@@ -15,14 +16,16 @@ fn a_large_prior_checkpoint_requires_room_before_initial_publication() {
         Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let (handle, mut budget) = capped_budget(120_000);
+    let mut budget = ar7_capped_budget_with_quantum(120_000, 64);
     let mut cum = Cumulator::new(TimeFrame::Sec1, AggSpec::new(CombineOp::Replace, []));
     let result = cum.append(&fine, &mut budget);
     assert!(matches!(result, Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{result:?}");
     assert!(cum.forming_bar().is_none());
     assert!(cum.last(&mut budget).unwrap().is_none());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
-    assert_eq!(handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert!(budget.report().refusal_count >= 1);
+    assert_ar7_cap_bounded(&budget);
     let mut budget = MemoryBudget::tracked();
 
     cum.append(&fine, &mut budget).unwrap();
@@ -44,7 +47,7 @@ fn refused_period_growth_preserves_both_the_aggregate_and_raw_timestamps() {
         Some(Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let (handle, mut budget) = capped_budget(1024 * 1024);
+    let mut budget = ar7_capped_budget_with_quantum(1024 * 1024, 4096);
     let mut cum = Cumulator::from_frame_in_budget(
         &initial, TimeFrame::Day1, AggSpec::ohlcv(), &mut budget,
     ).unwrap();
@@ -59,20 +62,18 @@ fn refused_period_growth_preserves_both_the_aggregate_and_raw_timestamps() {
     )
     .unwrap();
 
-    let committed = handle.committed();
-    let remaining = handle.limit() - committed;
-    let ballast = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("held data");
-        sink.reserve(1, remaining).unwrap()
-    };
+    let reserved = budget.report().reserved_bytes;
+    let remaining = budget.limit() - reserved;
+    let ballast = budget.try_reserve(u128::from(remaining), "held data").unwrap();
     let error = cum.append(&next, &mut budget).unwrap_err();
     assert!(matches!(error, volas_time::TimeError::Core(VolasError::Memory(_))), "{error:?}");
-    assert_eq!(handle.committed(), handle.limit());
+    assert_eq!(budget.report().reserved_bytes, budget.limit());
+    assert!(budget.report().refusal_count >= 1);
+    assert_ar7_cap_bounded(&budget);
     drop(ballast);
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8192);
     assert_eq!(cum.forming_bar().unwrap().last_ts().unwrap(), last_ts_before);
-    assert_eq!(handle.committed(), committed);
+    assert_eq!(budget.report().reserved_bytes, reserved);
     assert_eq!(
         cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0),
         8192.0,
@@ -83,6 +84,8 @@ fn refused_period_growth_preserves_both_the_aggregate_and_raw_timestamps() {
     cum.append(&next, &mut budget).unwrap();
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8193);
     assert_eq!(cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0), 8202.0);
+    drop((cum, initial, next));
+    assert_ar7_reclaimed(&budget, 1);
 }
 
 #[test]
@@ -146,7 +149,9 @@ fn count_uses_validity_for_empty_selections_and_omitted_rows() {
         Validity::from_valid_iter(3, [false, true, true]).unwrap(),
     ).unwrap();
     let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
-    let result = samples.reduce_selection_in_budget(CombineOp::Count, &[], options, &mut MemoryBudget::tracked()).unwrap();
+    let result = samples
+        .reduce_selection_funded(CombineOp::Count, &[], options, &MemoryBudget::tracked())
+        .unwrap();
     assert!(result.is_valid(0));
     assert_eq!(result.as_i64().unwrap(), [0]);
     let input = |labels: &[i64], samples: Option<Column>| {
@@ -170,7 +175,7 @@ fn count_uses_validity_for_empty_selections_and_omitted_rows() {
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
     for row in 0..fine.height() {
         cum.append(
-            &fine.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget,
+            &fine.slice_rows_funded(row, row + 1, volas_core::SliceMode::ReadOnly, &MemoryBudget::tracked()).unwrap(), &mut budget,
         ).unwrap();
         let result = cum.last(&mut budget).unwrap().unwrap();
         assert_eq!(result.column("samples").unwrap().as_i64().unwrap(), [[0, 1, 2][row]]);

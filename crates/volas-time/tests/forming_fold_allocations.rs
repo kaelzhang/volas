@@ -6,8 +6,9 @@ mod support;
 static ALLOCATOR: volas_core::test_support::CountingAllocator =
     volas_core::test_support::CountingAllocator;
 
+use volas_core::budget::MemoryBudget;
 use volas_core::test_support::measure as measure_allocs;
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::{Column, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;
@@ -83,6 +84,8 @@ fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication()
     let mut tight = MemoryBudget::with_cap(1);
     let err = fb.fold_bar(&next_bar, 0, &mut tight).unwrap_err();
     assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "got {err:?}");
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
     assert_eq!(fb.bars().unwrap().height(), 1);
     assert_eq!(
         fb.bars().unwrap().columns()[0].str_at(0),
@@ -128,6 +131,8 @@ fn admitted_append_and_forming_fold_preserve_state_on_budget_refusal() {
     let mut tight = MemoryBudget::with_cap(8);
     let err = fb.fold_bar(&next, 0, &mut tight).unwrap_err();
     assert!(matches!(err, volas_time::TimeError::Core(VolasError::Memory(_))), "got {err:?}");
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
     assert!(fb.bars().unwrap().equals(&before_bars));
 
     // Retry with host budget succeeds atomically.

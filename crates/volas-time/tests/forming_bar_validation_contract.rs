@@ -1,7 +1,8 @@
 //! Boundary contract tests for `FormingBar::validate_against`,
 //! `FormingBar::check_coarsen`, and non-erased `TimeError` propagation.
 
-use volas_core::{Column, CombineOp, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, CombineOp, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{aggregate_period, cumulate, AggSpec, Cumulator, FormingBar, TimeError, TimeFrame};
 
 const BASE_NS: i64 = 1_767_225_600_000_000_000; // 2026-01-01T00:00:00Z

@@ -1,6 +1,7 @@
 //! Host-memory admission tests for cumulation, period aggregation, and raw fine input.
 
-use volas_core::{host_memory, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{host_memory, Column, DataFrame, Index, IndexKind, Tz, Validity, VolasError};
 use volas_time::{aggregate_period, cumulate, CombineOp, AggSpec, Cumulator, FormingBar, TimeError, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;

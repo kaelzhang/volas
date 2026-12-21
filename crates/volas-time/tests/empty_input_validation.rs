@@ -3,10 +3,11 @@
 
 mod support;
 use support::forming_bar::{capture_batch, capture_checked, restore_raw_period};
-use support::{capped_budget, tracked_budget};
+use support::{ar7_capped_budget, ar7_tracked_budget};
 
+use volas_core::budget::MemoryBudget;
 use volas_core::{
-    datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz, VolasError,
+    datetime, Column, DataFrame, Index, IndexKind, ReductionOptions, Tz, VolasError,
 };
 use volas_time::{aggregate_period, cumulate, CombineOp, AggSpec, Cumulator, FormingBar, TimeError, TimeFrame};
 
@@ -97,11 +98,11 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
 
     // 1. Column::reduce_selection
     let str_col = Column::str(vec!["a".into()]);
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     assert_same_error(
         "Column::reduce_selection(Sum, str)",
-        str_col.reduce_selection_in_budget(CombineOp::Sum, &[], ReductionOptions::default(), &mut budget).map(|_| ()),
-        str_col.reduce_selection_in_budget(CombineOp::Sum, &[0], ReductionOptions::default(), &mut budget).map(|_| ()),
+        str_col.reduce_selection_funded(CombineOp::Sum, &[], ReductionOptions::default(), &budget).map(|_| ()),
+        str_col.reduce_selection_funded(CombineOp::Sum, &[0], ReductionOptions::default(), &budget).map(|_| ()),
     );
 
     // 2. AggSpec::check
@@ -225,16 +226,16 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
         }
         for (case_name, empty_df, non_empty_df) in cases {
             let tag = format!("{state_name}/{case_name}");
-            let (b1_handle, mut b1) = tracked_budget();
+            let mut b1 = ar7_tracked_budget();
             let mut b2 = MemoryBudget::tracked();
             assert_same_error(
                 &format!("fold_batch({tag})"),
                 capture_batch(&mut make_fb(), empty_df, &Tz::Utc, Some("t"), &mut b1).map(|_| ()),
                 capture_batch(&mut make_fb(), non_empty_df, &Tz::Utc, Some("t"), &mut b2).map(|_| ()),
             );
-            assert_eq!(b1_handle.committed(), 0, "fold_batch({tag}) empty failure leaked budget");
+            assert_eq!(b1.report().reserved_bytes, 0, "fold_batch({tag}) empty failure leaked budget");
 
-            let (b3_handle, mut b3) = tracked_budget();
+            let mut b3 = ar7_tracked_budget();
             let mut b4 = MemoryBudget::tracked();
             assert_same_error(
                 &format!("batch callback validation ({tag})"),
@@ -243,7 +244,7 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
                 capture_checked(&mut make_fb(), non_empty_df, &Tz::Utc, Some("t"), &mut b4, |_, _| Ok(()))
                     .map(|_| ()),
             );
-            assert_eq!(b3_handle.committed(), 0, "batch history check ({tag}) empty failure leaked budget");
+            assert_eq!(b3.report().reserved_bytes, 0, "batch history check ({tag}) empty failure leaked budget");
         }
     }
 
@@ -328,10 +329,10 @@ fn rust_aggregation_entries_reject_explicit_unknown_columns() {
         let spec = AggSpec::new(CombineOp::Replace, [("volum".to_owned(), CombineOp::Sum)]);
         assert!(matches!(Cumulator::from_frame(&rows, TF, spec.clone()),
             Err(TimeError::MissingOverrideColumn { ref column }) if column == "volum"));
-        let (handle, mut budget) = tracked_budget();
+        let mut budget = ar7_tracked_budget();
         assert!(matches!(restore_raw_period(TF, spec, &rows, &mut budget),
             Err(TimeError::MissingOverrideColumn { ref column }) if column == "volum"));
-        assert_eq!(handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
     let only_volume = frame(&[0]);
     let sum = cumulate(&only_volume, TF, &AggSpec::ohlcv()).unwrap();
@@ -346,7 +347,7 @@ fn an_explicit_override_for_an_absent_column_is_rejected_at_every_time_entry() {
         let expected = TimeError::MissingOverrideColumn { column: name.to_string() };
         for stamps in [&[][..], &[0_i64][..]] {
             let frame = f64_frame("close", stamps, Tz::Utc);
-            let (handle, mut budget) = tracked_budget();
+            let mut budget = ar7_tracked_budget();
             assert_eq!(cumulate(&frame, TF, &spec).unwrap_err(), expected);
             assert_eq!(aggregate_period(&frame, &spec, TF, &Tz::Utc).unwrap_err(), expected);
             assert!(matches!(
@@ -355,7 +356,7 @@ fn an_explicit_override_for_an_absent_column_is_rejected_at_every_time_entry() {
             ));
             let mut cumulator = Cumulator::new(TF, spec.clone());
             assert_eq!(cumulator.append(&frame, &mut budget).unwrap_err(), expected);
-            assert_eq!(handle.committed(), 0);
+            assert_eq!(budget.report().reserved_bytes, 0);
         }
     }
 }
@@ -372,7 +373,7 @@ fn bound_append_pads_omitted_overrides_and_casts_before_aggregation() {
     let mut spec = AggSpec::ohlcv();
     spec.set("volume", CombineOp::Sum);
     for ticks in [&[1][..], &[1, 2][..]] {
-        let (handle, mut budget) = tracked_budget();
+        let mut budget = ar7_tracked_budget();
         let mut cum = Cumulator::from_frame_in_budget(&start, TF, spec.clone(), &mut budget).unwrap();
         let narrow = f64_frame("close", ticks, Tz::Utc);
         cum.append(&narrow, &mut budget).unwrap();
@@ -392,17 +393,17 @@ fn bound_append_pads_omitted_overrides_and_casts_before_aggregation() {
         let row = cum.last(&mut budget).unwrap().unwrap();
         assert_eq!(row.column("close").unwrap().get_f64(0), 4.0);
         assert_eq!(row.column("volume").unwrap().get_f64(0), 6.0);
-        let before = handle.committed();
+        let before = budget.report().reserved_bytes;
         let extra = f64_frame("extra", &[4], Tz::Utc);
         assert!(matches!(
             cum.append(&extra, &mut budget),
             Err(TimeError::Core(VolasError::Value(message))) if message.contains("not in the target frame")
         ));
-        assert_eq!(handle.committed(), before);
+        assert_eq!(budget.report().reserved_bytes, before);
         assert_eq!(cum.forming_bar().unwrap().last_ts(), Some(3));
     }
 
-    let empty = start.slice_rows_in_budget(0, 0, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap();
+    let empty = start.slice_rows_funded(0, 0, volas_core::SliceMode::ReadOnly, &MemoryBudget::tracked()).unwrap();
     let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::from_frame_in_budget(&empty, TF, spec, &mut budget).unwrap();
     assert!(cum.forming_bar().unwrap().empty_raw_seed().unwrap().equals(&empty));
@@ -423,13 +424,13 @@ fn empty_bound_append_validates_without_padding_a_missing_column() {
     ).unwrap();
     let mut source = MemoryBudget::tracked();
     let mut cum = Cumulator::from_frame_in_budget(&raw, TF, AggSpec::ohlcv(), &mut source).unwrap();
-    let (zero_handle, mut zero) = capped_budget(0);
+    let mut zero = ar7_capped_budget(0);
     let narrow = f64_frame("close", &[], Tz::Utc);
     assert!(matches!(
         cum.append(&narrow, &mut zero),
         Err(TimeError::Core(VolasError::Value(message))) if message == "the data frame to be appended is empty"
     ));
-    assert_eq!(zero_handle.committed(), 0);
+    assert_eq!(zero.report().reserved_bytes, 0);
     assert!(cum.forming_bar().unwrap().empty_raw_seed().unwrap().equals(&raw));
     let narrow = f64_frame("close", &[1, 2], Tz::Utc);
     cum.append(&narrow, &mut source).unwrap();
@@ -450,11 +451,11 @@ fn resent_rows_clear_omitted_columns_and_reject_additional_columns() {
         vec!["close".into()], vec![Column::f64(vec![4.])], Some(dt_index(&[1], Tz::Utc)),
     ).unwrap();
     for bulk in [false, true] {
-        let (handle, mut budget) = tracked_budget();
+        let mut budget = ar7_tracked_budget();
         let mut forming = FormingBar::from_bars(raw.clone(), TF, AggSpec::ohlcv(), &mut budget).unwrap();
         let row = if bulk {
             let mut incoming = resend.clone();
-            incoming.append_in_window(&f64_frame("close", &[2], Tz::Utc), 0, 0, &mut MemoryBudget::tracked()).unwrap();
+            incoming.append_in_window_funded(&f64_frame("close", &[2], Tz::Utc), 0, 0, &MemoryBudget::tracked()).unwrap();
             let (row, replaces) = capture_batch(&mut forming, &incoming, &Tz::Utc, None, &mut budget).unwrap();
             assert!(replaces);
             row
@@ -471,11 +472,11 @@ fn resent_rows_clear_omitted_columns_and_reject_additional_columns() {
         assert!(!held.column("volume").unwrap().is_valid(1));
         assert_eq!(row.column("volume").unwrap().as_f64().unwrap(), [5.]);
         let before = held.clone();
-        let committed = handle.committed();
+        let reserved = budget.report().reserved_bytes;
         let extra = f64_frame("extra", &[2], Tz::Utc);
         assert!(matches!(forming.fold_bar(&extra, 0, &mut budget), Err(TimeError::Core(VolasError::Value(message)))
             if message.contains("not in the target frame")));
         assert!(forming.bars().unwrap().equals(&before));
-        assert_eq!(handle.committed(), committed);
+        assert_eq!(budget.report().reserved_bytes, reserved);
     }
 }

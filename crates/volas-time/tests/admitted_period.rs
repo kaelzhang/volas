@@ -4,7 +4,8 @@ mod forming_bar;
 
 use forming_bar::restore_raw_period;
 
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind, Tz};
 use volas_time::{CombineOp, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 const MIN: i64 = 60_000_000_000;
 fn bar(t: i64, v: f64) -> DataFrame {

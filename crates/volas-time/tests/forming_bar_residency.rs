@@ -3,7 +3,7 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 mod support;
-use support::capped_budget;
+use support::{ar7_capped_budget, assert_ar7_cap_bounded, assert_ar7_reclaimed};
 
 use volas_core::{Column, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{AggSpec, Cumulator, FormingBar, TimeFrame};
@@ -41,8 +41,8 @@ fn resident_heap_bounded_by_committed_after_doubling_appends() {
     // 1026 rows forces geometric capacity doubling to 2048 elements across 5 f64 columns + 1 i64 index.
     let expected_doubled_floor: u128 = 6 * 2048 * 8;
 
-    let ((fb, fb_handle, _fb_budget), fb_heap) = allocation::measure_net_live(|| {
-        let (handle, mut budget) = capped_budget(1 << 24);
+    let ((fb, fb_budget), fb_heap) = allocation::measure_net_live(|| {
+        let mut budget = ar7_capped_budget(1 << 24);
         let mut fb =
             FormingBar::from_bars(ohlcv_bars(&[0]), TimeFrame::Day1, AggSpec::ohlcv(), &mut budget)
                 .unwrap();
@@ -51,43 +51,43 @@ fn resident_heap_bounded_by_committed_after_doubling_appends() {
             fb.fold_bar(&bar, 0, &mut budget).unwrap();
             drop(bar);
         }
-        (fb, handle, budget)
+        (fb, budget)
     });
+    let fb_reserved = u128::from(fb_budget.report().reserved_bytes);
     assert!(
-        fb_handle.committed() >= expected_doubled_floor,
-        "FormingBar committed ({}) must reflect doubled capacity (>= {expected_doubled_floor})",
-        fb_handle.committed()
+        fb_reserved >= expected_doubled_floor,
+        "FormingBar reserved ({fb_reserved}) must reflect doubled capacity (>= {expected_doubled_floor})",
     );
     assert!(
-        fb_heap <= fb_handle.committed() + SHELL_SLACK,
-        "FormingBar resident heap ({fb_heap}) must not exceed committed ({}) + {SHELL_SLACK}",
-        fb_handle.committed()
+        fb_heap <= fb_reserved + SHELL_SLACK,
+        "FormingBar resident heap ({fb_heap}) must not exceed reserved ({fb_reserved}) + {SHELL_SLACK}",
     );
+    assert_ar7_cap_bounded(&fb_budget);
     drop(fb);
-    assert_eq!(fb_handle.committed(), 0);
+    assert_ar7_reclaimed(&fb_budget, 1);
 
-    let ((cum, cum_handle, _cum_budget), cum_heap) = allocation::measure_net_live(|| {
-        let (handle, mut budget) = capped_budget(1 << 24);
+    let ((cum, cum_budget), cum_heap) = allocation::measure_net_live(|| {
+        let mut budget = ar7_capped_budget(1 << 24);
         let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
         for i in 0..1027_i64 {
             let bar = ohlcv_bars(&[i * MIN]);
             cum.append(&bar, &mut budget).unwrap();
             drop(bar);
         }
-        (cum, handle, budget)
+        (cum, budget)
     });
+    let cum_reserved = u128::from(cum_budget.report().reserved_bytes);
     assert!(
-        cum_handle.committed() >= expected_doubled_floor,
-        "Cumulator committed ({}) must reflect doubled closed capacity (>= {expected_doubled_floor})",
-        cum_handle.committed()
+        cum_reserved >= expected_doubled_floor,
+        "Cumulator reserved ({cum_reserved}) must reflect doubled closed capacity (>= {expected_doubled_floor})",
     );
     assert!(
-        cum_heap <= cum_handle.committed() + SHELL_SLACK,
-        "Cumulator resident heap ({cum_heap}) must not exceed committed ({}) + {SHELL_SLACK}",
-        cum_handle.committed()
+        cum_heap <= cum_reserved + SHELL_SLACK,
+        "Cumulator resident heap ({cum_heap}) must not exceed reserved ({cum_reserved}) + {SHELL_SLACK}",
     );
+    assert_ar7_cap_bounded(&cum_budget);
     drop(cum);
-    assert_eq!(cum_handle.committed(), 0);
+    assert_ar7_reclaimed(&cum_budget, 1);
 }
 
 #[test]
@@ -95,8 +95,8 @@ fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
     const CAP: u64 = 600_000;
     const SHELL_SLACK: u128 = 8_192;
 
-    let ((admitted, handle, _budget, rejected), resident_heap) = allocation::measure_net_live(|| {
-        let (handle, mut budget) = capped_budget(CAP);
+    let ((admitted, budget, rejected), resident_heap) = allocation::measure_net_live(|| {
+        let mut budget = ar7_capped_budget(CAP);
         let mut bars: Vec<FormingBar> = Vec::new();
         let mut rejected = false;
         'outer: for _ in 0..8 {
@@ -130,7 +130,7 @@ fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
             }
             bars.push(fb);
         }
-        (bars, handle, budget, rejected)
+        (bars, budget, rejected)
     });
 
     assert!(
@@ -138,14 +138,16 @@ fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
         "8 doubled FormingBars (~100 KB each) must be rejected under {CAP}-byte shared cap"
     );
     assert!(
-        handle.committed() <= u128::from(CAP),
-        "committed ({}) must stay within cap ({CAP})",
-        handle.committed()
+        budget.report().reserved_bytes <= CAP,
+        "reserved ({}) must stay within cap ({CAP})",
+        budget.report().reserved_bytes
     );
+    assert!(budget.report().refusal_count >= 1);
+    assert_ar7_cap_bounded(&budget);
     assert!(
         resident_heap <= u128::from(CAP) + SHELL_SLACK,
         "resident heap ({resident_heap}) must stay bounded by cap ({CAP}) + {SHELL_SLACK}"
     );
     drop(admitted);
-    assert_eq!(handle.committed(), 0);
+    assert_ar7_reclaimed(&budget, 1);
 }

@@ -1,9 +1,8 @@
 mod support;
-use support::tracked_budget;
+use support::{ar7_tracked_budget, assert_ar7_reclaimed};
 
-use volas_core::{
-    Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError,
-};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DType, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, FormingBar, TimeError, TimeFrame};
 
 fn utc_bar(ts_sec: i64, names: Vec<&str>, cols: Vec<Column>) -> DataFrame {
@@ -26,18 +25,21 @@ fn fold_bar_overflow_preserves_state_and_budget() {
     let bad = utc_bar(60, vec!["volume"], vec![Column::i64(vec![1])]);
     let good = utc_bar(60, vec!["volume"], vec![Column::i64(vec![0])]);
 
-    let (handle, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     let mut fb = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &seed, &mut budget).unwrap();
-    let before = handle.committed();
+    let before = budget.report().reserved_bytes;
     let err = fb.fold_bar(&bad, 0, &mut budget).unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Overflow(_))), "expected overflow, got {err:?}");
-    assert_eq!(handle.committed(), before);
+    assert_eq!(budget.report().reserved_bytes, before);
     fb.fold_bar(&good, 0, &mut budget).unwrap();
 
-    let (clean_handle, mut clean_budget) = tracked_budget();
+    let mut clean_budget = ar7_tracked_budget();
     let mut clean = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &seed, &mut clean_budget).unwrap();
     clean.fold_bar(&good, 0, &mut clean_budget).unwrap();
-    assert_eq!(handle.committed(), clean_handle.committed());
+    assert_eq!(budget.report().reserved_bytes, clean_budget.report().reserved_bytes);
+    drop((fb, clean, seed, bad, good));
+    assert_ar7_reclaimed(&budget, 1);
+    assert_ar7_reclaimed(&clean_budget, 1);
 }
 
 #[test]

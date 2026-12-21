@@ -1,11 +1,14 @@
 use super::*;
-use volas_core::{datetime, Column, Index};
+use volas_core::budget::MemoryBudget;
+use volas_core::{datetime, Column, Index, SliceMode};
 
 #[test]
 fn closing_and_both_open_checkpoints_share_one_budget() {
     let sec = 1_000_000_000;
     let make = |stamps: &[i64], labels: Vec<Option<String>>| {
-        let valid = volas_core::Validity::from_valid_iter(labels.len(), labels.iter().map(Option::is_some)).unwrap();
+        let valid =
+            volas_core::Validity::from_valid_iter(labels.len(), labels.iter().map(Option::is_some))
+                .unwrap();
         let strings: Vec<String> = labels.into_iter().map(Option::unwrap_or_default).collect();
         DataFrame::new(
             vec!["label".into()],
@@ -14,27 +17,36 @@ fn closing_and_both_open_checkpoints_share_one_budget() {
         )
         .unwrap()
     };
-    let input = make(&[0, sec, sec + 1], vec![
-        Some("closed".repeat(1_500)), Some("previous".repeat(1_500)), Some("open".repeat(1_500)),
-    ]);
+    let input = make(
+        &[0, sec, sec + 1],
+        vec![
+            Some("closed".repeat(1_500)),
+            Some("previous".repeat(1_500)),
+            Some("open".repeat(1_500)),
+        ],
+    );
     let spec = AggSpec::new(crate::CombineOp::Replace, []);
-    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(28_000);
-    let mut tight = tight_handle.open_budget();
+    let mut tight = MemoryBudget::with_cap(28_000);
     assert!(matches!(
         Cumulator::from_frame_in_budget(&input, TimeFrame::Sec1, spec.clone(), &mut tight),
         Err(TimeError::Core(VolasError::Memory(_))),
     ));
-    assert_eq!(tight_handle.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
     let mut budget = MemoryBudget::tracked();
     let (frame, forming) = Cumulator::from_frame_in_budget(&input, TimeFrame::Sec1, spec, &mut budget)
-        .unwrap().into_parts(&mut budget).unwrap();
+        .unwrap()
+        .into_parts(&mut budget)
+        .unwrap();
     assert_eq!(frame.height(), 2);
     assert_eq!(frame.columns()[0].str_at(0).unwrap().len(), 9_000);
     assert_eq!(frame.columns()[0].str_at(1).unwrap().len(), 6_000);
     let mut forming = forming.unwrap();
     let correction = make(&[sec + 1], vec![None]);
-    let crate::FoldOutcome::Updated { row, replaced_last_fine: true } =
-        forming.fold_bar(&correction, 0, &mut budget).unwrap()
+    let crate::FoldOutcome::Updated {
+        row,
+        replaced_last_fine: true,
+    } = forming.fold_bar(&correction, 0, &mut budget).unwrap()
     else {
         panic!("expected a same-period resend");
     };
@@ -74,7 +86,7 @@ fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
         Some(Index::new(None, IndexKind::Datetime(vec![180_000_000_000].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    changed.append_in_window(&next, 0, 0, &mut budget).unwrap();
+    changed.append_in_window_funded(&next, 0, 0, &budget).unwrap();
     assert!(snapshot.equals(&fine));
     assert_eq!(changed.height(), 4);
 
@@ -268,8 +280,10 @@ fn incremental_matches_one_shot() {
     let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     for i in 0..df.height() {
-        cum.append(&df.slice_rows_in_budget(i, i + 1, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget)
+        let single = df
+            .slice_rows_funded(i, i + 1, SliceMode::ReadOnly, &MemoryBudget::tracked())
             .unwrap();
+        cum.append(&single, &mut budget).unwrap();
     }
     assert!(cum.frame(&mut budget).unwrap().equals(&one_shot));
 }
@@ -280,8 +294,10 @@ fn cumulator_empty_then_open_only() {
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
     assert!(cum.last(&mut budget).unwrap().is_none());
-    cum.append(&sample().slice_rows_in_budget(0, 2, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget)
+    let two = sample()
+        .slice_rows_funded(0, 2, SliceMode::ReadOnly, &MemoryBudget::tracked())
         .unwrap();
+    cum.append(&two, &mut budget).unwrap();
     assert!(cum.last(&mut budget).unwrap().is_some());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 1);
 }
@@ -313,10 +329,16 @@ fn resend_replaces_last_bar_without_double_counting() {
     cum.append(&resend, &mut budget).unwrap();
     let bars = cum.forming_bar().unwrap().bars().unwrap();
     assert_eq!(bars.height(), 2);
-    assert_eq!(bars.column("high").unwrap().as_f64().unwrap(), &[12.0, 13.5][..]);
+    assert_eq!(
+        bars.column("high").unwrap().as_f64().unwrap(),
+        &[12.0, 13.5][..]
+    );
     let out = cum.frame(&mut budget).unwrap();
     assert_eq!(out.column("high").unwrap().as_f64().unwrap(), &[13.5][..]);
-    assert_eq!(out.column("volume").unwrap().as_f64().unwrap(), &[18.0][..]);
+    assert_eq!(
+        out.column("volume").unwrap().as_f64().unwrap(),
+        &[18.0][..]
+    );
 }
 
 #[test]
@@ -324,10 +346,14 @@ fn closed_periods_accumulate_across_calls() {
     let df = sample();
     let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
-    cum.append(&df.slice_rows_in_budget(0, 3, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget)
+    let first = df
+        .slice_rows_funded(0, 3, SliceMode::ReadOnly, &MemoryBudget::tracked())
         .unwrap();
-    cum.append(&df.slice_rows_in_budget(3, 6, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget)
+    let second = df
+        .slice_rows_funded(3, 6, SliceMode::ReadOnly, &MemoryBudget::tracked())
         .unwrap();
+    cum.append(&first, &mut budget).unwrap();
+    cum.append(&second, &mut budget).unwrap();
     assert!(cum
         .frame(&mut budget)
         .unwrap()
@@ -350,13 +376,23 @@ fn a_rejected_append_changes_nothing() {
     cum.append(&vol(&[at("2020-01-01 00:00:00")], &[i64::MAX]), &mut budget)
         .unwrap();
     let before = cum.frame(&mut budget).unwrap();
-    let overflow = vol(&[at("2020-01-01 00:01:00"), at("2020-01-01 00:05:00")], &[1, 1]);
-    assert!(matches!(cum.append(&overflow, &mut budget).unwrap_err(), TimeError::Core(VolasError::Overflow(_))));
+    let overflow = vol(
+        &[at("2020-01-01 00:01:00"), at("2020-01-01 00:05:00")],
+        &[1, 1],
+    );
+    assert!(matches!(
+        cum.append(&overflow, &mut budget).unwrap_err(),
+        TimeError::Core(VolasError::Overflow(_))
+    ));
     assert!(Index::new(None, IndexKind::Datetime(vec![i64::MIN].into(), Tz::Utc)).is_err());
     assert!(cum.frame(&mut budget).unwrap().equals(&before));
-    cum.append(&vol(&[at("2020-01-01 00:06:00")], &[2]), &mut budget).unwrap();
+    cum.append(&vol(&[at("2020-01-01 00:06:00")], &[2]), &mut budget)
+        .unwrap();
     let out = cum.frame(&mut budget).unwrap();
-    assert_eq!(out.column("volume").unwrap().as_i64().unwrap(), &[i64::MAX, 2][..]);
+    assert_eq!(
+        out.column("volume").unwrap().as_i64().unwrap(),
+        &[i64::MAX, 2][..]
+    );
 }
 
 #[test]
@@ -394,7 +430,14 @@ fn aggregate_period_rejects_non_datetime_index() {
 
 #[test]
 fn aggregate_period_uses_the_grid_zone() {
-    let bar = frame(&["2024-01-02 20:00:00"], &[1.0], &[1.0], &[1.0], &[1.0], &[1.0]);
+    let bar = frame(
+        &["2024-01-02 20:00:00"],
+        &[1.0],
+        &[1.0],
+        &[1.0],
+        &[1.0],
+        &[1.0],
+    );
     let sh = Tz::parse("+08:00").unwrap();
     let out = aggregate_period(&bar, &AggSpec::ohlcv(), TimeFrame::Day1, &sh).unwrap();
     match out.index().kind() {
@@ -519,21 +562,19 @@ fn append_one_rollover_failure_preserves_forming_period_and_budget() {
     let before_open_key = cum.forming_bar().unwrap().open_key();
     let next = make_bar(2 * SEC, "c".into());
 
-    // Measure the exact budget needed by `forming.fold_bar` alone on a clone.
-    let probe_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut probe_budget = probe_handle.open_budget();
+    // Measure the budget needed by `forming.fold_bar` alone on a clone.
+    let mut probe_budget = MemoryBudget::tracked_with_quantum(64);
     let mut probe_forming = cum
         .forming_bar()
         .unwrap()
         .try_clone(&mut probe_budget)
         .unwrap();
     probe_forming.fold_bar(&next, 0, &mut probe_budget).unwrap();
-    let fold_only_bytes = probe_handle.committed() as u64;
+    let fold_only_bytes = probe_budget.report().reserved_bytes;
 
     // Tight budget: enough for `fold_bar` to materialize period 2, but not
-    // enough for `closed.append_new_with_budget(&prev_row, ...)` to copy period 0 + 1.
-    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(fold_only_bytes);
-    let mut tight = tight_handle.open_budget();
+    // enough for `closed.append_new_funded(&prev_row, ...)` to copy period 0 + 1.
+    let mut tight = MemoryBudget::with_cap_and_quantum(fold_only_bytes, 64);
     let err = cum.append(&next, &mut tight).unwrap_err();
     assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "{err}");
     assert!(
@@ -541,7 +582,8 @@ fn append_one_rollover_failure_preserves_forming_period_and_budget() {
         "failed rollover must not drop the previous open period"
     );
     assert_eq!(cum.forming_bar().unwrap().open_key(), before_open_key);
-    assert_eq!(tight_handle.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 }
 
 #[test]
@@ -562,28 +604,53 @@ fn aggregate_period_named_releases_row_positions_and_rolls_back_on_failure() {
     };
     let spec = AggSpec::new(crate::CombineOp::Sum, []);
 
-    // Failure rollback: 850B fits 100 * 8B row_positions but not the output frame + labels.
+    // Failure rollback: 810B fits 100 * 8B row_positions (at 64B quantum) but not the output frame + labels.
     let p100 = make_period(100);
-    let tight_handle = volas_core::BudgetLedgerHandle::with_cap(810);
-    let mut tight = tight_handle.open_budget();
-    let err = super::aggregate_period_named(&p100, &spec, TimeFrame::Min1, &Tz::Utc, None, &mut tight)
-        .unwrap_err();
-    assert!(matches!(err, TimeError::Core(VolasError::Memory(_))), "expected Memory, got {err}");
-    assert_eq!(tight_handle.committed(), 0, "failed aggregate_period_named must roll back row_positions");
+    let tight = MemoryBudget::with_cap_and_quantum(810, 64);
+    let err =
+        super::aggregate_period_named(&p100, &spec, TimeFrame::Min1, &Tz::Utc, None, &tight)
+            .unwrap_err();
+    assert!(
+        matches!(err, TimeError::Core(VolasError::Memory(_))),
+        "expected Memory, got {err}"
+    );
+    assert_eq!(
+        tight.report().reserved_bytes,
+        0,
+        "failed aggregate_period_named must roll back row_positions"
+    );
+    assert!(tight.report().refusal_count >= 1);
 
-    // Success non-leak: committed bytes must reflect only the 1-row output, independent of input height.
-    let b_small_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut b_small = b_small_handle.open_budget();
-    let small = super::aggregate_period_named(&make_period(10), &spec, TimeFrame::Min1, &Tz::Utc, None, &mut b_small).unwrap();
-    let b_large_handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut b_large = b_large_handle.open_budget();
-    let large = super::aggregate_period_named(&make_period(1000), &spec, TimeFrame::Min1, &Tz::Utc, None, &mut b_large).unwrap();
-    assert!(b_small_handle.committed() > 0);
+    // Success non-leak: reserved bytes must reflect only the 1-row output, independent of input height.
+    let b_small = MemoryBudget::tracked();
+    let small = super::aggregate_period_named(
+        &make_period(10),
+        &spec,
+        TimeFrame::Min1,
+        &Tz::Utc,
+        None,
+        &b_small,
+    )
+    .unwrap();
+    let b_large = MemoryBudget::tracked();
+    let large = super::aggregate_period_named(
+        &make_period(1000),
+        &spec,
+        TimeFrame::Min1,
+        &Tz::Utc,
+        None,
+        &b_large,
+    )
+    .unwrap();
+    assert!(b_small.report().reserved_bytes > 0);
     assert_eq!(small.columns()[0].as_f64().unwrap(), [10.0]);
     assert_eq!(large.columns()[0].as_f64().unwrap(), [1000.0]);
     assert_eq!(
-        b_large_handle.committed(),
-        b_small_handle.committed(),
-        "transient row_positions must not remain in committed()"
+        b_large.report().reserved_bytes,
+        b_small.report().reserved_bytes,
+        "transient row_positions must not remain in reserved_bytes"
     );
+    drop((small, large));
+    assert_eq!(b_small.report().reserved_bytes, 0);
+    assert_eq!(b_large.report().reserved_bytes, 0);
 }

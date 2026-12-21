@@ -3,13 +3,38 @@
 //! Every check that depends only on schema, dtype, index kind, or `AggSpec`
 //! runs here before any empty-input short-circuit.
 
-use volas_core::{DataFrame, InstantNs, MemoryBudget, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{DataFrame, InstantNs, Result, Tz, VolasError};
 
 use crate::agg::{check_display_dtype, AggSpec};
 use crate::error::TimeError;
 use crate::time_frame::{require_datetime, TimeFrame};
 
 use super::{check_tz_awareness, FormingBar};
+
+/// Validate an empty incoming frame against `target`'s schema, dtypes, and index
+/// without allocating or padding omitted columns.
+pub(crate) fn validate_empty_append_funded(
+    target: &DataFrame,
+    incoming: &DataFrame,
+    budget: &MemoryBudget,
+) -> Result<()> {
+    for (name, col) in incoming.names().iter().zip(incoming.columns()) {
+        let Ok(dst) = target.column(name) else {
+            return Err(VolasError::Value(format!(
+                "append: column {name:?} is not in the target frame — appended rows must \
+                 not introduce a new column (a missing column is NA-padded; an extra one \
+                 is rejected so data is never silently dropped)"
+            )));
+        };
+        if col.dtype() != dst.dtype() {
+            col.convert_lossless_funded(dst.dtype(), budget)
+                .map_err(|e| e.with_column(name))?;
+        }
+    }
+    target.index().admit_input(incoming.index())?.row_plan(0, 0)?;
+    Ok(())
+}
 
 pub(super) fn check_labels(
     interval: TimeFrame,
@@ -28,7 +53,10 @@ pub(super) fn check_labels(
 
 /// Validate the fine bars of an open period.
 /// Runs index-kind and `spec.check` before the non-empty check.
-pub(super) fn validate_open_bars_input(bars: &DataFrame, spec: &AggSpec) -> std::result::Result<Tz, TimeError> {
+pub(super) fn validate_open_bars_input(
+    bars: &DataFrame,
+    spec: &AggSpec,
+) -> std::result::Result<Tz, TimeError> {
     let (ts, tz) = require_datetime(bars.index(), true, "an open period needs a DatetimeIndex")?;
     spec.check(bars)?;
     if ts.is_empty() {
@@ -39,13 +67,18 @@ pub(super) fn validate_open_bars_input(bars: &DataFrame, spec: &AggSpec) -> std:
 
 /// Validate a zero-row raw seed before constructing or restoring a period.
 /// Runs index-kind and `spec.check` before the zero-row height check.
-pub(super) fn validate_empty_raw_seed_input(seed: &DataFrame, spec: &AggSpec) -> std::result::Result<(), TimeError> {
-    require_datetime(seed.index(), true, "an empty raw seed needs a DatetimeIndex")?;
+pub(super) fn validate_empty_raw_seed_input(
+    seed: &DataFrame,
+    spec: &AggSpec,
+) -> std::result::Result<(), TimeError> {
+    require_datetime(
+        seed.index(),
+        true,
+        "an empty raw seed needs a DatetimeIndex",
+    )?;
     spec.check(seed)?;
     if seed.height() != 0 {
-        return Err(VolasError::Value(
-            "an empty raw seed must have zero rows".into(),
-        ).into());
+        return Err(VolasError::Value("an empty raw seed must have zero rows".into()).into());
     }
     Ok(())
 }
@@ -57,7 +90,9 @@ pub(super) fn validate_seeded_grid_input<'a>(
     spec: &AggSpec,
 ) -> std::result::Result<(&'a Tz, &'a [i64]), TimeError> {
     let (labels, tz) = require_datetime(
-        data.index(), true, "period aggregation requires a DatetimeIndex",
+        data.index(),
+        true,
+        "period aggregation requires a DatetimeIndex",
     )?;
     spec.check(data)?;
     if !labels.is_empty() {
@@ -76,22 +111,26 @@ impl FormingBar {
         &self,
         fine: &'a DataFrame,
         target_tz: &Tz,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<(&'a [i64], &'a Tz), TimeError> {
         let (fine_ts, fine_tz) = require_datetime(
-            fine.index(), false, "append to a period-aggregated DataFrame requires a DatetimeIndex",
+            fine.index(),
+            false,
+            "append to a period-aggregated DataFrame requires a DatetimeIndex",
         )?;
         check_tz_awareness(fine_tz, target_tz)?;
         if !fine.index().is_strict_datetime()
             && (fine_ts.contains(&volas_core::datetime::NAT)
                 || fine_ts.windows(2).any(|pair| pair[0] > pair[1]))
         {
-            return Err(VolasError::Value("fine bars must be in time order without NaT".into()).into());
+            return Err(
+                VolasError::Value("fine bars must be in time order without NaT".into()).into(),
+            );
         }
         match self.raw_bars_or_seed() {
             None if fine.height() == 0 => self.spec.check(fine)?,
             Some(schema_src) if fine.height() == 0 => {
-                schema_src.plan_append_in_window(fine, 0, 0, budget)?;
+                validate_empty_append_funded(schema_src, fine, budget)?;
             }
             _ => {}
         }
@@ -103,16 +142,16 @@ impl FormingBar {
     pub(super) fn validate_fine_bar(
         &self,
         bar: &DataFrame,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<(), TimeError> {
         require_datetime(bar.index(), false, "an open period needs a DatetimeIndex")?;
         match self.raw_bars_or_seed() {
             None => self.spec.check(bar),
             Some(schema_src) => {
                 if bar.height() == 0 {
-                    schema_src.plan_append_in_window(bar, 0, 0, budget)?;
+                    validate_empty_append_funded(schema_src, bar, budget)?;
                 } else {
-                    schema_src.admit_data_rows_in_budget(bar, budget)?;
+                    schema_src.admit_data_rows_funded(bar, budget)?;
                 }
                 Ok(())
             }

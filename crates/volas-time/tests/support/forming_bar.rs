@@ -1,6 +1,7 @@
 //! Fixtures using the same Time boundaries as a live companion frame.
 
-use volas_core::{DataFrame, MemoryBudget, Result as CoreResult, Tz};
+use volas_core::budget::MemoryBudget;
+use volas_core::{DataFrame, Result as CoreResult, Tz};
 use volas_time::{aggregate_period, AggSpec, FormingBar, FormingEdit, TimeError, TimeFrame};
 
 #[allow(dead_code)]
@@ -25,16 +26,14 @@ pub(crate) fn checkpoint(
     display: &DataFrame,
     budget: &mut MemoryBudget,
 ) -> Result<FormingBar, TimeError> {
-    let mut scratch = MemoryBudget::tracked();
-    let mut scope = scratch.scope();
-    let encoded = {
-        let mut sink = scope.sink("time checkpoint fixture");
-        let mut encoded = sink.vec(0)?;
-        forming.encode_state(&mut encoded, &mut sink)?;
-        encoded
-    };
-    scope.commit();
-    FormingBar::restore(display, encoded.as_slice(), budget)
+    let scratch = MemoryBudget::tracked();
+    let mut res = scratch.try_reserve(0, "time checkpoint fixture")?;
+    let mut encoded = Vec::new();
+    forming.encode_state_funded(&mut encoded, &mut res)?;
+    let restored = FormingBar::restore_funded(display, &encoded, budget);
+    drop(encoded);
+    drop(res);
+    restored
 }
 
 #[allow(dead_code)]
@@ -46,9 +45,19 @@ pub(crate) fn capture_checked(
     budget: &mut MemoryBudget,
     check: impl FnMut(&str, i64) -> CoreResult<()>,
 ) -> Result<(DataFrame, bool), TimeError> {
-    let next = bar.prepare(FormingEdit::Append { fine, tz, index_name }, check, budget)?;
+    let next = bar.prepare(
+        FormingEdit::Append {
+            fine,
+            tz,
+            index_name,
+        },
+        check,
+        budget,
+    )?;
     let result = (
-        next.rows().expect("a nonempty fine batch publishes rows").try_clone_in_budget(budget)?,
+        next.rows()
+            .expect("a nonempty fine batch publishes rows")
+            .try_clone_funded(budget)?,
         next.replaces_last(),
     );
     next.land();

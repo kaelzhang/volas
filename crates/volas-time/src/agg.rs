@@ -2,17 +2,18 @@
 
 use std::sync::Arc;
 
-use volas_core::materialization::{
-    AdmittedArc, AllocLayout, AllocSink, AllocationOwner, BudgetScope, Utf8BufferLayout,
+use volas_core::budget::{
+    try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget, MemoryReservation, OwnerDescriptor,
+    TrackedHandle,
 };
 use volas_core::{
-    Buffer, Column, CombineOp, DType, DataFrame, MemoryBudget, ReductionOptions, Result, Validity,
+    Buffer, Column, CombineOp, DType, DataFrame, ReductionOptions, Result, StrBuffer, Validity,
     VolasError,
 };
 
 use crate::error::TimeError;
 
-pub(crate) fn empty_column(dtype: DType, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+pub(crate) fn empty_column(dtype: DType, res: &mut MemoryReservation) -> Result<Column> {
     match dtype {
         DType::F64 => Column::from_f64_buffer(Buffer::empty(), Validity::dense()),
         DType::F32 => Column::from_f32_buffer(Buffer::empty(), Validity::dense()),
@@ -21,7 +22,7 @@ pub(crate) fn empty_column(dtype: DType, sink: &mut AllocSink<'_, '_>) -> Result
         DType::Bool => Column::from_bool_buffer(Buffer::empty(), Validity::dense()),
         DType::Datetime => Column::from_datetime_buffer(Buffer::empty(), Validity::dense()),
         DType::Utf8 => {
-            let buf = Utf8BufferLayout::new(0, 0).allocate(sink)?.finish()?;
+            let buf = StrBuffer::try_empty_cells_funded(0, res)?;
             Column::from_str_buffer(buf, Validity::dense())
         }
     }
@@ -39,38 +40,29 @@ pub struct AggSpec {
 #[derive(Clone, Debug)]
 enum Overrides {
     Unadmitted(Arc<Vec<(String, CombineOp)>>),
-    Admitted(AdmittedArc<AdmittedOverrides>),
+    Admitted(TrackedHandle<AdmittedOverrides>),
 }
 
 #[derive(Debug)]
 pub(crate) struct AdmittedOverrides {
-    entries: Vec<(String, CombineOp, AllocationOwner)>,
-    vec_owner: AllocationOwner,
+    entries: Vec<(String, CombineOp)>,
 }
 
 impl AdmittedOverrides {
     pub(crate) fn from_pairs<'a>(
         pairs: impl ExactSizeIterator<Item = (&'a str, CombineOp)>,
-        scope: &mut BudgetScope<'_>,
-    ) -> Result<AdmittedArc<Self>> {
-        let mut sink = scope.sink("aggregation overrides");
-        let mut entries = sink.vec::<(String, CombineOp, AllocationOwner)>(pairs.len())?;
+        budget: &MemoryBudget,
+    ) -> Result<TrackedHandle<Self>> {
+        let mut res = budget.try_reserve(0, "aggregation overrides")?;
+        let mut entries =
+            try_alloc_exact_vec::<(String, CombineOp)>(pairs.len(), &mut res, "aggregation overrides")?;
         for (name, op) in pairs {
-            let mut owned = sink.string(name.len())?;
-            owned.try_push_str(name, &mut sink)?;
-            let (key, key_owner) = owned.into_parts();
-            entries.try_push((key, op, key_owner), &mut sink)?;
+            let mut key = try_alloc_exact_string(name.len(), &mut res, "aggregation overrides")?;
+            key.push_str(name);
+            entries.push((key, op));
         }
-        let (entries, vec_owner) = entries.into_parts();
-        sink.arc(Self { entries, vec_owner })
-    }
-
-    fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        self.vec_owner.admit_in(scope)?;
-        for (_, _, key_owner) in &self.entries {
-            key_owner.admit_in(scope)?;
-        }
-        Ok(())
+        let chargeable = res.logical_bytes();
+        TrackedHandle::try_new(Self { entries }, res, chargeable, "aggregation overrides")
     }
 }
 
@@ -98,7 +90,7 @@ impl Overrides {
                 .map(|i| entries[i].1),
             Self::Admitted(admitted) => admitted
                 .entries
-                .binary_search_by(|(k, _, _)| k.as_str().cmp(name))
+                .binary_search_by(|(k, _)| k.as_str().cmp(name))
                 .ok()
                 .map(|i| admitted.entries[i].1),
         }
@@ -116,7 +108,7 @@ impl Overrides {
             let entries: Vec<(String, CombineOp)> = admitted
                 .entries
                 .iter()
-                .map(|(k, op, _)| (k.clone(), *op))
+                .map(|(k, op)| (k.clone(), *op))
                 .collect();
             *self = Self::Unadmitted(Arc::new(entries));
         }
@@ -147,7 +139,7 @@ impl Overrides {
 
 pub(crate) enum OverridesIter<'a> {
     Unadmitted(std::slice::Iter<'a, (String, CombineOp)>),
-    Admitted(std::slice::Iter<'a, (String, CombineOp, AllocationOwner)>),
+    Admitted(std::slice::Iter<'a, (String, CombineOp)>),
 }
 
 impl<'a> Iterator for OverridesIter<'a> {
@@ -155,15 +147,15 @@ impl<'a> Iterator for OverridesIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Unadmitted(iter) => iter.next().map(|(k, op)| (k.as_str(), *op)),
-            Self::Admitted(iter) => iter.next().map(|(k, op, _)| (k.as_str(), *op)),
+            Self::Unadmitted(iter) | Self::Admitted(iter) => {
+                iter.next().map(|(k, op)| (k.as_str(), *op))
+            }
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            Self::Unadmitted(iter) => iter.size_hint(),
-            Self::Admitted(iter) => iter.size_hint(),
+            Self::Unadmitted(iter) | Self::Admitted(iter) => iter.size_hint(),
         }
     }
 }
@@ -171,8 +163,11 @@ impl<'a> Iterator for OverridesIter<'a> {
 impl ExactSizeIterator for OverridesIter<'_> {}
 
 const OHLCV_DEFAULTS: [(&str, CombineOp); 5] = [
-    ("open", CombineOp::Keep), ("high", CombineOp::Max), ("low", CombineOp::Min),
-    ("close", CombineOp::Replace), ("volume", CombineOp::Sum),
+    ("open", CombineOp::Keep),
+    ("high", CombineOp::Max),
+    ("low", CombineOp::Min),
+    ("close", CombineOp::Replace),
+    ("volume", CombineOp::Sum),
 ];
 
 impl AggSpec {
@@ -228,7 +223,7 @@ impl AggSpec {
         default: CombineOp,
         ohlcv_defaults: bool,
         options: ReductionOptions,
-        admitted: AdmittedArc<AdmittedOverrides>,
+        admitted: TrackedHandle<AdmittedOverrides>,
     ) -> Self {
         Self {
             default,
@@ -238,18 +233,14 @@ impl AggSpec {
         }
     }
 
-    /// Return a clone of this spec whose override storage is admitted on `scope`.
-    pub(crate) fn admitted_in(&self, scope: &mut BudgetScope<'_>) -> Result<Self> {
+    /// Return a clone of this spec whose override storage is tracked on `budget`.
+    pub(crate) fn admitted_on(&self, budget: &MemoryBudget) -> Result<Self> {
         let overrides = match &self.overrides {
-            Overrides::Admitted(admitted) => {
-                admitted.owner().admit_in(scope)?;
-                admitted.admit_in(scope)?;
-                Overrides::Admitted(admitted.clone())
-            }
+            Overrides::Admitted(admitted) => Overrides::Admitted(admitted.clone()),
             Overrides::Unadmitted(entries) if entries.is_empty() => Overrides::empty(),
             Overrides::Unadmitted(entries) => {
                 let pairs = entries.iter().map(|(k, op)| (k.as_str(), *op));
-                Overrides::Admitted(AdmittedOverrides::from_pairs(pairs, scope)?)
+                Overrides::Admitted(AdmittedOverrides::from_pairs(pairs, budget)?)
             }
         };
         Ok(Self {
@@ -260,19 +251,13 @@ impl AggSpec {
         })
     }
 
-    pub(crate) fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        match &self.overrides {
-            Overrides::Admitted(admitted) => {
-                admitted.owner().admit_in(scope)?;
-                admitted.admit_in(scope)
-            }
-            Overrides::Unadmitted(entries) if entries.is_empty() => Ok(()),
-            Overrides::Unadmitted(entries) => {
-                let pairs = entries.iter().map(|(k, op)| (k.as_str(), *op));
-                let _ = AdmittedOverrides::from_pairs(pairs, scope)?;
-                Ok(())
-            }
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        if let Overrides::Admitted(admitted) = &self.overrides {
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "aggregation overrides"))?;
+            out.push(admitted.descriptor());
         }
+        Ok(())
     }
 
     /// Output dtype of aggregating a column with `name` and `raw` dtype.
@@ -284,7 +269,7 @@ impl AggSpec {
     pub(crate) fn empty_aggregate_frame(
         &self,
         source: &DataFrame,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         self.retype_empty_frame(source, source, budget)
     }
@@ -294,22 +279,16 @@ impl AggSpec {
         &self,
         raw_schema: &DataFrame,
         target: &DataFrame,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
-        let mut output = target.try_clone_in_budget(budget)?;
+        let mut output = target.try_clone_funded(budget)?;
         for (name, column) in raw_schema.names().iter().zip(raw_schema.columns()) {
             let dtype = self.result_dtype(name, column.dtype());
             if dtype != column.dtype() {
-                let empty = {
-                    let mut scope = budget.scope();
-                    let col = {
-                        let mut sink = scope.sink("empty retyped column");
-                        empty_column(dtype, &mut sink)?
-                    };
-                    scope.commit();
-                    col
-                };
-                output.set_column_in_budget(name, empty, budget)?;
+                let mut res = budget.try_reserve(0, "empty retyped column")?;
+                let empty = empty_column(dtype, &mut res)?;
+                drop(res);
+                output.set_column_funded(name, empty, budget)?;
             }
         }
         Ok(output)
@@ -350,7 +329,9 @@ impl AggSpec {
     pub fn op_for(&self, name: &str) -> CombineOp {
         self.overrides.get(name).unwrap_or_else(|| {
             if self.ohlcv_defaults {
-                OHLCV_DEFAULTS.into_iter().find_map(|(key, op)| (key == name).then_some(op))
+                OHLCV_DEFAULTS
+                    .into_iter()
+                    .find_map(|(key, op)| (key == name).then_some(op))
                     .unwrap_or(self.default)
             } else {
                 self.default
@@ -363,7 +344,9 @@ impl AggSpec {
     #[doc(hidden)]
     pub fn equivalent_for(&self, other: &Self, names: &[String]) -> bool {
         self.options == other.options
-            && names.iter().all(|name| self.op_for(name) == other.op_for(name))
+            && names
+                .iter()
+                .all(|name| self.op_for(name) == other.op_for(name))
     }
 
     /// Check every column of `df` against the support table
@@ -372,8 +355,14 @@ impl AggSpec {
     /// `cumulate` and by a `time_frame` frame's construction alike.
     #[doc(hidden)]
     pub fn check(&self, frame: &DataFrame) -> std::result::Result<(), TimeError> {
-        if let Some(name) = self.override_names().filter(|&name| !frame.has_column(name)).min() {
-            return Err(TimeError::MissingOverrideColumn { column: name.to_owned() });
+        if let Some(name) = self
+            .override_names()
+            .filter(|&name| !frame.has_column(name))
+            .min()
+        {
+            return Err(TimeError::MissingOverrideColumn {
+                column: name.to_owned(),
+            });
         }
         for (name, col) in frame.names().iter().zip(frame.columns()) {
             check_aggregation_dtype(self.op_for(name), name, col.dtype())?;
@@ -435,7 +424,7 @@ mod tests {
         kept: &[usize],
         options: ReductionOptions,
     ) -> Result<Column> {
-        col.reduce_selection_in_budget(op, kept, options, &mut MemoryBudget::tracked())
+        col.reduce_selection_funded(op, kept, options, &MemoryBudget::tracked())
     }
 
     #[test]
@@ -467,9 +456,13 @@ mod tests {
     #[test]
     fn an_integer_sum_never_wraps() {
         let col = Column::i64(vec![i64::MAX, 1]);
-        let err = reduce_sel(&col, CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap_err();
+        let err =
+            reduce_sel(&col, CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap_err();
         assert!(matches!(err, VolasError::Overflow(_)), "{err}");
-        assert_eq!(reduce_sel(&col, CombineOp::Sum, &[0], ReductionOptions::default()).unwrap(), Column::i64(vec![i64::MAX]));
+        assert_eq!(
+            reduce_sel(&col, CombineOp::Sum, &[0], ReductionOptions::default()).unwrap(),
+            Column::i64(vec![i64::MAX])
+        );
     }
 
     #[test]
@@ -532,31 +525,77 @@ mod tests {
         let all = [0, 1, 2];
         // Default propagation keeps the NaN valid for every aggregate.
         let f = Column::f64(vec![1.0, f64::NAN, 3.0]);
-        for agg in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum] {
+        for agg in [
+            CombineOp::Keep,
+            CombineOp::Replace,
+            CombineOp::Max,
+            CombineOp::Min,
+            CombineOp::Sum,
+        ] {
             let out = reduce_sel(&f, agg, &all, ReductionOptions::default()).unwrap();
             assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "{agg:?}");
         }
-        assert_eq!(reduce_sel(&f, CombineOp::Keep, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![1.0]));
-        assert_eq!(reduce_sel(&f, CombineOp::Replace, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![3.0]));
+        assert_eq!(
+            reduce_sel(&f, CombineOp::Keep, &[0, 2], ReductionOptions::default()).unwrap(),
+            Column::f64(vec![1.0])
+        );
+        assert_eq!(
+            reduce_sel(&f, CombineOp::Replace, &[0, 2], ReductionOptions::default()).unwrap(),
+            Column::f64(vec![3.0])
+        );
         let s = Column::str_with(
             vec!["a".into(), String::new()],
             Validity::from_valid_iter(2, [true, false]).unwrap(),
         )
         .unwrap();
-        assert_eq!(reduce_sel(&s, CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(), Column::str(vec!["a".into()]));
-        assert!(!reduce_sel(&s, CombineOp::Keep, &[1], ReductionOptions::default()).unwrap().is_valid(0));
+        assert_eq!(
+            reduce_sel(&s, CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(),
+            Column::str(vec!["a".into()])
+        );
+        assert!(!reduce_sel(&s, CombineOp::Keep, &[1], ReductionOptions::default())
+            .unwrap()
+            .is_valid(0));
         let nan = Column::f64(vec![f64::NAN]);
         let out = reduce_sel(&nan, CombineOp::Max, &[0], ReductionOptions::default()).unwrap();
         assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "all NaN");
         // NA payload does not participate, and the integer dtype is preserved.
-        let ints = Column::i64_with(vec![-5, 999, 2], Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
-        for (agg, expected) in [(CombineOp::Max, 2), (CombineOp::Min, -5), (CombineOp::Sum, -3)] {
+        let ints = Column::i64_with(
+            vec![-5, 999, 2],
+            Validity::from_valid_iter(3, [true, false, true]).unwrap(),
+        )
+        .unwrap();
+        for (agg, expected) in [
+            (CombineOp::Max, 2),
+            (CombineOp::Min, -5),
+            (CombineOp::Sum, -3),
+        ] {
             let out = reduce_sel(&ints, agg, &all, ReductionOptions::default()).unwrap();
             assert_eq!(out, Column::i64(vec![expected]), "{agg:?}");
         }
-        assert_eq!(reduce_sel(&ints, CombineOp::Max, &[0, 2], ReductionOptions::default()).unwrap(), Column::i64(vec![2]));
-        assert_eq!(reduce_sel(&Column::f32(vec![1.5, 2.0]), CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap(), Column::f32(vec![3.5]));
-        assert_eq!(reduce_sel(&Column::i32(vec![4, -2]), CombineOp::Min, &[0, 1], ReductionOptions::default()).unwrap(), Column::i32(vec![-2]));
+        assert_eq!(
+            reduce_sel(&ints, CombineOp::Max, &[0, 2], ReductionOptions::default()).unwrap(),
+            Column::i64(vec![2])
+        );
+        assert_eq!(
+            reduce_sel(
+                &Column::f32(vec![1.5, 2.0]),
+                CombineOp::Sum,
+                &[0, 1],
+                ReductionOptions::default()
+            )
+            .unwrap(),
+            Column::f32(vec![3.5])
+        );
+        assert_eq!(
+            reduce_sel(
+                &Column::i32(vec![4, -2]),
+                CombineOp::Min,
+                &[0, 1],
+                ReductionOptions::default()
+            )
+            .unwrap(),
+            Column::i32(vec![-2])
+        );
         // the support table: a datetime has no sum
         let ts = Column::datetime(vec![100, 500]).unwrap();
         assert!(reduce_sel(&ts, CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
@@ -587,10 +626,17 @@ mod tests {
             Column::f64(vec![2.0, f64::NAN, 7.0, 1.0]),
             Column::f64(vec![2.0, 9.0, 7.0, 1.0]),
             Column::f32(vec![2.0, 9.0, 7.0, 1.0]),
-            Column::i64_with(vec![2, 0, 7, 1], Validity::from_valid_iter(4, [true, false, true, true]).unwrap()).unwrap(),
+            Column::i64_with(
+                vec![2, 0, 7, 1],
+                Validity::from_valid_iter(4, [true, false, true, true]).unwrap(),
+            )
+            .unwrap(),
             Column::i32(vec![2, 9, 7, 1]),
-            Column::datetime_with(vec![2, 9, 0, 1],
-                Validity::from_valid_iter(4, [true, true, false, true]).unwrap()).unwrap(),
+            Column::datetime_with(
+                vec![2, 9, 0, 1],
+                Validity::from_valid_iter(4, [true, true, false, true]).unwrap(),
+            )
+            .unwrap(),
         ];
         let one_row = |col: &Column, r: usize| {
             DataFrame::new(
@@ -609,9 +655,19 @@ mod tests {
             [2., 1., 9., 1., 0.],
         ];
         for (source, (col, count)) in cols.iter().zip([4, 4, 4, 3, 4, 3]).enumerate() {
-            for (operation, agg) in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum, CombineOp::Count].into_iter().enumerate() {
+            for (operation, agg) in [
+                CombineOp::Keep,
+                CombineOp::Replace,
+                CombineOp::Max,
+                CombineOp::Min,
+                CombineOp::Sum,
+                CombineOp::Count,
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let batch = reduce_sel(col, agg, &[0, 1, 2, 3], ReductionOptions::default());
-                let mut budget = volas_core::MemoryBudget::tracked();
+                let mut budget = MemoryBudget::tracked();
                 let folded = (0..4).try_fold(
                     Cumulator::new(TimeFrame::Sec1, AggSpec::new(agg, [])),
                     |mut cum, r| {
@@ -655,7 +711,11 @@ mod tests {
                     Err(error) => {
                         assert_eq!((col.dtype(), agg), (DType::Datetime, CombineOp::Sum));
                         assert!(matches!(error, VolasError::DType(_)));
-                        assert!(matches!(folded, Err(TimeError::Core(VolasError::DType(_)))), "{agg:?} {}", col.dtype());
+                        assert!(
+                            matches!(folded, Err(TimeError::Core(VolasError::DType(_)))),
+                            "{agg:?} {}",
+                            col.dtype()
+                        );
                     }
                 }
             }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{CombineOp, TimeError};
+use volas_core::budget::MemoryBudget;
 
 #[test]
 fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
@@ -27,12 +28,15 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
         AggSpec::new(CombineOp::Sum, []),
         FormingState::Unseeded,
     );
-    let handle = volas_core::BudgetLedgerHandle::tracked();
-    let mut budget = handle.open_budget();
+    let mut budget = MemoryBudget::tracked();
 
     let err = fb
         .prepare(
-            FormingEdit::Append { fine: &empty(Tz::Naive), tz: &Tz::Utc, index_name: None },
+            FormingEdit::Append {
+                fine: &empty(Tz::Naive),
+                tz: &Tz::Utc,
+                index_name: None,
+            },
             |_, _| Ok(()),
             &mut budget,
         )
@@ -45,7 +49,11 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
 
     let err = fb
         .prepare(
-            FormingEdit::Append { fine: &empty(Tz::Utc), tz: &Tz::Naive, index_name: None },
+            FormingEdit::Append {
+                fine: &empty(Tz::Utc),
+                tz: &Tz::Naive,
+                index_name: None,
+            },
             |_, _| Ok(()),
             &mut budget,
         )
@@ -58,7 +66,11 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
 
     let err = fb
         .prepare(
-            FormingEdit::Append { fine: &single(Tz::Utc), tz: &Tz::Naive, index_name: None },
+            FormingEdit::Append {
+                fine: &single(Tz::Utc),
+                tz: &Tz::Naive,
+                index_name: None,
+            },
             |_, _| Ok(()),
             &mut budget,
         )
@@ -73,7 +85,11 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
     let empty_naive = empty(Tz::Naive);
     let next = fb
         .prepare(
-            FormingEdit::Append { fine: &empty_naive, tz: &Tz::Naive, index_name: None },
+            FormingEdit::Append {
+                fine: &empty_naive,
+                tz: &Tz::Naive,
+                index_name: None,
+            },
             |_, _| Ok(()),
             &mut budget,
         )
@@ -81,5 +97,5 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
     assert!(next.rows().is_none());
     next.land();
     assert!(fb.bars().is_none());
-    assert_eq!(handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }

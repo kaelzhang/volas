@@ -3,12 +3,13 @@
 
 mod support;
 use support::forming_bar::{capture_batch, checkpoint, restore_raw_period};
-use support::{capped_budget, tracked_budget};
-
-use volas_core::{
-    datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz,
-    VolasError,
+use support::{
+    ar7_capped_budget, ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
+    assert_ar7_reclaimed,
 };
+
+use volas_core::budget::MemoryBudget;
+use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
 
 fn bar_frame(stamps: &[&str], open: &[f64], high: &[f64], low: &[f64], close: &[f64], vol: &[f64]) -> DataFrame {
@@ -103,7 +104,7 @@ fn forming_bar_rollover_refold_and_select_columns() {
     assert_eq!(rolled.column("open").unwrap().as_f64().unwrap()[0], 20.0);
 
     // Column projection preserves open bars and filters spec.
-    let kept = rolled.project_in_budget(&["close".into(), "volume".into()], 0, rolled.height(), &mut budget).unwrap();
+    let kept = rolled.project_funded(&["close".into(), "volume".into()], 0, rolled.height(), &budget).unwrap();
     let projected = fb.projected(&kept, &mut budget).unwrap();
     assert_eq!(projected.bars().unwrap().names(), &["close", "volume"]);
     assert_eq!(projected.time_frame(), TimeFrame::Min5);
@@ -150,16 +151,17 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
     let renamed = forming.renamed(&mapping, &mut budget).unwrap();
     assert!(renamed.bars().unwrap().has_column("vol"));
 
-    let (rezone_handle, mut rezone_budget) = tracked_budget();
+    let mut rezone_budget = ar7_tracked_budget();
     let rezoned = forming
         .rezoned(&bars, &mut rezone_budget, |b, _| b.tz_convert(Tz::Utc))
         .unwrap()
         .expect("still on grid");
     assert_eq!(rezoned.bars().unwrap().height(), 1);
-    assert!(rezone_handle.committed() > 0);
-    let source_floor = rezone_handle.committed();
+    assert!(rezone_budget.report().reserved_bytes > 0);
+    let source_floor = rezone_budget.report().reserved_bytes;
     drop(rezoned);
-    assert!(rezone_handle.committed() < source_floor);
+    assert!(rezone_budget.report().reserved_bytes < source_floor);
+    assert_ar7_reclaimed(&rezone_budget, source_floor);
 
     let fine = bar_frame(
         &["2024-01-01 00:06:00", "2024-01-01 00:10:00"],
@@ -204,9 +206,9 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
             vec![Column::str(vec!["a".repeat(4_096), "b".repeat(4_096)])],
             Some(index),
         ).unwrap();
-        let (source_handle, mut source_budget) = tracked_budget();
+        let mut source_budget = ar7_tracked_budget();
         let source = FormingBar::seeded(grid, spec.clone(), &display, &mut source_budget).unwrap();
-        let source_bytes = source_handle.committed();
+        let source_bytes = source_budget.report().reserved_bytes;
         let create = |entry, budget: &mut MemoryBudget| -> Result<FormingBar, volas_time::TimeError> {
             match entry {
                 "renamed" => source.renamed(&mapping, budget).map_err(Into::into),
@@ -218,19 +220,22 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
                 _ => unreachable!(),
             }
         };
-        let (handle, mut budget) = capped_budget(4_095);
+        let mut budget = ar7_capped_budget(4_095);
         assert!(matches!(create(entry, &mut budget), Err(volas_time::TimeError::Core(VolasError::Memory(_)))), "{entry}");
-        assert_eq!(handle.committed(), 0, "{entry}");
-        let (handle, mut budget) = capped_budget(32_768);
+        assert_eq!(budget.report().reserved_bytes, 0, "{entry}");
+        assert!(budget.report().refusal_count >= 1, "{entry}");
+        let mut budget = ar7_capped_budget_with_quantum(32_768, 64);
         let derived = create(entry, &mut budget).unwrap();
         assert_eq!(derived.last_ts(), Some(last_ts), "{entry}");
         assert_eq!(derived.bars().unwrap().height(), 1, "{entry}");
-        assert!(handle.committed() >= 4_096 + 2 * 4 + 8, "{entry}");
+        assert!(budget.report().reserved_bytes >= 4_096 + 2 * 4 + 8, "{entry}");
+        assert_ar7_cap_bounded(&budget);
         drop(derived);
-        assert_eq!(source_handle.committed(), source_bytes, "{entry}");
+        assert_eq!(source_budget.report().reserved_bytes, source_bytes, "{entry}");
+        // M13: dropping the derived serving object refunds its destination ledger immediately.
+        assert_ar7_reclaimed(&budget, 4_096);
         drop((source, display, spec));
-        assert_eq!(handle.committed(), 0, "{entry}");
-        assert_eq!(source_handle.committed(), 0, "{entry}");
+        assert_ar7_reclaimed(&source_budget, 1);
     }
 }
 
@@ -246,20 +251,24 @@ fn readonly_numeric_slab_is_admitted_once_by_forming_bar() {
             Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let slab = frame.slice_rows_in_budget(0, rows, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap();
-    let (handle, mut budget) = capped_budget(500_000);
+    let slab = frame
+        .slice_rows_funded(0, rows, volas_core::SliceMode::ReadOnly, &MemoryBudget::tracked())
+        .unwrap();
+    let mut budget = ar7_capped_budget_with_quantum(500_000, 64);
     let mut forming = FormingBar::from_bars(
         slab, TimeFrame::Day1, AggSpec::new(CombineOp::Sum, []), &mut budget,
     ).unwrap();
     // Each input value and label is an f64/i64 word. The packed values
     // occupy one allocation regardless of the number of column views.
-    assert!(handle.committed() >= ((1 + width) * rows * 8) as u128);
+    let expected_floor = ((1 + width) * rows * 8) as u64;
+    assert!(budget.report().reserved_bytes >= expected_floor);
+    assert_ar7_cap_bounded(&budget);
     let row = forming.refold(&mut budget).unwrap();
     for col in 0..width {
         assert_eq!(row.columns()[col].get_f64(0), rows as f64 * (col as f64 + 1.0));
     }
     drop((forming, row, frame));
-    assert_eq!(handle.committed(), 0);
+    assert_ar7_reclaimed(&budget, expected_floor);
 }
 
 // A signed net count detects freed live storage as well as leaked allocations.

@@ -1,6 +1,7 @@
 //! Open-period invariants ported onto `FormingBar` and `Cumulator`.
 
-use volas_core::{datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz};
+use volas_core::budget::MemoryBudget;
+use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Tz};
 use volas_time::{AggSpec, Cumulator, FormingBar, TimeFrame};
 
 const MIN: i64 = 60_000_000_000;
@@ -135,7 +136,7 @@ fn select_projects_every_bar() {
     let mut fb = FormingBar::from_bars(two, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
     let row = fb.refold(&mut budget).unwrap();
     let projected = fb
-        .projected(&row.project_in_budget(&["volume".to_string()], 0, row.height(), &mut budget).unwrap(), &mut budget)
+        .projected(&row.project_funded(&["volume".to_string()], 0, row.height(), &budget).unwrap(), &mut budget)
         .unwrap();
     assert_eq!(projected.bars().unwrap().names(), &["volume".to_string()]);
     assert_eq!(volumes(&projected), vec![3.0, 4.0]);

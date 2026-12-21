@@ -1,9 +1,10 @@
 mod support;
 use support::forming_bar;
-use support::{capped_budget, tracked_budget};
+use support::{ar7_capped_budget, ar7_tracked_budget, assert_ar7_reclaimed};
 
+use volas_core::budget::MemoryBudget;
 use volas_core::{
-    Column, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, NanPolicy, ReductionOptions, Tz,
+    Column, ColumnView, DType, DataFrame, Index, IndexKind, NanPolicy, ReductionOptions, Tz,
     Validity, VolasError,
 };
 use volas_time::{aggregate_period, cumulate, CombineOp, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
@@ -93,12 +94,14 @@ fn ohlcv_skips_edge_and_interior_na() {
 fn empty_and_all_na_groups_use_their_result_dtype_and_identity() {
     let options = ReductionOptions::default();
     let zero = ReductionOptions { min_count: 0, ..options };
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     for dtype in [DType::F32, DType::F64, DType::I32, DType::I64] {
-        let source = Column::na_of_in_budget(dtype, 2, &mut budget).unwrap();
+        let mut res = budget.try_reserve(0, "na col").unwrap();
+        let source = Column::na_of_funded(dtype, 2, &mut res).unwrap();
+        drop(res);
         for rows in [&[][..], &[0, 1][..]] {
             for agg in AGGS {
-                let result = source.reduce_selection_in_budget(agg, rows, options, &mut budget).unwrap();
+                let result = source.reduce_selection_funded(agg, rows, options, &budget).unwrap();
                 if agg == CombineOp::Count {
                     assert!(result.is_valid(0));
                     assert_eq!(result.as_i64(), Some(&[0][..]));
@@ -107,7 +110,7 @@ fn empty_and_all_na_groups_use_their_result_dtype_and_identity() {
                     assert!(!result.is_valid(0), "{agg:?} {dtype}");
                 }
             }
-            let sum = source.reduce_selection_in_budget(CombineOp::Sum, rows, zero, &mut budget).unwrap();
+            let sum = source.reduce_selection_funded(CombineOp::Sum, rows, zero, &budget).unwrap();
             assert_eq!(sum.dtype(), dtype);
             assert!(sum.is_valid(0));
             assert_eq!(sum.get_f64(0), 0.);
@@ -131,44 +134,50 @@ fn nan_policies_use_validity_and_keep_infinities() {
     let nan = f64::from_bits(0x7ff8_0000_0000_0021);
     let source = masked(vec![1., f64::NAN, nan, 3.], &[true, false, true, true]);
     let rows = [0, 1, 2, 3];
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     for (agg, ordinary) in [(CombineOp::Keep, 1.), (CombineOp::Replace, 3.), (CombineOp::Max, 3.), (CombineOp::Min, 1.), (CombineOp::Sum, 4.)] {
-        let propagated = source.reduce_selection_in_budget(agg, &rows, defaults, &mut budget).unwrap();
+        let propagated = source.reduce_selection_funded(agg, &rows, defaults, &budget).unwrap();
         assert!(propagated.is_valid(0));
         assert!(propagated.get_f64(0).is_nan(), "{agg:?}");
-        let omitted = source.reduce_selection_in_budget(agg, &rows, omit, &mut budget).unwrap();
+        let omitted = source.reduce_selection_funded(agg, &rows, omit, &budget).unwrap();
         assert!(omitted.is_valid(0));
         assert_eq!(omitted.get_f64(0), ordinary, "{agg:?}");
-        assert!(matches!(source.reduce_selection_in_budget(agg, &rows, raise, &mut budget), Err(VolasError::Value(_))));
-        assert!(source.reduce_selection_in_budget(agg, &[0, 1, 3], raise, &mut budget).unwrap().is_valid(0));
-        assert!(!source.reduce_selection_in_budget(agg, &[2], omit, &mut budget).unwrap().is_valid(0));
+        assert!(matches!(source.reduce_selection_funded(agg, &rows, raise, &budget), Err(VolasError::Value(_))));
+        assert!(source.reduce_selection_funded(agg, &[0, 1, 3], raise, &budget).unwrap().is_valid(0));
+        assert!(!source.reduce_selection_funded(agg, &[2], omit, &budget).unwrap().is_valid(0));
     }
     for options in [defaults, omit, raise] {
-        let count = source.reduce_selection_in_budget(CombineOp::Count, &rows, options, &mut budget).unwrap();
+        let count = source.reduce_selection_funded(CombineOp::Count, &rows, options, &budget).unwrap();
         assert_eq!(count.as_i64(), Some(&[3][..]));
     }
     let infinities = Column::f32(vec![f32::NEG_INFINITY, f32::INFINITY]);
-    assert_eq!(infinities.reduce_selection_in_budget(CombineOp::Count, &[0, 1], raise, &mut budget).unwrap().as_i64(), Some(&[2][..]));
-    let sum = infinities.reduce_selection_in_budget(CombineOp::Sum, &[0, 1], raise, &mut budget).unwrap();
+    assert_eq!(infinities.reduce_selection_funded(CombineOp::Count, &[0, 1], raise, &budget).unwrap().as_i64(), Some(&[2][..]));
+    let sum = infinities.reduce_selection_funded(CombineOp::Sum, &[0, 1], raise, &budget).unwrap();
     assert!(sum.is_valid(0) && f32_values(&sum)[0].is_nan());
-    let max = infinities.reduce_selection_in_budget(CombineOp::Max, &[0, 1], omit, &mut budget).unwrap();
+    let max = infinities.reduce_selection_funded(CombineOp::Max, &[0, 1], omit, &budget).unwrap();
     assert!(max.is_valid(0));
     assert_eq!(f32_values(&max), &[f32::INFINITY]);
 
     let strict = ReductionOptions { skipna: false, ..defaults };
-    assert!(!source.reduce_selection_in_budget(CombineOp::Sum, &[0, 1, 3], strict, &mut budget).unwrap().is_valid(0));
+    assert!(!source.reduce_selection_funded(CombineOp::Sum, &[0, 1, 3], strict, &budget).unwrap().is_valid(0));
     let threshold = ReductionOptions { min_count: 3, ..omit };
-    assert!(!source.reduce_selection_in_budget(CombineOp::Sum, &rows, threshold, &mut budget).unwrap().is_valid(0));
+    assert!(!source.reduce_selection_funded(CombineOp::Sum, &rows, threshold, &budget).unwrap().is_valid(0));
 }
 
 #[test]
 fn count_plans_its_own_type_for_batch_and_live() {
-    let make = |time: i64, present: bool| bars(&[time], vec![
-        ("text", Column::str_from_options_in_budget([present.then(|| "trade".to_owned())], &mut MemoryBudget::tracked()).unwrap()),
-        ("price", masked(vec![f64::INFINITY], &[present])),
-        ("nan_price", masked(vec![f64::NAN], &[present])),
-        ("condition", Column::bool_from_options([present.then_some(false)])),
-    ]);
+    let make = |time: i64, present: bool| {
+        let b = MemoryBudget::tracked();
+        let mut res = b.try_reserve(0, "str opt").unwrap();
+        let text = Column::str_from_options_funded([present.then_some("trade")].into_iter(), &mut res).unwrap();
+        drop(res);
+        bars(&[time], vec![
+            ("text", text),
+            ("price", masked(vec![f64::INFINITY], &[present])),
+            ("nan_price", masked(vec![f64::NAN], &[present])),
+            ("condition", Column::bool_from_options([present.then_some(false)])),
+        ])
+    };
     let spec = AggSpec::new(CombineOp::Count, []);
     let first = make(0, true);
     let second = bars(&[1], vec![
@@ -184,8 +193,8 @@ fn count_plans_its_own_type_for_batch_and_live() {
     live.append(&third, &mut budget).unwrap();
 
     let mut raw = first;
-    raw.append_in_window(&second, 0, 0, &mut budget).unwrap();
-    raw.append_in_window(&third, 0, 0, &mut budget).unwrap();
+    raw.append_in_window_funded(&second, 0, 0, &budget).unwrap();
+    raw.append_in_window_funded(&third, 0, 0, &budget).unwrap();
     let expected = bars(&[0, 5], ["text", "price", "nan_price", "condition"].into_iter()
         .map(|name| (name, Column::i64(vec![2, 0]))).collect());
     assert_same_values(&cumulate(&raw, FRAME, &spec).unwrap(), &expected);
@@ -237,7 +246,7 @@ fn threshold_survives_seed_correction_and_rollover() {
         (volume(&[6], vec![30.], &[true]), true, 50.),
     ] {
         live.append(&bar, &mut budget).unwrap();
-        raw.append_in_window(&bar, 0, 0, &mut budget).unwrap();
+        raw.append_in_window_funded(&bar, 0, 0, &budget).unwrap();
         let last = live.last(&mut budget).unwrap().unwrap();
         assert_eq!(last.columns()[0].is_valid(0), valid);
         if valid { assert_eq!(last.columns()[0].get_f64(0), value); }
@@ -314,10 +323,11 @@ fn raw_source_directory_reservation_shares_the_fold_budget() {
     let next = bars(&[1], vec![("volume", Column::f64(vec![2.]))]);
     let mut forming = FormingBar::from_bars(seed, FRAME, AggSpec::ohlcv(), &mut MemoryBudget::tracked()).unwrap();
 
-    let (tight_handle, mut tight) = capped_budget(0);
+    let mut tight = ar7_capped_budget(0);
     let error = forming.fold_bar(&next, 0, &mut tight).unwrap_err();
     assert!(matches!(error, volas_time::TimeError::Core(VolasError::Memory(_))), "{error:?}");
-    assert_eq!(tight_handle.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
     assert_eq!(forming.bars().unwrap().height(), 1);
 
     let FoldOutcome::Updated { row, replaced_last_fine } =
@@ -341,7 +351,7 @@ fn forming_fold_continues_below_threshold_with_the_raw_participation() {
             ("open", Column::f64(vec![10., 20.])),
         ]);
         let mut budget = MemoryBudget::tracked();
-        let first = raw.slice_rows_in_budget(0, 1, volas_core::SliceMode::ReadOnly, &mut budget).unwrap();
+        let first = raw.slice_rows_funded(0, 1, volas_core::SliceMode::ReadOnly, &budget).unwrap();
         let mut forming = FormingBar::from_bars(first.clone(), FRAME, spec.clone(), &mut budget).unwrap();
         assert!(forming.refold(&mut budget).unwrap().columns().iter().all(|col| !col.is_valid(0)));
 
@@ -362,7 +372,7 @@ fn forming_fold_continues_below_threshold_with_the_raw_participation() {
         assert_same_values(&target, &cumulate(&raw, FRAME, &spec).unwrap());
 
         let mut live = Cumulator::from_frame(&first, FRAME, spec).unwrap();
-        live.append(&raw.slice_rows_in_budget(1, 2, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
+        live.append(&raw.slice_rows_funded(1, 2, volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
         assert_same_values(&live.frame(&mut budget).unwrap(), &target);
     }
 }
@@ -376,7 +386,7 @@ fn forming_fold_retains_valid_nan_and_actual_na_below_threshold() {
         ("na", masked(vec![99., 10., 20.], &[false, true, true])),
     ]);
     let mut budget = MemoryBudget::tracked();
-    let mut forming = FormingBar::from_bars(raw.slice_rows_in_budget(0, 1, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), FRAME, spec.clone(), &mut budget).unwrap();
+    let mut forming = FormingBar::from_bars(raw.slice_rows_funded(0, 1, volas_core::SliceMode::ReadOnly, &budget).unwrap(), FRAME, spec.clone(), &mut budget).unwrap();
     assert!(forming.refold(&mut budget).unwrap().columns().iter().all(|col| !col.is_valid(0)));
     let mut target = forming.refold(&mut budget).unwrap();
     for row in 1..raw.height() {
@@ -398,34 +408,47 @@ fn grouped_fold_prices_the_output_without_executing_the_reduction() {
     let column = Column::i64(vec![3, i64::MAX, 1]);
     let groups = RowGroups::from_offsets(&[0, 1, 2], &[0, 1, 3], 3).unwrap();
     let fold = groups.plan_fold(&column, CombineOp::Sum, ReductionOptions::default(), 0, 0).unwrap();
-    let (tight_handle, mut tight) = capped_budget(1);
-    assert!(matches!(fold.execute(&mut tight), Err((_, VolasError::Memory(_)))));
-    assert_eq!(tight_handle.committed(), 0);
+    let tight = ar7_capped_budget(1);
+    assert!(matches!(fold.execute_funded(&tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
     let fold = groups.plan_fold(&column, CombineOp::Sum, ReductionOptions::default(), 0, 0).unwrap();
-    let (handle, mut budget) = tracked_budget();
-    assert!(matches!(fold.execute(&mut budget), Err((1, VolasError::Overflow(_)))));
-    assert_eq!(handle.committed(), 0);
+    let budget = ar7_tracked_budget();
+    assert!(matches!(fold.execute_funded(&budget), Err(VolasError::Overflow(_))));
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn grouped_string_fold_prices_the_selected_valid_endpoint() {
     use volas_core::RowGroups;
 
-    let column = Column::str_from_options_in_budget([
-        None, Some("left".into()), Some("right".into()), None, Some("below threshold".into()),
-    ], &mut MemoryBudget::tracked()).unwrap();
+    let setup = MemoryBudget::tracked();
+    let mut res = setup.try_reserve(0, "str opt").unwrap();
+    let column = Column::str_from_options_funded(
+        [
+            None,
+            Some("left"),
+            Some("right"),
+            None,
+            Some("below threshold"),
+        ]
+        .into_iter(),
+        &mut res,
+    )
+    .unwrap();
+    drop(res);
     let groups = RowGroups::from_offsets(&[0, 1, 2, 3, 4], &[0, 4, 5], 5).unwrap();
     let options = ReductionOptions { min_count: 2, ..ReductionOptions::default() };
     for (op, text) in [(CombineOp::Keep, "left"), (CombineOp::Replace, "right")] {
         let fold = groups.plan_fold(&column, op, options, 0, 0).unwrap();
-        let (handle, mut budget) = tracked_budget();
-        let result = fold.execute(&mut budget).unwrap();
+        let budget = ar7_tracked_budget();
+        let result = fold.execute_funded(&budget).unwrap();
         assert!(result.is_valid(0));
         assert_eq!(result.str_at(0), Some(text));
         assert!(!result.is_valid(1));
-        assert!(handle.committed() > 0);
+        assert!(budget.report().reserved_bytes > 0);
         drop(result);
-        assert_eq!(handle.committed(), 0);
+        assert_ar7_reclaimed(&budget, 1);
     }
 }
 
@@ -467,7 +490,7 @@ fn valid_nan_payloads_match_before_and_after_resend() {
     let nan = f64::from_bits(0x7ff8_0000_0000_0042);
     for (phase, revised) in [same_columns(&[2], &[nan]), same_columns(&[2], &[7.]), same_columns(&[5], &[2.])].into_iter().enumerate() {
         live.append(&revised, &mut budget).unwrap();
-        raw.append_in_window(&revised, 0, 0, &mut budget).unwrap();
+        raw.append_in_window_funded(&revised, 0, 0, &budget).unwrap();
         let got = live.frame(&mut budget).unwrap();
         assert_same_values(&got, &cumulate(&raw, FRAME, &spec).unwrap());
         let expected = if phase == 0 {
@@ -491,13 +514,13 @@ fn valid_nan_payloads_match_before_and_after_resend() {
 
 #[test]
 fn sum_retains_time_column_width_and_checks_integer_range() {
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     let defaults = ReductionOptions::default();
     let integers = Column::i32(vec![i32::MAX, 1]);
-    assert_eq!(integers.reduce_selection_in_budget(CombineOp::Sum, &[0], defaults, &mut budget).unwrap().dtype(), DType::I32);
-    assert!(matches!(integers.reduce_selection_in_budget(CombineOp::Sum, &[0, 1], defaults, &mut budget), Err(VolasError::Overflow(_))));
+    assert_eq!(integers.reduce_selection_funded(CombineOp::Sum, &[0], defaults, &budget).unwrap().dtype(), DType::I32);
+    assert!(matches!(integers.reduce_selection_funded(CombineOp::Sum, &[0, 1], defaults, &budget), Err(VolasError::Overflow(_))));
     let exact = Column::i64(vec![9_007_199_254_740_993, 2]);
-    let sum = exact.reduce_selection_in_budget(CombineOp::Sum, &[0, 1], defaults, &mut budget).unwrap();
+    let sum = exact.reduce_selection_funded(CombineOp::Sum, &[0, 1], defaults, &budget).unwrap();
     assert_eq!(sum.as_i64(), Some(&[9_007_199_254_740_995][..]));
 }
 
@@ -516,18 +539,19 @@ fn grouped_count_admits_i64_storage_for_narrow_sources() {
     let bytes = (selections.len() * std::mem::size_of::<i64>()) as u64;
     for source in &sources {
         let fold = groups.plan_fold(source, CombineOp::Count, options, 0, 0).unwrap();
-        let (tight_handle, mut tight) = capped_budget(bytes - 1);
-        assert!(matches!(fold.execute(&mut tight), Err((_, VolasError::Memory(_)))));
-        assert_eq!(tight_handle.committed(), 0);
+        let tight = ar7_capped_budget(bytes - 1);
+        assert!(matches!(fold.execute_funded(&tight), Err(VolasError::Memory(_))));
+        assert_eq!(tight.report().reserved_bytes, 0);
+        assert!(tight.report().refusal_count >= 1);
 
         let fold = groups.plan_fold(source, CombineOp::Count, options, 0, 0).unwrap();
-        let (handle, mut budget) = tracked_budget();
-        let count = fold.execute(&mut budget).unwrap();
+        let budget = ar7_tracked_budget();
+        let count = fold.execute_funded(&budget).unwrap();
         assert_eq!(count.as_i64(), Some(&[1, 1][..]));
         assert_eq!(count.null_count(), 0);
-        assert!(handle.committed() >= u128::from(bytes));
+        assert!(budget.report().reserved_bytes >= bytes);
         drop(count);
-        assert_eq!(handle.committed(), 0);
+        assert_ar7_reclaimed(&budget, bytes);
     }
 
     let raw = bars(&[0, 1, 5], ["f32", "i32", "bool"].into_iter().zip(sources).collect());
@@ -550,9 +574,9 @@ fn thresholded_float_prefix_keeps_unrounded_contributions() {
         volume(&[2], vec![-1e20], &[true])]
     {
         live.append(&incoming, &mut budget).unwrap();
-        raw.append_in_window(&incoming, 0, 0, &mut budget).unwrap();
+        raw.append_in_window_funded(&incoming, 0, 0, &budget).unwrap();
         assert_same_values(&live.frame(&mut budget).unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
-        let prefix_bars = live.forming_bar().unwrap().bars().unwrap().slice_rows_in_budget(0, 2, volas_core::SliceMode::ReadOnly, &mut budget).unwrap();
+        let prefix_bars = live.forming_bar().unwrap().bars().unwrap().slice_rows_funded(0, 2, volas_core::SliceMode::ReadOnly, &budget).unwrap();
         assert!(!aggregate_period(&prefix_bars, &spec, FRAME, &raw.index().tz()).unwrap().columns()[0].is_valid(0));
     }
     assert_eq!(live.last(&mut budget).unwrap().unwrap().columns()[0].as_f64(), Some(&[1.][..]));
@@ -598,10 +622,9 @@ fn grouped_and_batch_folds_apply_availability_before_nan_raise() {
 
     let reduce_groups = |source: &Column, agg: CombineOp, options, selections: &[Vec<usize>]| {
         let groups = RowGroups::new(selections, source.len()).unwrap();
-        let mut budget = MemoryBudget::tracked();
-        let fold = groups.plan_fold(source, agg, options, 0, 0)?;
-        let output = fold.execute(&mut budget)?;
-        Ok::<_, (usize, VolasError)>(output)
+        let budget = MemoryBudget::tracked();
+        let fold = groups.plan_fold(source, agg, options, 0, 0).map_err(|(_, e)| e)?;
+        fold.execute_funded(&budget)
     };
     let nan = f64::from_bits(0x7ff8_0000_0000_0042);
     let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
@@ -613,10 +636,10 @@ fn grouped_and_batch_folds_apply_availability_before_nan_raise() {
             (strict, volume(&[5, 6], vec![0.0, nan], &[false, true])),
         ] {
             let mut input = volume(&[0, 1], vec![2., 3.], &[true; 2]);
-            let mut sel_budget = MemoryBudget::tracked();
-            input.append_in_window(&open, 0, 0, &mut sel_budget).unwrap();
+            let sel_budget = MemoryBudget::tracked();
+            input.append_in_window_funded(&open, 0, 0, &sel_budget).unwrap();
             let rows = (2..input.height()).collect::<Vec<_>>();
-            let selected = input.columns()[0].reduce_selection_in_budget(agg, &rows, options, &mut sel_budget).unwrap();
+            let selected = input.columns()[0].reduce_selection_funded(agg, &rows, options, &sel_budget).unwrap();
             assert!(!selected.is_valid(0), "{agg:?}");
             let grouped = reduce_groups(&input.columns()[0], agg, options, &[vec![0, 1], rows]).unwrap();
             let expected = match agg { CombineOp::Sum => 5., CombineOp::Keep => 2., CombineOp::Replace => 3., _ => unreachable!() };
@@ -635,12 +658,12 @@ fn grouped_and_batch_folds_apply_availability_before_nan_raise() {
             let mut live = Cumulator::from_frame_in_budget(&input, FRAME, spec, &mut budget).unwrap();
             assert_same_values(&live.frame(&mut budget).unwrap(), &literal);
             if options.skipna {
-                input.append_in_window(&volume(&[6], vec![4.], &[true]), 0, 0, &mut budget).unwrap();
+                input.append_in_window_funded(&volume(&[6], vec![4.], &[true]), 0, 0, &budget).unwrap();
                 assert!(matches!(cumulate(&input, FRAME, &AggSpec::new(agg, []).with_reduction_options(options)), Err(volas_time::TimeError::Core(VolasError::Value(_)))));
                 let rows = [vec![0, 1], vec![2, 3]];
                 assert!(matches!(
                     reduce_groups(&input.columns()[0], agg, options, &rows),
-                    Err((1, VolasError::Value(_)))
+                    Err(VolasError::Value(_))
                 ));
             } else {
                 live.append(&volume(&[7], vec![4.], &[true]), &mut budget).unwrap();
@@ -658,7 +681,7 @@ fn a_finite_tick_that_qualifies_a_pending_nan_refuses_without_publishing() {
     let finite = volume(&[6], vec![4.], &[true]);
     for agg in [CombineOp::Sum, CombineOp::Keep, CombineOp::Replace] {
         let spec = AggSpec::new(agg, []).with_reduction_options(options);
-        let (handle, mut budget) = tracked_budget();
+        let mut budget = ar7_tracked_budget();
         let mut live = Cumulator::new(FRAME, spec);
         live.append(&volume(&[0, 1], vec![2., 3.], &[true; 2]), &mut budget).unwrap();
         live.append(&open, &mut budget).unwrap();
@@ -666,16 +689,16 @@ fn a_finite_tick_that_qualifies_a_pending_nan_refuses_without_publishing() {
         let before = volume(&[0, 5], vec![closed, 0.], &[true, false]);
         let snapshot = live.frame(&mut budget).unwrap();
         assert_same_values(&snapshot, &before);
-        let committed = handle.committed();
+        let reserved = budget.report().reserved_bytes;
         assert!(matches!(live.append(&finite, &mut budget), Err(volas_time::TimeError::Core(VolasError::Value(message)))
             if message == "reduction input contains NaN"));
-        assert_eq!(handle.committed(), committed);
+        assert_eq!(budget.report().reserved_bytes, reserved);
         assert_eq!(live.forming_bar().unwrap().last_ts(), Some(5 * MINUTE));
         assert_eq!(live.forming_bar().unwrap().open_key(), Some(5 * MINUTE));
         assert_same_values(live.forming_bar().unwrap().bars().unwrap(), &open);
         assert_same_values(&live.frame(&mut budget).unwrap(), &before);
         assert_same_values(&snapshot, &before);
-        assert_eq!(handle.committed(), committed);
+        assert_eq!(budget.report().reserved_bytes, reserved);
 
         live.append(&volume(&[5], vec![-0.], &[true]), &mut budget).unwrap();
         live.append(&finite, &mut budget).unwrap();
@@ -711,7 +734,7 @@ fn streaming_missing_cells_suppress_nan_raise_in_the_same_bucket() {
 #[test]
 fn preaggregated_count_seed_requires_i64_and_preserves_valid_display_and_raw_count() {
     let spec = AggSpec::new(CombineOp::Count, []);
-    let (ledger_handle, mut ledger) = tracked_budget();
+    let mut ledger = ar7_tracked_budget();
     let wrong = bars(&[0], vec![("x", Column::f64(vec![9.0]))]);
     assert!(matches!(
         FormingBar::seeded(FRAME, spec.clone(), &wrong, &mut ledger),
@@ -719,7 +742,7 @@ fn preaggregated_count_seed_requires_i64_and_preserves_valid_display_and_raw_cou
             if message.contains("count column \"x\" requires int64")
     ));
     assert_eq!(wrong.columns()[0].as_f64().unwrap(), [9.0]);
-    assert_eq!(ledger_handle.committed(), 0);
+    assert_eq!(ledger.report().reserved_bytes, 0);
 
     let display = bars(&[0], vec![("x", Column::i64(vec![99]))]);
     let mut seeded = FormingBar::seeded(FRAME, spec.clone(), &display, &mut ledger).unwrap();
@@ -739,9 +762,10 @@ fn preaggregated_count_seed_requires_i64_and_preserves_valid_display_and_raw_cou
         assert_eq!(labels.as_slice(), &[0]);
         assert_eq!(zone, &Tz::Offset(8 * 3600));
     }
-    let before_drop = ledger_handle.committed();
+    let before_drop = ledger.report().reserved_bytes;
     drop((seeded, display));
-    assert!(ledger_handle.committed() < before_drop);
+    assert!(ledger.report().reserved_bytes < before_drop);
+    assert_ar7_reclaimed(&ledger, 1);
 
     let empty = bars(&[], vec![("x", Column::f64(vec![]))]);
     let mut seeded = FormingBar::seeded(FRAME, spec, &empty, &mut ledger).unwrap();
@@ -764,16 +788,16 @@ fn checkpoint_free_append_and_resend_gate_nan_at_the_published_minimum() {
             });
             let held = volume(&[0], vec![nan], &[true]);
             let incoming = volume(&[minute], vec![nan], &[true]);
-            let (ledger_handle, mut ledger) = tracked_budget();
+            let mut ledger = ar7_tracked_budget();
             let mut seeded = FormingBar::seeded(FRAME, spec.clone(), &held, &mut ledger).unwrap();
             let mut restored = forming_bar::checkpoint(&seeded, &held, &mut ledger).unwrap();
             for state in [&mut seeded, &mut restored] {
-                let before = ledger_handle.committed();
+                let before = ledger.report().reserved_bytes;
                 let out = state.fold_bar(&incoming, 0, &mut ledger);
                 let eligible = if minute == 0 { 1 } else { 2 };
                 if min_count <= eligible {
                     assert!(matches!(out, Err(volas_time::TimeError::Core(VolasError::Value(_)))));
-                    assert_eq!(ledger_handle.committed(), before);
+                    assert_eq!(ledger.report().reserved_bytes, before);
                     assert_eq!(state.bars().unwrap().height(), 1);
                     assert!(state.bars().unwrap().columns()[0].is_valid(0));
                     assert_eq!(state.bars().unwrap().columns()[0].as_f64().unwrap()[0].to_bits(), nan.to_bits());
@@ -790,7 +814,7 @@ fn checkpoint_free_append_and_resend_gate_nan_at_the_published_minimum() {
                 }
             }
             drop((seeded, restored, held, spec));
-            assert_eq!(ledger_handle.committed(), 0);
+            assert_ar7_reclaimed(&ledger, 1);
         }
     }
 }

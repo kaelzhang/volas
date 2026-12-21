@@ -1,8 +1,9 @@
 mod support;
 use support::forming_bar::{capture_checked, restore_raw_period};
-use support::tracked_budget;
+use support::{ar7_tracked_budget, assert_ar7_reclaimed};
 
-use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, Index, IndexKind, Tz, VolasError};
 use volas_time::{CombineOp, AggSpec, FoldOutcome, FormingBar, TimeFrame};
 
 fn dt_index(ts: &[i64]) -> Index {
@@ -185,7 +186,7 @@ fn fold_forming_row_writing_a_nan() {
 fn history_and_reduction_errors_leave_the_period_unchanged() {
     for names in [["close", "volume"], ["volume", "close"]] {
         for replace in [false, true] {
-            let (handle, mut budget) = tracked_budget();
+            let mut budget = ar7_tracked_budget();
             let make = |ts: i64, close: i64, volume: i64| {
                 let vals = names.map(|n| if n == "close" { close } else { volume });
                 bar_i64(ts, &names, &vals)
@@ -204,10 +205,10 @@ fn history_and_reduction_errors_leave_the_period_unchanged() {
             // Both history precision loss and reduction overflow must leave the snapshots intact.
             for _ in 0..2 {
                 let incoming = make(ts, 1, 1);
-                let committed = handle.committed();
-                let (probe_handle, mut probe_budget) = tracked_budget();
+                let reserved = budget.report().reserved_bytes;
+                let mut probe_budget = ar7_tracked_budget();
                 let mut probe = fb.try_clone(&mut probe_budget).unwrap();
-                let probe_committed = probe_handle.committed();
+                let probe_reserved = probe_budget.report().reserved_bytes;
                 let err = capture_checked(&mut probe, &incoming, &Tz::Utc, None, &mut budget, |name, val| {
                         if name == "close" && val.unsigned_abs() > (1u64 << 53) {
                             Err(VolasError::PrecisionLoss(format!(
@@ -229,10 +230,11 @@ fn history_and_reduction_errors_leave_the_period_unchanged() {
                 assert!(probe.bars().unwrap().equals(&snapshot_bars));
                 assert_eq!(probe.last_ts(), Some(if replace { 1 } else { 0 }));
                 assert!(fb.bars().unwrap().equals(&snapshot_bars));
-                assert_eq!(handle.committed(), committed);
-                assert_eq!(probe_handle.committed(), probe_committed);
+                assert_eq!(budget.report().reserved_bytes, reserved);
+                assert_eq!(probe_budget.report().reserved_bytes, probe_reserved);
                 drop(probe);
-                assert!(probe_handle.committed() < probe_committed);
+                // M13: dropping the cross-ledger clone releases its serving leases immediately.
+                assert_ar7_reclaimed(&probe_budget, probe_reserved);
             }
 
             // A legal incoming bar succeeds cleanly.
@@ -307,7 +309,7 @@ fn defer_non_memory_propagates_memory_and_defers_other_errors() {
 #[test]
 fn wrong_index_kind_is_rejected_before_row_bounds_or_publication() {
     let seed = bar_i64(0, &["x"], &[4]);
-    let (handle, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     let mut forming = FormingBar::from_bars(
         seed.try_clone().unwrap(), TimeFrame::Min5, AggSpec::new(CombineOp::Replace, []), &mut budget,
     ).unwrap();
@@ -315,7 +317,7 @@ fn wrong_index_kind_is_rejected_before_row_bounds_or_publication() {
         let non_datetime = DataFrame::new(
             vec!["x".into()], vec![Column::i64(raw)], None,
         ).unwrap();
-        let committed = handle.committed();
+        let reserved = budget.report().reserved_bytes;
         for row in [0, usize::MAX] {
             assert!(matches!(forming.fold_bar(&non_datetime, row, &mut budget), Err(volas_time::TimeError::Core(VolasError::DType(_)))));
             assert!(matches!(forming.rollover(&non_datetime, row, &mut budget), Err(volas_time::TimeError::Core(VolasError::DType(_)))));
@@ -328,7 +330,7 @@ fn wrong_index_kind_is_rejected_before_row_bounds_or_publication() {
             )
             .err();
         assert!(matches!(result, Some(volas_time::TimeError::Core(VolasError::DType(_)))));
-        assert_eq!(handle.committed(), committed);
+        assert_eq!(budget.report().reserved_bytes, reserved);
         assert_eq!(forming.last_ts(), Some(0));
         assert!(forming.bars().unwrap().equals(&seed));
     }
