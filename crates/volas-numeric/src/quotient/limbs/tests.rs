@@ -105,7 +105,7 @@ fn dyadic_zero_stays_canonical_across_mul_negate_and_totals() {
     let moved = LimbTotals::default()
         .updated(&budget, (None, false), (None, false), 0, true)
         .unwrap();
-    let val = moved.divided_by(true, &[Wide::of(1.0)], &budget).unwrap();
+    let val = moved.as_ref().divided_by(true, &[Wide::of(1.0)], &budget).unwrap();
     assert_eq!(
         val.to_bits(),
         0.0_f64.to_bits(),

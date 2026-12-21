@@ -4,13 +4,13 @@ mod containers;
 
 use std::ops::{Deref, DerefMut};
 
-pub use budget::{SpillAccount, SpillBudget, SpillExhausted, SpillReport};
+pub use budget::{SpillAccount, SpillAccountHandle, SpillBudget, SpillExhausted, SpillReport};
 pub use containers::{SpillDeque, SpillVec};
 
 #[cfg(test)]
 #[path = "../tests/support/spill_account.rs"]
 pub(crate) mod spill_account;
-pub(crate) use budget::{Charge, INLINE_ONLY, ordinary, try_box};
+pub(crate) use budget::{Charge, Charged, INLINE_ONLY, ordinary, try_box};
 
 pub(crate) const INLINE: usize = 16;
 

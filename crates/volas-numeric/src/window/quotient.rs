@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 use std::collections::VecDeque;
 
+use crate::partials::{Charge, Charged};
 use crate::quotient::{LimbRational, LimbTotals, QuotientSum, limbs};
 #[cfg(test)]
 use crate::wide::FixedWide;
@@ -17,23 +18,30 @@ enum Row {
 }
 
 impl Row {
-    fn try_new(term: Option<QuotientSum<'_>>, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
-        let Some(term) = term else { return Ok(Self::Missing); };
+    fn try_new<'a>(
+        term: Option<QuotientSum<'_>>,
+        budget: &'a SpillBudget,
+    ) -> Result<Charged<'a, Self>, SpillExhausted> {
+        let Some(term) = term else { return Ok(Charged::zero(Self::Missing, budget)); };
         if let Some(value) = term.special() {
-            return Ok(Self::Special(value));
+            return Ok(Charged::zero(Self::Special(value), budget));
         }
-        Ok(Self::Finite(term.try_into_limb_rational(budget)?))
+        let (rational, bytes) = term.try_into_limb_rational(budget)?.commit();
+        Ok(Charged::new(Self::Finite(rational), Charge::from_charged(budget, bytes)))
     }
 
     fn finite(&self) -> Option<&LimbRational> {
         if let Self::Finite(value) = self { Some(value) } else { None }
     }
 
-    fn try_copy(&self, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
+    fn try_copy<'a>(&self, budget: &'a SpillBudget) -> Result<Charged<'a, Self>, SpillExhausted> {
         Ok(match self {
-            Self::Missing => Self::Missing,
-            Self::Finite(value) => Self::Finite(value.try_clone_in(budget)?),
-            Self::Special(value) => Self::Special(*value),
+            Self::Missing => Charged::zero(Self::Missing, budget),
+            Self::Finite(value) => {
+                let (rational, bytes) = value.try_clone_in(budget)?.commit();
+                Charged::new(Self::Finite(rational), Charge::from_charged(budget, bytes))
+            }
+            Self::Special(value) => Charged::zero(Self::Special(*value), budget),
         })
     }
 
@@ -153,9 +161,9 @@ impl WindowData {
             + self.factors.bytes()
     }
 
-    fn push<const WEIGHTED: bool>(
-        &mut self, row: usize, capacity: usize, budget: &SpillBudget,
-        incoming: impl FnOnce() -> Result<Row, SpillExhausted>,
+    fn push<'a, const WEIGHTED: bool>(
+        &mut self, row: usize, capacity: usize, budget: &'a SpillBudget,
+        incoming: impl FnOnce() -> Result<Charged<'a, Row>, SpillExhausted>,
     ) -> Result<(), SpillExhausted> {
         let new_table = if capacity > self.rows.capacity() {
             Some(SpillVec::try_with_capacity(capacity, budget)?)
@@ -163,22 +171,19 @@ impl WindowData {
             None
         };
         let incoming = incoming()?;
-        let added_bytes = incoming.finite().map_or(0, LimbRational::bytes);
-        let incoming_charge = budget.hold(added_bytes)?;
         let full = self.rows.len() == self.window;
         let outgoing = if full { self.rows.front().and_then(Row::finite) } else { None };
         let old_factor = outgoing.and_then(LimbRational::factor);
-        let new_factor = incoming.finite().and_then(LimbRational::factor);
+        let new_factor = incoming.as_ref().finite().and_then(LimbRational::factor);
         let factor_plan = self.factors.plan_replace(budget, old_factor, new_factor)?;
         let removed_bytes = outgoing.map_or(0, LimbRational::bytes);
         let weight = if WEIGHTED { (self.rows.len() + 1).min(self.window) } else { 0 };
         let totals = self.totals.updated(
             budget, (outgoing.filter(|row| row.factor().is_some()), factor_plan.drop_factor()),
-            (incoming.finite().filter(|row| row.factor().is_some()), factor_plan.add_factor()),
+            (incoming.as_ref().finite().filter(|row| row.factor().is_some()), factor_plan.add_factor()),
             weight, WEIGHTED && full,
         )?;
 
-        let totals_charge = budget.hold(totals.bytes())?;
         let mut released = removed_bytes + self.totals.bytes();
         if full {
             let outgoing = self.rows.pop_front().expect("full quotient window");
@@ -193,8 +198,11 @@ impl WindowData {
             table.extend(self.rows.drain(..));
             self.rows = table.into();
         }
+        let (incoming, added_bytes) = incoming.commit();
+        let (totals, _) = totals.commit();
         self.limb_bytes = self.limb_bytes + added_bytes - removed_bytes;
-        let (_, factor_released) = self.factors.commit(factor_plan, new_factor, true);
+        let new_factor = incoming.finite().and_then(LimbRational::factor);
+        let (_, factor_released) = self.factors.commit(factor_plan, new_factor);
         released += factor_released;
         self.missing += usize::from(matches!(incoming, Row::Missing));
         if let Some(special) = incoming.special() {
@@ -203,7 +211,6 @@ impl WindowData {
         self.rows.push_back(incoming);
         self.totals = totals;
         self.next = Some(row + 1);
-        std::mem::forget((totals_charge, incoming_charge));
         budget.release(released);
         Ok(())
     }
@@ -359,4 +366,97 @@ fn sliding_quotient_sum_preserves_ieee_non_finite_divisors() {
         finite.try_divided_by_in(FixedWide::<1>::of(f64::NEG_INFINITY)).unwrap().unwrap().to_bits(),
         (-0.0_f64).to_bits()
     );
+}
+
+#[test]
+fn quotient_push_and_total_keep_continuous_non_zero_credit() {
+    use std::sync::{Arc, Mutex};
+    use crate::{SpillAccount, SpillAccountHandle, Wide};
+
+    struct RecordingAccount {
+        cap: Mutex<u128>,
+        live: Mutex<u128>,
+        min_live_during_op: Mutex<Option<u128>>,
+    }
+
+    impl SpillAccount for RecordingAccount {
+        fn try_acquire(&self, bytes: u128) -> Result<(), SpillExhausted> {
+            let cap = *self.cap.lock().unwrap();
+            let mut live = self.live.lock().unwrap();
+            let next = live.checked_add(bytes).filter(|&v| v <= cap).ok_or(SpillExhausted)?;
+            *live = next;
+            let mut min = self.min_live_during_op.lock().unwrap();
+            *min = Some(min.map_or(next, |m| m.min(next)));
+            Ok(())
+        }
+
+        fn release(&self, bytes: u128) {
+            let mut live = self.live.lock().unwrap();
+            *live -= bytes;
+            let mut min = self.min_live_during_op.lock().unwrap();
+            *min = Some(min.map_or(*live, |m| m.min(*live)));
+        }
+    }
+
+    struct Forward(Arc<RecordingAccount>);
+    impl SpillAccount for Forward {
+        fn try_acquire(&self, bytes: u128) -> Result<(), SpillExhausted> {
+            self.0.try_acquire(bytes)
+        }
+        fn release(&self, bytes: u128) {
+            self.0.release(bytes);
+        }
+    }
+
+    let recorder = Arc::new(RecordingAccount {
+        cap: Mutex::new(1 << 20),
+        live: Mutex::new(0),
+        min_live_during_op: Mutex::new(None),
+    });
+    let handle = SpillAccountHandle::try_new(Forward(Arc::clone(&recorder))).unwrap();
+    let budget = SpillBudget::with_account_handle(handle);
+
+    // 1. QuotientSum::try_total_in must never drop live credit to 0 while LimbRational lives.
+    let mut multi = QuotientSum::default();
+    multi.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(3.0), Wide::of(1.0), &budget).unwrap();
+    multi.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(7.0), Wide::of(1.0), &budget).unwrap();
+    *recorder.min_live_during_op.lock().unwrap() = None;
+    let rounded = multi.try_total_in(&budget).unwrap();
+    assert!((rounded - (10.0 / 21.0)).abs() < 1e-15);
+    assert_eq!(*recorder.live.lock().unwrap(), 0);
+
+    // 2. SlidingQuotientSum::try_step_in keeps live credit continuously >= prior resident bytes.
+    let mut window = SlidingQuotientSum::<false, _>::new(2, &budget);
+    for (row, den) in [(0usize, 3.0), (1, 5.0), (2, 7.0)] {
+        let before = window.resident_bytes();
+        *recorder.min_live_during_op.lock().unwrap() = None;
+        window
+            .try_step_in(row, |_, b| {
+                let mut term = QuotientSum::default();
+                term.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(den), Wide::of(1.0), b)?;
+                Ok(Some(term))
+            })
+            .unwrap();
+        let min_seen = recorder.min_live_during_op.lock().unwrap().unwrap();
+        assert!(
+            min_seen >= before,
+            "row {row}: live credit dipped below prior resident {before} (min_seen={min_seen})"
+        );
+        assert_eq!(*recorder.live.lock().unwrap(), window.resident_bytes());
+    }
+
+    // 3. Mid-step refusal rolls back cleanly to exact prior resident bytes.
+    let before = window.resident_bytes();
+    *recorder.cap.lock().unwrap() = before + 16;
+    let err = window.try_step_in(3, |_, b| {
+        let mut term = QuotientSum::default();
+        term.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(11.0), Wide::of(1.0), b)?;
+        Ok(Some(term))
+    });
+    assert_eq!(err, Err(SpillExhausted));
+    assert_eq!(window.resident_bytes(), before);
+    assert_eq!(*recorder.live.lock().unwrap(), before);
+
+    drop(window);
+    assert_eq!(*recorder.live.lock().unwrap(), 0);
 }

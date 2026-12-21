@@ -212,10 +212,18 @@ impl LimbRational {
         (!self.numerator.is_empty()).then_some(self.denominator())
     }
 
-    pub(crate) fn try_clone_in(&self, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
+    pub(crate) fn try_clone_in<'a>(
+        &self,
+        budget: &'a SpillBudget,
+    ) -> Result<crate::partials::Charged<'a, Self>, SpillExhausted> {
         let numerator = copy(budget, &self.numerator)?;
         let denominator = copy(budget, self.denominator())?;
-        Ok(Self { numerator: numerator.into_vec(), denominator: denominator.into_vec(), ..*self })
+        let (numerator, num_bytes) = numerator.into_vec_charged();
+        let (denominator, den_bytes) = denominator.into_vec_charged();
+        Ok(crate::partials::Charged::new(
+            Self { numerator, denominator, ..*self },
+            crate::partials::Charge::from_charged(budget, num_bytes + den_bytes),
+        ))
     }
 }
 
@@ -484,13 +492,21 @@ impl<'a> LimbRatio<'a> {
         })
     }
 
-    pub(super) fn into_owned(self) -> LimbRational {
-        LimbRational {
-            numerator: self.numerator.magnitude.into_vec(),
-            denominator: self.denominator.into_vec(),
-            negative: self.numerator.negative,
-            exponent: self.numerator.exponent,
-        }
+    pub(super) fn into_owned_charged<'b>(
+        self,
+        budget: &'b SpillBudget,
+    ) -> crate::partials::Charged<'b, LimbRational> {
+        let (numerator, num_bytes) = self.numerator.magnitude.into_vec_charged();
+        let (denominator, den_bytes) = self.denominator.into_vec_charged();
+        crate::partials::Charged::new(
+            LimbRational {
+                numerator,
+                denominator,
+                negative: self.numerator.negative,
+                exponent: self.numerator.exponent,
+            },
+            crate::partials::Charge::from_charged(budget, num_bytes + den_bytes),
+        )
     }
 }
 
@@ -510,10 +526,10 @@ impl LimbTotals {
         if self.denominator.is_empty() { &[1] } else { &self.denominator }
     }
 
-    pub(crate) fn updated(
-        &self, budget: &SpillBudget, leaving: (Option<&LimbRational>, bool),
+    pub(crate) fn updated<'a>(
+        &self, budget: &'a SpillBudget, leaving: (Option<&LimbRational>, bool),
         entering: (Option<&LimbRational>, bool), weight: usize, move_weights: bool,
-    ) -> Result<Self, SpillExhausted> {
+    ) -> Result<crate::partials::Charged<'a, Self>, SpillExhausted> {
         let mut den = copy(budget, self.denominator())?;
         let (a, an, ae) = &self.numerator[0];
         let (b, bn, be) = &self.numerator[1];
@@ -547,10 +563,19 @@ impl LimbTotals {
                 weighted = weighted.add(&term, budget)?;
             }
         }
-        Ok(Self {
-            numerator: [sum, weighted].map(|value| (value.magnitude.into_vec(), value.negative, value.exponent)),
-            denominator: den.into_vec(),
-        })
+        let (sum_mag, sum_bytes) = sum.magnitude.into_vec_charged();
+        let (weighted_mag, weighted_bytes) = weighted.magnitude.into_vec_charged();
+        let (den_vec, den_bytes) = den.into_vec_charged();
+        Ok(crate::partials::Charged::new(
+            Self {
+                numerator: [
+                    (sum_mag, sum.negative, sum.exponent),
+                    (weighted_mag, weighted.negative, weighted.exponent),
+                ],
+                denominator: den_vec,
+            },
+            crate::partials::Charge::from_charged(budget, sum_bytes + weighted_bytes + den_bytes),
+        ))
     }
 
     pub(crate) fn divided_by(&self, weighted: bool, divisor: &[Wide], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
@@ -570,7 +595,6 @@ impl LimbTotals {
 
 impl LimbRational {
     pub(super) fn try_round(&self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
-        let _limbs = budget.hold(self.bytes())?;
         round_limbs(&self.numerator, self.denominator(), self.exponent, self.negative, budget)
     }
 

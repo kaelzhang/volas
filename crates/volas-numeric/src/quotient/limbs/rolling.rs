@@ -69,7 +69,6 @@ impl FactorTable {
         &mut self,
         plan: FactorPlan<'_>,
         add_words: Option<&[u64]>,
-        keep_charged: bool,
     ) -> (u128, u128) {
         let mut added = 0u128;
         let mut released = 0u128;
@@ -78,7 +77,7 @@ impl FactorTable {
             for entry in self.entries.drain(..) {
                 table.push_reserved(entry);
             }
-            let (vec, bytes) = take_buffer(table, keep_charged);
+            let (vec, bytes) = table.into_vec_charged();
             self.entries = vec;
             released += storage::<(Vec<u64>, usize)>(old_cap);
             added += bytes;
@@ -99,7 +98,7 @@ impl FactorTable {
             match self.lookup(words) {
                 Ok(idx) => self.entries[idx].1 += 1,
                 Err(idx) => {
-                    let (key_vec, key_bytes) = take_buffer(plan.staged_key.expect("staged factor key"), keep_charged);
+                    let (key_vec, key_bytes) = plan.staged_key.expect("staged factor key").into_vec_charged();
                     self.key_bytes += storage::<u64>(key_vec.capacity());
                     added += key_bytes;
                     self.entries.insert(idx, (key_vec, 1));
@@ -107,14 +106,6 @@ impl FactorTable {
             }
         }
         (added, released)
-    }
-}
-
-fn take_buffer<T>(buf: SpillVec<'_, T>, keep_charged: bool) -> (Vec<T>, u128) {
-    if keep_charged {
-        buf.into_vec_charged()
-    } else {
-        (buf.into_vec(), 0)
     }
 }
 
@@ -274,7 +265,7 @@ impl<'a, const K: usize> RollingLimbRationals<'a, K> {
             released += storage::<u64>(old_cap);
             added += bytes;
         }
-        let (f_add, f_rel) = self.factors.commit(plan, entering_factor, true);
+        let (f_add, f_rel) = self.factors.commit(plan, entering_factor);
         added += f_add;
         released += f_rel;
         self.charged = self.charged + added - released;

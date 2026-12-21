@@ -162,13 +162,6 @@ impl<'a, T> SpillVec<'a, T> {
         self.values.drain(..)
     }
 
-    pub(crate) fn into_vec(mut self) -> Vec<T> {
-        let values = std::mem::take(&mut self.values);
-        let charged = std::mem::replace(&mut self.charged, 0);
-        self.budget.release(charged);
-        values
-    }
-
     /// Move out the backing vector while keeping its bytes charged in `budget`.
     /// The caller becomes responsible for releasing the returned byte count.
     pub(crate) fn into_vec_charged(mut self) -> (Vec<T>, u128) {

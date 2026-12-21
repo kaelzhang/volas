@@ -21,5 +21,8 @@ pub use wide::{FixedWide, Wide};
 pub mod window;
 
 mod partials;
-pub use partials::{SpillAccount, SpillBudget, SpillDeque, SpillExhausted, SpillReport, SpillVec};
+pub use partials::{
+    SpillAccount, SpillAccountHandle, SpillBudget, SpillDeque, SpillExhausted, SpillReport,
+    SpillVec,
+};
 pub mod state_words;

@@ -148,14 +148,17 @@ impl<'a> QuotientSum<'a> {
         budget.hold(bytes)
     }
 
-    pub(crate) fn try_into_limb_rational(self, budget: &SpillBudget) -> Result<LimbRational, SpillExhausted> {
+    pub(crate) fn try_into_limb_rational<'b>(
+        self,
+        budget: &'b SpillBudget,
+    ) -> Result<crate::partials::Charged<'b, LimbRational>, SpillExhausted> {
         debug_assert_eq!(self.special, 0.0);
         let _terms = self.projection_charge(budget)?;
         let mut result = LimbRatio::integer(Dyadic::wide(budget, Wide::of(0.0))?, budget)?;
         for term in self.terms() {
             result = result.add(term.try_limb_ratio(budget)?, budget)?;
         }
-        Ok(result.into_owned())
+        Ok(result.into_owned_charged(budget))
     }
 
     /// Round terms built by the fallible quotient path to a single float.
@@ -179,7 +182,10 @@ impl<'a> QuotientSum<'a> {
                 let _terms = self.projection_charge(budget)?;
                 Self::try_project_weighted_ratio(&parts.0, &parts.1, *weight, budget)
             }
-            _ => self.try_into_limb_rational(budget)?.try_round(budget),
+            _ => {
+                let rational = self.try_into_limb_rational(budget)?;
+                rational.as_ref().try_round(budget)
+            }
         }
     }
 
