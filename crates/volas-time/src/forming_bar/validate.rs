@@ -4,37 +4,13 @@
 //! runs here before any empty-input short-circuit.
 
 use volas_core::budget::MemoryBudget;
-use volas_core::{DataFrame, InstantNs, Result, Tz, VolasError};
+use volas_core::{DataFrame, InstantNs, Tz, VolasError};
 
 use crate::agg::{check_display_dtype, AggSpec};
 use crate::error::TimeError;
 use crate::time_frame::{require_datetime, TimeFrame};
 
 use super::{check_tz_awareness, FormingBar};
-
-/// Validate an empty incoming frame against `target`'s schema, dtypes, and index
-/// without allocating or padding omitted columns.
-pub(crate) fn validate_empty_append_funded(
-    target: &DataFrame,
-    incoming: &DataFrame,
-    budget: &MemoryBudget,
-) -> Result<()> {
-    for (name, col) in incoming.names().iter().zip(incoming.columns()) {
-        let Ok(dst) = target.column(name) else {
-            return Err(VolasError::Value(format!(
-                "append: column {name:?} is not in the target frame — appended rows must \
-                 not introduce a new column (a missing column is NA-padded; an extra one \
-                 is rejected so data is never silently dropped)"
-            )));
-        };
-        if col.dtype() != dst.dtype() {
-            col.convert_lossless_funded(dst.dtype(), budget)
-                .map_err(|e| e.with_column(name))?;
-        }
-    }
-    target.index().admit_input(incoming.index())?.row_plan(0, 0)?;
-    Ok(())
-}
 
 pub(super) fn check_labels(
     interval: TimeFrame,
@@ -111,7 +87,6 @@ impl FormingBar {
         &self,
         fine: &'a DataFrame,
         target_tz: &Tz,
-        budget: &MemoryBudget,
     ) -> std::result::Result<(&'a [i64], &'a Tz), TimeError> {
         let (fine_ts, fine_tz) = require_datetime(
             fine.index(),
@@ -130,7 +105,7 @@ impl FormingBar {
         match self.raw_bars_or_seed() {
             None if fine.height() == 0 => self.spec.check(fine)?,
             Some(schema_src) if fine.height() == 0 => {
-                validate_empty_append_funded(schema_src, fine, budget)?;
+                schema_src.validate_empty_append_schema(fine)?;
             }
             _ => {}
         }
@@ -149,7 +124,7 @@ impl FormingBar {
             None => self.spec.check(bar),
             Some(schema_src) => {
                 if bar.height() == 0 {
-                    validate_empty_append_funded(schema_src, bar, budget)?;
+                    schema_src.validate_empty_append_schema(bar)?;
                 } else {
                     schema_src.admit_data_rows_funded(bar, budget)?;
                 }

@@ -5,9 +5,9 @@ use std::borrow::Cow;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use crate::budget::{
-    capacity_overflow, reservation_error, try_alloc_exact_string, try_alloc_exact_vec,
-    try_extend_exact_vec, try_push_exact_vec, FundedStrBuilder, HeldString, LeaseBag,
-    MemoryBudget as Ar7Budget, MemoryHold, MemoryReservation, OwnerId, RefSlot,
+    capacity_overflow, carve_vec_hold, reservation_error, try_alloc_exact_string,
+    try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, FundedStrBuilder, HeldString,
+    LeaseBag, MemoryBudget as Ar7Budget, MemoryHold, MemoryReservation, OwnerId, RefSlot,
     ReservationHashSet, StateShare, TrackedHandle,
 };
 use crate::buffer::{Buffer, Element};
@@ -19,17 +19,10 @@ use crate::tz::Tz;
 use crate::{SeededHashMap, Validity};
 
 use super::funded_preflight::{
-    check_small_duplicate_names, col_vec_bytes, compute_schema_bytes, estimate_owned_schema_bytes,
-    na_column_floor_bytes,
+    check_append_columns, check_small_duplicate_names, col_vec_bytes, compute_schema_bytes,
+    estimate_owned_schema_bytes, na_column_floor_bytes,
 };
 use super::{admit_layout, schema, DataFrame, SliceMode};
-
-pub(super) fn carve_vec_cols_hold(
-    cols: &Vec<Column>, res: &mut MemoryReservation, role: &'static str,
-) -> Result<MemoryHold> {
-    let bytes = (cols.capacity() as u128).saturating_mul(std::mem::size_of::<Column>() as u128);
-    res.carve_retained(bytes.min(u64::MAX as u128) as u64, role)?.into_hold()
-}
 
 pub(super) fn carve_buffer<T: Element>(
     vec: Vec<T>, res: &mut MemoryReservation, role: &'static str,
@@ -44,7 +37,7 @@ pub(super) fn clone_columns_funded(
 ) -> Result<(Vec<Column>, MemoryHold)> {
     let mut cols = try_alloc_exact_vec::<Column>(src.len(), res, role)?;
     for col in src { cols.push(col.clone()); }
-    let hold = carve_vec_cols_hold(&cols, res, role)?;
+    let hold = carve_vec_hold(&cols, res, role)?;
     Ok((cols, hold))
 }
 
@@ -424,7 +417,7 @@ impl DataFrame {
         reader.finish()?;
         let height = index.len();
         let shared_index = SharedIndex::try_new_funded(index)?;
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         Self::assemble_schema_funded(names, columns, cols_hold, shared_index, height, Some(&mut res), budget)
     }
 
@@ -452,57 +445,57 @@ impl DataFrame {
             });
         }
         res.trim_to_logical();
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "padded frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "padded frame columns")?;
         drop(res);
         Ok(Cow::Owned(self.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)?))
     }
 
-    fn admit_rows_funded<'a, 't>(&'t self, rows: &'a DataFrame, budget: &Ar7Budget) -> Result<AdmittedFunded<'a, 't>> {
-        let prefix = self.leads_with(rows);
-        let (mut extra, mut convert) = (None, false);
-        for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
-            let target = if prefix { Some(k) } else { self.name_to_idx.get().get(name).copied() };
-            let Some(target) = target else { extra.get_or_insert(name); continue; };
-            convert |= col.dtype() != self.columns[target].dtype();
-        }
-        if let Some(name) = extra {
-            return Err(VolasError::Value(format!(
-                "append: column {name:?} is not in the target frame — appended rows must \
-                 not introduce a new column (a missing column is NA-padded; an extra one \
-                 is rejected so data is never silently dropped)"
-            )));
-        }
-        let index = self.index.admit_input(&rows.index)?;
-        if !convert { return Ok(AdmittedFunded { rows: Cow::Borrowed(rows), leads: prefix, index }); }
+    pub(super) fn convert_append_columns_funded(
+        &self,
+        rows: &DataFrame,
+        budget: &Ar7Budget,
+    ) -> Result<DataFrame> {
         let mut floor = col_vec_bytes(rows.width());
         for (name, col) in rows.names.iter().zip(&rows.columns) {
             let target_dtype = self.columns[self.name_to_idx[name]].dtype();
             if col.dtype() != target_dtype {
                 if !target_dtype.accepts_write_from(col.dtype()) {
                     return Err(VolasError::DType(format!(
-                        "cannot store {} values in a {target_dtype} column", col.dtype()
-                    )).with_column(name));
+                        "cannot store {} values in a {target_dtype} column",
+                        col.dtype()
+                    ))
+                    .with_column(name));
                 }
                 floor = floor.saturating_add(
-                    (col.len() as u128).saturating_mul(crate::column::capacity::fixed_elem_bytes(target_dtype) as u128),
+                    (col.len() as u128)
+                        .saturating_mul(crate::column::capacity::fixed_elem_bytes(target_dtype) as u128),
                 );
             }
         }
         let mut res = budget.try_reserve(floor, "converted row columns")?;
         res.clear_logical_for_prepaid();
-        let mut columns = try_alloc_exact_vec::<Column>(rows.width(), &mut res, "converted row columns")?;
+        let mut columns =
+            try_alloc_exact_vec::<Column>(rows.width(), &mut res, "converted row columns")?;
         for (name, col) in rows.names.iter().zip(&rows.columns) {
             let target_dtype = self.columns[self.name_to_idx[name]].dtype();
             columns.push(if col.dtype() == target_dtype {
                 col.clone()
             } else {
-                col.convert_lossless_on_res(target_dtype, &mut res).map_err(|e| e.with_column(name))?
+                col.convert_lossless_on_res(target_dtype, &mut res)
+                    .map_err(|e| e.with_column(name))?
             });
         }
         res.trim_to_logical();
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "converted row columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "converted row columns")?;
         drop(res);
-        let converted = rows.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)?;
+        rows.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)
+    }
+
+    fn admit_rows_funded<'a, 't>(&'t self, rows: &'a DataFrame, budget: &Ar7Budget) -> Result<AdmittedFunded<'a, 't>> {
+        let (prefix, convert) = check_append_columns(self, rows)?;
+        let index = self.index.admit_input(&rows.index)?;
+        if !convert { return Ok(AdmittedFunded { rows: Cow::Borrowed(rows), leads: prefix, index }); }
+        let converted = self.convert_append_columns_funded(rows, budget)?;
         Ok(AdmittedFunded { rows: Cow::Owned(converted), leads: prefix, index })
     }
 

@@ -42,7 +42,82 @@ pub struct JoinSegmentPlan {
     pub str_payload: u128,
 }
 
+#[inline]
+fn checked_array_bytes<T>(cap: usize, role: &'static str) -> Result<u128> {
+    std::alloc::Layout::array::<T>(cap)
+        .map(|l| l.size() as u128)
+        .map_err(|_| crate::budget::capacity_overflow(role))
+}
+
+impl JoinSegmentPlan {
+    /// Exact data-buffer payload byte demand (values, or `i64` offsets + UTF-8 bytes)
+    /// excluding optional packed validity words.
+    #[doc(hidden)]
+    pub fn payload_bytes(&self) -> Result<u128> {
+        const ROLE: &str = "joined column bytes";
+        match self.dtype {
+            DType::Utf8 => {
+                let off_len = self
+                    .total_len
+                    .checked_add(1)
+                    .ok_or_else(|| crate::budget::capacity_overflow("string offsets"))?;
+                let offsets = checked_array_bytes::<i64>(off_len, "string offsets")?;
+                offsets
+                    .checked_add(self.str_payload)
+                    .ok_or_else(|| crate::budget::capacity_overflow(ROLE))
+            }
+            other => {
+                let elem = super::capacity::fixed_elem_bytes(other) as u128;
+                let bytes = (self.total_len as u128)
+                    .checked_mul(elem)
+                    .ok_or_else(|| crate::budget::capacity_overflow(ROLE))?;
+                if bytes > isize::MAX as u128 {
+                    return Err(crate::budget::capacity_overflow(ROLE));
+                }
+                Ok(bytes)
+            }
+        }
+    }
+
+    /// Exact storage byte demand including packed `u64` validity words when nullable.
+    #[doc(hidden)]
+    pub fn storage_bytes(&self) -> Result<u128> {
+        let payload = self.payload_bytes()?;
+        let validity = if self.has_nulls {
+            checked_array_bytes::<u64>(
+                crate::validity::words_for(self.total_len),
+                "validity words",
+            )?
+        } else {
+            0
+        };
+        payload
+            .checked_add(validity)
+            .ok_or_else(|| crate::budget::capacity_overflow("joined column bytes"))
+    }
+}
+
 impl Column {
+    /// Exact storage byte demand (payload + packed `u64` validity words when nullable)
+    /// for joining `segments` into one column.
+    #[doc(hidden)]
+    pub fn join_segments_bytes(
+        segments: &[ColumnSegment<'_>],
+        fallback_dtype: DType,
+    ) -> Result<u128> {
+        Self::plan_join_segments(segments, fallback_dtype)?.storage_bytes()
+    }
+
+    /// Exact data-buffer payload byte demand (excluding optional packed validity words)
+    /// for joining `segments` into one column.
+    #[doc(hidden)]
+    pub fn join_segments_payload_bytes(
+        segments: &[ColumnSegment<'_>],
+        fallback_dtype: DType,
+    ) -> Result<u128> {
+        Self::plan_join_segments(segments, fallback_dtype)?.payload_bytes()
+    }
+
     /// Validate lossless common dtype (and exact `I64 -> F64` representability)
     /// across `segments` and return their exact single-allocation buffer plan.
     #[doc(hidden)]
@@ -211,5 +286,60 @@ mod tests_join_nan {
             }
             _ => panic!("expected F32"),
         }
+    }
+
+    #[test]
+    fn join_segments_bytes_charges_exact_u64_validity_words_and_i64_utf8_offsets() {
+        // 1-row nullable fixed columns must charge a full 8-byte u64 validity word
+        // (not 1.div_ceil(8) == 1 byte).
+        assert_eq!(
+            Column::join_segments_payload_bytes(&[ColumnSegment::Missing(1)], DType::F64).unwrap(),
+            8
+        );
+        assert_eq!(
+            Column::join_segments_bytes(&[ColumnSegment::Missing(1)], DType::F64).unwrap(),
+            16
+        );
+        assert_eq!(
+            Column::join_segments_bytes(&[ColumnSegment::Missing(1)], DType::Bool).unwrap(),
+            1 + 8
+        );
+        assert_eq!(
+            Column::join_segments_bytes(&[ColumnSegment::Missing(65)], DType::Bool).unwrap(),
+            65 + 16
+        );
+
+        // Utf8 must charge (len + 1) * size_of::<i64>() offsets + payload (+ 8-byte u64 validity word when nullable).
+        let dense_str = Column::str(vec!["ab".into()]);
+        assert_eq!(
+            Column::join_segments_payload_bytes(
+                &[ColumnSegment::Slice(&dense_str, 0..1)],
+                DType::Utf8,
+            )
+            .unwrap(),
+            2 * std::mem::size_of::<i64>() as u128 + 2
+        );
+        assert_eq!(
+            Column::join_segments_bytes(
+                &[ColumnSegment::Slice(&dense_str, 0..1)],
+                DType::Utf8,
+            )
+            .unwrap(),
+            2 * std::mem::size_of::<i64>() as u128 + 2
+        );
+
+        let mixed = [
+            ColumnSegment::Slice(&dense_str, 0..1),
+            ColumnSegment::Missing(1),
+        ];
+        let expected_payload = 3 * std::mem::size_of::<i64>() as u128 + 2;
+        assert_eq!(
+            Column::join_segments_payload_bytes(&mixed, DType::Utf8).unwrap(),
+            expected_payload
+        );
+        assert_eq!(
+            Column::join_segments_bytes(&mixed, DType::Utf8).unwrap(),
+            expected_payload + std::mem::size_of::<u64>() as u128
+        );
     }
 }

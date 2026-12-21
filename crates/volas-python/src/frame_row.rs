@@ -176,25 +176,13 @@ impl PyRow {
         let mut plan = ExportPlan::new(width);
         plan.priced(Buffer::Tables(width), crate::pyheap::dict_peak(py, width, 0, true)?);
         plan.priced(Buffer::Objects(width), crate::pyheap::name_objects(py, self.inner.names())?);
-        let mut cache: [Option<(volas_core::ColumnIdentity, u128)>; 16] = [None; 16];
-        let mut cache_len = 0usize;
+        let mut cache =
+            crate::frame_transform::SmallCache::<volas_core::ColumnIdentity, u128, 16>::new();
         let mut values = 0u128;
         for col in self.inner.columns() {
-            let id = col.storage_identity();
-            let cost = if let Some(&(_, cached)) = cache[..cache_len]
-                .iter()
-                .flatten()
-                .find(|(cid, _)| *cid == id)
-            {
-                cached
-            } else {
-                let computed = crate::pyheap::cell_objects(py, col)?;
-                if cache_len < cache.len() {
-                    cache[cache_len] = Some((id, computed));
-                    cache_len += 1;
-                }
-                computed
-            };
+            let cost = cache.try_get_or_insert(col.storage_identity(), || {
+                crate::pyheap::cell_objects(py, col)
+            })?;
             values = values.saturating_add(cost);
         }
         plan.priced(Buffer::Objects(width), values);

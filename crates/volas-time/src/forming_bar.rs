@@ -30,7 +30,6 @@ mod tests_validation;
 pub use transition::{FormingEdit, FormingTransition};
 
 pub(crate) use aggregate::{RunningAggregate, RunningAggregatePlan};
-pub(crate) use validate::validate_empty_append_funded;
 use validate::{check_labels, validate_empty_raw_seed_input, validate_open_bars_input};
 
 #[allow(clippy::large_enum_variant)]

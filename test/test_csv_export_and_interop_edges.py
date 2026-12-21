@@ -414,17 +414,23 @@ def test_csv_path_requires_writer_workspace_before_touching_destination(host_cap
     missing = tmp_path / "missing.csv"
     invalid = path / "child.csv"
     script = f"""
+        import numpy as np
+        import pyarrow as pa
         import pytest
         from pathlib import Path
-        frame = volas.DataFrame({{"a": [1.0, 2.0]}}, window=1, max_lookback=1)
+        base = volas.DataFrame.from_arrow(
+            pa.table({{"a": pa.array(np.arange(24_577, dtype=np.float64))}}),
+            copy=False,
+        )
+        frame = volas.DataFrame(base, window=24_576, max_lookback=1)
         existing, absent, invalid = map(Path, {[str(path), str(missing), str(invalid)]!r})
         for target in (existing, absent, invalid):
             with pytest.raises(MemoryError, match="CSV writer buffer"):
-                frame.to_csv(target, columns=["a"])
+                frame.to_csv(target)
         assert existing.read_bytes() == b"before"
         assert not absent.exists()
     """
-    status, _, stderr, _, killed = run_capped(script, host_cap_library, pages=278_528 // page)
+    status, _, stderr, _, killed = run_capped(script, host_cap_library, pages=393_216 // page)
     assert status == 0 and not killed, stderr
     assert path.read_bytes() == b"before"
     status, _, stderr, _, killed = run_capped(f"""

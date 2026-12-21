@@ -7,7 +7,8 @@ use arrow_buffer::i256;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, TimeUnit};
 use volas_core::budget::{
-    capacity_overflow, try_extend_exact_vec, try_push_exact_vec, MemoryReservation,
+    alloc_pre_funded_vec, capacity_overflow, try_extend_exact_vec, try_push_exact_vec,
+    vec_cap_bytes, MemoryReservation,
 };
 use volas_core::{
     datetime, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer, Validity, VolasError,
@@ -368,31 +369,8 @@ pub(crate) fn needs_validity(src: &Imported, mode: FloatNaNMode) -> Result<bool>
     }
 }
 
-/// Allocate an exact-capacity `Vec<T>` whose `cap * size_of::<T>()` bytes were
-/// already admitted on the caller's [`MemoryReservation`].
-fn alloc_pre_funded_vec<T>(cap: usize, role: &'static str) -> Result<Vec<T>> {
-    if cap == 0 || size_of::<T>() == 0 {
-        return Ok(Vec::new());
-    }
-    let layout = std::alloc::Layout::array::<T>(cap).map_err(|_| capacity_overflow(role))?;
-    // SAFETY: `layout.size() > 0` because `cap > 0` and `size_of::<T>() > 0`.
-    let raw = unsafe { std::alloc::alloc(layout) }.cast::<T>();
-    if raw.is_null() {
-        return Err(VolasError::allocator_failure(cap, role));
-    }
-    // SAFETY: `raw` was allocated by the global allocator with `Layout::array::<T>(cap)`.
-    Ok(unsafe { Vec::from_raw_parts(raw, 0, cap) })
-}
-
-#[inline]
-fn cap_bytes<T>(vec: &Vec<T>) -> u64 {
-    (vec.capacity() as u128)
-        .saturating_mul(size_of::<T>() as u128)
-        .min(u64::MAX as u128) as u64
-}
-
 fn carve_vec<T>(vec: Vec<T>, parent: &mut MemoryReservation, role: &'static str) -> Result<(Vec<T>, MemoryReservation)> {
-    let bytes = cap_bytes(&vec);
+    let bytes = vec_cap_bytes(&vec);
     match parent.carve_retained(bytes, role) {
         Ok(res) => Ok((vec, res)),
         Err(err) => {

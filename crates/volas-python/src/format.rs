@@ -63,10 +63,11 @@ pub(crate) struct DisplayOpts<'a> {
     pub truncate: Option<(usize, usize)>,
 }
 
-/// Admit `bytes` of rendered text against `budget` and reserve one output
+/// Admit `bytes` of rendered text on `res` and reserve one output
 /// buffer fallibly before writing any padded lines.
-pub(crate) fn admit_rendered_string(lines: usize, bytes: u128, budget: &MemoryBudget) -> PyResult<String> {
-    let _guard = crate::frame_budget::reserve_shared(budget, lines, bytes, "rendered text bytes")?;
+pub(crate) fn admit_rendered_string(bytes: u128, res: &mut MemoryReservation) -> PyResult<String> {
+    res.try_resize(bytes, "rendered text bytes")
+        .map_err(crate::pyerr)?;
     let cap = usize::try_from(bytes).unwrap_or(usize::MAX);
     let mut out = String::new();
     crate::errors::reserve_exact_string(&mut out, cap, "rendered text bytes")?;

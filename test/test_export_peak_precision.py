@@ -208,16 +208,16 @@ def _pandas_values_agree(frame, pdf) -> None:
 PANDAS_BYTES_PER_ROW = {
     ("mixed numbers", "numpy"): (18, 56),
     ("mixed numbers", "numpy_nullable"): (18, 56),
-    ("nullable int32 bool text", "numpy"): (22, 120),
-    ("nullable int32 bool text", "numpy_nullable"): (22, 120),
+    ("nullable int32 bool text", "numpy"): (5, 30),
+    ("nullable int32 bool text", "numpy_nullable"): (4, 24),
     ("naive datetime index", "numpy"): (14, 52),
     ("naive datetime index", "numpy_nullable"): (14, 52),
     ("zoned datetime index", "numpy"): (14, 68),
     ("zoned datetime index", "numpy_nullable"): (14, 68),
     ("datetime column, int index", "numpy"): (14, 52),
     ("datetime column, int index", "numpy_nullable"): (14, 52),
-    ("series nullable text", "numpy"): (12, 90),
-    ("series nullable text", "numpy_nullable"): (12, 90),
+    ("series nullable text", "numpy"): (0, 6),
+    ("series nullable text", "numpy_nullable"): (0, 6),
 }
 
 

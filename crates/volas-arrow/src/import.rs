@@ -11,8 +11,8 @@ use arrow_array::{Array, ArrayRef};
 use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_schema::{DataType, TimeUnit};
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_vec, try_grow_exact_vec, KeepAlive, LeaseBag, MemoryBudget,
-    MemoryHold, MemoryReservation,
+    capacity_overflow, try_alloc_exact_vec, try_grow_exact_vec, vec_cap_bytes, KeepAlive,
+    LeaseBag, MemoryBudget, MemoryHold, MemoryReservation,
 };
 use volas_core::{
     Buffer, Column, DType, FloatNaNMode, MembershipInput, MembershipValue, MemoryRefusalOrigin,
@@ -518,13 +518,6 @@ impl ArrowColumnImport {
         }
         Ok(())
     }
-}
-
-#[inline]
-fn vec_cap_bytes<T>(vec: &Vec<T>) -> u64 {
-    (vec.capacity() as u128)
-        .saturating_mul(size_of::<T>() as u128)
-        .min(u64::MAX as u128) as u64
 }
 
 pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Result<Column> {

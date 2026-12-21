@@ -4,15 +4,14 @@
 //! `MemoryReservation`, validate invariants, then carve retained holds into
 //! materialized storage without releasing and reacquiring capacity between phases.
 
-use std::alloc::{alloc, Layout};
-
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use volas_core::budget::{
-    capacity_overflow, MemoryBudget, MemoryReservation, ReservationHashSet,
+    alloc_pre_funded_vec, capacity_overflow, MemoryBudget, MemoryReservation, ReservationHashSet,
 };
 use volas_core::index::SharedIndex;
+use volas_core::validity::set_bit_range;
 use volas_core::{Buffer, Column, DType, DataFrame, Element, StrBuffer, Validity, VolasError};
 use volas_directive::live::LiveFrame;
 
@@ -46,22 +45,6 @@ pub(crate) fn field_count(state: &Bound<'_, PyDict>, expected: usize) -> PyResul
         }
     }
     Ok(())
-}
-
-/// Allocate an exact-capacity `Vec<T>` whose `cap * size_of::<T>()` bytes are
-/// already admitted on a live [`MemoryReservation`] (AR7 §2.3, §6.3).
-fn alloc_pre_funded_vec<T>(cap: usize, role: &'static str) -> PyResult<Vec<T>> {
-    if cap == 0 || size_of::<T>() == 0 {
-        return Ok(Vec::new());
-    }
-    let layout = Layout::array::<T>(cap).map_err(|_| pyerr(capacity_overflow(role)))?;
-    // SAFETY: `layout.size() > 0` because `cap > 0` and `size_of::<T>() > 0`.
-    let raw = unsafe { alloc(layout) }.cast::<T>();
-    if raw.is_null() {
-        return Err(pyerr(VolasError::allocator_failure(cap, role)));
-    }
-    // SAFETY: `raw` was allocated by the global allocator with `Layout::array::<T>(cap)`.
-    Ok(unsafe { Vec::from_raw_parts(raw, 0, cap) })
 }
 
 pub(crate) fn read_name(
@@ -123,7 +106,7 @@ pub(super) fn read_funded_buffer<T: Plain + Element>(
     let carved = res
         .carve_retained(bytes.min(u64::MAX as u128) as u64, role)
         .map_err(pyerr)?;
-    let mut out = alloc_pre_funded_vec::<T>(expected_len, role)?;
+    let mut out = alloc_pre_funded_vec::<T>(expected_len, role).map_err(pyerr)?;
     match view.as_slice() {
         Some(slice) => out.extend_from_slice(slice),
         None => out.extend(view.iter()),
@@ -199,8 +182,8 @@ pub(super) fn read_strings_checked(
             "string bytes",
         )
         .map_err(pyerr)?;
-    let mut offsets = alloc_pre_funded_vec::<i64>(off_len, "string offsets")?;
-    let mut data = alloc_pre_funded_vec::<u8>(scan.data_bytes, "string bytes")?;
+    let mut offsets = alloc_pre_funded_vec::<i64>(off_len, "string offsets").map_err(pyerr)?;
+    let mut data = alloc_pre_funded_vec::<u8>(scan.data_bytes, "string bytes").map_err(pyerr)?;
     offsets.push(0);
     let mut count = 0usize;
     let mut written = 0usize;
@@ -238,26 +221,6 @@ fn bool_view<'py>(array: &Bound<'py, PyAny>, subject: &str) -> PyResult<NumpyInp
     NumpyInput::<u8>::from_untyped(array.as_untyped(), "pickle bool array")
 }
 
-fn set_bit_range(words: &mut [u64], start: usize, end: usize) {
-    if start >= end {
-        return;
-    }
-    let (first, last) = (start / 64, (end - 1) / 64);
-    let start_mask = u64::MAX << (start % 64);
-    let end_mask = if end.is_multiple_of(64) {
-        u64::MAX
-    } else {
-        (1u64 << (end % 64)) - 1
-    };
-    if first == last {
-        words[first] |= start_mask & end_mask;
-    } else {
-        words[first] |= start_mask;
-        words[first + 1..last].fill(u64::MAX);
-        words[last] |= end_mask;
-    }
-}
-
 enum ValidityBuild {
     Dense,
     Prefix { missing: usize, seen_valid: bool },
@@ -278,7 +241,7 @@ fn build_funded_validity(
         let carved = res
             .carve_retained(word_bytes.min(u64::MAX as u128) as u64, "pickle validity")
             .map_err(pyerr)?;
-        let mut words = alloc_pre_funded_vec::<u64>(word_count, "pickle validity")?;
+        let mut words = alloc_pre_funded_vec::<u64>(word_count, "pickle validity").map_err(pyerr)?;
         words.resize(word_count, 0);
         set_bit_range(&mut words, valid_start, valid_end);
         Ok::<_, PyErr>(ValidityBuild::Packed { words, res: carved })
@@ -499,7 +462,7 @@ impl<'py> ColumnPlan<'py> {
                 let carved = res
                     .carve_retained((self.rows as u128).min(u64::MAX as u128) as u64, VALUES)
                     .map_err(pyerr)?;
-                let mut copied = alloc_pre_funded_vec::<bool>(self.rows, VALUES)?;
+                let mut copied = alloc_pre_funded_vec::<bool>(self.rows, VALUES).map_err(pyerr)?;
                 for byte in view.iter() {
                     copied.push(byte != 0);
                 }
@@ -607,7 +570,7 @@ pub(crate) fn decode_frame_with_res(
     if continuation.is_none() && index_plan.len() != 1 {
         return Err(malformed("a Row of other than one row"));
     }
-    let mut out_names = alloc_pre_funded_vec::<String>(width, "pickle frame names")?;
+    let mut out_names = alloc_pre_funded_vec::<String>(width, "pickle frame names").map_err(pyerr)?;
     if width <= 16 {
         for name_py in &name_objs {
             let name = code_point_copy(name_py, "pickle column name")?;
@@ -669,7 +632,7 @@ pub(crate) fn decode_frame_with_res(
             "pickle frame columns",
         )
         .map_err(pyerr)?;
-    let mut out_columns = alloc_pre_funded_vec::<Column>(width, "pickle frame columns")?;
+    let mut out_columns = alloc_pre_funded_vec::<Column>(width, "pickle frame columns").map_err(pyerr)?;
     for plan in col_plans {
         out_columns.push(plan.materialize(res)?);
     }

@@ -355,7 +355,7 @@ struct BuildSpec<'a, 'py> {
         let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan_in(
             &raw_values, spec.index, cast_target, &names, spec.float_mode, &mut budget,
         )?;
-        let (columns, labels, credits) = crate::frame_budget::materialize_plans_in(
+        let (columns, labels) = crate::frame_budget::materialize_plans_in(
             col_plans, index_plan, cast_target, &names, &mut budget,
         )?;
         let height = columns.first().map_or(0, volas_core::Column::len);
@@ -365,9 +365,14 @@ struct BuildSpec<'a, 'py> {
         } else {
             volas_core::Index::positional(height).map_err(pyerr)?
         };
-        drop(credits);
-        let frame = DataFrame::try_new_funded(names, columns, Some(index), None, &budget)
-            .map_err(pyerr)?;
+        let shared_index = volas_core::index::SharedIndex::try_new_funded(index).map_err(pyerr)?;
+        let mut schema_res = budget.try_reserve(0, "frame schema").map_err(pyerr)?;
+        let (columns, cols_hold) = columns.into_parts();
+        let frame = DataFrame::try_from_funded_parts(
+            names, columns, cols_hold, shared_index, None, &mut schema_res, &budget,
+        )
+        .map_err(pyerr)?;
+        drop(schema_res);
         let live = LiveFrame::new_in_budget(frame, &mut budget).map_err(service_pyerr)?;
         Self::assemble(live, spec, cast_target, &mut budget)
     }
@@ -499,13 +504,12 @@ struct BuildSpec<'a, 'py> {
     ) -> PyResult<Self> {
         if let Some(source) = spec.index {
             let (_, labels) = crate::frame_budget::FrameBudget::plan_in(&[], Some(source), None, &[], None, budget)?;
-            let (_, labels, credits) = crate::frame_budget::materialize_plans_in(
+            let (_, labels) = crate::frame_budget::materialize_plans_in(
                 Vec::<crate::frame_input::PyColumnPlan<'_>>::new(), labels, None, &[], budget,
             )?;
             let labels = labels.expect("explicit labels have an input plan");
             let tz = crate::convert::labels_zone(source)?.unwrap_or(Tz::Naive);
             let labels = volas_core::Index::from_column_tz_funded(&labels, tz, budget).map_err(pyerr)?;
-            drop(credits);
             let source_frame = df.data_frame_in_budget(budget).map_err(pyerr)?;
             let width = source_frame.width();
             let height = source_frame.height();
@@ -514,14 +518,22 @@ struct BuildSpec<'a, 'py> {
                     "index length {} != frame height {height}", labels.len()
                 ))));
             }
-            let frame = DataFrame::try_new_funded(
-                source_frame.names().to_vec(),
-                source_frame.columns().to_vec(),
-                Some(labels),
-                None,
-                budget,
+            let shared_index = volas_core::index::SharedIndex::try_new_funded(labels).map_err(pyerr)?;
+            let mut cols_res = budget.try_reserve(0, "reindexed frame columns").map_err(pyerr)?;
+            let mut cols = try_alloc_exact_vec::<volas_core::Column>(
+                source_frame.width(),
+                &mut cols_res,
+                "reindexed frame columns",
             )
             .map_err(pyerr)?;
+            cols.extend(source_frame.columns().iter().cloned());
+            let (cols, cols_hold) =
+                crate::frame_derive::HeldVec::try_from_reservation(cols, cols_res)
+                    .map_err(pyerr)?
+                    .into_parts();
+            let frame = source_frame
+                .same_schema_funded(cols, cols_hold, shared_index, budget)
+                .map_err(pyerr)?;
             let forming = if spec.time_frame.is_none() {
                 df.forming_bar().map(|forming| forming.reseeded(&frame, budget))
                     .transpose().map_err(crate::errors::time_pyerr)?

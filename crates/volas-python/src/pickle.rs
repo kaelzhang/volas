@@ -570,9 +570,12 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py
             col_plan.validate(index_plan.len(), None)?;
             let index = index_plan.materialize(&mut res, &budget)?;
             let column = col_plan.materialize(&mut res)?;
-            drop(res);
+            let name_bytes = name.as_ref().map_or(0, |s| s.capacity() as u64);
+            let excess = res.logical_bytes().saturating_sub(name_bytes);
+            res.shrink(excess);
             let shared = SharedIndex::try_new_funded(index).map_err(pyerr)?;
             let inner = Series::new(name, column, shared).map_err(pyerr)?;
+            drop(res);
             Ok(Py::new(py, PySeries { inner })?.into_any())
         }
         "Row" => {

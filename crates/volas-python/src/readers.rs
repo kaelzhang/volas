@@ -137,9 +137,10 @@ pub fn read_csv(
     };
     // The path stays live with the reader. Each argument sequence is refused
     // before by its own items, as every argument sequence is.
-    let _path_guard = crate::frame_budget::reserve_in_budget(
+    let path_guard = crate::frame_budget::reserve_in_budget(
         &budget, 1, path.capacity() as u128, "CSV path",
     )?;
+    let path = FundedPath { path, _guard: path_guard };
 
     // Validate static options before reading the file from disk.
     // A bool is not a position (Python's `bool` is an `int`): `False` asks for no
@@ -199,9 +200,15 @@ pub fn read_csv(
         CsvIndexOptions { selector, tz: tzv.clone().unwrap_or_default(), parse }
     });
     let selection = CsvReadSelection { dates: &dates, index };
-    let frame = py.detach(|| volas_io::read_csv_path_in(&path, &opts, selection, &mut budget))
+    let frame = py.detach(|| volas_io::read_csv_path_in(&path.path, &opts, selection, &mut budget))
         .map_err(crate::errors::io_pyerr)?;
     PyDataFrame::plain_in(frame, &budget)
+}
+
+/// Field order is load-bearing (AR7 §5.2): `path` drops strictly before `_guard` refunds.
+struct FundedPath {
+    path: std::path::PathBuf,
+    _guard: MemoryReservation,
 }
 
 enum IndexColArg {

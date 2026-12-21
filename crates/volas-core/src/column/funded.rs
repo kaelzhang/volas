@@ -214,27 +214,7 @@ impl Column {
         end: usize,
         spare: usize,
     ) -> Result<u128> {
-        let count = end.saturating_sub(start);
-        match &self.data {
-            ColumnValues::F64(_) => {
-                let cap = count
-                    .checked_add(spare)
-                    .ok_or_else(|| capacity_overflow("column slice"))?;
-                Ok((cap as u128).saturating_mul(8))
-            }
-            ColumnValues::F32(_) => {
-                let cap = count
-                    .checked_add(spare)
-                    .ok_or_else(|| capacity_overflow("column slice"))?;
-                Ok((cap as u128).saturating_mul(4))
-            }
-            ColumnValues::I64(_) | ColumnValues::Datetime(_) => {
-                Ok((count as u128).saturating_mul(8))
-            }
-            ColumnValues::I32(_) => Ok((count as u128).saturating_mul(4)),
-            ColumnValues::Bool(_) => Ok(count as u128),
-            ColumnValues::Str(sb) => Ok(sb.slice_bytes(start, end)),
-        }
+        self.slice_payload_bytes(start, end, spare)
     }
 
     /// Exact UTF-8 payload bytes needed to gather `positions` from a `Str` column

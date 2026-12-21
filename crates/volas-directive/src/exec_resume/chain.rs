@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use volas_compute::resume::{HistoryNeed, IndicatorStep};
 use volas_core::budget::{
-    try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget, MemoryHold, MemoryReservation,
-    OwnerId,
+    carve_vec_hold, exact_array_bytes, try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget,
+    MemoryHold, MemoryReservation, OwnerId,
 };
 use volas_core::index::SharedIndex;
 use volas_core::{Column, Result, VolasError};
@@ -22,25 +22,6 @@ fn chain_plan(node: &Ast) -> &ChainPlan {
         unreachable!("chained directive expected")
     };
     plan
-}
-
-#[inline]
-fn exact_array_bytes<T>(cap: usize) -> u64 {
-    (cap as u128)
-        .saturating_mul(std::mem::size_of::<T>() as u128)
-        .min(u64::MAX as u128) as u64
-}
-
-fn carve_vec_hold<T>(
-    vec: &Vec<T>,
-    res: &mut MemoryReservation,
-    role: &'static str,
-) -> Result<MemoryHold> {
-    let bytes = exact_array_bytes::<T>(vec.capacity());
-    if bytes == 0 {
-        return Ok(MemoryHold::empty());
-    }
-    res.carve_retained(bytes, role)?.into_hold()
 }
 
 fn make_chain_state(

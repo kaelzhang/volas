@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_push_exact_vec,
-    FundedStrBuilder, FundedValidityBuilder, MemoryBudget as Ar7Budget, MemoryReservation,
-    ReservationHashMap,
+    capacity_overflow, carve_vec_hold, try_alloc_exact_string, try_alloc_exact_vec,
+    try_push_exact_vec, FundedStrBuilder, FundedValidityBuilder, MemoryBudget as Ar7Budget,
+    MemoryReservation, ReservationHashMap,
 };
 use crate::buffer::Buffer;
 use crate::column::reduce::{reduction_special, BoolReduction, Reduction, ReductionOptions};
@@ -24,8 +24,7 @@ use crate::strbuf::StrBuffer;
 use crate::validity::Validity;
 
 use super::funded::{
-    carve_buffer, carve_vec_cols_hold, clone_columns_funded, clone_names_funded,
-    held_string_funded,
+    carve_buffer, clone_columns_funded, clone_names_funded, held_string_funded,
 };
 use super::funded_preflight::{
     col_vec_bytes, schema_map_table_bytes, slice_columns_floor, validate_schema_names_funded,
@@ -181,7 +180,7 @@ impl DataFrame {
                 Err(err) => return Ok(Err(err)),
             }
         }
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         Ok(Ok(self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)?))
     }
 
@@ -202,7 +201,7 @@ impl DataFrame {
             for col in &self.columns { columns.push(col.slice_funded(start, end, 0, &mut res)?); }
             let shared_index = SharedIndex::try_new_funded(self.index.slice_on_res(start, end, &mut res)?)?;
             res.trim_to_logical();
-            let cols_hold = carve_vec_cols_hold(&columns, &mut res, "projected frame columns")?;
+            let cols_hold = carve_vec_hold(&columns, &mut res, "projected frame columns")?;
             drop(res);
             return self.same_schema_funded(columns, cols_hold, shared_index, budget);
         }
@@ -232,7 +231,7 @@ impl DataFrame {
             SharedIndex::try_new_funded(self.index.slice_on_res(start, end, &mut res)?)?
         };
         let out_names = clone_names_funded(names.len(), names.iter().map(String::as_str), &mut res)?;
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "projected frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "projected frame columns")?;
         Self::assemble_schema_funded(out_names, columns, cols_hold, index, end - start, Some(&mut res), budget)
     }
 
@@ -268,7 +267,7 @@ impl DataFrame {
         for existing in &self.columns { columns.push(existing.clone()); }
         columns.push(col);
         let out_names = clone_names_funded(width, self.names.iter().map(String::as_str).chain(std::iter::once(name)), &mut res)?;
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         let index = if height == self.height { self.index.clone() } else { SharedIndex::try_new_funded(Index::positional(height)?)? };
         *self = Self::assemble_schema_funded(out_names, columns, cols_hold, index, height, Some(&mut res), budget)?;
         #[cfg(debug_assertions)]
@@ -297,7 +296,7 @@ impl DataFrame {
         )?;
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "set_index frame columns")?;
         for (i, col) in self.columns.iter().enumerate() { if i != pos { columns.push(col.clone()); } }
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "set_index frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "set_index frame columns")?;
         Self::assemble_schema_funded(out_names, columns, cols_hold, index, self.height, Some(&mut res), budget)
     }
 
@@ -326,7 +325,7 @@ impl DataFrame {
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "reset_index frame columns")?;
         if let Some(col) = label_col { columns.push(col); }
         for col in &self.columns { columns.push(col.clone()); }
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "reset_index frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "reset_index frame columns")?;
         let index = SharedIndex::try_new_funded(Index::positional(self.height)?)?;
         Self::assemble_schema_funded(out_names, columns, cols_hold, index, self.height, Some(&mut res), budget)
     }
@@ -364,7 +363,7 @@ impl DataFrame {
         };
         let height = index.len();
         let shared_index = SharedIndex::try_new_funded(index)?;
-        let cols_hold = carve_vec_cols_hold(&cols, &mut res, "describe columns")?;
+        let cols_hold = carve_vec_hold(&cols, &mut res, "describe columns")?;
         Self::assemble_schema_funded(names, cols, cols_hold, shared_index, height, Some(&mut res), budget)
     }
 
@@ -560,7 +559,7 @@ impl DataFrame {
             columns.push(Column::from_f64_buffer(buf, validity)?);
         }
         let index = SharedIndex::try_new_funded(str_index_funded(names.iter().map(String::as_str), budget)?)?;
-        let cols_hold = carve_vec_cols_hold(&columns, &mut names_res, "pairwise output")?;
+        let cols_hold = carve_vec_hold(&columns, &mut names_res, "pairwise output")?;
         let result = Self::assemble_schema_funded(names, columns, cols_hold, index, width, Some(&mut names_res), budget)?;
         drop(sources); drop(scratch);
         Ok(result)
@@ -636,7 +635,7 @@ impl DataFrame {
             1
         };
         drop(winners); drop(winners_res);
-        let cols_hold = carve_vec_cols_hold(&cols, &mut cols_res, "mode columns")?;
+        let cols_hold = carve_vec_hold(&cols, &mut cols_res, "mode columns")?;
         drop(cols_res);
         self.same_schema_funded(cols, cols_hold, SharedIndex::try_new_funded(Index::positional(height)?)?, budget)
     }
@@ -699,7 +698,7 @@ impl DataFrame {
             };
             columns.push(out);
         }
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "membership result columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "membership result columns")?;
         self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)
     }
 
@@ -714,7 +713,7 @@ impl DataFrame {
         let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "interpolated frame bytes")?;
         for col in &self.columns { columns.push(col.interpolate_on_res(None, &mut res, budget)?); }
         res.trim_to_logical();
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "interpolated frame bytes")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "interpolated frame bytes")?;
         drop(res);
         self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)
     }

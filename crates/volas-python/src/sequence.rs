@@ -230,13 +230,30 @@ pub(crate) fn admit_cells(
     crate::frame_budget::reserve_shared(budget, count, count as u128 * size as u128, storage)
 }
 
+/// A Python `list` paired with its admitted slot reservation.
+///
+/// Field order is load-bearing (AR7 §5.2): `list` drops strictly before `_admitted` refunds.
+pub(crate) struct HeldPyList<'py> {
+    list: Bound<'py, PyList>,
+    _admitted: MemoryReservation,
+}
+
+impl<'py> std::ops::Deref for HeldPyList<'py> {
+    type Target = Bound<'py, PyList>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
 /// The cells of the sequence `v` as a Python list, read one item at a time, their count
 /// admitted first ([`admit_cells`], a list slot each): the rows `planned` admitted it at,
 /// or else the count it declares. Iteration is the sequence's own and may yield more
 /// items than its length says: the first item past the admitted count is refused before
 /// it is kept ([`bounded_items`]). A sequence declaring no length is admitted item by
 /// item as its list grows.
-pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>, planned: Planned) -> PyResult<Bound<'py, PyList>> {
+pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>, planned: Planned) -> PyResult<HeldPyList<'py>> {
     match planned {
         Some(planned) => {
             let budget = planned.open_budget();
@@ -253,7 +270,7 @@ fn listed_rows<'py>(
     rows: Option<usize>,
     source: &str,
     budget: &MemoryBudget,
-) -> PyResult<Bound<'py, PyList>> {
+) -> PyResult<HeldPyList<'py>> {
     let storage = if v.is_instance_of::<numpy::PyUntypedArray>() {
         "NumPy values"
     } else {
@@ -275,7 +292,10 @@ fn listed_rows<'py>(
             }
         }
     }
-    Ok(list)
+    Ok(HeldPyList {
+        list,
+        _admitted: admitted,
+    })
 }
 
 /// Single-pass sequence intake (AR7 §6.2): reads `rows` items from `v`, normalizes each

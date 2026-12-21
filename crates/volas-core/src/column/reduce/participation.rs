@@ -203,6 +203,102 @@ impl NumericFold {
     }
 }
 
+pub(in crate::column) fn accumulate_integer_term(
+    operation: Reduction,
+    value: Scalar,
+    acc: &mut Option<i128>,
+    zero: &mut bool,
+) {
+    let term = match value {
+        Scalar::I64(x) => i128::from(x),
+        Scalar::I32(x) => i128::from(x),
+        Scalar::Bool(x) => i128::from(x),
+        _ => unreachable!(),
+    };
+    if operation == Reduction::Sum {
+        *acc = acc.and_then(|cur| cur.checked_add(term));
+    } else if term == 0 {
+        *zero = true;
+    } else if !*zero {
+        *acc = acc.and_then(|cur| cur.checked_mul(term));
+    }
+}
+
+pub(in crate::column) fn finish_integer_reduction(
+    operation: Reduction,
+    dtype: DType,
+    acc: Option<i128>,
+    zero: bool,
+) -> Result<Scalar> {
+    let wide = if operation == Reduction::Prod && zero {
+        0i128
+    } else {
+        acc.ok_or_else(|| crate::numeric::overflow(dtype, "reduction"))?
+    };
+    if dtype == DType::I32 {
+        Ok(Scalar::I32(
+            i32::try_from(wide)
+                .map_err(|_| crate::numeric::overflow(dtype, "reduction"))?,
+        ))
+    } else {
+        Ok(Scalar::I64(
+            i64::try_from(wide)
+                .map_err(|_| crate::numeric::overflow(dtype, "reduction"))?,
+        ))
+    }
+}
+
+pub(in crate::column) fn eval_moment_funded(
+    operation: Reduction,
+    values: &[f64],
+    budget: &crate::budget::MemoryBudget,
+) -> Result<Option<f64>> {
+    let stat = match operation {
+        Reduction::Mean => moments::mean(values),
+        Reduction::Var { ddof } => {
+            let spill = budget.try_spill_budget("reduction moment spill")?;
+            moments::try_dispersion(values, ddof, Dispersion::Variance, &spill)
+                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+        }
+        Reduction::Std { ddof } => {
+            let spill = budget.try_spill_budget("reduction moment spill")?;
+            moments::try_dispersion(values, ddof, Dispersion::StandardDeviation, &spill)
+                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+        }
+        Reduction::Sem { ddof } => {
+            let spill = budget.try_spill_budget("reduction moment spill")?;
+            moments::try_dispersion(values, ddof, Dispersion::StandardError, &spill)
+                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+        }
+        Reduction::Skew => {
+            let spill = budget.try_spill_budget("reduction moment spill")?;
+            moments::try_skew(values, &spill)
+                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+        }
+        Reduction::Kurt => {
+            let spill = budget.try_spill_budget("reduction moment spill")?;
+            moments::try_kurt(values, &spill)
+                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(stat))
+}
+
+pub(in crate::column) fn eval_order_stat_in_place(operation: Reduction, values: &mut [f64]) -> f64 {
+    match operation {
+        Reduction::Quantile { q, interpolation } => {
+            values.sort_unstable_by(f64::total_cmp);
+            interpolation.project_sorted(values.len(), q, |rank| values[rank])
+        }
+        Reduction::Median => {
+            values.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            moments::sorted_median(values)
+        }
+        _ => unreachable!("order statistic reduction"),
+    }
+}
+
 pub(in crate::column) fn sum_workspace(source: DType, operation: Reduction) -> u128 {
     if source.is_float() && operation == Reduction::Sum {
         size_of::<SliceSum>() as u128
@@ -283,19 +379,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             FoldState::Sum(sum) => sum.add(as_f64(value)?),
             FoldState::Product(product) => product.multiply(as_f64(value)?),
             FoldState::Integer { value: acc, zero } => {
-                let term = match value {
-                    Scalar::I64(x) => i128::from(x),
-                    Scalar::I32(x) => i128::from(x),
-                    Scalar::Bool(x) => i128::from(x),
-                    _ => unreachable!(),
-                };
-                if self.operation == Reduction::Sum {
-                    *acc = acc.and_then(|cur| cur.checked_add(term));
-                } else if term == 0 {
-                    *zero = true;
-                } else if !*zero {
-                    *acc = acc.and_then(|cur| cur.checked_mul(term));
-                }
+                accumulate_integer_term(self.operation, value, acc, zero);
             }
             FoldState::Extreme(best) => {
                 let op = if self.operation == Reduction::Max { CmpOp::Gt } else { CmpOp::Lt };
@@ -334,22 +418,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             }
             FoldState::Product(product) => Scalar::F64(product.total()),
             FoldState::Integer { value: acc, zero } => {
-                let wide = if self.operation == Reduction::Prod && *zero {
-                    0i128
-                } else {
-                    acc.ok_or_else(|| crate::numeric::overflow(self.dtype, "reduction"))?
-                };
-                if self.dtype == DType::I32 {
-                    Scalar::I32(
-                        i32::try_from(wide)
-                            .map_err(|_| crate::numeric::overflow(self.dtype, "reduction"))?,
-                    )
-                } else {
-                    Scalar::I64(
-                        i64::try_from(wide)
-                            .map_err(|_| crate::numeric::overflow(self.dtype, "reduction"))?,
-                    )
-                }
+                finish_integer_reduction(self.operation, self.dtype, *acc, *zero)?
             }
             FoldState::Extreme(best) => best.unwrap_or(Scalar::NA(self.dtype)),
             FoldState::Values(values) => {
@@ -367,49 +436,19 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         if self.participation.undefined_moment(self.operation) {
             return Ok(f64::NAN);
         }
-        let n = values.len();
+        if let Some(stat) = eval_moment_funded(self.operation, values, budget)? {
+            return Ok(stat);
+        }
         match self.operation {
-            Reduction::Mean => Ok(moments::mean(values)),
-            Reduction::Var { ddof } => {
-                let spill = budget.try_spill_budget("reduction moment spill")?;
-                moments::try_dispersion(values, ddof, Dispersion::Variance, &spill)
-                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
-            }
-            Reduction::Std { ddof } => {
-                let spill = budget.try_spill_budget("reduction moment spill")?;
-                moments::try_dispersion(values, ddof, Dispersion::StandardDeviation, &spill)
-                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
-            }
-            Reduction::Sem { ddof } => {
-                let spill = budget.try_spill_budget("reduction moment spill")?;
-                moments::try_dispersion(values, ddof, Dispersion::StandardError, &spill)
-                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
-            }
-            Reduction::Skew => {
-                let spill = budget.try_spill_budget("reduction moment spill")?;
-                moments::try_skew(values, &spill)
-                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
-            }
-            Reduction::Kurt => {
-                let spill = budget.try_spill_budget("reduction moment spill")?;
-                moments::try_kurt(values, &spill)
-                    .map_err(|_| budget.spill_refusal_error("reduction moment spill"))
-            }
             Reduction::Median | Reduction::Quantile { .. } => {
                 let mut res = budget.try_reserve(0, "quantile values")?;
-                let mut sorted =
-                    crate::budget::try_alloc_exact_vec::<f64>(n, &mut res, "quantile values")?;
+                let mut sorted = crate::budget::try_alloc_exact_vec::<f64>(
+                    values.len(),
+                    &mut res,
+                    "quantile values",
+                )?;
                 sorted.extend_from_slice(values);
-                let out = match self.operation {
-                    Reduction::Quantile { q, interpolation } => {
-                        sorted.sort_unstable_by(f64::total_cmp);
-                        interpolation.project_sorted(n, q, |rank| sorted[rank])
-                    }
-                    _ => {
-                        sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                        moments::sorted_median(&sorted)
-                    }
-                };
+                let out = eval_order_stat_in_place(self.operation, &mut sorted);
                 drop(sorted);
                 Ok(out)
             }

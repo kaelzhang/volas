@@ -42,6 +42,38 @@ impl Column {
 }
 
 impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
+    /// Exact output data-buffer byte floor for executing this replacement (`0` when unmatched).
+    #[doc(hidden)]
+    pub fn output_bytes(&self) -> u128 {
+        let Some(written) = &self.value else {
+            return 0;
+        };
+        let n = self.column.len();
+        if let ColumnValues::Str(sb) = &self.column.data {
+            let cell_valid = written.is_valid(0);
+            let cell_len = match &written.data {
+                ColumnValues::Str(s) if cell_valid => s.get(0).len() as u128,
+                _ => 0,
+            };
+            let mut payload = 0u128;
+            for i in 0..n {
+                let len = if (self.hit)(i) {
+                    cell_len
+                } else if self.column.is_valid_in_bounds(i) {
+                    sb.get(i).len() as u128
+                } else {
+                    0
+                };
+                payload = payload.saturating_add(len);
+            }
+            ((n as u128).saturating_add(1))
+                .saturating_mul(8)
+                .saturating_add(payload)
+        } else {
+            (n as u128).saturating_mul(super::capacity::fixed_elem_bytes(self.column.dtype()) as u128)
+        }
+    }
+
     /// [`run_funded`](Self::run_funded) against the host's physical memory.
     pub fn run(self) -> Result<Column> {
         self.run_funded(&MemoryBudget::tracked())

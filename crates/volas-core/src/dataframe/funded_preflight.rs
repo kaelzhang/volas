@@ -3,17 +3,18 @@
 //! gathering, compaction, and casting kernels.
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_vec, MemoryBudget as Ar7Budget, ReservationHashSet,
+    capacity_overflow, carve_vec_hold, try_alloc_exact_vec, MemoryBudget as Ar7Budget,
+    ReservationHashSet,
 };
 use crate::buffer::Buffer;
 use crate::column::{CastTarget, Column, ColumnIdentity};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::index::{Index, IndexKind, RowStride, SharedIndex};
+use crate::index::{Index, RowStride, SharedIndex};
 use crate::validity::Validity;
 use crate::SeededHashMap;
 
-use super::funded::{carve_vec_cols_hold, held_string_funded};
+use super::funded::held_string_funded;
 use super::{DataFrame, SliceMode};
 
 /// 4-slot stack FIFO cache keyed by `K` so wide frames with repeated shared
@@ -234,58 +235,30 @@ fn gather_columns_str_payload(
     Ok((total, cache))
 }
 
-fn validate_take_funded(index: &Index, rows: &[usize], budget: &Ar7Budget) -> Result<()> {
-    crate::bounds::check_positions(rows.iter().copied(), index.len(), "index selection position")?;
-    let dup_err = |kind: &str| {
-        VolasError::Value(format!(
-            "cannot use a {kind} column with duplicate labels as an index (label access assumes unique labels)"
-        ))
-    };
-    let has_dups = |budget: &Ar7Budget| -> Result<bool> {
-        if rows.len() <= 1 {
-            return Ok(false);
-        }
-        if rows.len() > index.len() {
-            return Ok(true);
-        }
-        if rows.windows(2).all(|w| w[0] < w[1]) || rows.windows(2).all(|w| w[0] > w[1]) {
-            return Ok(false);
-        }
-        let mut seen =
-            ReservationHashSet::<usize>::try_with_capacity(0, budget, "index selection positions")?;
-        for &pos in rows {
-            if !seen.try_insert(pos)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    match index.kind() {
-        IndexKind::Datetime(_, _) if !rows.windows(2).all(|w| w[0] < w[1]) => {
-            if has_dups(budget)? {
-                return Err(dup_err("datetime"));
-            }
-            Err(VolasError::Value(
-                "a DatetimeIndex must be strictly increasing (monotonic, time-sorted); sort the rows by time first"
-                    .into(),
-            ))
-        }
-        IndexKind::Datetime(_, _) => Ok(()),
-        IndexKind::Str(_) => {
-            if has_dups(budget)? {
-                Err(dup_err("str"))
-            } else {
-                Ok(())
-            }
-        }
-        IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-            if has_dups(budget)? {
-                Err(dup_err("int64"))
-            } else {
-                Ok(())
-            }
-        }
+/// Check that every column in `rows` exists in `target`, returning `(leads, needs_convert)`.
+pub(super) fn check_append_columns(target: &DataFrame, rows: &DataFrame) -> Result<(bool, bool)> {
+    let leads = target.leads_with(rows);
+    let (mut extra, mut convert) = (None, false);
+    for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
+        let dst = if leads {
+            Some(k)
+        } else {
+            target.name_to_idx.get().get(name).copied()
+        };
+        let Some(dst) = dst else {
+            extra.get_or_insert(name);
+            continue;
+        };
+        convert |= col.dtype() != target.columns[dst].dtype();
     }
+    if let Some(name) = extra {
+        return Err(VolasError::Value(format!(
+            "append: column {name:?} is not in the target frame — appended rows must \
+             not introduce a new column (a missing column is NA-padded; an extra one \
+             is rejected so data is never silently dropped)"
+        )));
+    }
+    Ok((leads, convert))
 }
 
 fn validate_cast_positions_funded(
@@ -327,6 +300,47 @@ fn validate_cast_positions_funded(
 }
 
 impl DataFrame {
+    /// Admit `rows` against this frame's schema, dtypes, and append window `(from, shown)`,
+    /// returning `(rows, leads)` with any lossless column conversions funded on `budget`.
+    #[doc(hidden)]
+    pub fn admit_append_rows_funded<'a>(
+        &self,
+        rows: &'a DataFrame,
+        from: usize,
+        shown: usize,
+        budget: &Ar7Budget,
+    ) -> Result<(std::borrow::Cow<'a, DataFrame>, bool)> {
+        let (leads, convert) = check_append_columns(self, rows)?;
+        let _ = self.index.admit_input(&rows.index)?.row_plan(from, shown)?;
+        if !convert {
+            return Ok((std::borrow::Cow::Borrowed(rows), leads));
+        }
+        let converted = self.convert_append_columns_funded(rows, budget)?;
+        Ok((std::borrow::Cow::Owned(converted), leads))
+    }
+
+    /// Validate an empty incoming frame against this frame's schema, dtypes, and index
+    /// without allocating or padding omitted columns.
+    #[doc(hidden)]
+    pub fn validate_empty_append_schema(&self, incoming: &DataFrame) -> Result<()> {
+        let (leads, convert) = check_append_columns(self, incoming)?;
+        if convert {
+            for (k, (name, col)) in incoming.names.iter().zip(&incoming.columns).enumerate() {
+                let dst = if leads { k } else { self.name_to_idx[name] };
+                let target_dtype = self.columns[dst].dtype();
+                if col.dtype() != target_dtype && !target_dtype.accepts_write_from(col.dtype()) {
+                    return Err(VolasError::DType(format!(
+                        "cannot store {} values in a {target_dtype} column",
+                        col.dtype()
+                    ))
+                    .with_column(name));
+                }
+            }
+        }
+        self.index.admit_input(&incoming.index)?.row_plan(0, 0)?;
+        Ok(())
+    }
+
     /// Materialize rows `[start, end)` with [`SliceMode::ReadOnly`] (contiguous f64 slab
     /// packing) or [`SliceMode::LiveAppend`] (1x trailing spare) on an AR7 `budget`.
     #[doc(hidden)]
@@ -398,7 +412,7 @@ impl DataFrame {
                 .slice_on_res_with_role(start, end, &mut res, "frame slice bytes")?,
         )?;
         res.trim_to_logical();
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         drop(res);
         self.same_schema_funded(columns, cols_hold, shared_index, budget)
     }
@@ -460,7 +474,7 @@ impl DataFrame {
     /// Gather rows at `rows` funded on an AR7 `budget`.
     #[doc(hidden)]
     pub fn take_funded(&self, rows: &[usize], budget: &Ar7Budget) -> Result<Self> {
-        validate_take_funded(&self.index, rows, budget)?;
+        self.index.validate_take_funded(rows, budget)?;
         let count = rows.len();
         let (cols_meta, has_str_col) = gather_columns_meta_floor(&self.columns, count)?;
         let meta_floor = col_vec_bytes(self.width())
@@ -495,7 +509,7 @@ impl DataFrame {
             &mut res,
         )?)?;
         res.trim_to_logical();
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         drop(res);
         self.same_schema_funded(columns, cols_hold, shared_index, budget)
     }
@@ -525,7 +539,7 @@ impl DataFrame {
                     columns.push(col.slice_funded(first, end, 0, &mut res)?);
                 }
                 res.trim_to_logical();
-                let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+                let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
                 drop(res);
                 return self.same_schema_funded(columns, cols_hold, shared_index, budget);
             }
@@ -571,7 +585,7 @@ impl DataFrame {
             drop(positions);
             drop(pos_res);
             res.trim_to_logical();
-            let cols_hold = carve_vec_cols_hold(&columns, &mut res, "frame columns")?;
+            let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
             drop(res);
             return self.same_schema_funded(columns, cols_hold, shared_index, budget);
         }
@@ -674,7 +688,7 @@ impl DataFrame {
                 col.astype_on_reservation_with_utf8_payload(target, cached, &mut res)?;
         }
         res.trim_to_logical();
-        let cols_hold = carve_vec_cols_hold(&columns, &mut res, role)?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, role)?;
         drop(res);
         self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)
     }

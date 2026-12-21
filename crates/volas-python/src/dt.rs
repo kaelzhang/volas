@@ -260,21 +260,23 @@ pub(crate) fn convert_to_datetime(
         nan_to_na: mode.unwrap_or(FloatNaNMode::Preserve),
     };
     let mut budget = MemoryBudget::tracked();
-    let (input, name, index, _credits) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
+    let (input, name, index) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
         (
             source.inner.data().clone(),
             source.inner.name().map(str::to_owned),
             source.inner.index().clone(),
-            Vec::new(),
         )
     } else {
         let (plans, labels) =
             FrameBudget::plan_in(std::slice::from_ref(obj), None, Some(target), &[], mode, &mut budget)?;
-        let (mut columns, _, credits) = materialize_plans_in(plans, labels, Some(target), &[], &mut budget)?;
-        let input = columns.pop().expect("one datetime input");
+        let (columns, _) = materialize_plans_in(plans, labels, Some(target), &[], &mut budget)?;
+        let (mut cols, cols_hold) = columns.into_parts();
+        let input = cols.pop().expect("one datetime input");
+        drop(cols);
+        drop(cols_hold);
         let rows = input.len();
         let index = Index::new(None, IndexKind::Range { start: 0, len: rows }).map_err(pyerr)?;
-        (input, None, SharedIndex::try_new_funded(index).map_err(pyerr)?, credits)
+        (input, None, SharedIndex::try_new_funded(index).map_err(pyerr)?)
     };
     let output = obj.py().detach(|| input.astype_funded(target, &budget)).map_err(pyerr)?;
     Ok(PySeries { inner: Series::new(name, output, index).map_err(pyerr)? })

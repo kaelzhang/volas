@@ -399,39 +399,15 @@ impl PyDataFrame {
         let mut floors_res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
         let mut floors =
             try_alloc_exact_vec::<u128>(df.width(), &mut floors_res, ROLE).map_err(pyerr)?;
-        let mut cache: [Option<(volas_core::ColumnIdentity, u128)>; 8] = [None; 8];
-        let mut cache_len = 0usize;
+        let mut cache =
+            crate::frame_transform::SmallCache::<volas_core::ColumnIdentity, u128, 8>::new();
         for col in df.columns() {
             let floor = if !col.has_missing() {
                 0
-            } else if let ColumnView::Str(sb, valid) = col.view() {
-                let id = col.storage_identity();
-                if let Some(&(_, cached)) = cache[..cache_len]
-                    .iter()
-                    .flatten()
-                    .find(|(cid, _)| *cid == id)
-                {
-                    cached
-                } else {
-                    let len = col.len();
-                    let mut last_len = 0u128;
-                    let mut payload = 0u128;
-                    for k in 0..len {
-                        let i = if forward { k } else { len - 1 - k };
-                        if valid.is_valid(i) {
-                            last_len = sb.get(i).len() as u128;
-                        }
-                        payload = payload.saturating_add(last_len);
-                    }
-                    let computed = ((len as u128).saturating_add(1))
-                        .saturating_mul(8)
-                        .saturating_add(payload);
-                    if cache_len < cache.len() {
-                        cache[cache_len] = Some((id, computed));
-                        cache_len += 1;
-                    }
-                    computed
-                }
+            } else if col.dtype() == DType::Utf8 {
+                cache.get_or_insert(col.storage_identity(), || {
+                    col.fill_dir_output_bytes(forward)
+                })
             } else {
                 (col.len() as u128)
                     .saturating_mul(crate::frame_transform::fixed_dtype_bytes(col.dtype()))
@@ -488,19 +464,15 @@ impl PyDataFrame {
         let mut floors_res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
         let mut floors =
             try_alloc_exact_vec::<u128>(base.width(), &mut floors_res, ROLE).map_err(pyerr)?;
-        let mut cache: [Option<(volas_core::ColumnIdentity, volas_core::ColumnIdentity, u128)>; 8] =
-            [None; 8];
-        let mut cache_len = 0usize;
+        let mut cache = crate::frame_transform::SmallCache::<
+            (volas_core::ColumnIdentity, volas_core::ColumnIdentity),
+            u128,
+            8,
+        >::new();
         for (pos, col) in base.columns().iter().enumerate() {
             let condition = &conditions[pos];
             let pair = (col.storage_identity(), condition.storage_identity());
-            let floor = if let Some(&(_, _, cached)) = cache[..cache_len]
-                .iter()
-                .flatten()
-                .find(|(a, b, _)| *a == pair.0 && *b == pair.1)
-            {
-                cached
-            } else {
+            let floor = cache.try_get_or_insert(pair, || {
                 let keep = volas_core::column::selection::Keep::Condition {
                     values: condition,
                     keep_on_true: is_where,
@@ -508,13 +480,8 @@ impl PyDataFrame {
                 let replacement = fill
                     .as_ref()
                     .filter(|_| needs_replacement(condition, is_where));
-                let computed = select_output_bytes(col, keep, replacement)?;
-                if cache_len < cache.len() {
-                    cache[cache_len] = Some((pair.0, pair.1, computed));
-                    cache_len += 1;
-                }
-                computed
-            };
+                select_output_bytes(col, keep, replacement)
+            })?;
             floors.push(floor);
         }
         let out = crate::frame_transform::apply_column_res_op_with_floors(
@@ -559,7 +526,6 @@ impl PyDataFrame {
             }
             prev_col = Some(*col_pos);
             let col = frame.columns().get(*col_pos)?;
-            let n = col.len();
             if values.len() != 1 && values.len() != rows.len() {
                 return None;
             }
@@ -569,58 +535,7 @@ impl PyDataFrame {
             if rows.iter().any(|&r| r >= vis_height) {
                 return None;
             }
-            let col_floor = match col.view() {
-                ColumnView::Str(sb, valid) => {
-                    let offsets = (n as u128).saturating_add(1).saturating_mul(8);
-                    let existing_payload = sb.slice_bytes(0, n).saturating_sub(offsets);
-                    let monotonic = rows.windows(2).all(|w| w[0] < w[1]);
-                    let new_payload = if monotonic {
-                        let removed = if rows.len() == n {
-                            existing_payload
-                        } else {
-                            rows.iter().fold(0u128, |acc, &vis| {
-                                let p = phys_start + vis;
-                                let cell = if valid.is_valid(p) {
-                                    sb.get(p).len() as u128
-                                } else {
-                                    0
-                                };
-                                acc.saturating_add(cell)
-                            })
-                        };
-                        let added = match values.view() {
-                            ColumnView::Str(vs, vv) if values.len() == 1 => {
-                                let cell = if vv.is_valid(0) {
-                                    vs.get(0).len() as u128
-                                } else {
-                                    0
-                                };
-                                (rows.len() as u128).saturating_mul(cell)
-                            }
-                            ColumnView::Str(vs, _) => {
-                                let v_off = (values.len() as u128)
-                                    .saturating_add(1)
-                                    .saturating_mul(8);
-                                vs.slice_bytes(0, values.len()).saturating_sub(v_off)
-                            }
-                            _ => 0,
-                        };
-                        existing_payload
-                            .saturating_sub(removed)
-                            .saturating_add(added)
-                    } else {
-                        match values.view() {
-                            ColumnView::Str(vs, vv) if values.len() == 1 && vv.is_valid(0) => {
-                                vs.get(0).len() as u128
-                            }
-                            _ => 0,
-                        }
-                    };
-                    offsets.saturating_add(new_payload)
-                }
-                _ => (n as u128)
-                    .saturating_mul(crate::frame_transform::fixed_dtype_bytes(col.dtype())),
-            };
+            let col_floor = col.cell_writes_output_bytes(phys_start, rows, values);
             total = total.saturating_add(col_floor);
         }
         Some(total)

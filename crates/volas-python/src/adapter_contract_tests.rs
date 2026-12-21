@@ -640,7 +640,7 @@ b = np.arange(256, dtype=np.float64)
             &mut budget,
         )
         .unwrap();
-        let (mut cols, labels, credits) = crate::frame_budget::materialize_plans_in(
+        let (cols, labels) = crate::frame_budget::materialize_plans_in(
             plans,
             index,
             None,
@@ -649,19 +649,24 @@ b = np.arange(256, dtype=np.float64)
         )
         .unwrap();
         assert!(labels.is_none());
-        assert!(credits.is_empty());
+        let (mut cols, cols_hold) = cols.into_parts();
+        let dir_bytes = volas_core::budget::vec_cap_bytes(&cols);
         let both = budget.report().reserved_bytes;
         let payload_bytes = (rows * std::mem::size_of::<f64>()) as u64;
-        assert!(both >= payload_bytes * 2, "expected both columns charged, got {both}");
+        assert!(
+            both >= payload_bytes * 2 + dir_bytes,
+            "expected both columns + dir charged, got {both}"
+        );
         let first = cols.remove(0);
         drop(first);
         let after_first = budget.report().reserved_bytes;
         assert_eq!(
-            after_first * 2,
-            both,
-            "dropping one column must release exactly its own storage (both={both}, after={after_first})"
+            (after_first - dir_bytes) * 2,
+            both - dir_bytes,
+            "dropping one column must release exactly its own storage (both={both}, after={after_first}, dir={dir_bytes})"
         );
         drop(cols);
+        drop(cols_hold);
         assert_eq!(budget.report().reserved_bytes, 0);
 
         // 3. Borrowed Series + owned array: only the owned column is charged to `budget`.
@@ -681,7 +686,7 @@ b = np.arange(256, dtype=np.float64)
             &mut mixed_budget,
         )
         .unwrap();
-        let (mut cols, _, credits) = crate::frame_budget::materialize_plans_in(
+        let (cols, _) = crate::frame_budget::materialize_plans_in(
             plans,
             index,
             None,
@@ -689,21 +694,24 @@ b = np.arange(256, dtype=np.float64)
             &mut mixed_budget,
         )
         .unwrap();
-        assert!(credits.is_empty());
-        let owned_only = mixed_budget.report().reserved_bytes;
+        let (mut cols, cols_hold) = cols.into_parts();
+        let mixed_dir_bytes = volas_core::budget::vec_cap_bytes(&cols);
+        let owned_only = mixed_budget.report().reserved_bytes - mixed_dir_bytes;
         assert_eq!(
             owned_only * 2,
-            both,
+            both - dir_bytes,
             "borrowed Series must not be charged to the serving budget"
         );
         let owned_col = cols.remove(1);
         drop(owned_col);
         assert_eq!(
             mixed_budget.report().reserved_bytes,
-            0,
-            "dropping the owned column must release all budget charges while borrowed column lives"
+            mixed_dir_bytes,
+            "dropping the owned column must release all column payload charges while borrowed column and directory live"
         );
         drop(cols);
+        drop(cols_hold);
+        assert_eq!(mixed_budget.report().reserved_bytes, 0);
     });
 }
 

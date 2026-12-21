@@ -13,7 +13,8 @@ use arrow_buffer::{i256, Buffer};
 use arrow_data::{layout, ArrayData, BufferSpec};
 use arrow_schema::DataType;
 use volas_core::budget::{
-    try_alloc_exact_vec, try_push_exact_vec, KeepAlive, LeaseBag, MemoryReservation,
+    try_alloc_exact_vec, try_push_exact_vec, vec_cap_bytes, KeepAlive, LeaseBag,
+    MemoryReservation,
 };
 use volas_core::{Result, VolasError};
 
@@ -84,13 +85,6 @@ fn role(dtype: &DataType) -> &'static str {
         DataType::Utf8View => "views",
         _ => "values",
     }
-}
-
-#[inline]
-fn vec_cap_bytes<T>(vec: &Vec<T>) -> u64 {
-    (vec.capacity() as u128)
-        .saturating_mul(size_of::<T>() as u128)
-        .min(u64::MAX as u128) as u64
 }
 
 /// Realigned `ArrayData` paired with the fallible AR7 keepalives owning its

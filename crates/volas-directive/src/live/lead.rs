@@ -62,30 +62,6 @@ impl<'a> HistoryCompat<'a> {
     }
 }
 
-/// Exact payload byte demand for joining `segments` into one column (used for upfront preflight).
-pub(super) fn join_segments_bytes(segments: &[ColumnSegment<'_>]) -> Result<u128> {
-    let spec = Column::plan_join_segments(segments, DType::F64)?;
-    let n = spec.total_len as u128;
-    let elem_bytes: u128 = match spec.dtype {
-        DType::F64 | DType::I64 | DType::Datetime => n.saturating_mul(8),
-        DType::F32 | DType::I32 => n.saturating_mul(4),
-        DType::Bool => n,
-        DType::Utf8 => {
-            let offsets = (spec.total_len as u128)
-                .saturating_add(1)
-                .saturating_mul(std::mem::size_of::<usize>() as u128);
-            let payload = spec.str_payload;
-            offsets.saturating_add(payload)
-        }
-    };
-    let validity_bytes: u128 = if spec.has_nulls {
-        u128::from(spec.total_len.div_ceil(8) as u64)
-    } else {
-        0
-    };
-    Ok(elem_bytes.saturating_add(validity_bytes))
-}
-
 fn join_missing_and_slice_funded(
     missing: usize,
     col: &Column,
@@ -218,9 +194,10 @@ impl Lead {
         let mut total_bytes = 0u128;
         for name in names {
             if let Some(col) = columns.get(name.as_str()) {
-                total_bytes = total_bytes.saturating_add(join_segments_bytes(&[
-                    ColumnSegment::Slice(col, self.from..self.to),
-                ])?);
+                total_bytes = total_bytes.saturating_add(Column::join_segments_bytes(
+                    &[ColumnSegment::Slice(col, self.from..self.to)],
+                    col.dtype(),
+                )?);
             }
         }
         let mut preflight = budget.try_reserve(total_bytes, "lead export bytes")?;
@@ -229,10 +206,10 @@ impl Lead {
         let mut col_res = budget.try_reserve(0, "lead export bytes")?;
         for name in names {
             if let Some(col) = columns.get(name.as_str()) {
-                let col_bytes = join_segments_bytes(&[ColumnSegment::Slice(
-                    col,
-                    self.from..self.to,
-                )])?
+                let col_bytes = Column::join_segments_bytes(
+                    &[ColumnSegment::Slice(col, self.from..self.to)],
+                    col.dtype(),
+                )?
                 .min(u64::MAX as u128) as u64;
                 preflight.shrink(col_bytes);
                 let sliced = col.slice_funded(self.from, self.to, 0, &mut col_res)?;
@@ -324,17 +301,21 @@ impl Lead {
         }
         let mut total_bytes = 0u128;
         for (_, col) in src_columns.iter() {
-            total_bytes = total_bytes.saturating_add(join_segments_bytes(&[
-                ColumnSegment::Slice(col, start..self.to),
-            ])?);
+            total_bytes = total_bytes.saturating_add(Column::join_segments_bytes(
+                &[ColumnSegment::Slice(col, start..self.to)],
+                col.dtype(),
+            )?);
         }
         let mut preflight = budget.try_reserve(total_bytes, "lead trim bytes")?;
         let mut map =
             ReservationHashMap::try_with_capacity(src_columns.len(), budget, "lead trim bytes")?;
         let mut col_res = budget.try_reserve(0, "lead trim bytes")?;
         for (name, col) in src_columns.iter() {
-            let col_bytes = join_segments_bytes(&[ColumnSegment::Slice(col, start..self.to)])?
-                .min(u64::MAX as u128) as u64;
+            let col_bytes = Column::join_segments_bytes(
+                &[ColumnSegment::Slice(col, start..self.to)],
+                col.dtype(),
+            )?
+            .min(u64::MAX as u128) as u64;
             preflight.shrink(col_bytes);
             let sliced = col.slice_funded(start, self.to, 0, &mut col_res)?;
             map.try_insert(name.clone(), sliced)?;
@@ -384,22 +365,28 @@ impl Lead {
                 existing.and_then(|l| l.column(name)),
                 from_frame,
             ) {
-                (0, _, f) => join_segments_bytes(&[ColumnSegment::Slice(
-                    col,
-                    frame_start..frame_start + f,
-                )])?,
-                (e, Some(prev), 0) => join_segments_bytes(&[ColumnSegment::Slice(
-                    prev,
-                    existing_start..existing_start + e,
-                )])?,
-                (e, Some(prev), f) => join_segments_bytes(&[
-                    ColumnSegment::Slice(prev, existing_start..existing_start + e),
-                    ColumnSegment::Slice(col, frame_start..frame_start + f),
-                ])?,
-                (e, None, f) => join_segments_bytes(&[
-                    ColumnSegment::Missing(e),
-                    ColumnSegment::Slice(col, frame_start..frame_start + f),
-                ])?,
+                (0, _, f) => Column::join_segments_bytes(
+                    &[ColumnSegment::Slice(col, frame_start..frame_start + f)],
+                    col.dtype(),
+                )?,
+                (e, Some(prev), 0) => Column::join_segments_bytes(
+                    &[ColumnSegment::Slice(prev, existing_start..existing_start + e)],
+                    prev.dtype(),
+                )?,
+                (e, Some(prev), f) => Column::join_segments_bytes(
+                    &[
+                        ColumnSegment::Slice(prev, existing_start..existing_start + e),
+                        ColumnSegment::Slice(col, frame_start..frame_start + f),
+                    ],
+                    col.dtype(),
+                )?,
+                (e, None, f) => Column::join_segments_bytes(
+                    &[
+                        ColumnSegment::Missing(e),
+                        ColumnSegment::Slice(col, frame_start..frame_start + f),
+                    ],
+                    col.dtype(),
+                )?,
             };
             total = total.saturating_add(col_bytes);
         }
@@ -510,28 +497,31 @@ impl Lead {
                 from_frame,
             ) {
                 (0, _, f) => {
-                    let b = join_segments_bytes(&[ColumnSegment::Slice(
-                        col,
-                        frame_start..frame_start + f,
-                    )])?
+                    let b = Column::join_segments_bytes(
+                        &[ColumnSegment::Slice(col, frame_start..frame_start + f)],
+                        col.dtype(),
+                    )?
                     .min(u64::MAX as u128) as u64;
                     preflight.shrink(b);
                     col.slice_funded(frame_start, frame_start + f, 0, &mut col_res)?
                 }
                 (e, Some(prev), 0) => {
-                    let b = join_segments_bytes(&[ColumnSegment::Slice(
-                        prev,
-                        existing_start..existing_start + e,
-                    )])?
+                    let b = Column::join_segments_bytes(
+                        &[ColumnSegment::Slice(prev, existing_start..existing_start + e)],
+                        prev.dtype(),
+                    )?
                     .min(u64::MAX as u128) as u64;
                     preflight.shrink(b);
                     prev.slice_funded(existing_start, existing_start + e, 0, &mut col_res)?
                 }
                 (e, Some(prev), f) => {
-                    let b = join_segments_bytes(&[
-                        ColumnSegment::Slice(prev, existing_start..existing_start + e),
-                        ColumnSegment::Slice(col, frame_start..frame_start + f),
-                    ])?
+                    let b = Column::join_segments_bytes(
+                        &[
+                            ColumnSegment::Slice(prev, existing_start..existing_start + e),
+                            ColumnSegment::Slice(col, frame_start..frame_start + f),
+                        ],
+                        col.dtype(),
+                    )?
                     .min(u64::MAX as u128) as u64;
                     preflight.shrink(b);
                     Column::join_segments_funded(
@@ -544,10 +534,13 @@ impl Lead {
                     )?
                 }
                 (e, None, f) => {
-                    let b = join_segments_bytes(&[
-                        ColumnSegment::Missing(e),
-                        ColumnSegment::Slice(col, frame_start..frame_start + f),
-                    ])?
+                    let b = Column::join_segments_bytes(
+                        &[
+                            ColumnSegment::Missing(e),
+                            ColumnSegment::Slice(col, frame_start..frame_start + f),
+                        ],
+                        col.dtype(),
+                    )?
                     .min(u64::MAX as u128) as u64;
                     preflight.shrink(b);
                     join_missing_and_slice_funded(e, col, frame_start, frame_start + f, budget)?
@@ -639,14 +632,20 @@ pub(crate) fn lead_frame_prefix_in(
             continue;
         }
         let col_bytes = match lead_ref.and_then(|l| l.column(name)) {
-            Some(prev) => join_segments_bytes(&[
-                ColumnSegment::Slice(prev, lead_from..lead_to),
-                ColumnSegment::Slice(col, 0..take_rows),
-            ])?,
-            None => join_segments_bytes(&[
-                ColumnSegment::Missing(lead_len),
-                ColumnSegment::Slice(col, 0..take_rows),
-            ])?,
+            Some(prev) => Column::join_segments_bytes(
+                &[
+                    ColumnSegment::Slice(prev, lead_from..lead_to),
+                    ColumnSegment::Slice(col, 0..take_rows),
+                ],
+                col.dtype(),
+            )?,
+            None => Column::join_segments_bytes(
+                &[
+                    ColumnSegment::Missing(lead_len),
+                    ColumnSegment::Slice(col, 0..take_rows),
+                ],
+                col.dtype(),
+            )?,
         };
         total_col_bytes = total_col_bytes.saturating_add(col_bytes);
     }
@@ -671,10 +670,13 @@ pub(crate) fn lead_frame_prefix_in(
         }
         let joined = match lead_ref.and_then(|l| l.column(name)) {
             Some(prev) => {
-                let b = join_segments_bytes(&[
-                    ColumnSegment::Slice(prev, lead_from..lead_to),
-                    ColumnSegment::Slice(col, 0..take_rows),
-                ])?
+                let b = Column::join_segments_bytes(
+                    &[
+                        ColumnSegment::Slice(prev, lead_from..lead_to),
+                        ColumnSegment::Slice(col, 0..take_rows),
+                    ],
+                    col.dtype(),
+                )?
                 .min(u64::MAX as u128) as u64;
                 preflight.shrink(b);
                 Column::join_segments_funded(
@@ -684,10 +686,13 @@ pub(crate) fn lead_frame_prefix_in(
                 )?
             }
             None => {
-                let b = join_segments_bytes(&[
-                    ColumnSegment::Missing(lead_len),
-                    ColumnSegment::Slice(col, 0..take_rows),
-                ])?
+                let b = Column::join_segments_bytes(
+                    &[
+                        ColumnSegment::Missing(lead_len),
+                        ColumnSegment::Slice(col, 0..take_rows),
+                    ],
+                    col.dtype(),
+                )?
                 .min(u64::MAX as u128) as u64;
                 preflight.shrink(b);
                 join_missing_and_slice_funded(lead_len, col, 0, take_rows, budget)?
@@ -836,7 +841,6 @@ impl LiveFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::join_segments_bytes;
     use volas_core::budget::MemoryBudget;
     use volas_core::column::ColumnSegment;
     use volas_core::{Column, VolasError};
@@ -851,7 +855,10 @@ mod tests {
 
         let exact_total: u64 = src
             .iter()
-            .map(|col| join_segments_bytes(&[ColumnSegment::Slice(col, 0..rows)]).unwrap() as u64)
+            .map(|col| {
+                Column::join_segments_bytes(&[ColumnSegment::Slice(col, 0..rows)], col.dtype())
+                    .unwrap() as u64
+            })
             .sum();
         assert_eq!(exact_total, (k * rows * std::mem::size_of::<f64>()) as u64);
 

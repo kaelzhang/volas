@@ -18,7 +18,7 @@ use crate::error::{Result, VolasError};
 mod funded;
 mod selection;
 #[doc(hidden)]
-pub use funded::FundedValidityBuilder;
+pub use funded::{set_bit_range, FundedValidityBuilder};
 
 /// A packed validity mask: 1 bit per element, **set = present (valid)**, clear =
 /// missing (`volas.NA`). Bits are stored LSB-first in `u64` words; bits beyond

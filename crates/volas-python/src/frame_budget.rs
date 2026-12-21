@@ -10,6 +10,7 @@ use volas_core::budget::{capacity_overflow, try_alloc_exact_vec, MemoryBudget, M
 use volas_core::column::CastPlan;
 use volas_core::{CastTarget, Column, DType, FloatNaNMode};
 
+use crate::frame_derive::HeldVec;
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared, ColumnBudget, ColumnPlan, Inspected,
     PyColumnPlan,
@@ -469,7 +470,7 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     cast: Option<CastTarget<'_>>,
     names: &[String],
     budget: &mut MemoryBudget,
-) -> PyResult<(Vec<Column>, Option<Column>, Vec<MemoryReservation>)> {
+) -> PyResult<(HeldVec<Column>, Option<Column>)> {
     if let Some(index) = &index {
         index.budget().check_index()?;
     }
@@ -535,8 +536,14 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     })();
     match build_result {
         Ok(labels) => {
-            drop(envelope);
-            Ok((cols, labels, Vec::new()))
+            let cols_bytes = u128::from(volas_core::budget::vec_cap_bytes(&cols));
+            if let Err(err) = envelope.try_resize(cols_bytes, STORAGE) {
+                drop(cols);
+                drop(envelope);
+                return Err(pyerr(err));
+            }
+            let held_cols = HeldVec::try_from_reservation(cols, envelope).map_err(pyerr)?;
+            Ok((held_cols, labels))
         }
         Err(err) => {
             drop(cols);
@@ -677,7 +684,7 @@ else:
                 assert!(error.is_instance_of::<PyMemoryError>(py));
                 assert_eq!(cap.report().reserved_bytes, 0);
                 let mut budget = MemoryBudget::tracked();
-                let (cols, _, _credits) = build(source, Some(target), &mut budget).unwrap();
+                let (cols, _) = build(source, Some(target), &mut budget).unwrap();
                 let dates = cols[0].astype_funded(target, &budget).unwrap();
                 assert_eq!(dates.dtype(), DType::Datetime);
                 assert_eq!(dates.has_missing(), missing);
@@ -688,7 +695,7 @@ else:
                 let error = build(source.clone(), None, &mut cap).err().unwrap();
                 assert!(error.is_instance_of::<PyMemoryError>(py));
                 assert_eq!(cap.report().reserved_bytes, 0);
-                let (cols, _, _credits) =
+                let (cols, _) =
                     build(source, None, &mut MemoryBudget::tracked()).unwrap();
                 assert_eq!(cols[0].len(), 1024);
                 assert!(!cols[0].is_valid(0));
@@ -810,13 +817,16 @@ seq = CustomSeq(256)
                 live_between_phases >= (256 * crate::sequence::LIST_SLOT) as u64,
                 "sequence held reservation must remain continuously live between plan_in and materialize_plans_in, got {live_between_phases}"
             );
-            let (cols, _, credits) =
+            let (cols, _) =
                 materialize_plans_in(plans, index, None, &names, &mut budget).unwrap();
-            assert!(credits.is_empty());
             assert_eq!(cols.len(), 1);
             assert_eq!(cols[0].len(), 256);
-            assert_eq!(budget.report().reserved_bytes, (256 * 8) as u64);
+            let (cols, cols_hold) = cols.into_parts();
+            let dir_bytes = volas_core::budget::vec_cap_bytes(&cols);
+            assert!(dir_bytes >= std::mem::size_of::<Column>() as u64);
+            assert_eq!(budget.report().reserved_bytes, (256 * 8) as u64 + dir_bytes);
             drop(cols);
+            drop(cols_hold);
             assert_eq!(budget.report().reserved_bytes, 0);
         });
     }

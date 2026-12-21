@@ -449,8 +449,8 @@ pub(crate) fn preflight_cast_columns<'a>(
         drop(preflight);
     }
     if any_utf8_target {
-        let mut cache: [Option<(ColumnIdentity, DType, u128)>; 8] = [None; 8];
-        let mut cache_len = 0usize;
+        let mut cache =
+            crate::frame_transform::SmallCache::<(ColumnIdentity, DType), u128, 8>::new();
         let mut exact_floor = 0u128;
         for (pos, target) in targets {
             let col = &base.columns()[pos];
@@ -463,17 +463,10 @@ pub(crate) fn preflight_cast_columns<'a>(
             {
                 continue;
             }
-            let id = col.storage_identity();
-            let col_bytes = if let Some(&(_, _, cached)) = cache[..cache_len]
-                .iter()
-                .flatten()
-                .find(|(cid, cdst, _)| *cid == id && *cdst == dst)
-            {
-                cached
-            } else {
-                let bytes = if dst == DType::Utf8 {
+            let col_bytes = cache.try_get_or_insert((col.storage_identity(), dst), || {
+                if dst == DType::Utf8 {
                     let offsets = (col.len() as u128).saturating_add(1).saturating_mul(8);
-                    offsets.saturating_add(col.utf8_cast_payload_bytes() as u128)
+                    Ok(offsets.saturating_add(col.utf8_cast_payload_bytes() as u128))
                 } else {
                     volas_core::column::CastPlan::for_layout_bytes(
                         col.dtype(),
@@ -481,14 +474,9 @@ pub(crate) fn preflight_cast_columns<'a>(
                         false,
                         target,
                     )
-                    .map_err(pyerr)?
-                };
-                if cache_len < cache.len() {
-                    cache[cache_len] = Some((id, dst, bytes));
-                    cache_len += 1;
+                    .map_err(pyerr)
                 }
-                bytes
-            };
+            })?;
             exact_floor = exact_floor.saturating_add(col_bytes);
         }
         if exact_floor > 0 {

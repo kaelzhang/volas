@@ -14,6 +14,58 @@ use crate::frame_window::{PyEwmFrame, PyExpandingFrame, PyRollingFrame};
 use crate::series_support::FillScalar;
 use crate::series_transform::{replacement_key, ReplacedCells};
 
+/// Fixed-capacity stack cache keyed by small `Copy` column identities so wide
+/// frames with repeated shared columns compute per-column sizing once per
+/// distinct backing column.
+pub(crate) struct SmallCache<K: Copy + PartialEq, V: Copy, const N: usize> {
+    entries: [Option<(K, V)>; N],
+    len: usize,
+}
+
+impl<K: Copy + PartialEq, V: Copy, const N: usize> SmallCache<K, V, N> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: [None; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_or_insert(&mut self, key: K, compute: impl FnOnce() -> V) -> V {
+        for &(k, v) in self.entries[..self.len].iter().flatten() {
+            if k == key {
+                return v;
+            }
+        }
+        let value = compute();
+        if self.len < N {
+            self.entries[self.len] = Some((key, value));
+            self.len += 1;
+        }
+        value
+    }
+
+    #[inline]
+    pub(crate) fn try_get_or_insert<E>(
+        &mut self,
+        key: K,
+        compute: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        for &(k, v) in self.entries[..self.len].iter().flatten() {
+            if k == key {
+                return Ok(v);
+            }
+        }
+        let value = compute()?;
+        if self.len < N {
+            self.entries[self.len] = Some((key, value));
+            self.len += 1;
+        }
+        Ok(value)
+    }
+}
+
 /// Fixed-width element size in bytes (`0` for variable-width `Utf8`).
 #[inline]
 pub(crate) fn fixed_dtype_bytes(dtype: DType) -> u128 {
@@ -94,41 +146,6 @@ pub(crate) fn apply_column_res_op_with_floors(
     cells_funded(df, cols, cols_hold, budget)
 }
 
-/// Exact output byte floor for a `Str` column under cumulative `Min` / `Max`.
-fn cumulative_str_output_bytes(
-    col: &Column,
-    want_max: bool,
-    options: volas_core::ReductionOptions,
-) -> u128 {
-    let rows = col.len();
-    let offsets = (rows as u128).saturating_add(1).saturating_mul(8);
-    let ColumnView::Str(values, valid) = col.view() else {
-        return offsets;
-    };
-    let mut valid_count = 0usize;
-    let mut seen_missing = false;
-    let mut best: Option<&str> = None;
-    let mut payload = 0u128;
-    for row in 0..rows {
-        if valid.is_valid(row) {
-            valid_count += 1;
-            let cur = values.get(row);
-            let chosen = match best {
-                None => cur,
-                Some(prev) if (want_max && cur > prev) || (!want_max && cur < prev) => cur,
-                Some(prev) => prev,
-            };
-            best = Some(chosen);
-            if valid_count >= options.min_count && (options.skipna || !seen_missing) {
-                payload = payload.saturating_add(chosen.len() as u128);
-            }
-        } else {
-            seen_missing = true;
-        }
-    }
-    offsets.saturating_add(payload)
-}
-
 #[pymethods]
 impl PyDataFrame {
 
@@ -171,8 +188,7 @@ impl PyDataFrame {
             let mut floors_res = budget.try_reserve(0, role).map_err(pyerr)?;
             let mut floors =
                 try_alloc_exact_vec::<u128>(df.width(), &mut floors_res, role).map_err(pyerr)?;
-            let mut floor_cache: [Option<(ColumnIdentity, u128)>; 8] = [None; 8];
-            let mut floor_cache_len = 0usize;
+            let mut floor_cache = SmallCache::<ColumnIdentity, u128, 8>::new();
             for (col, old) in df.columns().iter().zip(olds.as_slice()) {
                 let key = old.as_ref().map(|cell| replacement_key(cell, 0));
                 let mut matched_any = false;
@@ -188,48 +204,7 @@ impl PyDataFrame {
                 let col_floor = if !matched_any {
                     0
                 } else {
-                    let id = col.storage_identity();
-                    if let Some(&(_, cached)) = floor_cache[..floor_cache_len]
-                        .iter()
-                        .flatten()
-                        .find(|(cid, _)| *cid == id)
-                    {
-                        cached
-                    } else {
-                        let computed = if let ColumnView::Str(sb, valid) = col.view() {
-                            let written = replaced.written(col.dtype(), &mut budget)?;
-                            let cell_valid = written.is_valid(0);
-                            let cell_len = match written.view() {
-                                ColumnView::Str(s, _) if cell_valid => s.get(0).len() as u128,
-                                _ => 0,
-                            };
-                            let key_ref = old.as_ref().map(|cell| replacement_key(cell, 0));
-                            let mut payload = 0u128;
-                            for i in 0..col.len() {
-                                let is_hit = key_ref
-                                    .as_ref()
-                                    .is_some_and(|k| replacement_key(col, i) == *k);
-                                let len = if is_hit {
-                                    cell_len
-                                } else if valid.is_valid(i) {
-                                    sb.get(i).len() as u128
-                                } else {
-                                    0
-                                };
-                                payload = payload.saturating_add(len);
-                            }
-                            ((col.len() as u128).saturating_add(1))
-                                .saturating_mul(8)
-                                .saturating_add(payload)
-                        } else {
-                            (col.len() as u128).saturating_mul(fixed_dtype_bytes(col.dtype()))
-                        };
-                        if floor_cache_len < floor_cache.len() {
-                            floor_cache[floor_cache_len] = Some((id, computed));
-                            floor_cache_len += 1;
-                        }
-                        computed
-                    }
+                    floor_cache.get_or_insert(col.storage_identity(), || plan.output_bytes())
                 };
                 floors.push(col_floor);
                 plans.push(plan);
@@ -423,28 +398,14 @@ impl PyDataFrame {
         let mut floors_res = budget.try_reserve(0, role).map_err(pyerr)?;
         let mut floors =
             try_alloc_exact_vec::<u128>(view.width(), &mut floors_res, role).map_err(pyerr)?;
-        let mut cache: [Option<(ColumnIdentity, u128)>; 8] = [None; 8];
-        let mut cache_len = 0usize;
+        let mut cache = SmallCache::<ColumnIdentity, u128, 8>::new();
         for c in view.columns() {
             let floor = if !c.has_missing() {
                 0
             } else {
-                let id = c.storage_identity();
-                if let Some(&(_, cached)) = cache[..cache_len]
-                    .iter()
-                    .flatten()
-                    .find(|(cid, _)| *cid == id)
-                {
-                    cached
-                } else {
-                    let computed =
-                        crate::series_support::select_output_bytes(c, keep, Some(&fill))?;
-                    if cache_len < cache.len() {
-                        cache[cache_len] = Some((id, computed));
-                        cache_len += 1;
-                    }
-                    computed
-                }
+                cache.try_get_or_insert(c.storage_identity(), || {
+                    crate::series_support::select_output_bytes(c, keep, Some(&fill))
+                })?
             };
             floors.push(floor);
         }
@@ -807,29 +768,15 @@ impl PyDataFrame {
             let meta_probe = budget.try_reserve(meta_floor, ROLE).map_err(pyerr)?;
             drop(meta_probe);
 
-            let want_max = operation == volas_core::Reduction::Max;
             let mut floors_res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
             let mut floors =
                 try_alloc_exact_vec::<u128>(df.width(), &mut floors_res, ROLE).map_err(pyerr)?;
-            let mut cache: [Option<(ColumnIdentity, u128)>; 8] = [None; 8];
-            let mut cache_len = 0usize;
+            let mut cache = SmallCache::<ColumnIdentity, u128, 8>::new();
             for col in df.columns() {
                 let col_bytes = if col.dtype() == DType::Utf8 {
-                    let id = col.storage_identity();
-                    if let Some(&(_, cached)) = cache[..cache_len]
-                        .iter()
-                        .flatten()
-                        .find(|(cid, _)| *cid == id)
-                    {
-                        cached
-                    } else {
-                        let computed = cumulative_str_output_bytes(col, want_max, options);
-                        if cache_len < cache.len() {
-                            cache[cache_len] = Some((id, computed));
-                            cache_len += 1;
-                        }
-                        computed
-                    }
+                    cache.get_or_insert(col.storage_identity(), || {
+                        col.cumulative_reduce_output_bytes(operation, options)
+                    })
                 } else {
                     fixed_floor(col)
                 };

@@ -1,13 +1,7 @@
 //! AR7 quantized-reservation reduction, cumulative reduction, selection
 //! aggregation, and grouped [`FoldPlan`] execution kernels.
 
-use std::cmp::Ordering;
-
-use volas_numeric::{
-    exact::SliceSum,
-    moments::{self, Dispersion},
-    product::ScaledProduct,
-};
+use volas_numeric::{exact::SliceSum, moments, product::ScaledProduct};
 
 use crate::budget::{
     capacity_overflow, try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec,
@@ -24,8 +18,9 @@ use super::funded::{drop_and_shrink_vec, finish_str_vecs, finish_vec_buffer};
 use super::groups::FoldPlan;
 use super::kernels::compare_numeric;
 use super::reduce::{
-    as_f64, check_operation, classify, classify_row, result_dtype, sum_workspace, FoldAccumulator,
-    Participation, Row,
+    accumulate_integer_term, as_f64, check_operation, classify, classify_row, eval_moment_funded,
+    eval_order_stat_in_place, finish_integer_reduction, result_dtype, sum_workspace,
+    FoldAccumulator, Participation, Row,
 };
 use super::{Column, ColumnValues};
 
@@ -108,37 +103,10 @@ impl Column {
                 for row in 0..self.len() {
                     let v = self.numeric_scalar_at(row)?;
                     if matches!(classify(v, policy), Row::Value | Row::Infinite) {
-                        let term = match v {
-                            Scalar::I64(x) => i128::from(x),
-                            Scalar::I32(x) => i128::from(x),
-                            Scalar::Bool(x) => i128::from(x),
-                            _ => unreachable!(),
-                        };
-                        if reduction == Reduction::Sum {
-                            acc = acc.and_then(|c| c.checked_add(term));
-                        } else if term == 0 {
-                            zero = true;
-                        } else if !zero {
-                            acc = acc.and_then(|c| c.checked_mul(term));
-                        }
+                        accumulate_integer_term(reduction, v, &mut acc, &mut zero);
                     }
                 }
-                let wide = if reduction == Reduction::Prod && zero {
-                    0i128
-                } else {
-                    acc.ok_or_else(|| crate::numeric::overflow(dtype, "reduction"))?
-                };
-                if dtype == DType::I32 {
-                    Ok(Scalar::I32(
-                        i32::try_from(wide)
-                            .map_err(|_| crate::numeric::overflow(dtype, "reduction"))?,
-                    ))
-                } else {
-                    Ok(Scalar::I64(
-                        i64::try_from(wide)
-                            .map_err(|_| crate::numeric::overflow(dtype, "reduction"))?,
-                    ))
-                }
+                finish_integer_reduction(reduction, dtype, acc, zero)
             }
             Reduction::Min | Reduction::Max => {
                 let op = if reduction == Reduction::Max { CmpOp::Gt } else { CmpOp::Lt };
@@ -169,56 +137,11 @@ impl Column {
                         }
                     }
                 }
-                let stat_res: Result<f64> = (|| {
-                    Ok(match reduction {
-                        Reduction::Mean => moments::mean(&values),
-                        Reduction::Var { ddof } => {
-                            let spill = budget.try_spill_budget("reduction moment spill")?;
-                            moments::try_dispersion(&values, ddof, Dispersion::Variance, &spill)
-                                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
-                        }
-                        Reduction::Std { ddof } => {
-                            let spill = budget.try_spill_budget("reduction moment spill")?;
-                            moments::try_dispersion(
-                                &values,
-                                ddof,
-                                Dispersion::StandardDeviation,
-                                &spill,
-                            )
-                            .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
-                        }
-                        Reduction::Sem { ddof } => {
-                            let spill = budget.try_spill_budget("reduction moment spill")?;
-                            moments::try_dispersion(
-                                &values,
-                                ddof,
-                                Dispersion::StandardError,
-                                &spill,
-                            )
-                            .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
-                        }
-                        Reduction::Skew => {
-                            let spill = budget.try_spill_budget("reduction moment spill")?;
-                            moments::try_skew(&values, &spill)
-                                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
-                        }
-                        Reduction::Kurt => {
-                            let spill = budget.try_spill_budget("reduction moment spill")?;
-                            moments::try_kurt(&values, &spill)
-                                .map_err(|_| budget.spill_refusal_error("reduction moment spill"))?
-                        }
-                        Reduction::Quantile { q, interpolation } => {
-                            values.sort_unstable_by(f64::total_cmp);
-                            interpolation.project_sorted(count, q, |rank| values[rank])
-                        }
-                        Reduction::Median => {
-                            values
-                                .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                            moments::sorted_median(&values)
-                        }
-                        _ => unreachable!(),
-                    })
-                })();
+                let stat_res: Result<f64> = match eval_moment_funded(reduction, &values, budget) {
+                    Ok(Some(stat)) => Ok(stat),
+                    Ok(None) => Ok(eval_order_stat_in_place(reduction, &mut values)),
+                    Err(err) => Err(err),
+                };
                 drop_and_shrink_vec(values, &mut res);
                 let stat = stat_res?;
                 Ok(if dtype == DType::F32 {

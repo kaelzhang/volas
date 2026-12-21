@@ -36,7 +36,8 @@ mod series;
 mod stats;
 mod strbuf;
 pub mod tz;
-mod validity;
+#[doc(hidden)]
+pub mod validity;
 
 pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
@@ -57,6 +58,8 @@ pub use volas_numeric::QuantileMethod;
 pub use column::selection::Replacement;
 pub use missing::{FloatFacts, FloatNaNMode, NanPolicy};
 pub use numeric::{binary_supertype, fits, Numeric};
+#[doc(hidden)]
+pub use validity::set_bit_range;
 pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
 pub use dataframe::{CellWrite, DataFrame, DuplicateKeep, SliceMode, StagedCellWrites};
 pub use dtype::DType;

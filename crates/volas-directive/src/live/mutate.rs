@@ -11,67 +11,6 @@ use volas_core::{CellWrite, Column, DataFrame, Result, SliceMode, VolasError};
 use super::transaction::FrameTransaction;
 use super::{LiveConflict, LiveFrame, ServiceError, StaleCause};
 
-fn admit_append_rows_funded<'a>(
-    target: &DataFrame,
-    rows: &'a DataFrame,
-    from: usize,
-    shown: usize,
-    budget: &MemoryBudget,
-) -> Result<(Cow<'a, DataFrame>, bool)> {
-    let leads =
-        rows.width() <= target.width() && target.names()[..rows.width()] == rows.names()[..];
-    let mut extra = None;
-    let mut convert = false;
-    for (k, (name, col)) in rows.names().iter().zip(rows.columns()).enumerate() {
-        let dst = if leads {
-            Some(k)
-        } else {
-            target.column_pos(name)
-        };
-        let Some(dst) = dst else {
-            extra.get_or_insert(name);
-            continue;
-        };
-        convert |= col.dtype() != target.columns()[dst].dtype();
-    }
-    if let Some(name) = extra {
-        return Err(VolasError::Value(format!(
-            "append: column {name:?} is not in the target frame — appended rows must \
-             not introduce a new column (a missing column is NA-padded; an extra one \
-             is rejected so data is never silently dropped)"
-        )));
-    }
-    // Validate index compatibility and window bounds before converting columns.
-    let _ = target
-        .index()
-        .admit_input(rows.index())?
-        .row_plan(from, shown)?;
-    if !convert {
-        return Ok((Cow::Borrowed(rows), leads));
-    }
-    let mut res = budget.try_reserve(0, "converted row columns")?;
-    let mut columns =
-        try_alloc_exact_vec::<Column>(rows.width(), &mut res, "converted row columns")?;
-    for (name, col) in rows.names().iter().zip(rows.columns()) {
-        let target_dtype = target.columns()[target.require_column_pos(name)?].dtype();
-        columns.push(if col.dtype() == target_dtype {
-            col.clone()
-        } else {
-            col.convert_lossless_funded(target_dtype, budget)
-                .map_err(|e| e.with_column(name))?
-        });
-    }
-    let cols_bytes = (columns.capacity() as u128)
-        .saturating_mul(std::mem::size_of::<Column>() as u128)
-        .min(u64::MAX as u128) as u64;
-    let cols_hold = res
-        .carve_retained(cols_bytes, "converted row columns")?
-        .into_hold()?;
-    let converted = rows.same_schema_funded(columns, cols_hold, rows.index().clone(), budget)?;
-    drop(res);
-    Ok((Cow::Owned(converted), leads))
-}
-
 impl LiveFrame {
     /// Return a pure tabular view of this frame's data columns only (borrowed when
     /// no computed columns are cached).
@@ -369,7 +308,8 @@ impl LiveFrame {
             None => (0, 0),
         };
         let (admitted_rows, leads) =
-            admit_append_rows_funded(&self.frame, rows, from, shown, budget)?;
+            self.frame
+                .admit_append_rows_funded(rows, from, shown, budget)?;
         let plan = self
             .frame
             .index()

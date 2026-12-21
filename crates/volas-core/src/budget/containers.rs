@@ -17,7 +17,59 @@ use super::refcount::StateShare;
 use crate::seeded_hash::SeededHashBuilder;
 use crate::{Result, VolasError};
 
-use super::ledger::{MemoryBudget, MemoryReservation};
+use super::ledger::{MemoryBudget, MemoryHold, MemoryReservation};
+
+/// Exact byte size of `cap` elements of `T`, saturating to `u64::MAX`.
+#[doc(hidden)]
+#[inline]
+pub fn exact_array_bytes<T>(cap: usize) -> u64 {
+    (cap as u128)
+        .saturating_mul(std::mem::size_of::<T>() as u128)
+        .min(u64::MAX as u128) as u64
+}
+
+/// Exact byte capacity of `vec`'s backing allocation (`vec.capacity() * size_of::<T>()`).
+#[doc(hidden)]
+#[inline]
+pub fn vec_cap_bytes<T>(vec: &Vec<T>) -> u64 {
+    exact_array_bytes::<T>(vec.capacity())
+}
+
+/// Allocate an exact-capacity `Vec<T>` whose `cap * size_of::<T>()` bytes are
+/// already admitted on a live [`MemoryReservation`] (AR7 §2.3, §6.3).
+#[doc(hidden)]
+pub fn alloc_pre_funded_vec<T>(cap: usize, role: &'static str) -> Result<Vec<T>> {
+    if cap == 0 || size_of::<T>() == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = Layout::array::<T>(cap).map_err(|_| capacity_overflow(role))?;
+    #[cfg(test)]
+    if should_fail_alloc_vec() {
+        return Err(VolasError::allocator_failure(cap, role));
+    }
+    // SAFETY: `layout.size() > 0` because `cap > 0` and `size_of::<T>() > 0`.
+    let raw = unsafe { alloc(layout) }.cast::<T>();
+    if raw.is_null() {
+        return Err(VolasError::allocator_failure(cap, role));
+    }
+    // SAFETY: `raw` was allocated by the global allocator with `Layout::array::<T>(cap)`.
+    Ok(unsafe { Vec::from_raw_parts(raw, 0, cap) })
+}
+
+/// Carve a retained [`MemoryHold`] matching `vec`'s backing capacity from `res`.
+#[doc(hidden)]
+#[inline]
+pub fn carve_vec_hold<T>(
+    vec: &Vec<T>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<MemoryHold> {
+    let bytes = exact_array_bytes::<T>(vec.capacity());
+    if bytes == 0 {
+        return Ok(MemoryHold::empty());
+    }
+    res.carve_retained(bytes, role)?.into_hold()
+}
 
 #[inline]
 fn checked_array_bytes<T>(cap: usize, role: &str) -> Result<u128> {
@@ -36,22 +88,15 @@ pub fn try_alloc_exact_vec<T>(
     if cap == 0 || size_of::<T>() == 0 {
         return Ok(Vec::new());
     }
-    let layout = Layout::array::<T>(cap).map_err(|_| capacity_overflow(role))?;
-    let bytes = layout.size() as u128;
+    let bytes = checked_array_bytes::<T>(cap, role)?;
     res.try_grow(bytes, role)?;
-    #[cfg(test)]
-    if should_fail_alloc_vec() {
-        res.shrink(layout.size() as u64);
-        return Err(VolasError::allocator_failure(cap, role));
+    match alloc_pre_funded_vec::<T>(cap, role) {
+        Ok(vec) => Ok(vec),
+        Err(err) => {
+            res.shrink(bytes as u64);
+            Err(err)
+        }
     }
-    // SAFETY: `layout.size() > 0` because `cap > 0` and `size_of::<T>() > 0`.
-    let raw = unsafe { alloc(layout) }.cast::<T>();
-    if raw.is_null() {
-        res.shrink(layout.size() as u64);
-        return Err(VolasError::allocator_failure(cap, role));
-    }
-    // SAFETY: `raw` was allocated by the global allocator with `Layout::array::<T>(cap)`.
-    Ok(unsafe { Vec::from_raw_parts(raw, 0, cap) })
 }
 
 /// Grow `vec` to exact capacity `new_cap`, admitting the replacement buffer

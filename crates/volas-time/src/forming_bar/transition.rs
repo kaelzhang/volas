@@ -3,16 +3,19 @@
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use volas_core::budget::{capacity_overflow, LeaseBag, MemoryBudget};
+use volas_core::budget::{LeaseBag, MemoryBudget};
+use volas_core::column::ColumnSegment;
 use volas_core::dataframe::PreparedRowAppendFunded;
-use volas_core::{ColumnView, CombineOp, DataFrame, InstantNs, Result, SliceMode, Tz, VolasError};
+use volas_core::{
+    Column, ColumnView, CombineOp, DataFrame, InstantNs, Result, SliceMode, Tz, VolasError,
+};
 
 use crate::agg::AggSpec;
 use crate::error::TimeError;
 use crate::fold_input::single_row_slice;
 use crate::fold_plan::{
-    check_column_i64, checked_add_bytes, checked_array_bytes, own_slice, own_slice_bytes,
-    own_slice_funded, row_positions, slice_rows_admitted_funded, CheckI64, ROLE,
+    check_column_i64, checked_add_bytes, own_slice, own_slice_bytes, own_slice_funded,
+    row_positions, slice_rows_admitted_funded, CheckI64, ROLE,
 };
 use crate::time_frame::require_datetime;
 
@@ -137,7 +140,7 @@ impl FormingBar {
                 tz,
                 index_name,
             } => {
-                let (timestamps, zone) = self.validate_fine_batch(fine, tz, budget)?;
+                let (timestamps, zone) = self.validate_fine_batch(fine, tz)?;
                 if timestamps.is_empty() {
                     self.transition(None, None, false)
                 } else {
@@ -561,46 +564,19 @@ fn same_period_replaces_floor(
     } else {
         bars.height()
     };
-    let final_rows = kept_bars
-        .checked_add(1)
-        .ok_or_else(|| capacity_overflow(ROLE))?;
     let mut total = 0u128;
     for (name, (b_col, r_col)) in bars
         .names()
         .iter()
         .zip(bars.columns().iter().zip(run.columns()))
     {
-        let next_col = match (b_col.view(), r_col.view()) {
-            (ColumnView::Str(b_sb, _), ColumnView::Str(r_sb, _)) => {
-                let b_off = checked_array_bytes::<i64>(
-                    kept_bars
-                        .checked_add(1)
-                        .ok_or_else(|| capacity_overflow(ROLE))?,
-                    ROLE,
-                )?;
-                let b_payload = b_sb.slice_bytes(0, kept_bars).saturating_sub(b_off);
-                let r_payload = if r_col.is_valid(0) {
-                    r_sb.slice_bytes(0, 1).saturating_sub(16)
-                } else {
-                    0
-                };
-                let off = checked_array_bytes::<i64>(
-                    final_rows
-                        .checked_add(1)
-                        .ok_or_else(|| capacity_overflow(ROLE))?,
-                    ROLE,
-                )?;
-                checked_add_bytes(off, checked_add_bytes(b_payload, r_payload, ROLE)?, ROLE)?
-            }
-            (ColumnView::F64(_, _), _) => checked_array_bytes::<f64>(final_rows, ROLE)?,
-            (ColumnView::F32(_, _), _) => checked_array_bytes::<f32>(final_rows, ROLE)?,
-            (ColumnView::I64(_, _) | ColumnView::Datetime(_, _), _) => {
-                checked_array_bytes::<i64>(final_rows, ROLE)?
-            }
-            (ColumnView::I32(_, _), _) => checked_array_bytes::<i32>(final_rows, ROLE)?,
-            (ColumnView::Bool(_, _), _) => checked_array_bytes::<bool>(final_rows, ROLE)?,
-            _ => 0,
-        };
+        let next_col = Column::join_segments_payload_bytes(
+            &[
+                ColumnSegment::Slice(b_col, 0..kept_bars),
+                ColumnSegment::Slice(r_col, 0..1),
+            ],
+            b_col.dtype(),
+        )?;
         total = checked_add_bytes(total, next_col, ROLE)?;
         if rebuilds_aggregate {
             if let (ColumnView::Str(b_sb, _), ColumnView::Str(r_sb, _)) =
@@ -608,13 +584,19 @@ fn same_period_replaces_floor(
             {
                 let op = spec.op_for(name);
                 let agg_col = if op == CombineOp::Replace && r_col.is_valid(0) {
-                    let r_slice = r_sb.slice_bytes(0, 1);
-                    checked_add_bytes(r_slice, r_slice.saturating_sub(16), ROLE)?
+                    checked_add_bytes(
+                        r_sb.slice_bytes(0, 1),
+                        r_sb.slice_payload_bytes(0, 1),
+                        ROLE,
+                    )?
                 } else if op == CombineOp::Keep && kept_bars > 0 && b_col.is_valid(0) {
-                    let b0_slice = b_sb.slice_bytes(0, 1);
-                    checked_add_bytes(b0_slice, b0_slice.saturating_sub(16), ROLE)?
+                    checked_add_bytes(
+                        b_sb.slice_bytes(0, 1),
+                        b_sb.slice_payload_bytes(0, 1),
+                        ROLE,
+                    )?
                 } else if op == CombineOp::Keep && kept_bars == 0 && r_col.is_valid(0) {
-                    r_sb.slice_bytes(0, 1).saturating_sub(16)
+                    r_sb.slice_payload_bytes(0, 1)
                 } else {
                     0
                 };

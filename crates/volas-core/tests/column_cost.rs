@@ -52,10 +52,11 @@ fn homogeneous_float_arithmetic_allocates_only_its_output() {
 #[test]
 fn same_float_select_allocates_only_its_output() {
     for dtype in [DType::F64, DType::F32] {
-        let a = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+        let mut a = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         let b = Column::f64(vec![2.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         let cond = Column::bool(vec![true; a.len()]);
         let budget = volas_core::MemoryBudget::tracked();
+        a.admit_on(&budget, "select input").unwrap();
         let (out, calls, _) = measure(|| {
             Selection::new(
                 &a,

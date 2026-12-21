@@ -394,9 +394,13 @@ impl Index {
         })
     }
 
-    /// Gather `positions` from this index onto `budget`.
-    #[doc(hidden)]
-    pub fn take_funded(&self, positions: &[usize], budget: &MemoryBudget) -> Result<Self> {
+    /// Validate that `positions` are in bounds, unique, and (for `DatetimeIndex`)
+    /// strictly increasing, charging any fallback uniqueness set against `budget`.
+    pub(crate) fn validate_take_funded(
+        &self,
+        positions: &[usize],
+        budget: &MemoryBudget,
+    ) -> Result<()> {
         crate::bounds::check_positions(
             positions.iter().copied(),
             self.len(),
@@ -431,6 +435,13 @@ impl Index {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Gather `positions` from this index onto `budget`.
+    #[doc(hidden)]
+    pub fn take_funded(&self, positions: &[usize], budget: &MemoryBudget) -> Result<Self> {
+        self.validate_take_funded(positions, budget)?;
         let mut res = budget.try_reserve(0, "index take")?;
         self.take_on_res_validated(positions, None, &mut res)
     }

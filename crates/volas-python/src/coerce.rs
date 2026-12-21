@@ -14,7 +14,8 @@ use crate::errors::pyerr;
 use crate::frame_input::{check_planned, Inspected, Planned};
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
 use crate::sequence::{
-    admit_cells, declared_cells, is_sequence, listed, CellLayout, SequenceSnapshot, LIST_SLOT,
+    admit_cells, declared_cells, is_sequence, listed, CellLayout, HeldPyList, SequenceSnapshot,
+    LIST_SLOT,
 };
 
 fn shrink_back(res: &mut MemoryReservation, before_logical: u64) {
@@ -206,14 +207,29 @@ pub(crate) fn datetime_array_like_column_in(
 /// What a conversion by NumPy's array protocol is called in a refusal.
 const ASARRAY: &str = "numpy.asarray()";
 
-/// What NumPy's array protocol makes of the array-like `obj`.
+/// What NumPy's array protocol makes of the array-like `obj`, keeping any
+/// materialized Python list's slot reservation alive across `numpy.asanyarray`.
 fn asarray<'py>(
     obj: &Bound<'py, PyAny>,
     dtype: Option<&Bound<'py, PyAny>>,
     planned: Planned,
 ) -> PyResult<Bound<'py, PyAny>> {
     let source = asarray_source(obj, planned)?;
-    crate::scalar::numpy_module(obj.py())?.call_method1("asanyarray", (source, dtype))
+    crate::scalar::numpy_module(obj.py())?.call_method1("asanyarray", (source.as_any(), dtype))
+}
+
+enum AsArraySource<'py> {
+    Direct(Bound<'py, PyAny>),
+    Listed(HeldPyList<'py>),
+}
+
+impl<'py> AsArraySource<'py> {
+    fn as_any(&self) -> &Bound<'py, PyAny> {
+        match self {
+            Self::Direct(obj) => obj,
+            Self::Listed(held) => held.as_any(),
+        }
+    }
 }
 
 /// The NumPy array of element kind `kind` the conversion `conversion` of an unplanned
@@ -238,7 +254,10 @@ fn converted_values<'a, 'py>(
 }
 
 /// What `numpy.asarray` converts `obj` from.
-fn asarray_source<'py>(obj: &Bound<'py, PyAny>, planned: Planned) -> PyResult<Bound<'py, PyAny>> {
+fn asarray_source<'py>(
+    obj: &Bound<'py, PyAny>,
+    planned: Planned,
+) -> PyResult<AsArraySource<'py>> {
     // SAFETY: `obj` is a live Python object, borrowed for the call; the check runs no
     // Python code and cannot fail.
     let buffer = unsafe { pyo3::ffi::PyObject_CheckBuffer(obj.as_ptr()) } != 0;
@@ -247,9 +266,9 @@ fn asarray_source<'py>(obj: &Bound<'py, PyAny>, planned: Planned) -> PyResult<Bo
         || obj.hasattr("__array_interface__")?
         || obj.hasattr("__array_struct__")?;
     if protocol || !is_sequence(obj)? {
-        return Ok(obj.clone());
+        return Ok(AsArraySource::Direct(obj.clone()));
     }
-    Ok(listed(obj, planned)?.into_any())
+    Ok(AsArraySource::Listed(listed(obj, planned)?))
 }
 
 /// A datetime array's raw counts as a view — int64 in the array's own byte order.

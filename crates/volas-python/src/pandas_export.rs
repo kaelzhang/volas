@@ -59,99 +59,20 @@ impl<'py> TextDtype<'py> {
     }
 }
 
-/// An Arrow-backed pandas string array takes ownership of exact-size copies
-/// of the offsets and payload, plus a validity bitmap if any value is missing.
-struct ArrowText<'a> {
-    text: &'a StrBuffer,
-    valid: Option<&'a Validity>,
-}
-
-impl<'a> ArrowText<'a> {
-    fn new(text: &'a StrBuffer, valid: Option<&'a Validity>) -> Self {
-        Self {
-            text,
-            valid: valid.filter(|valid| valid.has_nulls()),
-        }
-    }
-
-    fn list(&self, plan: &mut ExportPlan) {
-        let (offsets, data) = self.text.buffers();
-        plan.hold(Buffer::Values {
-            cells: offsets.len(),
-            itemsize: size_of::<i64>(),
-        });
-        plan.hold(Buffer::Values {
-            cells: data.len(),
-            itemsize: size_of::<u8>(),
-        });
-        if self.valid.is_some() {
-            plan.hold(Buffer::Values {
-                cells: self.text.len().div_ceil(8),
-                itemsize: size_of::<u8>(),
-            });
-        }
-    }
-
-    fn array<'py>(
-        &self,
-        py: Python<'py>,
-        pd: &Bound<'py, PyModule>,
-        build: &mut Build,
-        dtype: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        fn copy<T: Copy>(source: &[T]) -> PyResult<Vec<T>> {
-            let mut values = Vec::new();
-            crate::errors::reserve_exact_vec(&mut values, source.len(), "pandas string cells")?;
-            values.extend_from_slice(source);
-            Ok(values)
-        }
-
-        let arrow = py.import("pyarrow")?;
-        let (offsets, data) = self.text.buffers();
-        let offsets = build.values(py, || copy(offsets), offsets.len())?;
-        let data = build.values(py, || copy(data), data.len())?;
-        let flags = match self.valid {
-            Some(valid) => {
-                let cells = self.text.len().div_ceil(8);
-                let bitmap = build.values(
-                    py,
-                    || {
-                        let mut bytes = Vec::new();
-                        crate::errors::reserve_exact_vec(&mut bytes, cells, "pandas string validity")?;
-                        bytes.extend((0..self.text.len()).step_by(8).map(|start| {
-                            (start..(start + 8).min(self.text.len()))
-                                .enumerate()
-                                .fold(0u8, |byte, (bit, row)| {
-                                    byte | (u8::from(valid.is_valid(row)) << bit)
-                                })
-                        }));
-                        Ok(bytes)
-                    },
-                    cells,
-                )?;
-                arrow.call_method1("py_buffer", (bitmap,))?
-            }
-            None => py.None().into_bound(py),
-        };
-        let buffers = [
-            flags,
-            arrow.call_method1("py_buffer", (offsets,))?,
-            arrow.call_method1("py_buffer", (data,))?,
-        ];
-        let array = arrow.getattr("Array")?.call_method1(
-            "from_buffers",
-            (
-                arrow.call_method0("large_string")?,
-                self.text.len(),
-                buffers,
-                self.valid.map_or(0, Validity::null_count),
-            ),
-        )?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("dtype", dtype)?;
-        kwargs.set_item("copy", false)?;
-        pd.call_method("array", (array,), Some(&kwargs))
-    }
+/// Zero-copy Arrow-backed pandas string array: export `col` via Arrow C-Data
+/// capsules and hand it to `pandas.array(..., dtype=dtype, copy=False)`.
+fn arrow_text_array<'py>(
+    py: Python<'py>,
+    pd: &Bound<'py, PyModule>,
+    col: &Column,
+    dtype: &Bound<'py, PyAny>,
+    budget: &mut MemoryBudget,
+) -> PyResult<Bound<'py, PyAny>> {
+    let array = crate::arrow::column_to_pyarrow(py, col, budget)?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", dtype)?;
+    kwargs.set_item("copy", false)?;
+    pd.call_method("array", (array,), Some(&kwargs))
 }
 
 /// One column's export route, resolved once and shared by planning and building.
@@ -160,7 +81,7 @@ enum ColumnRoute<'a, 'py> {
     Datetime,
     Masked,
     IntAsFloat,
-    ArrowText(ArrowText<'a>, &'a Bound<'py, PyAny>),
+    ArrowText(&'a Column, &'a Bound<'py, PyAny>),
     BoxedText(&'a StrBuffer, &'a Validity),
     DefaultNumpy,
 }
@@ -168,7 +89,7 @@ enum ColumnRoute<'a, 'py> {
 /// One index's export route, resolved once and shared by planning and building.
 enum IndexRoute<'a, 'py> {
     Range { first: i64, step: i64, len: usize },
-    ArrowText(ArrowText<'a>, &'a Bound<'py, PyAny>),
+    ArrowText(&'a StrBuffer, &'a Bound<'py, PyAny>),
     BoxedText,
     Values(Option<Bound<'py, PyAny>>),
 }
@@ -221,10 +142,10 @@ impl<'py> Pandas<'py> {
         })
     }
 
-    fn arrow_column<'a>(&self, col: &'a Column) -> Option<(ArrowText<'a>, &Bound<'py, PyAny>)> {
-        let ColumnView::Str(text, valid) = col.view() else {
+    fn arrow_column_dtype(&self, col: &Column) -> Option<&Bound<'py, PyAny>> {
+        if col.dtype() != volas_core::DType::Utf8 {
             return None;
-        };
+        }
         let dtype = if self.backend == PandasBackend::NumpyNullable {
             self.strings.as_ref().expect("nullable string dtype")
         } else {
@@ -232,9 +153,7 @@ impl<'py> Pandas<'py> {
                 .as_ref()
                 .filter(|_| col.null_count() < col.len())?
         };
-        dtype
-            .arrow
-            .then(|| (ArrowText::new(text, Some(valid)), &dtype.dtype))
+        dtype.arrow.then_some(&dtype.dtype)
     }
 
     fn all_null_object(&self, col: &Column) -> bool {
@@ -267,8 +186,8 @@ impl<'py> Pandas<'py> {
             ColumnView::I64(..) | ColumnView::I32(..) if col.has_missing() => {
                 ColumnRoute::IntAsFloat
             }
-            ColumnView::Str(text, valid) => match self.arrow_column(col) {
-                Some((arrow, dtype)) => ColumnRoute::ArrowText(arrow, dtype),
+            ColumnView::Str(text, valid) => match self.arrow_column_dtype(col) {
+                Some(dtype) => ColumnRoute::ArrowText(col, dtype),
                 None => ColumnRoute::BoxedText(text, valid),
             },
             _ => ColumnRoute::DefaultNumpy,
@@ -309,7 +228,7 @@ impl<'py> Pandas<'py> {
                     itemsize: 8,
                 });
             }
-            ColumnRoute::ArrowText(arrow, _) => arrow.list(plan),
+            ColumnRoute::ArrowText(..) => {}
             ColumnRoute::BoxedText(text, valid) => {
                 plan.boxed_array(n, crate::pyheap::text_objects(py, text, valid)?);
             }
@@ -405,7 +324,9 @@ impl<'py> Pandas<'py> {
             // A text column is the pandas `string` dtype under the nullable
             // backend, so its declared dtype survives a round-trip even when
             // all-NA / empty (an object array of None carries no dtype).
-            ColumnRoute::ArrowText(arrow, dtype) => arrow.array(py, &self.pd, build, dtype),
+            ColumnRoute::ArrowText(col, dtype) => {
+                arrow_text_array(py, &self.pd, col, dtype, budget)
+            }
             ColumnRoute::BoxedText(text, valid) => {
                 let objects = build.object_array(py, n, |row| {
                     if valid.is_valid(row) {
@@ -455,14 +376,12 @@ impl<'py> Pandas<'py> {
         crate::timezone::to_python(py, &index.tz())
     }
 
-    fn arrow_labels<'a>(&self, index: &'a Index) -> Option<(ArrowText<'a>, &Bound<'py, PyAny>)> {
+    fn arrow_labels<'a>(&self, index: &'a Index) -> Option<(&'a StrBuffer, &Bound<'py, PyAny>)> {
         let IndexKind::Str(labels) = index.kind() else {
             return None;
         };
         let dtype = self.inferred.as_ref()?;
-        dtype
-            .arrow
-            .then(|| (ArrowText::new(labels, None), &dtype.dtype))
+        dtype.arrow.then_some((labels, &dtype.dtype))
     }
 
     fn index_route<'a>(
@@ -475,22 +394,21 @@ impl<'py> Pandas<'py> {
         }
         match index.kind() {
             IndexKind::Str(_) => match self.arrow_labels(index) {
-                Some((arrow, dtype)) => Ok(IndexRoute::ArrowText(arrow, dtype)),
+                Some((labels, dtype)) => Ok(IndexRoute::ArrowText(labels, dtype)),
                 None => Ok(IndexRoute::BoxedText),
             },
             _ => Ok(IndexRoute::Values(Self::zone(py, index)?)),
         }
     }
 
-    /// List the buffers the export of `index` builds: none for a range; the
-    /// labels; and for a zoned datetime index their localized copy (which
-    /// replaces them), or for a text index pandas stores in Arrow, its
-    /// conversion (after which the boxed labels are released).
+    /// List the buffers the export of `index` builds: none for a range or
+    /// zero-copy Arrow text; the labels; and for a zoned datetime index their
+    /// localized copy (which replaces them).
     fn list_index(&self, plan: &mut ExportPlan, py: Python<'py>, index: &Index) -> PyResult<()> {
         let n = index.len();
         match self.index_route(py, index)? {
             IndexRoute::Range { .. } => {}
-            IndexRoute::ArrowText(arrow, _) => arrow.list(plan),
+            IndexRoute::ArrowText(..) => {}
             IndexRoute::BoxedText => {
                 plan.boxed_array(n, crate::pyheap::label_objects(py, index)?);
             }
@@ -520,6 +438,7 @@ impl<'py> Pandas<'py> {
         py: Python<'py>,
         build: &mut Build,
         index: &Index,
+        budget: &mut MemoryBudget,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut labels = match self.index_route(py, index)? {
             IndexRoute::Range { first, step, len } => {
@@ -529,8 +448,14 @@ impl<'py> Pandas<'py> {
             }
             route => {
                 let (values, empty_str, zone) = match route {
-                    IndexRoute::ArrowText(arrow, dtype) => {
-                        (arrow.array(py, &self.pd, build, dtype)?, false, None)
+                    IndexRoute::ArrowText(labels, dtype) => {
+                        let col = Column::from_str_buffer(labels.clone(), Validity::dense())
+                            .map_err(crate::pyerr)?;
+                        (
+                            arrow_text_array(py, &self.pd, &col, dtype, budget)?,
+                            false,
+                            None,
+                        )
                     }
                     IndexRoute::BoxedText => (
                         crate::convert::build_index(py, build, index)?,
@@ -624,7 +549,7 @@ pub(crate) fn frame_to_pandas<'py>(
     for (name, col) in df.names().iter().zip(df.columns()) {
         data.set_item(name, pandas.column(py, &mut build, col, budget)?)?;
     }
-    let index = pandas.index(py, &mut build, df.index())?;
+    let index = pandas.index(py, &mut build, df.index(), budget)?;
     // The default pandas dtype of an all-None object array is already object.
     // Declaring it avoids pandas allocating throwaway arrays while inferring it.
     for (name, _) in df
@@ -670,7 +595,7 @@ pub(crate) fn series_to_pandas<'py>(
     let mut budget = MemoryBudget::tracked();
     let mut build = plan.admit_in("pandas export cells", &budget)?;
     let values = pandas.column(py, &mut build, series.data(), &mut budget)?;
-    let index = pandas.index(py, &mut build, series.index())?;
+    let index = pandas.index(py, &mut build, series.index(), &mut budget)?;
     let out = if pandas.backend == PandasBackend::PyArrow {
         let key = series.name().map_or_else(
             || py.None().into_bound(py),

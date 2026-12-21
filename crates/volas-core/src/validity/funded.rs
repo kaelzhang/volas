@@ -138,7 +138,8 @@ impl<'r> FundedValidityBuilder<'r> {
     }
 }
 
-fn set_bit_range(words: &mut [u64], start: usize, end: usize) {
+#[doc(hidden)]
+pub fn set_bit_range(words: &mut [u64], start: usize, end: usize) {
     if start >= end {
         return;
     }

@@ -9,10 +9,11 @@ use volas_core::budget::{
     MemoryHold, MemoryReservation,
 };
 use volas_core::column::fold::ColumnFold;
+use volas_core::column::ColumnSegment;
 use volas_core::index::SharedIndex;
 use volas_core::{
-    Buffer, Column, ColumnView, CombineOp, DType, DataFrame, FoldPlan, Index, IndexKind,
-    ReductionOptions, Result, RowGroups, SliceMode, Tz, VolasError,
+    Buffer, Column, CombineOp, DType, DataFrame, FoldPlan, Index, IndexKind, ReductionOptions,
+    Result, RowGroups, SliceMode, Tz, VolasError,
 };
 
 use crate::AggSpec;
@@ -120,30 +121,6 @@ pub(crate) fn held_name_funded(
     Ok(Some(HeldString::try_from_reservation(owned, carved)?))
 }
 
-fn col_slice_payload_floor(
-    col: &Column,
-    start: usize,
-    end: usize,
-    spare: usize,
-    role: &'static str,
-) -> Result<u128> {
-    let count = end - start;
-    match col.view() {
-        ColumnView::Str(sb, _) => Ok(sb.slice_bytes(start, end)),
-        ColumnView::F64(_, _) => {
-            let rows = count.checked_add(spare).ok_or_else(|| capacity_overflow(role))?;
-            checked_array_bytes::<f64>(rows, role)
-        }
-        ColumnView::F32(_, _) => {
-            let rows = count.checked_add(spare).ok_or_else(|| capacity_overflow(role))?;
-            checked_array_bytes::<f32>(rows, role)
-        }
-        ColumnView::I64(_, _) | ColumnView::Datetime(_, _) => checked_array_bytes::<i64>(count, role),
-        ColumnView::I32(_, _) => checked_array_bytes::<i32>(count, role),
-        ColumnView::Bool(_, _) => checked_array_bytes::<bool>(count, role),
-    }
-}
-
 /// Slice rows `[start, end)` after pre-reserving the O(1) aggregate payload floor
 /// across all columns and index upfront, shrinking the preflight monotonically as
 /// each column allocates so peak reservations never double-charge.
@@ -192,18 +169,14 @@ pub(crate) fn slice_rows_admitted_funded(
     }
     let mut total = checked_add_bytes(col_vec_bytes, idx_bytes, role)?;
     for col in frame.columns() {
-        total = checked_add_bytes(
-            total,
-            col_slice_payload_floor(col, start, end, spare, role)?,
-            role,
-        )?;
+        total = checked_add_bytes(total, col.slice_payload_bytes(start, end, spare)?, role)?;
     }
     let mut preflight = budget.try_reserve(total, role)?;
     preflight.shrink(col_vec_bytes.min(u64::MAX as u128) as u64);
     let mut res = budget.try_reserve(0, role)?;
     let mut columns = try_alloc_exact_vec::<Column>(frame.width(), &mut res, role)?;
     for col in frame.columns() {
-        let col_floor = col_slice_payload_floor(col, start, end, spare, role)?;
+        let col_floor = col.slice_payload_bytes(start, end, spare)?;
         preflight.shrink(col_floor.min(u64::MAX as u128) as u64);
         columns.push(col.slice_funded(start, end, spare, &mut res)?);
     }
@@ -218,35 +191,6 @@ pub(crate) fn slice_rows_admitted_funded(
     frame.same_schema_funded(columns, cols_hold, shared_index, budget)
 }
 
-fn own_slice_col_bytes(col: &Column, range: Range<usize>) -> Result<u128> {
-    let len = range.len();
-    let payload = match col.view() {
-        ColumnView::Str(sb, valid) if !valid.has_nulls() => sb.slice_bytes(range.start, range.end),
-        ColumnView::Str(_, _) => {
-            let off_len = len.checked_add(1).ok_or_else(|| capacity_overflow(ROLE))?;
-            let off = checked_array_bytes::<i64>(off_len, ROLE)?;
-            let mut data = 0u128;
-            for row in range {
-                if let Some(s) = col.str_at(row) {
-                    data = checked_add_bytes(data, s.len() as u128, ROLE)?;
-                }
-            }
-            checked_add_bytes(off, data, ROLE)?
-        }
-        ColumnView::F64(_, _) => checked_array_bytes::<f64>(len, ROLE)?,
-        ColumnView::F32(_, _) => checked_array_bytes::<f32>(len, ROLE)?,
-        ColumnView::I64(_, _) | ColumnView::Datetime(_, _) => checked_array_bytes::<i64>(len, ROLE)?,
-        ColumnView::I32(_, _) => checked_array_bytes::<i32>(len, ROLE)?,
-        ColumnView::Bool(_, _) => checked_array_bytes::<bool>(len, ROLE)?,
-    };
-    if len > 0 && col.has_missing() {
-        let words = len.div_ceil(64);
-        checked_add_bytes(payload, checked_array_bytes::<u64>(words, ROLE)?, ROLE)
-    } else {
-        Ok(payload)
-    }
-}
-
 /// Estimate byte footprint of materializing an owned row slice of `source` with `timestamps`.
 pub(crate) fn own_slice_bytes(
     source: &DataFrame,
@@ -258,7 +202,11 @@ pub(crate) fn own_slice_bytes(
     total = checked_add_bytes(total, checked_array_bytes::<Column>(width, ROLE)?, ROLE)?;
     total = checked_add_bytes(total, checked_array_bytes::<String>(width, ROLE)?, ROLE)?;
     for col in source.columns() {
-        total = checked_add_bytes(total, own_slice_col_bytes(col, range.clone())?, ROLE)?;
+        total = checked_add_bytes(
+            total,
+            Column::join_segments_bytes(&[ColumnSegment::Slice(col, range.clone())], col.dtype())?,
+            ROLE,
+        )?;
     }
     Ok(total)
 }
@@ -316,7 +264,8 @@ pub(crate) fn own_slice_funded(
     }
     let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, ROLE)?;
     for col in source.columns() {
-        let col_est = own_slice_col_bytes(col, range.clone())?;
+        let col_est =
+            Column::join_segments_bytes(&[ColumnSegment::Slice(col, range.clone())], col.dtype())?;
         if let Some(p) = pf.as_mut() {
             p.shrink(col_est.min(u64::MAX as u128) as u64);
         }

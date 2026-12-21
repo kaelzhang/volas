@@ -135,11 +135,12 @@ pub(crate) fn empty_frame(
     let bytes = prefix.len() + middle.len() + 1 + footer.len() + 2 * col_pos.len().saturating_sub(1)
         + 2 * shown.saturating_sub(1) + if opts.truncate.is_some() { 3 } else { 0 };
     let floor = bytes as u128 + names.clone().map(|name| name.len() as u128).sum::<u128>();
-    let _floor_guard = crate::frame_budget::reserve_shared(budget, shown, floor, "rendered text bytes")?;
+    let mut res = budget
+        .try_reserve(floor, "rendered text bytes")
+        .map_err(pyerr)?;
     let bytes = floor + head.clone().chain(tail.clone())
         .map(|i| volas_io::index_label_csv(df.index(), i).len() as u128).sum::<u128>();
-    drop(_floor_guard);
-    let mut out = crate::format::admit_rendered_string(shown, bytes, budget)?;
+    let mut out = crate::format::admit_rendered_string(bytes, &mut res)?;
     out.push_str(prefix);
     for (i, name) in names.enumerate() {
         if i != 0 { out.push_str(", "); }

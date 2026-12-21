@@ -155,6 +155,157 @@ impl Column {
         payload.saturating_add(validity)
     }
 
+    /// Exact O(1) data-buffer payload bytes for slicing `[start, end)` with `spare`
+    /// float capacity (excludes optional packed validity words).
+    #[doc(hidden)]
+    #[inline]
+    pub fn slice_payload_bytes(&self, start: usize, end: usize, spare: usize) -> Result<u128> {
+        let count = crate::bounds::check_range(start, end, self.len(), "column slice")?;
+        match &self.data {
+            ColumnValues::F64(_) | ColumnValues::F32(_) => {
+                let cap = count
+                    .checked_add(spare)
+                    .ok_or_else(|| crate::budget::capacity_overflow("column slice"))?;
+                Ok((cap as u128).saturating_mul(fixed_elem_bytes(self.dtype()) as u128))
+            }
+            ColumnValues::Str(sb) => Ok(sb.slice_bytes(start, end)),
+            _ => Ok((count as u128).saturating_mul(fixed_elem_bytes(self.dtype()) as u128)),
+        }
+    }
+
+    /// Exact output data-buffer byte floor for directional fill (`ffill` / `bfill`).
+    #[doc(hidden)]
+    pub fn fill_dir_output_bytes(&self, forward: bool) -> u128 {
+        if !self.has_missing() {
+            return 0;
+        }
+        let len = self.len();
+        match &self.data {
+            ColumnValues::Str(sb) => {
+                let valid = &self.validity;
+                let mut last_len = 0u128;
+                let mut payload = 0u128;
+                for k in 0..len {
+                    let i = if forward { k } else { len - 1 - k };
+                    if valid.is_valid_in_bounds(i) {
+                        last_len = sb.get(i).len() as u128;
+                    }
+                    payload = payload.saturating_add(last_len);
+                }
+                ((len as u128).saturating_add(1))
+                    .saturating_mul(8)
+                    .saturating_add(payload)
+            }
+            _ => (len as u128).saturating_mul(fixed_elem_bytes(self.dtype()) as u128),
+        }
+    }
+
+    /// Exact output data-buffer byte floor for applying `values` at `phys_start + vis_rows`.
+    #[doc(hidden)]
+    pub fn cell_writes_output_bytes(
+        &self,
+        phys_start: usize,
+        vis_rows: &[usize],
+        values: &Column,
+    ) -> u128 {
+        let n = self.len();
+        match &self.data {
+            ColumnValues::Str(sb) => {
+                let valid = &self.validity;
+                let offsets = (n as u128).saturating_add(1).saturating_mul(8);
+                let existing_payload = sb.slice_payload_bytes(0, n);
+                let monotonic = vis_rows.windows(2).all(|w| w[0] < w[1]);
+                let new_payload = if monotonic {
+                    let removed = if vis_rows.len() == n {
+                        existing_payload
+                    } else {
+                        vis_rows.iter().fold(0u128, |acc, &vis| {
+                            let p = phys_start + vis;
+                            let cell = if valid.is_valid(p) {
+                                sb.get(p).len() as u128
+                            } else {
+                                0
+                            };
+                            acc.saturating_add(cell)
+                        })
+                    };
+                    let added = match &values.data {
+                        ColumnValues::Str(vs) if values.len() == 1 => {
+                            let cell = if values.validity.is_valid(0) {
+                                vs.get(0).len() as u128
+                            } else {
+                                0
+                            };
+                            (vis_rows.len() as u128).saturating_mul(cell)
+                        }
+                        ColumnValues::Str(vs) => vs.slice_payload_bytes(0, values.len()),
+                        _ => 0,
+                    };
+                    existing_payload
+                        .saturating_sub(removed)
+                        .saturating_add(added)
+                } else {
+                    match &values.data {
+                        ColumnValues::Str(vs)
+                            if values.len() == 1 && values.validity.is_valid(0) =>
+                        {
+                            vs.get(0).len() as u128
+                        }
+                        _ => 0,
+                    }
+                };
+                offsets.saturating_add(new_payload)
+            }
+            _ => (n as u128).saturating_mul(fixed_elem_bytes(self.dtype()) as u128),
+        }
+    }
+
+    /// Exact output data-buffer byte floor for a cumulative reduction (`cumsum`/`cumprod`/`cummin`/`cummax`).
+    #[doc(hidden)]
+    pub fn cumulative_reduce_output_bytes(
+        &self,
+        op: crate::Reduction,
+        options: crate::ReductionOptions,
+    ) -> u128 {
+        use crate::Reduction;
+        let rows = self.len();
+        if let ColumnValues::Str(values) = &self.data {
+            let offsets = (rows as u128).saturating_add(1).saturating_mul(8);
+            if !matches!(op, Reduction::Min | Reduction::Max) {
+                return offsets;
+            }
+            let want_max = op == Reduction::Max;
+            let valid = &self.validity;
+            let mut valid_count = 0usize;
+            let mut seen_missing = false;
+            let mut best: Option<&str> = None;
+            let mut payload = 0u128;
+            for row in 0..rows {
+                if valid.is_valid_in_bounds(row) {
+                    valid_count += 1;
+                    let cur = values.get(row);
+                    let chosen = match best {
+                        None => cur,
+                        Some(prev) if (want_max && cur > prev) || (!want_max && cur < prev) => cur,
+                        Some(prev) => prev,
+                    };
+                    best = Some(chosen);
+                    if valid_count >= options.min_count && (options.skipna || !seen_missing) {
+                        payload = payload.saturating_add(chosen.len() as u128);
+                    }
+                } else {
+                    seen_missing = true;
+                }
+            }
+            return offsets.saturating_add(payload);
+        }
+        let out_dtype = match (self.dtype(), op) {
+            (DType::Bool, Reduction::Sum | Reduction::Prod) => DType::I64,
+            (dtype, _) => dtype,
+        };
+        (rows as u128).saturating_mul(fixed_elem_bytes(out_dtype) as u128)
+    }
+
     /// Whether live compaction can shift `[start, end)` in place without allocating.
     #[inline]
     pub(crate) fn can_compact_in_place(&self, start: usize, end: usize, spare: usize) -> bool {

@@ -19,9 +19,10 @@ pub use ledger::{
 pub(crate) use containers::fail_next_alloc_vec;
 #[doc(hidden)]
 pub use containers::{
-    try_alloc_exact_deque, try_alloc_exact_string, try_alloc_exact_vec, try_extend_exact_vec,
-    try_grow_exact_deque, try_grow_exact_string, try_grow_exact_vec, try_push_exact_vec,
-    try_push_str_exact, ReservationHashAllocator, ReservationHashMap, ReservationHashSet,
+    alloc_pre_funded_vec, carve_vec_hold, exact_array_bytes, try_alloc_exact_deque,
+    try_alloc_exact_string, try_alloc_exact_vec, try_extend_exact_vec, try_grow_exact_deque,
+    try_grow_exact_string, try_grow_exact_vec, try_push_exact_vec, try_push_str_exact,
+    vec_cap_bytes, ReservationHashAllocator, ReservationHashMap, ReservationHashSet,
 };
 #[doc(hidden)]
 pub use keepalive::KeepAlive;
@@ -38,7 +39,7 @@ pub use spill::LentSpill;
 #[doc(hidden)]
 pub use crate::strbuf::FundedStrBuilder;
 #[doc(hidden)]
-pub use crate::validity::FundedValidityBuilder;
+pub use crate::validity::{set_bit_range, FundedValidityBuilder};
 
 use crate::{Result, VolasError};
 

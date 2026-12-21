@@ -32,17 +32,11 @@ use volas_core::budget::{
 };
 #[allow(unused_imports)]
 pub(crate) use volas_core::budget::{
-    try_extend_exact_vec, try_grow_exact_vec, try_push_exact_vec,
+    carve_vec_hold, exact_array_bytes, try_extend_exact_vec, try_grow_exact_vec,
+    try_push_exact_vec,
 };
 use volas_core::{Buffer, Column, Element, Result, Validity, VolasError};
 use volas_numeric::{window::WideWindowError, SpillBudget};
-
-#[inline]
-pub(crate) fn exact_array_bytes<T>(cap: usize) -> u64 {
-    (cap as u128)
-        .saturating_mul(std::mem::size_of::<T>() as u128)
-        .min(u64::MAX as u128) as u64
-}
 
 /// Drop `vec` strictly BEFORE shrinking `res` by its allocated capacity (AR7 §5.2).
 #[inline]
@@ -58,20 +52,6 @@ pub(crate) fn drop_deque<T>(deque: VecDeque<T>, res: &mut MemoryReservation) {
     let bytes = exact_array_bytes::<T>(deque.capacity());
     drop(deque);
     res.shrink(bytes);
-}
-
-/// Carve an immutable [`MemoryHold`] matching `vec.capacity() * size_of::<T>()` from `res`.
-#[inline]
-pub(crate) fn carve_vec_hold<T>(
-    vec: &Vec<T>,
-    res: &mut MemoryReservation,
-    role: &'static str,
-) -> Result<MemoryHold> {
-    let bytes = exact_array_bytes::<T>(vec.capacity());
-    if bytes == 0 {
-        return Ok(MemoryHold::empty());
-    }
-    res.carve_retained(bytes, role)?.into_hold()
 }
 
 /// Carve an immutable [`MemoryHold`] matching `deque.capacity() * size_of::<T>()` from `res`.

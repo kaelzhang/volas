@@ -11,7 +11,7 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use volas_core::budget::{
     capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_grow_exact_vec,
-    MemoryBudget, MemoryHold, MemoryReservation,
+    vec_cap_bytes, MemoryBudget, MemoryHold, MemoryReservation,
 };
 use volas_core::index::SharedIndex;
 use volas_core::{Column, DataFrame, Index, Result, VolasError};
@@ -282,13 +282,6 @@ unsafe fn consume_column(
 }
 
 type ConsumedBatches = (Vec<String>, Vec<Column>, usize);
-
-#[inline]
-fn vec_cap_bytes<T>(vec: &Vec<T>) -> u64 {
-    (vec.capacity() as u128)
-        .saturating_mul(size_of::<T>() as u128)
-        .min(u64::MAX as u128) as u64
-}
 
 unsafe fn consume_batches(
     mut stream: FFI_ArrowArrayStream,

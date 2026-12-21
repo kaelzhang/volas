@@ -23,7 +23,13 @@ impl<T> HeldVec<T> {
         data: Vec<T>,
         res: MemoryReservation,
     ) -> volas_core::Result<Self> {
-        let hold = res.into_hold()?;
+        let hold = match res.into_hold() {
+            Ok(hold) => hold,
+            Err(e) => {
+                drop(data);
+                return Err(e);
+            }
+        };
         Ok(Self { data, _hold: hold })
     }
 

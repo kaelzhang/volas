@@ -141,7 +141,10 @@ impl Column {
 
 mod participation;
 pub use participation::reduction_special;
-pub(super) use participation::{classify, classify_row, sum_workspace, Participation, Row};
+pub(super) use participation::{
+    accumulate_integer_term, classify, classify_row, eval_moment_funded, eval_order_stat_in_place,
+    finish_integer_reduction, sum_workspace, Participation, Row,
+};
 pub use participation::{FoldAccumulator, NumericFold};
 
 pub(super) fn check_operation(operation: Reduction) -> Result<()> {

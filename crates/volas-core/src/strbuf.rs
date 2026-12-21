@@ -239,8 +239,9 @@ impl StrBuffer {
     }
 
     /// Exact UTF-8 payload byte count across `[start, end)`.
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn slice_payload_bytes(&self, start: usize, end: usize) -> u128 {
+    pub fn slice_payload_bytes(&self, start: usize, end: usize) -> u128 {
         let off = self.offsets.as_slice();
         (off[end] - off[start]) as u128
     }
