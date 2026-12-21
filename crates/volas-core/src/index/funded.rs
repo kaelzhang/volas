@@ -220,7 +220,7 @@ impl Index {
     #[doc(hidden)]
     pub fn slice_funded(&self, start: usize, end: usize, budget: &MemoryBudget) -> Result<Self> {
         let len = end.saturating_sub(start);
-        let mut res = budget.try_reserve(self.slice_bytes(start, end), "index slice")?;
+        let mut res = budget.try_reserve(0, "index slice")?;
         let name = clone_index_name_funded(self.name.as_ref(), &mut res)?;
         let kind = match &self.kind {
             IndexKind::Range { start: s, .. } => IndexKind::Range {
