@@ -1,15 +1,125 @@
-//! Streaming record decoding backed by admitted containers.
+//! Streaming record decoding backed by AR7 quantized reservations.
 
 use std::cell::Cell;
 use std::io::{self, Read};
 use std::path::Path;
 
-use volas_core::materialization::{AdmittedHashMap, AdmittedString, AdmittedVec, AllocSink};
+use volas_core::budget::{
+    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_grow_exact_string,
+    try_grow_exact_vec, MemoryBudget, MemoryReservation, ReservationHashMap,
+};
 use volas_core::{Result, VolasError};
 
 use crate::error::IoError;
 
 const CHUNK: usize = 8 * 1024;
+
+/// Maximum additional logical bytes that can be admitted on `res` without
+/// exceeding the ledger cap (accounting for quantization and existing headroom).
+fn max_admittable_delta(res: &MemoryReservation) -> u64 {
+    let headroom = res.held_bytes().saturating_sub(res.logical_bytes());
+    let Some(budget) = res.budget() else {
+        return headroom;
+    };
+    let report = budget.report();
+    let limit = report.limit_bytes.min(u128::from(u64::MAX)) as u64;
+    let avail = limit.saturating_sub(report.reserved_bytes);
+    let max_held = res.held_bytes().saturating_add(avail).min(limit);
+    let max_logical = if max_held >= limit {
+        limit
+    } else {
+        let q = report.quantum_bytes.max(1);
+        (max_held / q).saturating_mul(q)
+    };
+    max_logical
+        .saturating_sub(res.logical_bytes())
+        .max(headroom)
+}
+
+fn bounded_growth_cap<T>(
+    current_cap: usize,
+    needed: usize,
+    min_cap: usize,
+    res: &MemoryReservation,
+) -> usize {
+    let elem = std::mem::size_of::<T>();
+    if elem == 0 {
+        return needed;
+    }
+    let doubled = needed.max(current_cap.saturating_mul(2)).max(min_cap);
+    let doubled_bytes = (doubled as u128).saturating_mul(elem as u128);
+    let headroom = u128::from(res.held_bytes().saturating_sub(res.logical_bytes()));
+    if doubled_bytes <= headroom {
+        return doubled;
+    }
+    let max_add = max_admittable_delta(res) as usize;
+    let max_cap = max_add / elem;
+    if doubled > max_cap {
+        max_cap.max(needed)
+    } else {
+        doubled
+    }
+}
+
+/// Push `value` onto `vec`, growing geometrically with exact-capacity accounting
+/// and clamping 2× growth to the remaining budget cap when near a cap boundary.
+pub(crate) fn try_push_vec_bounded<T>(
+    vec: &mut Vec<T>,
+    value: T,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<()> {
+    if vec.len() == vec.capacity() && std::mem::size_of::<T>() > 0 {
+        let needed = vec
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| capacity_overflow(role))?;
+        let next_cap = bounded_growth_cap::<T>(vec.capacity(), needed, 4, res);
+        try_grow_exact_vec(vec, next_cap, res, role)?;
+    }
+    vec.push(value);
+    Ok(())
+}
+
+/// Extend `vec` from `slice`, growing with exact-capacity accounting and clamping
+/// 2× growth to the remaining budget cap when near a cap boundary.
+pub(crate) fn try_extend_vec_bounded<T: Copy>(
+    vec: &mut Vec<T>,
+    slice: &[T],
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<()> {
+    let needed = vec
+        .len()
+        .checked_add(slice.len())
+        .ok_or_else(|| capacity_overflow(role))?;
+    if needed > vec.capacity() && std::mem::size_of::<T>() > 0 {
+        let next_cap = bounded_growth_cap::<T>(vec.capacity(), needed, 0, res);
+        try_grow_exact_vec(vec, next_cap, res, role)?;
+    }
+    vec.extend_from_slice(slice);
+    Ok(())
+}
+
+/// Append `text` onto `s`, growing with exact-capacity accounting and clamping
+/// 2× growth to the remaining budget cap when near a cap boundary.
+pub(crate) fn try_push_str_bounded(
+    s: &mut String,
+    text: &str,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<()> {
+    let needed = s
+        .len()
+        .checked_add(text.len())
+        .ok_or_else(|| capacity_overflow(role))?;
+    if needed > s.capacity() {
+        let next_cap = bounded_growth_cap::<u8>(s.capacity(), needed, 0, res);
+        try_grow_exact_string(s, next_cap, res, role)?;
+    }
+    s.push_str(text);
+    Ok(())
+}
 
 /// The tokenizer's input is bounded independently of the length of a record.
 /// The unescaped row and its field ends are reused until decoding is complete.
@@ -17,16 +127,16 @@ pub(super) struct Records<'a, R> {
     reader: R,
     path: Option<&'a Path>,
     delimiter: u8,
-    input: AdmittedVec<u8>,
+    input: Vec<u8>,
     start: usize,
     end: usize,
     eof: bool,
     ordinal: u64,
     line: u64,
     after_cr: bool,
-    output: AdmittedVec<u8>,
+    output: Vec<u8>,
     output_len: usize,
-    ends: AdmittedVec<usize>,
+    ends: Vec<usize>,
     fields: usize,
 }
 
@@ -35,14 +145,12 @@ impl<'a, R: Read> Records<'a, R> {
         reader: R,
         path: Option<&'a Path>,
         delimiter: u8,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> std::result::Result<Self, IoError> {
-        let mut input = sink.vec(CHUNK)?;
-        for _ in 0..CHUNK {
-            input.try_push(0, sink)?;
-        }
-        let output = sink.vec(128)?;
-        let ends = sink.vec(16)?;
+        let mut input = try_alloc_exact_vec::<u8>(CHUNK, res, "CSV record storage")?;
+        input.resize(CHUNK, 0);
+        let output = try_alloc_exact_vec::<u8>(128, res, "CSV record storage")?;
+        let ends = try_alloc_exact_vec::<usize>(16, res, "CSV record storage")?;
         let mut records = Self {
             reader,
             path,
@@ -63,17 +171,29 @@ impl<'a, R: Read> Records<'a, R> {
         // byte at a time. Only the stream prefix can be a BOM.
         const BOM: &[u8] = b"\xef\xbb\xbf";
         records.refill(BOM.len())?;
-        if records.input.as_slice()[..records.end].starts_with(BOM) {
+        if records.input[..records.end].starts_with(BOM) {
             records.start = BOM.len();
         }
         Ok(records)
+    }
+
+    /// Free all record-decoding buffers strictly before shrinking their bytes on `res`.
+    pub(super) fn release(self, res: &mut MemoryReservation) {
+        let freed = (self.input.capacity() as u64)
+            .saturating_add(self.output.capacity() as u64)
+            .saturating_add(
+                (self.ends.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<usize>() as u64),
+            );
+        drop(self);
+        res.shrink(freed);
     }
 
     fn refill(&mut self, minimum: usize) -> std::result::Result<(), IoError> {
         self.start = 0;
         self.end = 0;
         while !self.eof && self.end < minimum {
-            match self.reader.read(&mut self.input.as_mut_slice()[self.end..]) {
+            match self.reader.read(&mut self.input[self.end..]) {
                 Ok(0) => self.eof = true,
                 Ok(n) if n <= self.input.len() - self.end => self.end += n,
                 Ok(_) => {
@@ -102,7 +222,7 @@ impl<'a, R: Read> Records<'a, R> {
                 return Ok(None);
             }
         }
-        let byte = self.input.as_slice()[self.start];
+        let byte = self.input[self.start];
         self.start += 1;
         self.line += u64::from(byte == b'\r' || (byte == b'\n' && !self.after_cr));
         self.after_cr = byte == b'\r';
@@ -112,7 +232,7 @@ impl<'a, R: Read> Records<'a, R> {
     pub(super) fn next(
         &mut self,
         context: &'static str,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> std::result::Result<Option<Record<'_>>, IoError> {
         use FieldState::{AfterQuote, Quoted, Start, Unquoted};
 
@@ -137,7 +257,9 @@ impl<'a, R: Read> Records<'a, R> {
             match (state, byte) {
                 (Quoted, None) => {
                     return Err(
-                        location.error(context, format_args!("unterminated quoted field")).into()
+                        location
+                            .error(context, format_args!("unterminated quoted field"))
+                            .into(),
                     );
                 }
                 (Quoted, Some(b'"')) => state = AfterQuote,
@@ -146,7 +268,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.output,
                         &mut self.output_len,
                         value,
-                        sink,
+                        res,
                         "CSV record bytes",
                     )?;
                 }
@@ -155,7 +277,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.output,
                         &mut self.output_len,
                         b'"',
-                        sink,
+                        res,
                         "CSV record bytes",
                     )?;
                     state = Quoted;
@@ -165,7 +287,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.ends,
                         &mut self.fields,
                         self.output_len,
-                        sink,
+                        res,
                         "CSV field ends",
                     )?;
                     break;
@@ -175,7 +297,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.ends,
                         &mut self.fields,
                         self.output_len,
-                        sink,
+                        res,
                         "CSV field ends",
                     )?;
                     state = Start;
@@ -191,7 +313,7 @@ impl<'a, R: Read> Records<'a, R> {
                         &mut self.output,
                         &mut self.output_len,
                         value,
-                        sink,
+                        res,
                         "CSV record bytes",
                     )?;
                     state = Unquoted;
@@ -201,9 +323,8 @@ impl<'a, R: Read> Records<'a, R> {
         }
 
         let invalid = || location.error(context, format_args!("invalid UTF-8 in CSV field"));
-        let text = std::str::from_utf8(&self.output.as_slice()[..self.output_len])
-            .map_err(|_| invalid())?;
-        let ends = &self.ends.as_slice()[..self.fields];
+        let text = std::str::from_utf8(&self.output[..self.output_len]).map_err(|_| invalid())?;
+        let ends = &self.ends[..self.fields];
         if ends.iter().any(|&end| !text.is_char_boundary(end)) {
             return Err(invalid().into());
         }
@@ -224,16 +345,16 @@ enum FieldState {
 }
 
 fn write_token<T>(
-    values: &mut AdmittedVec<T>,
+    values: &mut Vec<T>,
     used: &mut usize,
     value: T,
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     role: &'static str,
 ) -> Result<()> {
-    if let Some(slot) = values.as_mut_slice().get_mut(*used) {
+    if let Some(slot) = values.get_mut(*used) {
         *slot = value;
     } else {
-        values.try_push(value, &mut sink.with_role(role))?;
+        try_push_vec_bounded(values, value, res, role)?;
     }
     *used += 1;
     Ok(())
@@ -286,11 +407,7 @@ fn digits(n: usize) -> usize {
     n.checked_ilog10().map_or(1, |n| n as usize + 1)
 }
 
-fn push_usize(
-    out: &mut AdmittedString,
-    mut n: usize,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<()> {
+fn push_usize_exact(out: &mut String, mut n: usize) {
     let mut buf = [0u8; 20];
     let mut pos = buf.len();
     loop {
@@ -302,40 +419,35 @@ fn push_usize(
         }
     }
     let text = std::str::from_utf8(&buf[pos..]).expect("ASCII digits");
-    out.try_push_str(text, sink)
+    debug_assert!(out.len() + text.len() <= out.capacity());
+    out.push_str(text);
 }
 
 pub(super) fn copy_string(
     value: &str,
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     role: &'static str,
-) -> Result<AdmittedString> {
-    let mut text_sink = sink.with_role(role);
-    let mut out = text_sink.string(value.len())?;
-    out.try_push_str(value, &mut text_sink)?;
+) -> Result<String> {
+    let mut out = try_alloc_exact_string(value.len(), res, role)?;
+    out.push_str(value);
     Ok(out)
 }
 
-pub(super) fn positional_names(
-    count: usize,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<AdmittedVec<AdmittedString>> {
-    let mut names = sink.with_role("CSV header names").vec(count)?;
+pub(super) fn positional_names(count: usize, res: &mut MemoryReservation) -> Result<Vec<String>> {
+    let mut names = try_alloc_exact_vec::<String>(count, res, "CSV header names")?;
     for i in 0..count {
-        let mut text_sink = sink.with_role("CSV header text");
-        let mut name = text_sink.string(digits(i))?;
-        push_usize(&mut name, i, &mut text_sink)?;
-        drop(text_sink);
-        names.try_push(name, &mut sink.with_role("CSV header names"))?;
+        let mut name = try_alloc_exact_string(digits(i), res, "CSV header text")?;
+        push_usize_exact(&mut name, i);
+        names.push(name);
     }
     Ok(names)
 }
 
 fn deduplicate_header(
     name: &str,
-    suffixes: &AdmittedHashMap<&str, Cell<usize>>,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<Option<AdmittedString>> {
+    suffixes: &ReservationHashMap<&str, Cell<usize>>,
+    res: &mut MemoryReservation,
+) -> Result<Option<String>> {
     let Some(next) = suffixes.get(name) else {
         return Ok(None);
     };
@@ -344,62 +456,75 @@ fn deduplicate_header(
         next.set(1);
         return Ok(None);
     }
-    let mut text_sink = sink.with_role("CSV header text");
     loop {
-        let mut candidate = text_sink.string(name.len() + 1 + digits(suffix))?;
-        candidate.try_push_str(name, &mut text_sink)?;
-        candidate.try_push('.', &mut text_sink)?;
-        push_usize(&mut candidate, suffix, &mut text_sink)?;
+        let cap = name
+            .len()
+            .checked_add(1 + digits(suffix))
+            .ok_or_else(|| capacity_overflow("CSV header text"))?;
+        let mut candidate = try_alloc_exact_string(cap, res, "CSV header text")?;
+        candidate.push_str(name);
+        candidate.push('.');
+        push_usize_exact(&mut candidate, suffix);
         suffix += 1;
         if suffixes.get(candidate.as_str()).is_none() {
             next.set(suffix);
             return Ok(Some(candidate));
         }
+        let freed = candidate.capacity() as u64;
+        drop(candidate);
+        res.shrink(freed);
     }
 }
 
 /// Disambiguate repeats while leaving each explicit first occurrence in place.
 pub(super) fn column_names(
     record: &Record<'_>,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<(AdmittedVec<AdmittedString>, AdmittedVec<bool>)> {
+    res: &mut MemoryReservation,
+    budget: &MemoryBudget,
+) -> Result<(Vec<String>, Vec<bool>)> {
     let count = record.len();
-    let mut names = sink.with_role("CSV header names").vec(count)?;
-    let mut blanks = sink.with_role("CSV blank headers").vec(count)?;
-    let mut suffixes: AdmittedHashMap<&str, Cell<usize>> =
-        sink.with_role("CSV header lookup").hash_map(count)?;
+    let mut names = try_alloc_exact_vec::<String>(count, res, "CSV header names")?;
+    let mut blanks = try_alloc_exact_vec::<bool>(count, res, "CSV blank headers")?;
+    let mut suffixes = ReservationHashMap::<&str, Cell<usize>>::try_with_capacity(
+        count,
+        budget,
+        "CSV header lookup",
+    )?;
     for name in record.iter().filter(|name| !name.is_empty()) {
         if suffixes.get(name).is_none() {
-            suffixes.try_insert(name, Cell::new(0), &mut sink.with_role("CSV header lookup"))?;
+            suffixes.try_insert(name, Cell::new(0))?;
         }
     }
     for name in record.iter() {
-        blanks.try_push(name.is_empty(), &mut sink.with_role("CSV blank headers"))?;
-        let resolved = match deduplicate_header(name, &suffixes, sink)? {
+        blanks.push(name.is_empty());
+        let resolved = match deduplicate_header(name, &suffixes, res)? {
             Some(deduped) => deduped,
-            None => copy_string(name, sink, "CSV header text")?,
+            None => copy_string(name, res, "CSV header text")?,
         };
-        names.try_push(resolved, &mut sink.with_role("CSV header names"))?;
+        names.push(resolved);
     }
     // Assign placeholders only after explicit names, so "Unnamed: N" in the
     // source keeps its spelling and the placeholder takes a free suffix.
     for (i, name) in names
-        .as_mut_slice()
         .iter_mut()
         .enumerate()
         .filter(|(_, name)| name.is_empty())
     {
-        let placeholder = {
-            let mut text_sink = sink.with_role("CSV header text");
-            let mut s = text_sink.string("Unnamed: ".len() + digits(i))?;
-            s.try_push_str("Unnamed: ", &mut text_sink)?;
-            push_usize(&mut s, i, &mut text_sink)?;
-            s
-        };
-        *name = match deduplicate_header(placeholder.as_str(), &suffixes, sink)? {
-            Some(deduped) => deduped,
+        let cap = "Unnamed: ".len() + digits(i);
+        let mut placeholder = try_alloc_exact_string(cap, res, "CSV header text")?;
+        placeholder.push_str("Unnamed: ");
+        push_usize_exact(&mut placeholder, i);
+        let replacement = match deduplicate_header(placeholder.as_str(), &suffixes, res)? {
+            Some(deduped) => {
+                let freed = placeholder.capacity() as u64;
+                drop(placeholder);
+                res.shrink(freed);
+                deduped
+            }
             None => placeholder,
         };
+        debug_assert_eq!(name.capacity(), 0);
+        *name = replacement;
     }
     Ok((names, blanks))
 }

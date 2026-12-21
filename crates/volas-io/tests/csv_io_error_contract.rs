@@ -1,12 +1,14 @@
 //! Boundary contract tests for `IoError` classification (OS I/O vs core data/budget
-//! errors) and zero-leak memory-budget accounting in `volas-io`.
+//! errors) and zero-leak AR7 memory-budget accounting in `volas-io`.
 
 mod support;
 
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use support::{capped_budget, tracked_budget};
+use support::{
+    ar7_capped_budget, ar7_tracked_budget, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+};
 use volas_core::{Column, DataFrame, VolasError};
 use volas_io::{
     read_csv, read_csv_reader_in, write_csv_in, write_csv_path, CsvReadSelection, IoError,
@@ -16,14 +18,20 @@ use volas_io::{
 struct FailingReader;
 impl Read for FailingReader {
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "synthetic read failure"))
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "synthetic read failure",
+        ))
     }
 }
 
 struct FailingWriter;
 impl Write for FailingWriter {
     fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "synthetic write failure"))
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "synthetic write failure",
+        ))
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -44,7 +52,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
     }
 
     // Failing stream reader -> IoError::Io with path == None.
-    let (handle, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     let selection = CsvReadSelection {
         dates: &[],
         index: None,
@@ -63,7 +71,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
         }
         other => panic!("expected IoError::Io for failing reader, got {other:?}"),
     }
-    assert_eq!(handle.report().committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     // Invalid delimiter -> IoError::Core(VolasError::Value(_)).
     let bad_opts = ReadCsvOptions {
@@ -84,6 +92,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
         matches!(err, IoError::Core(VolasError::Value(_))),
         "expected IoError::Core(Value) for bad delimiter, got {err:?}"
     );
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     // Malformed CSV record -> IoError::Core(VolasError::Value(_)).
     let err = read_csv_reader_in(
@@ -100,12 +109,12 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
         matches!(err, IoError::Core(VolasError::Value(_))),
         "expected IoError::Core(Value) for malformed CSV, got {err:?}"
     );
-    assert_eq!(handle.report().committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     // Failing stream writer -> IoError::Io with path == None.
     let df = DataFrame::new(vec!["a".into()], vec![Column::i64(vec![1, 2])], None).unwrap();
-    let err = write_csv_in(&df, FailingWriter, &WriteCsvOptions::default(), &mut budget)
-        .unwrap_err();
+    let err =
+        write_csv_in(&df, FailingWriter, &WriteCsvOptions::default(), &mut budget).unwrap_err();
     match err {
         IoError::Io { path, source } => {
             assert!(path.is_none());
@@ -113,7 +122,7 @@ fn io_error_distinguishes_os_io_from_data_and_option_errors() {
         }
         other => panic!("expected IoError::Io for failing writer, got {other:?}"),
     }
-    assert_eq!(handle.report().committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     // Unwritable file path -> IoError::Io with Some(path).
     let bad_path = Path::new("/no/such/directory/volas_io_contract_out.csv");
@@ -132,8 +141,8 @@ fn csv_read_enforces_tight_budget_and_refunds_to_zero() {
         index: None,
     };
 
-    // Tight cap: refuses with IoError::Core(VolasError::Memory(_)) and returns committed_bytes to 0.
-    let (tight_handle, mut tight) = capped_budget(256);
+    // Tight cap: refuses with IoError::Core(VolasError::Memory(_)) and returns reserved_bytes to 0.
+    let mut tight = ar7_capped_budget(256);
     let err = read_csv_reader_in(
         &csv[..],
         &ReadCsvOptions::default(),
@@ -145,14 +154,16 @@ fn csv_read_enforces_tight_budget_and_refunds_to_zero() {
         matches!(err, IoError::Core(VolasError::Memory(_))),
         "expected memory refusal under tight cap, got {err:?}"
     );
+    assert_ar7_cap_bounded(&tight);
     assert_eq!(
-        tight_handle.report().committed_bytes,
+        tight.report().reserved_bytes,
         0,
-        "refused CSV read must leave committed_bytes at zero"
+        "refused CSV read must leave reserved_bytes at zero"
     );
+    assert!(tight.report().refusal_count >= 1);
 
-    // Sufficient cap: succeeds and returns committed_bytes to 0 once the DataFrame is dropped.
-    let (ample_handle, mut ample) = capped_budget(256 * 1024);
+    // Sufficient cap (default 64 KiB quantum): succeeds and returns reserved_bytes to 0 on drop.
+    let mut ample = ar7_capped_budget(256 * 1024);
     let df = read_csv_reader_in(
         &csv[..],
         &ReadCsvOptions::default(),
@@ -164,11 +175,9 @@ fn csv_read_enforces_tight_budget_and_refunds_to_zero() {
     )
     .expect("sufficient budget succeeds");
     assert_eq!((df.height(), df.width()), (3, 3));
-    assert!(ample_handle.report().committed_bytes > 0);
+    assert_ar7_cap_bounded(&ample);
+    let live = ample.report().reserved_bytes;
+    assert!(live > 0);
     drop(df);
-    assert_eq!(
-        ample_handle.report().committed_bytes,
-        0,
-        "dropping CSV DataFrame must refund committed_bytes to zero"
-    );
+    assert_ar7_reclaimed(&ample, live);
 }

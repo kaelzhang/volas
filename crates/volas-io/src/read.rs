@@ -4,19 +4,23 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use volas_core::datetime::EpochUnit;
-use volas_core::materialization::{
-    capacity_overflow, AdmittedHashSet, AdmittedString, AdmittedVec, AllocSink, AllocationOwner,
-    BudgetScope,
+use volas_core::budget::{
+    capacity_overflow, try_alloc_exact_vec, BudgetArg, HeldString, MemoryBudget, MemoryReservation,
+    ReservationHashSet,
 };
+use volas_core::datetime::EpochUnit;
+use volas_core::index::SharedIndex;
 use volas_core::{
-    datetime, Buffer, Column, DataFrame, FloatNaNMode, Index, MemoryBudget, Result, StrBuffer, Tz,
-    Validity, VolasError,
+    datetime, Buffer, Column, DataFrame, FloatNaNMode, Index, Result, StrBuffer, Tz, Validity,
+    VolasError,
 };
 
 use crate::error::IoError;
 use crate::inference::{infer_column_in, input_validity, token_is_missing, NaVocabulary};
-use crate::records::{column_names, copy_string, positional_names, Record, Records};
+use crate::records::{
+    column_names, copy_string, positional_names, try_extend_vec_bounded, try_push_vec_bounded,
+    Record, Records,
+};
 
 /// Default text tokens treated as missing before type inference. Empty fields
 /// are always missing, and floating-point NaN spellings are parsed as values.
@@ -93,44 +97,61 @@ pub enum DateParse {
     Epoch(EpochUnit),
 }
 
-struct AdmittedTextColumn {
-    offsets: AdmittedVec<i64>,
-    data: AdmittedVec<u8>,
+struct CsvTextColumn {
+    offsets: Vec<i64>,
+    data: Vec<u8>,
 }
 
-impl AdmittedTextColumn {
-    fn new(sink: &mut AllocSink<'_, '_>) -> Result<Self> {
-        let mut offset_sink = sink.with_role("CSV initial string offsets");
-        let mut offsets = offset_sink.vec::<i64>(1)?;
-        offsets.try_push(0, &mut offset_sink)?;
-        drop(offset_sink);
-        let data = sink.with_role("CSV string bytes").vec::<u8>(0)?;
+impl CsvTextColumn {
+    fn new(res: &mut MemoryReservation) -> Result<Self> {
+        let mut offsets = try_alloc_exact_vec::<i64>(1, res, "CSV initial string offsets")?;
+        offsets.push(0);
+        let data = try_alloc_exact_vec::<u8>(0, res, "CSV string bytes")?;
         Ok(Self { offsets, data })
     }
 
-    fn try_push(&mut self, token: &str, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        self.data
-            .try_extend_from_slice(token.as_bytes(), &mut sink.with_role("CSV string bytes"))?;
+    fn try_push(&mut self, token: &str, res: &mut MemoryReservation) -> Result<()> {
+        if !token.is_empty() {
+            try_extend_vec_bounded(&mut self.data, token.as_bytes(), res, "CSV string bytes")?;
+        }
         let offset = i64::try_from(self.data.len())
             .map_err(|_| capacity_overflow("CSV string offsets"))?;
-        self.offsets
-            .try_push(offset, &mut sink.with_role("CSV string offsets"))
+        try_push_vec_bounded(&mut self.offsets, offset, res, "CSV string offsets")
     }
 
-    fn finish(self, sink: &mut AllocSink<'_, '_>) -> Result<StrBuffer> {
-        let offsets = Buffer::from_admitted(self.offsets, &mut sink.with_role("CSV string offsets"))?;
-        let data = Buffer::from_admitted(self.data, &mut sink.with_role("CSV string bytes"))?;
-        StrBuffer::try_from_buffers(offsets, data, &Validity::dense())
+    fn finish(self, res: &mut MemoryReservation) -> Result<StrBuffer> {
+        let off_bytes = (self.offsets.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<i64>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let data_bytes = (self.data.capacity() as u128).min(u64::MAX as u128) as u64;
+        let off_res = match res.carve_retained(off_bytes, "CSV string offsets") {
+            Ok(c) => c,
+            Err(err) => {
+                drop(self);
+                return Err(err);
+            }
+        };
+        let data_res = match res.carve_retained(data_bytes, "CSV string bytes") {
+            Ok(c) => c,
+            Err(err) => {
+                drop(self);
+                drop(off_res);
+                return Err(err);
+            }
+        };
+        StrBuffer::try_from_vecs_with_reservations(self.offsets, off_res, self.data, data_res)
     }
 }
 
 /// A parsed CSV file before typing: its (deduplicated) header and every column's
 /// raw text tokens.
 struct CsvTable {
-    headers: AdmittedVec<AdmittedString>,
-    blank_headers: AdmittedVec<bool>,
-    cells: AdmittedVec<AdmittedTextColumn>,
+    // Field order is load-bearing (AR7 §5.2): all owned buffers drop strictly before `res`.
+    headers: Vec<String>,
+    blank_headers: Vec<bool>,
+    cells: Vec<CsvTextColumn>,
     na: NaVocabulary,
+    res: MemoryReservation,
     mode: FloatNaNMode,
     height: usize,
 }
@@ -156,146 +177,181 @@ impl CsvTable {
     fn into_frame(
         self,
         selection: CsvReadSelection<'_>,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
-        let (index_spec, remaining_names, remaining_cols) = {
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("CSV frame assembly");
-            let headers_slice = self.headers.as_slice();
-            for (name, _) in selection.dates {
-                if !headers_slice.iter().any(|h| h.as_str() == name.as_str()) {
-                    let copy = copy_string(name, &mut sink, "CSV date label")?;
-                    return Err(VolasError::ColumnNotFound(copy.into_parts().0));
-                }
+        // Declare `res` first so every owned local drops strictly before `res` refunds on unwind/error.
+        let mut res = self.res;
+        let headers = self.headers;
+        let blank_headers = self.blank_headers;
+        let cells = self.cells;
+        let na = self.na;
+        let mode = self.mode;
+        let height = self.height;
+
+        for (name, _) in selection.dates {
+            if !headers.iter().any(|h| h.as_str() == name.as_str()) {
+                let copy = copy_string(name, &mut res, "CSV date label")?;
+                return Err(VolasError::ColumnNotFound(copy));
             }
-            let index = selection
-                .index
-                .map(|options| {
-                    let width = headers_slice.len();
-                    let pos = match options.selector {
-                        CsvIndexSelector::Name(name) => {
-                            match headers_slice.iter().position(|h| h.as_str() == name) {
-                                Some(pos) => pos,
-                                None => {
-                                    let copy = copy_string(name, &mut sink, "CSV index label")?;
-                                    return Err(VolasError::ColumnNotFound(copy.into_parts().0));
-                                }
+        }
+        let index = selection
+            .index
+            .map(|options| {
+                let width = headers.len();
+                let pos = match options.selector {
+                    CsvIndexSelector::Name(name) => {
+                        match headers.iter().position(|h| h.as_str() == name) {
+                            Some(pos) => pos,
+                            None => {
+                                let copy = copy_string(name, &mut res, "CSV index label")?;
+                                return Err(VolasError::ColumnNotFound(copy));
                             }
                         }
-                        CsvIndexSelector::Position(position) => {
-                            let normalized = if position < 0 {
-                                width.checked_add_signed(position)
-                            } else {
-                                usize::try_from(position).ok()
-                            };
-                            normalized.filter(|&pos| pos < width).ok_or_else(|| {
-                                VolasError::Index(format!(
-                                    "CSV index column position {position} is out of bounds"
-                                ))
-                            })?
+                    }
+                    CsvIndexSelector::Position(position) => {
+                        let normalized = if position < 0 {
+                            width.checked_add_signed(position)
+                        } else {
+                            usize::try_from(position).ok()
+                        };
+                        normalized.filter(|&pos| pos < width).ok_or_else(|| {
+                            VolasError::Index(format!(
+                                "CSV index column position {position} is out of bounds"
+                            ))
+                        })?
+                    }
+                };
+                Ok((pos, options.tz, options.parse))
+            })
+            .transpose()?;
+        let index_pos = index.as_ref().map(|(pos, _, _)| *pos);
+
+        let mut columns =
+            try_alloc_exact_vec::<Column>(headers.len(), &mut res, "CSV typed columns")?;
+        let cells_dir_bytes = (cells.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<CsvTextColumn>() as u64);
+        for (pos, (header, builder)) in headers.iter().zip(cells).enumerate() {
+            let raw_cells = builder.finish(&mut res)?;
+            let date = index
+                .as_ref()
+                .filter(|(idx, _, _)| *idx == pos)
+                .and_then(|(_, _, parse)| parse.as_ref())
+                .or_else(|| {
+                    selection
+                        .dates
+                        .iter()
+                        .find(|(n, _)| n.as_str() == header.as_str())
+                        .map(|(_, parse)| parse)
+                });
+            let column = match date {
+                Some(parse) => {
+                    let column = date_column(&raw_cells, parse, &na, &mut res)?;
+                    drop(raw_cells);
+                    column
+                }
+                None if raw_cells.is_empty() && index_pos == Some(pos) => {
+                    drop(raw_cells);
+                    Column::from_i64_buffer(Buffer::empty(), Validity::dense())?
+                }
+                None => infer_column_in(raw_cells, &na, mode, &mut res)?,
+            };
+            columns.push(column);
+        }
+        // `cells` outer Vec buffer has been dropped by the iterator above.
+        res.shrink(cells_dir_bytes);
+        drop(na);
+
+        let blanks_bytes = (blank_headers.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<bool>() as u64);
+        let (index_spec, remaining_names, remaining_cols) = if let Some((pos, tz, _)) = index {
+            let keep_name = blank_headers.get(pos) != Some(&true);
+            drop(blank_headers);
+            res.shrink(blanks_bytes);
+
+            let keep_count = headers.len().saturating_sub(1);
+            let old_headers_dir = (headers.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<String>() as u64);
+            let old_cols_dir = (columns.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<Column>() as u64);
+            let mut out_names =
+                try_alloc_exact_vec::<String>(keep_count, &mut res, "CSV header names")?;
+            let mut out_cols =
+                try_alloc_exact_vec::<Column>(keep_count, &mut res, "CSV typed columns")?;
+            let mut labels_col = None;
+            let mut index_header = None;
+            for (i, (header, col)) in headers.into_iter().zip(columns).enumerate() {
+                if i == pos {
+                    index_header = Some(header);
+                    labels_col = Some(col);
+                } else {
+                    out_names.push(header);
+                    out_cols.push(col);
+                }
+            }
+            res.shrink(old_headers_dir.saturating_add(old_cols_dir));
+
+            let labels = labels_col.expect("validated index position exists");
+            // AR7 §6.3: transfer header string into `HeldString` -> `Index::with_held_name`
+            // with zero extra copy and zero double charge.
+            let held_name = match index_header {
+                Some(header) if keep_name => {
+                    let cap = header.capacity() as u64;
+                    let carved = match res.carve_retained(cap, "CSV index name") {
+                        Ok(c) => c,
+                        Err(err) => {
+                            drop(header);
+                            res.shrink(cap);
+                            return Err(err);
                         }
                     };
-                    Ok((pos, options.tz, options.parse))
-                })
-                .transpose()?;
-            let index_pos = index.as_ref().map(|(pos, _, _)| *pos);
-            let mut columns = sink
-                .with_role("CSV typed columns")
-                .vec::<Column>(headers_slice.len())?;
-            let (cells_vec, _cells_owner) = self.cells.into_parts();
-            for (pos, (header, builder)) in headers_slice.iter().zip(cells_vec).enumerate() {
-                let cells = builder.finish(&mut sink)?;
-                let date = index
-                    .as_ref()
-                    .filter(|(idx, _, _)| *idx == pos)
-                    .and_then(|(_, _, parse)| parse.as_ref())
-                    .or_else(|| {
-                        selection
-                            .dates
-                            .iter()
-                            .find(|(n, _)| n.as_str() == header.as_str())
-                            .map(|(_, parse)| parse)
-                    });
-                let column = match date {
-                    Some(parse) => {
-                        let column = date_column(&cells, parse, &self.na, &mut sink)?;
-                        drop(cells);
-                        column
-                    }
-                    None if cells.is_empty() && index_pos == Some(pos) => {
-                        drop(cells);
-                        let empty = sink.with_role("CSV empty index labels").vec::<i64>(0)?;
-                        Column::from_i64_buffer(Buffer::from_admitted(empty, &mut sink)?, Validity::dense())?
-                    }
-                    None => infer_column_in(cells, &self.na, self.mode, &mut sink)?,
-                };
-                columns.try_push(column, &mut sink.with_role("CSV typed columns"))?;
-            }
-            drop(self.na);
-
-            let (headers_vec, _headers_dir_owner) = self.headers.into_parts();
-            let (blanks_vec, _blanks_owner) = self.blank_headers.into_parts();
-            let (columns_vec, _columns_dir_owner) = columns.into_parts();
-
-            let built = if let Some((pos, tz, _)) = index {
-                let mut labels_col = None;
-                let mut index_header = None;
-                let keep_count = headers_vec.len().saturating_sub(1);
-                let mut out_names = sink
-                    .with_role("CSV header names")
-                    .vec::<AdmittedString>(keep_count)?;
-                let mut out_cols = sink.with_role("CSV typed columns").vec::<Column>(keep_count)?;
-                for (i, (header, col)) in headers_vec.into_iter().zip(columns_vec).enumerate() {
-                    if i == pos {
-                        index_header = Some(header);
-                        labels_col = Some(col);
-                    } else {
-                        out_names.try_push(header, &mut sink.with_role("CSV header names"))?;
-                        out_cols.try_push(col, &mut sink.with_role("CSV typed columns"))?;
-                    }
+                    Some(HeldString::try_from_reservation(header, carved)?)
                 }
-                let labels = labels_col.expect("validated index position exists");
-                let keep_name = blanks_vec.get(pos) != Some(&true);
-                (Some((labels, tz, index_header, keep_name)), out_names, out_cols)
-            } else {
-                let mut out_names = sink
-                    .with_role("CSV header names")
-                    .vec::<AdmittedString>(headers_vec.len())?;
-                let mut out_cols = sink
-                    .with_role("CSV typed columns")
-                    .vec::<Column>(columns_vec.len())?;
-                for (header, col) in headers_vec.into_iter().zip(columns_vec) {
-                    out_names.try_push(header, &mut sink.with_role("CSV header names"))?;
-                    out_cols.try_push(col, &mut sink.with_role("CSV typed columns"))?;
+                Some(header) => {
+                    let cap = header.capacity() as u64;
+                    drop(header);
+                    res.shrink(cap);
+                    None
                 }
-                (None, out_names, out_cols)
+                None => None,
             };
-            drop(sink);
-            scope.commit();
-            built
-        };
-
-        let index = if let Some((labels, tz, index_header, keep_name)) = index_spec {
-            let mut built = Index::from_column_tz_in_budget(&labels, tz, budget)?;
-            if keep_name {
-                if let Some(header) = index_header {
-                    let (name, _owner) = header.into_parts();
-                    built = built.with_name(Some(name));
-                }
-            }
-            built
+            (Some((labels, tz, held_name)), out_names, out_cols)
         } else {
-            Index::positional(self.height)?
+            drop(blank_headers);
+            res.shrink(blanks_bytes);
+            (None, headers, columns)
         };
 
-        let mut scope = budget.scope();
-        let frame = DataFrame::from_admitted_parts_funded(
+        let built_index = if let Some((labels, tz, held_name)) = index_spec {
+            let built = Index::from_column_tz_funded(&labels, tz, budget)?;
+            drop(labels);
+            match held_name {
+                Some(name) => built.with_held_name(Some(name))?,
+                None => built,
+            }
+        } else {
+            Index::positional(height)?
+        };
+
+        let shared_index = SharedIndex::try_new_funded(built_index)?;
+        let cols_bytes = (remaining_cols.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<Column>() as u64);
+        let cols_hold = match res.carve_retained(cols_bytes, "CSV typed columns") {
+            Ok(carved) => carved.into_hold()?,
+            Err(err) => {
+                drop(remaining_cols);
+                return Err(err);
+            }
+        };
+        let frame = DataFrame::try_from_funded_parts(
             remaining_names,
             remaining_cols,
-            index,
-            &mut scope,
+            cols_hold,
+            shared_index,
+            Some(height),
+            &mut res,
+            budget,
         )?;
-        scope.commit();
+        drop(res);
         Ok(frame)
     }
 }
@@ -305,19 +361,16 @@ fn date_column(
     cells: &StrBuffer,
     parse: &DateParse,
     na: &NaVocabulary,
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<Column> {
-    let mut values = sink
-        .with_role("CSV datetime values")
-        .vec::<i64>(cells.len())?;
+    let mut values = try_alloc_exact_vec::<i64>(cells.len(), res, "CSV datetime values")?;
     let is_missing = |cell: &str| token_is_missing(cell, na) || datetime::is_nat_text(cell);
     let valid = input_validity(
         cells.len(),
         cells.iter().any(is_missing),
-        sink,
+        res,
         cells.iter().map(|cell| !is_missing(cell)),
     )?;
-    let mut dt_sink = sink.with_role("CSV datetime values");
     for cell in cells.iter() {
         let ns = if is_missing(cell) {
             0
@@ -328,9 +381,20 @@ fn date_column(
                 DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, *unit)?,
             }
         };
-        values.try_push(ns, &mut dt_sink)?;
+        values.push(ns);
     }
-    let buf = Buffer::from_admitted(values, &mut dt_sink)?;
+    let bytes = (values.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<i64>() as u128)
+        .min(u64::MAX as u128) as u64;
+    let carved = match res.carve_retained(bytes, "CSV datetime values") {
+        Ok(c) => c,
+        Err(err) => {
+            drop(values);
+            res.shrink(bytes);
+            return Err(err);
+        }
+    };
+    let buf = Buffer::try_from_vec_with_reservation(values, carved)?;
     Column::from_datetime_buffer(buf, valid)
 }
 
@@ -339,11 +403,12 @@ pub fn read_csv_path_in(
     path: &std::path::Path,
     opts: &ReadCsvOptions,
     selection: CsvReadSelection<'_>,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> std::result::Result<DataFrame, IoError> {
     check_delimiter(opts.delimiter)?;
+    let ar7 = budget.ar7_budget();
     let reader = File::open(path).map_err(|error| IoError::io(error, Some(path.to_path_buf())))?;
-    read_csv_at(reader, Some(path), opts, selection, budget)
+    read_csv_at(reader, Some(path), opts, selection, &ar7)
 }
 
 /// Decode and type CSV directly from a reader on the caller's budget.
@@ -351,10 +416,11 @@ pub fn read_csv_reader_in(
     reader: impl std::io::Read,
     opts: &ReadCsvOptions,
     selection: CsvReadSelection<'_>,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> std::result::Result<DataFrame, IoError> {
     check_delimiter(opts.delimiter)?;
-    read_csv_at(reader, None, opts, selection, budget)
+    let ar7 = budget.ar7_budget();
+    read_csv_at(reader, None, opts, selection, &ar7)
 }
 
 fn read_csv_at(
@@ -362,14 +428,9 @@ fn read_csv_at(
     path: Option<&Path>,
     opts: &ReadCsvOptions,
     selection: CsvReadSelection<'_>,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> std::result::Result<DataFrame, IoError> {
-    let table = {
-        let mut scope = budget.scope();
-        let table = read_table(reader, path, opts, &mut scope)?;
-        scope.commit();
-        table
-    };
+    let table = read_table(reader, path, opts, budget)?;
     let frame = table.into_frame(selection, budget)?;
     Ok(frame)
 }
@@ -383,17 +444,19 @@ pub(crate) fn check_delimiter(delimiter: u8) -> Result<()> {
     ))
 }
 
-fn na_tokens(opts: &ReadCsvOptions, sink: &mut AllocSink<'_, '_>) -> Result<NaVocabulary> {
+fn na_tokens(
+    opts: &ReadCsvOptions,
+    res: &mut MemoryReservation,
+    budget: &MemoryBudget,
+) -> Result<NaVocabulary> {
     let defaults = if opts.keep_default_na {
         DEFAULT_NA_VALUES
     } else {
         &[]
     };
-    let mut tokens: AdmittedHashSet<String> =
-        sink.with_role("CSV missing-value lookup").hash_set(0)?;
-    let mut owners = sink
-        .with_role("CSV missing-value owners")
-        .vec::<AllocationOwner>(0)?;
+    let mut tokens =
+        ReservationHashSet::<String>::try_with_capacity(0, budget, "CSV missing-value lookup")?;
+    let mut string_bytes = 0u64;
     for token in defaults
         .iter()
         .copied()
@@ -402,82 +465,78 @@ fn na_tokens(opts: &ReadCsvOptions, sink: &mut AllocSink<'_, '_>) -> Result<NaVo
         if tokens.contains(token) {
             continue;
         }
-        let copied = copy_string(token, sink, "CSV missing-value text")?;
-        let (text, owner) = copied.into_parts();
-        tokens.try_insert(text, &mut sink.with_role("CSV missing-value lookup"))?;
-        owners.try_push(owner, &mut sink.with_role("CSV missing-value owners"))?;
+        let copied = copy_string(token, res, "CSV missing-value text")?;
+        let cap = copied.capacity() as u64;
+        if let Err(err) = tokens.try_insert(copied) {
+            res.shrink(cap);
+            return Err(err);
+        }
+        string_bytes = string_bytes.saturating_add(cap);
     }
-    Ok(NaVocabulary::new(tokens, owners))
+    let strings_hold = match res.carve_retained(string_bytes, "CSV missing-value text") {
+        Ok(carved) => carved.into_hold()?,
+        Err(err) => {
+            drop(tokens);
+            res.shrink(string_bytes);
+            return Err(err);
+        }
+    };
+    Ok(NaVocabulary::new(tokens, strings_hold))
 }
 
 fn read_table(
     reader: impl Read,
     path: Option<&Path>,
     opts: &ReadCsvOptions,
-    scope: &mut BudgetScope<'_>,
+    budget: &MemoryBudget,
 ) -> std::result::Result<CsvTable, IoError> {
-    let mut sink = scope.sink("CSV table");
-    let na = na_tokens(opts, &mut sink)?;
-    let mut records = Records::new(
-        reader,
-        path,
-        opts.delimiter,
-        &mut sink.with_role("CSV record storage"),
-    )?;
+    // Declare `res` first so `records`, `headers`, `blanks`, `cells` drop strictly before `res`.
+    let mut res = budget.try_reserve(0, "CSV table")?;
+    let na = na_tokens(opts, &mut res, budget)?;
+    let mut records = Records::new(reader, path, opts.delimiter, &mut res)?;
     let mut height = 0usize;
     let context = if opts.has_header {
         "bad CSV header"
     } else {
         "bad CSV record"
     };
-    let first = {
-        let mut rec_sink = sink.with_role("CSV record storage");
-        records.next(context, &mut rec_sink)?
-    };
+    let first = records.next(context, &mut res)?;
     let (headers, blank_headers, cells) = if let Some(first) = first {
         let width = first.len();
         let (headers, blanks) = if opts.has_header {
-            column_names(&first, &mut sink)?
+            column_names(&first, &mut res, budget)?
         } else {
             (
-                positional_names(width, &mut sink)?,
-                sink.with_role("CSV blank headers").vec::<bool>(0)?,
+                positional_names(width, &mut res)?,
+                try_alloc_exact_vec::<bool>(0, &mut res, "CSV blank headers")?,
             )
         };
-        let mut cells = sink
-            .with_role("CSV raw columns")
-            .vec::<AdmittedTextColumn>(width)?;
+        let mut cells = try_alloc_exact_vec::<CsvTextColumn>(width, &mut res, "CSV raw columns")?;
         for _ in 0..width {
-            let col = AdmittedTextColumn::new(&mut sink)?;
-            cells.try_push(col, &mut sink.with_role("CSV raw columns"))?;
+            let col = CsvTextColumn::new(&mut res)?;
+            cells.push(col);
         }
         if !opts.has_header {
-            append_record(&first, cells.as_mut_slice(), &mut sink, &mut height)?;
+            append_record(&first, cells.as_mut_slice(), &mut res, &mut height)?;
         }
-        loop {
-            let record = {
-                let mut rec_sink = sink.with_role("CSV record storage");
-                records.next("bad CSV record", &mut rec_sink)?
-            };
-            let Some(record) = record else { break; };
-            append_record(&record, cells.as_mut_slice(), &mut sink, &mut height)?;
+        while let Some(record) = records.next("bad CSV record", &mut res)? {
+            append_record(&record, cells.as_mut_slice(), &mut res, &mut height)?;
         }
         (headers, blanks, cells)
     } else {
-        let headers = sink.with_role("CSV header names").vec::<AdmittedString>(0)?;
-        let blanks = sink.with_role("CSV blank headers").vec::<bool>(0)?;
-        let cells = sink
-            .with_role("CSV raw columns")
-            .vec::<AdmittedTextColumn>(0)?;
-        (headers, blanks, cells)
+        (
+            try_alloc_exact_vec::<String>(0, &mut res, "CSV header names")?,
+            try_alloc_exact_vec::<bool>(0, &mut res, "CSV blank headers")?,
+            try_alloc_exact_vec::<CsvTextColumn>(0, &mut res, "CSV raw columns")?,
+        )
     };
-    drop(records);
-    drop(sink);
+    records.release(&mut res);
     Ok(CsvTable {
         headers,
         blank_headers,
         cells,
         na,
+        res,
         mode: opts.nan_to_na,
         height,
     })
@@ -485,8 +544,8 @@ fn read_table(
 
 fn append_record(
     record: &Record<'_>,
-    cells: &mut [AdmittedTextColumn],
-    sink: &mut AllocSink<'_, '_>,
+    cells: &mut [CsvTextColumn],
+    res: &mut MemoryReservation,
     height: &mut usize,
 ) -> Result<()> {
     if record.len() != cells.len() {
@@ -497,31 +556,23 @@ fn append_record(
         .ok_or_else(|| capacity_overflow("CSV row count"))?;
     volas_core::admit_rows(*height)?;
     for (builder, token) in cells.iter_mut().zip(record.iter()) {
-        builder.try_push(token, sink)?;
+        builder.try_push(token, res)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn build_na_set(opts: &ReadCsvOptions) -> NaVocabulary {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("CSV test NA");
-    let na = na_tokens(opts, &mut sink).unwrap();
-    drop(sink);
-    scope.commit();
-    na
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "CSV test NA").unwrap();
+    na_tokens(opts, &mut res, &budget).unwrap()
 }
 
 #[cfg(test)]
 pub(crate) fn infer_column(cells: StrBuffer, na: &NaVocabulary) -> Result<Column> {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("CSV test infer");
-    let col = infer_column_in(cells, na, FloatNaNMode::Preserve, &mut sink)?;
-    drop(sink);
-    scope.commit();
-    Ok(col)
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "CSV test infer").unwrap();
+    infer_column_in(cells, na, FloatNaNMode::Preserve, &mut res)
 }
 
 #[cfg(test)]
