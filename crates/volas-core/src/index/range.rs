@@ -2,7 +2,7 @@
 
 use super::{range_overflow, LabelOrder};
 use crate::bounds::admit_rows;
-use crate::{MemoryBudget, Result, VolasError};
+use crate::{Result, VolasError};
 
 /// A regularly spaced selection of row positions in traversal order.
 #[derive(Clone, Copy)]
@@ -44,21 +44,19 @@ impl RowStride {
         (0..self.len).map(move |i| self.first.wrapping_add_signed(self.step.wrapping_mul(i as isize)))
     }
 
-    /// Materialize the positions only when the caller actually needs a gather.
-    pub fn positions(self) -> Result<Vec<usize>> {
+    /// Materialize the positions funded from `sink` only when the caller actually needs a gather.
+    #[doc(hidden)]
+    pub fn positions_in(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<crate::AdmittedVec<usize>> {
         if usize::try_from(self.last()?).is_err() {
             return Err(VolasError::Index("row stride is out of bounds".into()));
         }
-        let mut budget = MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("strided row positions");
-        let mut positions = sink.vec::<usize>(self.len)?;
+        let mut pos_sink = sink.with_role("strided row positions");
+        let mut positions = pos_sink.vec::<usize>(self.len)?;
         for pos in self.iter() {
-            positions.try_push(pos, &mut sink)?;
+            positions.try_push(pos, &mut pos_sink)?;
         }
-        drop(sink);
-        scope.commit();
-        Ok(positions.into_parts().0)
+        drop(pos_sink);
+        Ok(positions)
     }
 }
 
@@ -118,8 +116,12 @@ impl RangeLabels {
         (self.first, self.step, self.len)
     }
 
-    pub(super) fn len(self) -> usize {
+    pub fn len(self) -> usize {
         self.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
     }
 
     pub(super) fn order(self) -> LabelOrder {
@@ -140,7 +142,7 @@ impl RangeLabels {
         self.len.checked_sub(1).map(|i| self.at(i))
     }
 
-    pub(super) fn iter(self) -> impl ExactSizeIterator<Item = i64> {
+    pub fn iter(self) -> impl ExactSizeIterator<Item = i64> {
         (0..self.len).map(move |i| self.at(i))
     }
 
@@ -185,41 +187,12 @@ impl RangeLabels {
             && (self.len <= 1 || self.step == other.step)
     }
 
-    pub(super) fn materialize(self, budget: &mut crate::MemoryBudget) -> Result<Vec<i64>> {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("integer index labels");
-        let labels = sink.vec::<i64>(self.len)?;
-        let (mut labels, _owner) = labels.into_parts();
-        // A plain integer range avoids adding its first label in each SIMD chunk.
-        // The last i64 label can exist even when its exclusive end cannot.
-        if let Some(end) = self.first.checked_add(self.len as i64).filter(|_| self.step == 1) {
-            labels.extend(self.first..end);
-        } else {
-            self.extend_at(&mut labels, 0..self.len);
-        }
-        drop(sink);
-        scope.commit();
-        Ok(labels)
-    }
-
     /// Append into already-prepared tail storage without allocating.
     pub(super) fn append_prepared(self, out: &mut crate::buffer::Buffer<i64>) {
         if self.step == 1 {
             out.extend_generated(self.len, |i| self.first.wrapping_add(i as i64));
         } else {
             out.extend_generated(self.len, |i| self.at(i));
-        }
-    }
-
-    /// Append the labels at `positions` to `out`. A unit step (every positional
-    /// range) only offsets each position, a loop that vectorizes; AArch64 has no
-    /// vector 64-bit multiply, so the scaled form is kept for the other steps.
-    pub(super) fn extend_at(self, out: &mut Vec<i64>, positions: impl ExactSizeIterator<Item = usize>) {
-        let first = self.first;
-        if self.step == 1 {
-            out.extend(positions.map(|i| first.wrapping_add(i as i64)));
-        } else {
-            out.extend(positions.map(|i| self.at(i)));
         }
     }
 
@@ -302,22 +275,64 @@ mod tests {
         assert_eq!(range.continuation_clash(8, 0..5), Some(20));
         assert_eq!(range.continuation_clash(8, 1..4), Some(18));
         assert_eq!(range.continuation_clash(8, 8..9), None);
-        assert_eq!(range.argsort(true).unwrap(), [4, 3, 2, 1, 0]);
-        assert_eq!(range.argsort(false).unwrap(), [0, 1, 2, 3, 4]);
+        let mut budget = crate::MemoryBudget::tracked();
+        let i64_labels = |idx: &Index| {
+            let mut b = crate::MemoryBudget::tracked();
+            let mut scope = b.scope();
+            let out = {
+                let mut sink = scope.sink("labels");
+                idx.to_i64_labels_in(&mut sink)
+            };
+            if out.is_ok() { scope.commit(); }
+            out.map(|v| v.as_slice().to_vec())
+        };
+        let argsort = |idx: &Index, asc: bool| {
+            let mut b = crate::MemoryBudget::tracked();
+            let mut scope = b.scope();
+            let out = {
+                let mut sink = scope.sink("argsort");
+                idx.argsort_in(asc, &mut sink).unwrap()
+            };
+            scope.commit();
+            out.as_slice().to_vec()
+        };
+        assert_eq!(argsort(&range, true), [4, 3, 2, 1, 0]);
+        assert_eq!(argsort(&range, false), [0, 1, 2, 3, 4]);
         assert!(target.extend(&Index::positional(2).unwrap()).is_err());
         target.extend(&Index::positional(1).unwrap()).unwrap();
-        assert_eq!(target.to_i64_labels().unwrap(), [20, 18, 16, 14, 12, 13]);
+        assert_eq!(i64_labels(&target).unwrap(), [20, 18, 16, 14, 12, 13]);
         let mut target = Index::new(None, crate::IndexKind::Int64(vec![7, 6, 2].into())).unwrap();
         target
             .extend(&Index::integer_range(None, -4, -1, 3).unwrap())
             .unwrap();
-        assert_eq!(target.to_i64_labels().unwrap(), [7, 6, 2, -4, -5, -6]);
+        assert_eq!(i64_labels(&target).unwrap(), [7, 6, 2, -4, -5, -6]);
+        let _ = &mut budget;
     }
 
     #[test]
     fn stride_geometry_handles_extreme_labels_and_count() {
+        let i64_labels = |idx: &Index| {
+            let mut b = crate::MemoryBudget::tracked();
+            let mut scope = b.scope();
+            let out = {
+                let mut sink = scope.sink("labels");
+                idx.to_i64_labels_in(&mut sink).unwrap()
+            };
+            scope.commit();
+            out.as_slice().to_vec()
+        };
+        let positions = |stride: RowStride| {
+            let mut b = crate::MemoryBudget::tracked();
+            let mut scope = b.scope();
+            let out = {
+                let mut sink = scope.sink("positions");
+                stride.positions_in(&mut sink)
+            };
+            if out.is_ok() { scope.commit(); }
+            out.map(|v| v.as_slice().to_vec())
+        };
         let extremes = Index::integer_range(None, i64::MIN, u64::MAX as i128, 2).unwrap();
-        assert_eq!(extremes.to_i64_labels().unwrap(), [i64::MIN, i64::MAX]);
+        assert_eq!(i64_labels(&extremes), [i64::MIN, i64::MAX]);
         assert!(matches!(
             Index::integer_range(None, 0, u64::MAX as i128, 3),
             Err(VolasError::Overflow(_))
@@ -342,15 +357,26 @@ mod tests {
                 .unwrap(),
             (0, 0)
         );
-        assert_eq!(RowStride::new(8, 3, -3).positions().unwrap(), [8, 5, 2]);
-        assert!(RowStride::new(8, 4, -3).positions().is_err());
+        assert_eq!(positions(RowStride::new(8, 3, -3)).unwrap(), [8, 5, 2]);
+        assert!(positions(RowStride::new(8, 4, -3)).is_err());
         assert!(RowStride::new(8, 4, -3).check(9).is_err());
-        assert!(RowStride::new(1, 1, 0).positions().is_err());
-        assert!(RowStride::new(0, MAX_ROWS, 1).positions().is_err());
+        assert!(positions(RowStride::new(1, 1, 0)).is_err());
+        assert!(positions(RowStride::new(0, MAX_ROWS, 1)).is_err());
     }
 
     #[test]
     fn explicit_range_answers_label_queries_from_its_parameters() {
+        let i64_labels = |idx: &Index| {
+            let mut b = crate::MemoryBudget::tracked();
+            let mut scope = b.scope();
+            let out = {
+                let mut sink = scope.sink("labels");
+                idx.to_i64_labels_in(&mut sink)
+            };
+            if out.is_ok() { scope.commit(); }
+            out.map(|v| v.as_slice().to_vec())
+        };
+        let mut budget = crate::MemoryBudget::tracked();
         assert!(matches!(
             Index::integer_range(None, i64::MAX, 1, 2),
             Err(VolasError::Overflow(_))
@@ -360,44 +386,54 @@ mod tests {
         assert_eq!(rising.position_in(&Label::I64(8), 0..3), None);
         assert_eq!(falling.position_in(&Label::I64(12), 0..3), None);
         assert_eq!(falling.position_in(&Label::I64(6), 0..3), Some(2));
-        assert_eq!(falling.take(&[2, 0]).unwrap().to_i64_labels().unwrap(), [6, 10]);
+        assert_eq!(i64_labels(&falling.take_in_budget(&[2, 0], &mut budget).unwrap()).unwrap(), [6, 10]);
         let unit = Index::integer_range(None, -3, 1, 4).unwrap();
-        assert_eq!(unit.take(&[3, 0]).unwrap().to_i64_labels().unwrap(), [0, -3]);
-        assert_eq!(unit.to_i64_labels().unwrap(), [-3, -2, -1, 0]);
+        assert_eq!(i64_labels(&unit.take_in_budget(&[3, 0], &mut budget).unwrap()).unwrap(), [0, -3]);
+        assert_eq!(i64_labels(&unit).unwrap(), [-3, -2, -1, 0]);
         let mut target = rising.clone();
         target
             .extend(&Index::new(None, crate::IndexKind::Int64(vec![17, 19].into())).unwrap())
             .unwrap();
-        assert_eq!(target.to_i64_labels().unwrap(), [10, 12, 14, 17, 19]);
+        assert_eq!(i64_labels(&target).unwrap(), [10, 12, 14, 17, 19]);
         let mut target = rising.clone();
         assert!(target
             .extend(&Index::new(None, crate::IndexKind::Int64(vec![12].into())).unwrap())
             .is_err());
         assert_eq!(target, rising);
         let text = Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap();
-        assert!(matches!(text.to_i64_labels(), Err(VolasError::DType(_))));
+        assert!(matches!(i64_labels(&text), Err(VolasError::DType(_))));
         assert_eq!(text.continuation_clash(1, 0..2), None);
     }
 
     #[test]
     fn scalar_broadcast_keeps_dtypes_and_missing_values() {
+        let mut budget = crate::MemoryBudget::tracked();
         let inputs = [
             Column::i32(vec![2]),
             Column::f32(vec![2.0]),
             Column::datetime(vec![1]).unwrap(),
             Column::bool(vec![true]),
             Column::i64_from_options([None]),
-            Column::str_from_options([None]),
+            Column::str_from_options_in_budget([None], &mut budget).unwrap(),
             Column::str(vec!["é".into()]),
         ];
+        let repeat_first = |col: &Column, count: usize| {
+            let mut b = crate::MemoryBudget::tracked();
+            let mut scope = b.scope();
+            let out = {
+                let mut sink = scope.sink("repeat_first");
+                col.repeat_first_in(count, &mut sink)
+            };
+            if out.is_ok() { scope.commit(); }
+            out
+        };
         for col in inputs {
             for count in [0, 1, 3, 65] {
-                assert!(col
-                    .repeat_first(count)
+                assert!(repeat_first(&col, count)
                     .unwrap()
                     .equals_exact(&col.take(&vec![0; count]).unwrap()));
             }
         }
-        assert!(Column::i32(vec![]).repeat_first(1).is_err());
+        assert!(repeat_first(&Column::i32(vec![]), 1).is_err());
     }
 }

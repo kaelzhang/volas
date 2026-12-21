@@ -112,12 +112,20 @@ fn numpy_column_import_holds_only_the_planned_output() {
         let scope = fixtures(py);
         let expected = scope.get_item("expected").unwrap().unwrap();
         let mut failures = Vec::new();
+        use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout};
         for (dtype, layout, array) in cases(&scope) {
-            let plan = Inspected::inspect(&array, None, &volas_core::MemoryBudget::unbounded()).unwrap().budget().peak;
-            let values_bytes = volas_core::materialization::buffer_bytes::<i64>(ROWS);
-            let validity = if dtype.contains('M') { volas_core::materialization::validity_bytes(ROWS) } else { 0 };
+            let plan = Inspected::inspect(&array, None, &volas_core::MemoryBudget::tracked()).unwrap().budget().peak;
+            let values_bytes = BufferLayout::<i64>::new(ROWS).exact_bytes().unwrap();
+            let validity = if dtype.contains('M') { ValidityLayout::new(ROWS).exact_bytes().unwrap() } else { 0 };
             assert_eq!(plan, values_bytes + validity, "{dtype} {layout}: one native output and its priced validity");
-            let (column, _, bytes) = allocation::measure(|| crate::coerce::pyany_to_column(&array, None));
+            let (column, _, bytes) = allocation::measure(|| {
+                crate::coerce::pyany_to_column_named_in(
+                    &array,
+                    None,
+                    None,
+                    &mut volas_core::MemoryBudget::tracked(),
+                )
+            });
             let column = column.unwrap();
             let raw = expected.call1((&array,)).unwrap();
             let values = crate::numpy_input::numpy_input::<i64>(&raw).unwrap().unwrap().into_vec().unwrap();

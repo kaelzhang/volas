@@ -72,6 +72,7 @@ pub(crate) fn pyerr(error: VolasError) -> PyErr {
         VolasError::PrecisionLoss(m) => raise(|c| &c.precision_loss, m),
         VolasError::InvalidCastValue(m) => raise(|c| &c.invalid_cast_value, m),
         VolasError::Memory(failure) => PyMemoryError::new_err(failure.message),
+        VolasError::PlanExhausted { .. } => PyMemoryError::new_err(error.detail().into_owned()),
         VolasError::Index(m) => PyIndexError::new_err(m),
         VolasError::Shape(m) => PyValueError::new_err(m),
         VolasError::Value(m) => PyValueError::new_err(m),

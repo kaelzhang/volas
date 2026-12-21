@@ -287,14 +287,14 @@ mod traversal_tests {
         ];
         let comparisons = [(Op::Lt, CmpOp::Lt), (Op::Le, CmpOp::Le), (Op::Eq, CmpOp::Eq),
             (Op::Ne, CmpOp::Ne), (Op::Ge, CmpOp::Ge), (Op::Gt, CmpOp::Gt)];
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         for left in &columns {
             for right in &columns {
                 for (op, cmp) in comparisons {
                     for (start, end) in [(0, 0), (0, 3), (1, 3)] {
-                        let l = left.slice(start, end).unwrap();
-                        let r = right.slice(start, end).unwrap();
-                        let expected = l.compare(&r, cmp).unwrap();
+                        let l = left.slice_in_budget(start, end, &mut budget).unwrap();
+                        let r = right.slice_in_budget(start, end, &mut budget).unwrap();
+                        let expected = l.compare_in_budget((&r).into(), cmp, &mut budget).unwrap();
                         let actual = binary_column(op, &l, &r, 0, &mut budget).unwrap();
                         assert_eq!(actual.as_bool(), expected.as_bool(), "{op:?}, range {start}..{end}");
                         assert_eq!(actual.validity(), expected.validity());
@@ -306,7 +306,7 @@ mod traversal_tests {
 
     #[test]
     fn crossings_keep_the_prior_row_and_exact_integer_boundary() {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let high = 9_007_199_254_740_993i64;
         let low = 9_007_199_254_740_992i64;
         let l = Column::i64(vec![low, high, low]);

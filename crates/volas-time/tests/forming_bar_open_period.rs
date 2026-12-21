@@ -59,7 +59,7 @@ fn stamps_of(fb: &FormingBar) -> Vec<i64> {
 
 #[test]
 fn new_keeps_already_validated_bars() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let fb = FormingBar::from_bars(
         bars(&[0, MIN, 2 * MIN], &[1.0, 7.0, 5.0]),
         TimeFrame::Min5,
@@ -84,7 +84,7 @@ fn new_keeps_already_validated_bars() {
 
 #[test]
 fn new_rejects_what_is_not_an_open_period() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let empty = FormingBar::from_bars(
         bars(&[], &[]),
         TimeFrame::Min5,
@@ -107,7 +107,7 @@ fn new_rejects_what_is_not_an_open_period() {
 
 #[test]
 fn push_keeps_one_bar_per_timestamp() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut fb = FormingBar::from_bars(
         bars(&[0], &[1.0]),
         TimeFrame::Min5,
@@ -125,7 +125,7 @@ fn push_keeps_one_bar_per_timestamp() {
 
 #[test]
 fn select_projects_every_bar() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let two = DataFrame::new(
         vec!["close".into(), "volume".into()],
         vec![Column::f64(vec![1.0, 2.0]), Column::f64(vec![3.0, 4.0])],
@@ -135,7 +135,7 @@ fn select_projects_every_bar() {
     let mut fb = FormingBar::from_bars(two, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
     let row = fb.refold(&mut budget).unwrap();
     let projected = fb
-        .projected(&row.select(&["volume".to_string()]).unwrap(), &mut budget)
+        .projected(&row.project_in_budget(&["volume".to_string()], 0, row.height(), &mut budget).unwrap(), &mut budget)
         .unwrap();
     assert_eq!(projected.bars().unwrap().names(), &["volume".to_string()]);
     assert_eq!(volumes(&projected), vec![3.0, 4.0]);
@@ -168,7 +168,7 @@ fn the_open_period_keeps_no_superseded_bar() {
         &[10.0, 7.0],
     );
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     cum.append(&first_two, &mut budget).unwrap();
     cum.append(&supersede, &mut budget).unwrap();

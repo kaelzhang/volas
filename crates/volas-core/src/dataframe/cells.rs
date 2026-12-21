@@ -3,9 +3,36 @@
 use crate::column::{CellReplacement, Column};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::materialization::{AdmittedVec, MemoryBudget};
+use crate::materialization::{
+    AdmittedVec, AllocLayout, AllocPlan, AllocSink, MemoryBudget, ValidityLayout, VecLayout,
+};
 
 use super::DataFrame;
+
+/// Checked, sink-funded single-scalar write into a [`DataFrame`] column (`V-01`).
+pub(super) fn write_admitted_scalar_at_in(
+    frame: &mut DataFrame,
+    pos: usize,
+    row: usize,
+    value: crate::Scalar,
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<()> {
+    crate::bounds::check_pos(pos, frame.columns.len(), "column position")?;
+    crate::bounds::check_pos(row, frame.height, "row position")?;
+    let actual = value.dtype();
+    let expected = frame.columns[pos].dtype();
+    if actual != expected {
+        return Err(VolasError::DType(format!(
+            "cannot write a {actual} scalar into a {expected} column"
+        )));
+    }
+    let column = &mut frame.columns[pos];
+    column.write_admitted_scalar_in(row, value, sink)?;
+    column.finish_growth();
+    #[cfg(debug_assertions)]
+    frame.debug_check();
+    Ok(())
+}
 
 /// One cell write: `values` into column `col` at the row positions `rows` — one value
 /// (broadcast to every row) or one per row; a later repeat of a row wins.
@@ -115,8 +142,8 @@ impl DataFrame {
         order.as_mut_slice().sort_unstable();
         let groups = order.as_slice().chunk_by(|a, b| a.0 == b.0);
         let group_count = groups.clone().count();
-        let mut persistent =
-            crate::materialization::vec_bytes::<(usize, StagedColumn)>(group_count);
+        let mut persistent = VecLayout::<(usize, StagedColumn)>::new(group_count)
+            .exact_bytes()?;
         let mut max_text_scratch = 0u128;
         for group in groups.clone() {
             let target = &self.columns[group[0].0];
@@ -146,13 +173,21 @@ impl DataFrame {
                 }
                 if validity != 0 {
                     persistent = persistent
-                        .saturating_add(crate::materialization::validity_bytes(self.height));
+                        .saturating_add(ValidityLayout::new(self.height).exact_bytes()?);
                 }
             }
         }
         let peak = persistent.saturating_add(max_text_scratch);
+        // M16(b): fund the floor estimate first, then stage through a direct sink on the same scope.
+        {
+            use crate::materialization::ExternalLayout;
+            let mut floor_plan = AllocPlan::empty();
+            floor_plan.output(ExternalLayout::new(self.height, peak))?;
+            let floor = floor_plan.fund(&mut scope, "cell write bytes", self.height)?;
+            drop(floor);
+        }
         let columns = {
-            let mut sink = scope.pre_reserve("cell write bytes", self.height, peak)?;
+            let mut sink = scope.sink("cell write bytes");
             let mut columns = sink.vec(group_count)?;
             for group in groups {
                 let col = group[0].0;
@@ -162,12 +197,7 @@ impl DataFrame {
                     (&rows.as_slice()[write.rows.clone()], &write.values)
                 });
                 let candidate = if target.dtype() == DType::Utf8 {
-                    let (out_bytes, _) = target.text_staging_bytes_and_scratch(writes());
-                    StagedColumn::Text(target.stage_text_cells_in(
-                        writes(),
-                        out_bytes,
-                        &mut sink,
-                    )?)
+                    StagedColumn::Text(target.stage_text_cells_in(writes(), &mut sink)?)
                 } else {
                     let from = writes().flat_map(|(rows, _)| rows.iter().copied()).min().expect("nonempty checked write");
                     let missing = writes().any(|(_, values)| values.has_missing());
@@ -209,22 +239,44 @@ impl DataFrame {
         };
         let mut persistent = 0u128;
         let mut max_scratch = 0u128;
+        let mut max_matched = 0usize;
         for planned in plans.as_slice() {
             let (out, scratch) = planned.output_and_scratch_bytes();
             persistent = persistent.saturating_add(out);
             max_scratch = max_scratch.max(scratch);
+            max_matched = max_matched.max(planned.matched_fixed());
         }
-        let dir_bytes = crate::materialization::vec_bytes::<Column>(plans.len());
+        let dir_bytes = VecLayout::<Column>::new(plans.len()).exact_bytes()?;
         let peak = persistent.saturating_add(max_scratch).saturating_add(dir_bytes);
-        let columns = {
-            let mut sink = scope.pre_reserve("replacement values", self.height, peak)?;
-            let mut columns = sink.vec(plans.len())?;
-            let (plans_vec, _plans_owner) = plans.into_parts();
-            for planned in plans_vec {
-                columns.push_reserved(planned.execute_in(&mut sink)?);
+        struct ReplaceColsLayout<'a, F> {
+            plans: AdmittedVec<CellReplacement<'a, F>>,
+            peak: u128,
+            max_matched: usize,
+        }
+        impl<F: Fn(usize) -> bool> AllocLayout for ReplaceColsLayout<'_, F> {
+            type Output = AdmittedVec<Column>;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.peak)
             }
-            columns
-        };
+            fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<Column>> {
+                let mut positions = {
+                    let mut pos_sink = sink.with_role("replacement positions");
+                    pos_sink.vec::<usize>(self.max_matched)?
+                };
+                let mut columns = sink.vec(self.plans.len())?;
+                let (plans_vec, _plans_owner) = self.plans.into_parts();
+                for planned in plans_vec {
+                    columns.push_reserved(planned.execute_in(sink, &mut positions)?);
+                }
+                drop(positions);
+                Ok(columns)
+            }
+        }
+        let mut alloc_plan = AllocPlan::empty();
+        let tok = alloc_plan.output(ReplaceColsLayout { plans, peak, max_matched })?;
+        let funded = alloc_plan.fund(&mut scope, "replacement values", self.height)?;
+        let columns = funded.alloc(tok)?;
+        drop(funded);
         scope.commit();
         Ok(Ok(columns))
     }
@@ -235,7 +287,7 @@ impl DataFrame {
     pub(crate) fn write_one(&mut self, col: usize, rows: &[usize], values: &Column) -> Result<()> {
         self.stage_cell_writes(
             &[CellWrite { col, rows: rows.to_vec(), values: values.clone() }],
-            &mut MemoryBudget::unbounded(),
+            &mut MemoryBudget::tracked(),
         )?.land();
         Ok(())
     }

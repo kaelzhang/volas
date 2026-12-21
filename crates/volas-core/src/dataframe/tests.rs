@@ -43,7 +43,7 @@ fn duplicate_names_report_the_first_repeated_encounter() {
 #[test]
 fn select_shares_index() {
     let df = sample();
-    let sub = df.select(&["b".into()]).unwrap();
+    let sub = df.project_in_budget(&["b".into()], 0, df.height(), &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(sub.width(), 1);
     assert_eq!(sub.height(), 3);
     assert!(df.index().ptr_eq(sub.index()));
@@ -65,7 +65,7 @@ fn slice_and_take() {
 fn append_extends() {
     let mut df = sample();
     let other = sample();
-    df.append(&other).unwrap();
+    df.append_in_window(&other, 0, 0, &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(df.height(), 6);
     assert_eq!(
         df.column("a").unwrap().as_f64().unwrap(),
@@ -77,7 +77,7 @@ fn append_extends() {
 fn row_append_preserves_the_named_schema() {
     let mut df = sample();
     let original = df.try_clone().unwrap();
-    df.append(&sample()).unwrap();
+    df.append_in_window(&sample(), 0, 0, &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(df.names(), original.names());
     assert_eq!(df.column("a").unwrap().dtype(), original.column("a").unwrap().dtype());
     assert_eq!(df.column("b").unwrap().dtype(), original.column("b").unwrap().dtype());
@@ -170,8 +170,9 @@ fn series_extracts_a_named_column() {
 
 #[test]
 fn set_column_add_replace_and_errors() {
+    let mut budget = crate::MemoryBudget::tracked();
     let mut empty = DataFrame::new(vec![], vec![], None).unwrap();
-    empty.set_column("x", Column::f64(vec![1.0, 2.0])).unwrap();
+    empty.set_column_in_budget("x", Column::f64(vec![1.0, 2.0]), &mut budget).unwrap();
     assert_eq!(empty.height(), 2);
     assert_eq!(
         empty.index().as_ref(),
@@ -179,20 +180,21 @@ fn set_column_add_replace_and_errors() {
     );
 
     let mut df = sample();
-    df.set_column("a", Column::f64(vec![9.0, 9.0, 9.0]))
+    df.set_column_in_budget("a", Column::f64(vec![9.0, 9.0, 9.0]), &mut budget)
         .unwrap();
     assert_eq!(df.column("a").unwrap().as_f64().unwrap(), &[9.0, 9.0, 9.0]);
-    df.set_column("c", Column::f64(vec![7.0, 7.0, 7.0]))
+    df.set_column_in_budget("c", Column::f64(vec![7.0, 7.0, 7.0]), &mut budget)
         .unwrap();
     assert_eq!(df.width(), 3);
-    assert!(df.set_column("d", Column::f64(vec![1.0])).is_err());
+    assert!(df.set_column_in_budget("d", Column::f64(vec![1.0]), &mut budget).is_err());
 }
 
 #[test]
 fn append_pads_missing_columns_by_dtype() {
+    let mut budget = crate::MemoryBudget::tracked();
     let mut df = sample();
     let only_a = DataFrame::new(vec!["a".into()], vec![Column::f64(vec![4.0])], None).unwrap();
-    df.append(&only_a).unwrap();
+    df.append_in_window(&only_a, 0, 0, &mut budget).unwrap();
     assert_eq!(df.height(), 4);
     let b = df.column("b").unwrap();
     assert_eq!(b.dtype(), DType::I64);
@@ -205,7 +207,7 @@ fn append_pads_missing_columns_by_dtype() {
     )
     .unwrap();
     let only_a2 = DataFrame::new(vec!["a".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    g.append(&only_a2).unwrap();
+    g.append_in_window(&only_a2, 0, 0, &mut budget).unwrap();
     let flag = g.column("flag").unwrap();
     assert_eq!(flag.dtype(), DType::Bool);
     assert!(flag.is_valid(0) && !flag.is_valid(1));
@@ -405,13 +407,23 @@ fn adding_to_a_zero_column_projection_preserves_the_shared_datetime_index() {
     )
     .unwrap();
     let shared = source.index().clone();
-    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::tracked()).unwrap();
+    let mut budget = crate::MemoryBudget::tracked();
+    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut budget).unwrap();
     assert_eq!((projected.width(), projected.height()), (0, 2));
     projected
-        .set_column("replacement", Column::i64(vec![3, 4]))
+        .set_column_in_budget("replacement", Column::i64(vec![3, 4]), &mut budget)
         .unwrap();
     assert!(projected.index().ptr_eq(&shared));
-    assert_eq!(projected.index().to_i64_labels().unwrap(), vec![10, 20]);
+    let labels = {
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.sink("labels");
+            projected.index().to_i64_labels_in(&mut sink).unwrap()
+        };
+        scope.commit();
+        out.as_slice().to_vec()
+    };
+    assert_eq!(labels, vec![10, 20]);
     assert_eq!(projected.index().name(), Some("time"));
     assert_eq!(projected.index().tz(), crate::Tz::fixed(3600).unwrap());
     assert_eq!(
@@ -422,6 +434,7 @@ fn adding_to_a_zero_column_projection_preserves_the_shared_datetime_index() {
 
 #[test]
 fn a_column_less_frame_with_rows_keeps_them_against_a_column_of_another_length() {
+    let mut budget = crate::MemoryBudget::tracked();
     let index = Index::new(
         None,
         IndexKind::Datetime(vec![10, 20, 30].into(), crate::Tz::Naive),
@@ -433,19 +446,28 @@ fn a_column_less_frame_with_rows_keeps_them_against_a_column_of_another_length()
         Some(index),
     )
     .unwrap();
-    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut crate::MemoryBudget::tracked()).unwrap();
+    let mut projected = source.project_in_budget(&[], 0, source.height(), &mut budget).unwrap();
     let refused = projected
-        .set_column("short", Column::i64(vec![99]))
+        .set_column_in_budget("short", Column::i64(vec![99]), &mut budget)
         .unwrap_err();
     assert!(
         matches!(&refused, VolasError::Shape(why) if why.contains("length 1 but frame height is 3")),
         "{refused}"
     );
     assert_eq!((projected.width(), projected.height()), (0, 3));
-    assert_eq!(projected.index().to_i64_labels().unwrap(), vec![10, 20, 30]);
+    let labels = {
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.sink("labels");
+            projected.index().to_i64_labels_in(&mut sink).unwrap()
+        };
+        scope.commit();
+        out.as_slice().to_vec()
+    };
+    assert_eq!(labels, vec![10, 20, 30]);
     let mut empty = DataFrame::new(vec![], vec![], None).unwrap();
     let labels = empty.index().clone();
-    empty.set_column("x", Column::f64(vec![])).unwrap();
+    empty.set_column_in_budget("x", Column::f64(vec![]), &mut budget).unwrap();
     assert_eq!((empty.width(), empty.height()), (1, 0));
     assert!(empty.index().ptr_eq(&labels));
 }
@@ -470,7 +492,7 @@ fn replacement_before_an_unmaterializable_tail_preserves_index() {
     )
     .unwrap();
     assert!(
-        matches!(target.append(&rows), Err(VolasError::Value(m)) if m.contains("a frame holds at most"))
+        matches!(target.append_in_window(&rows, 0, 0, &mut crate::MemoryBudget::tracked()), Err(VolasError::Value(m)) if m.contains("a frame holds at most"))
     );
     assert!(target.index().ptr_eq(&before_index));
     assert_eq!(target.height(), len);

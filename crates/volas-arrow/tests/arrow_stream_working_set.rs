@@ -19,7 +19,7 @@ use arrow_schema::{DataType, Field};
 use volas_arrow::{
     FFI_ArrowArray, FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
 };
-use volas_core::materialization::utf8_buffer_bytes;
+use volas_core::materialization::{AllocLayout, Utf8BufferLayout};
 use volas_core::{Column, ColumnView, DType, DataFrame, Result, VolasError};
 
 const BATCH_ROWS: [usize; 3] = [4097, 8179, 16_381];
@@ -306,7 +306,7 @@ fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype:
             .sum();
         // Casting to Utf8 allocates the new string offsets/bytes buffers and shares
         // the source column's existing validity bitmap without reallocating it.
-        let retained_min = utf8_buffer_bytes(utf8.len(), text_bytes);
+        let retained_min = Utf8BufferLayout::new(utf8.len(), text_bytes).exact_bytes().unwrap();
         (utf8, handle, report, retained_min)
     };
     let (utf8, probe_handle, report, retained_min) = measure(single);
@@ -316,6 +316,7 @@ fn check_text_cast_budget(label: &str, single: &Column, doubled: &Column, dtype:
         let mut scope = admitted_budget.scope();
         single.admit_storage_in(&mut scope).unwrap();
         scope.commit();
+        admitted_handle.reset_peak();
         let before = admitted_handle.report().committed_bytes;
         let again = single
             .astype_in_budget(volas_core::CastTarget::DType(DType::Utf8), &mut admitted_budget)

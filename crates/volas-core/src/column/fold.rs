@@ -103,25 +103,25 @@ impl Column {
 
     /// Reduce an immutable selection to one cell, including an empty selection.
     #[doc(hidden)]
-    pub fn reduce_selection(
+    pub fn reduce_selection_in_budget(
         &self,
         op: CombineOp,
         kept: &[usize],
         options: ReductionOptions,
+        budget: &mut MemoryBudget,
     ) -> Result<Column> {
         let dtype = self.dtype();
         if !op.supports(dtype) {
             return Err(op.unsupported(dtype));
         }
         crate::bounds::check_positions(kept.iter().copied(), self.len(), "aggregation row")?;
-        let mut budget = MemoryBudget::unbounded();
         let mut scope = budget.scope();
         let value = {
             let mut sink = scope.sink("fold output");
             self.reduce_rows_in(op, kept, options, &mut sink)?
         };
         scope.commit();
-        value.materialize(op.result_dtype(dtype), &mut budget)
+        value.materialize(op.result_dtype(dtype), budget)
     }
 
     pub(super) fn reduce_rows_in(

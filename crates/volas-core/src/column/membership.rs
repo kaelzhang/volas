@@ -92,9 +92,21 @@ impl<'a> Membership<'a> {
     }
 
     pub(crate) fn apply(&self, input: &Column, scope: &mut BudgetScope<'_>) -> Result<Column> {
-        let peak = crate::materialization::buffer_bytes::<bool>(input.len());
-        let mut sink = scope.pre_reserve("isin result", input.len(), peak)?;
-        self.apply_in(input, &mut sink)
+        use crate::materialization::{AllocPlan, BufferLayout};
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(BufferLayout::<bool>::new(input.len()))?;
+        let funded = plan.fund(scope, "isin result", input.len())?;
+        let mut values = funded.alloc(tok)?;
+        for row in 0..input.len() {
+            let present = input
+                .cell_key(row)
+                .map_or(self.has_na, |key| self.keys.contains(&key.comparable()));
+            values.push(present);
+        }
+        Ok(Column {
+            data: super::ColumnValues::Bool(values.finish()?),
+            validity: crate::Validity::dense(),
+        })
     }
 
     pub(crate) fn apply_in(

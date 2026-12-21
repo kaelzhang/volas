@@ -28,13 +28,13 @@ fn column_concat_and_admit_data_rows_admit_cumulative_bytes() {
     let target = DataFrame::new(names.clone(), vec![empty_f64; ncols], None).unwrap();
     let shared_f32 = Column::f32(vec![1.0; nrows]);
     let incoming = DataFrame::new(names.clone(), vec![shared_f32; ncols], None).unwrap();
-    assert!(matches!(target.admit_data_rows_in_budget(&incoming, &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Memory(_))));
+    assert!(matches!(target.admit_data_rows_in_budget(&incoming, &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Memory(_))));
 
     // admit_data_rows missing-column padding across many columns refuses before allocating.
     let empty_i64 = Column::i64(vec![]);
     let wide_i64_target = DataFrame::new(names, vec![empty_i64; ncols], None).unwrap();
     let one_col = DataFrame::new(vec!["col_0".into()], vec![Column::i64(vec![1; nrows])], None).unwrap();
-    assert!(matches!(wide_i64_target.admit_data_rows_in_budget(&one_col, &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Memory(_))));
+    assert!(matches!(wide_i64_target.admit_data_rows_in_budget(&one_col, &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Memory(_))));
 
     // Nullable i32 -> i64 conversion via admit_data_rows preserves NA and admits validity bytes.
     let small_target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
@@ -44,7 +44,7 @@ fn column_concat_and_admit_data_rows_admit_cumulative_bytes() {
         None,
     )
     .unwrap();
-    let converted = small_target.admit_data_rows_in_budget(&small_in, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+    let converted = small_target.admit_data_rows_in_budget(&small_in, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert!(converted.column("x").unwrap().is_valid(0) && !converted.column("x").unwrap().is_valid(1));
 }
 
@@ -55,6 +55,6 @@ fn join_columns(parts: &[&Column]) -> volas_core::Result<Column> {
     let segments: Vec<_> = parts.iter()
         .map(|col| ColumnSegment::Slice(col, 0..col.len()))
         .collect();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     Column::join_segments_in_budget(&segments, &mut budget)
 }

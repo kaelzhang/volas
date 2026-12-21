@@ -246,7 +246,7 @@ impl PyDataFrame {
             return Ok(slf);
         }
         if let Ok(row) = other.extract::<PyRef<PyRow>>() {
-            slf.try_borrow_mut()?.append_rows(&row.inner)?;
+            slf.try_borrow_mut()?.append_rows_in(&row.inner, &mut MemoryBudget::tracked())?;
             return Ok(slf);
         }
         // A scalar bar dict — the timestamp under the index-name key. Built straight into a
@@ -254,7 +254,7 @@ impl PyDataFrame {
         if let Ok(dict) = other.cast::<pyo3::types::PyDict>() {
             let mut me = slf.try_borrow_mut()?;
             let bar = me.bar_from_dict(dict)?;
-            me.append_rows(&bar)?;
+            me.append_rows_in(&bar, &mut MemoryBudget::tracked())?;
             return Ok(slf);
         }
         Err(crate::errors::type_err(
@@ -285,7 +285,7 @@ impl PyDataFrame {
     /// (`df[directive]` / `df[[...]]`) already auto-refreshes on its own. In
     /// place, incremental — O(lookback + new rows) per column, not O(n).
     pub(crate) fn fulfill(&mut self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| self.refresh_computed(None))
+        py.detach(|| self.refresh_computed_in(None, &mut MemoryBudget::tracked()))
     }
 }
 
@@ -327,10 +327,6 @@ impl PyDataFrame {
 
     /// The one path every append form takes once its rows are built: delegates to
     /// [`LiveFrame::append_rows`].
-    pub(crate) fn append_rows(&mut self, rows: &DataFrame) -> PyResult<()> {
-        self.append_rows_in(rows, &mut MemoryBudget::tracked())
-    }
-
     pub(crate) fn append_rows_in(&mut self, rows: &DataFrame, budget: &mut MemoryBudget) -> PyResult<()> {
         self.inner.append_rows(rows, budget).map_err(service_pyerr)?;
         if rows.height() != 0 {

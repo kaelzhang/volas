@@ -268,7 +268,7 @@ fn refused_hidden_margin_cast_can_retry_without_changing_a_view() {
         let data = frame(&[("close", Column::f64(vec![1.; 133]))]);
         let options = BoundedOptions::new(2, BoundedLookback::Count(131), IndicatorOptions::default()).unwrap();
         let live = LiveFrame::new(data).unwrap()
-            .into_bounded(options, None, &mut MemoryBudget::tracked()).unwrap();
+            .into_bounded_in_budget(options, &mut MemoryBudget::tracked()).unwrap();
         let mut table = PyDataFrame::from_live(live);
         let prior = table.get_column(py, "close").unwrap();
         let replacement = Column::f32(vec![2., 3.]);
@@ -367,10 +367,52 @@ fn apply_column_op_single_funds_under_tight_cap() {
             ("a", Column::f64((0..rows).map(|i| i as f64 + 0.25).collect())),
             ("b", Column::f64((0..rows).map(|i| (i * 2) as f64 + 0.75).collect())),
         ]);
-        let f64_col_bytes = volas_core::materialization::buffer_bytes::<f64>(rows);
-        let bool_col_bytes = volas_core::materialization::buffer_bytes::<bool>(rows);
-        let dir_bytes = volas_core::materialization::vec_bytes::<Column>(df.width());
-        let validity_bytes = volas_core::materialization::validity_bytes(rows);
+        use volas_core::materialization::{
+            AdmissionsLayout, AllocLayout, BufferLayout, LedgerEntryLayout,
+            PendingAdmissionLayout, ServingLeasesLayout, ValidityLayout, VecLayout,
+        };
+        let f64_col_bytes = BufferLayout::<f64>::new(rows).exact_bytes().unwrap();
+        let bool_col_bytes = BufferLayout::<bool>::new(rows).exact_bytes().unwrap();
+        let dir_bytes = VecLayout::<Column>::new(df.width()).exact_bytes().unwrap();
+        let validity_bytes = ValidityLayout::new(rows).exact_bytes().unwrap();
+        let name_text_bytes: u128 = df.names().iter().map(|n| n.len() as u128).sum();
+        let foreign_owners = 4usize; // schema names_vec, names, directory, and SharedIndex
+        let schema_and_index =
+            DataFrame::schema_storage_bytes(df.width(), name_text_bytes)
+                + volas_core::index::SharedIndex::BYTES;
+        let live_source_dir = {
+            let measure = |height: usize| -> u128 {
+                let h = BudgetLedgerHandle::tracked();
+                let mut b = h.open_budget();
+                let idx = volas_core::Index::positional(height).unwrap();
+                let zero_col = DataFrame::new(vec![], vec![], Some(idx)).unwrap();
+                let live = LiveFrame::new_in_budget(zero_col, &mut b).unwrap();
+                let bytes = h.committed();
+                drop(live);
+                bytes
+            };
+            measure(1) - measure(0)
+        };
+        let serving_leases = ServingLeasesLayout::new(foreign_owners)
+            .exact_bytes()
+            .unwrap();
+        let pending_full = PendingAdmissionLayout::new(foreign_owners)
+            .exact_bytes()
+            .unwrap();
+        let pending_growth_peak = PendingAdmissionLayout::new(foreign_owners / 2)
+            .exact_bytes()
+            .unwrap()
+            + pending_full;
+        // `same_schema_admitted` retains one `ServingLeases` set on the `DataFrame`,
+        // then `LiveFrame::new_in_budget` stages the same foreign owners, allocates its
+        // initial `SourceDirectory`, and commits its own `ServingLeases` while
+        // `PendingAdmission` is still live.
+        let foreign_bookkeeping = (foreign_owners as u128)
+            * (AdmissionsLayout::new().exact_bytes().unwrap()
+                + LedgerEntryLayout::new().exact_bytes().unwrap())
+            + serving_leases
+            + live_source_dir
+            + pending_growth_peak.max(pending_full + serving_leases);
 
         let cases: &[(&str, volas_core::UnaryOp, u128)] = &[
             ("rounded frame bytes", volas_core::UnaryOp::Round { decimals: 1 }, 2 * f64_col_bytes),
@@ -380,8 +422,10 @@ fn apply_column_op_single_funds_under_tight_cap() {
         ];
 
         for &(role, op, one_x_bytes) in cases {
-            // A cap that fits 1x (plus tiny overhead) but strictly < 2x column bytes must succeed.
-            let tight_cap = (one_x_bytes + dir_bytes + 512) as u64;
+            // A cap that fits 1x column bytes plus exact schema/index and V-03
+            // cross-ledger bookkeeping (strictly < 2x column bytes) must succeed.
+            let tight_cap =
+                (one_x_bytes + dir_bytes + schema_and_index + foreign_bookkeeping) as u64;
             assert!((tight_cap as u128) < one_x_bytes * 2);
             let ok_handle = BudgetLedgerHandle::with_cap(tight_cap);
             let mut ok_budget = ok_handle.open_budget();
@@ -568,12 +612,14 @@ seq = ProbedSeq(8)
 
         let observed = samples.lock().unwrap();
         assert_eq!(observed.len(), 8);
-        // Before item 0 yields, both `_admitted` and initial `peak_guard` are live;
+        // Before item 0 yields, `peak_guard` holds 1x `LIST_SLOT` per row plus
+        // `sequence_min_bytes(8, None)` (8 B, no V-14 double-charge of `LIST_SLOT`);
         // after each yield `peak_guard` stays live and grows by at least the 128-byte payload.
         let base_slots = (8 * crate::sequence::LIST_SLOT) as u128;
-        assert!(
-            observed[0] >= base_slots * 2,
-            "expected live reservations before first yield, got {}",
+        let expected_initial = base_slots + 8;
+        assert_eq!(
+            observed[0], expected_initial,
+            "expected live initial peak_guard reservation before first yield, got {}",
             observed[0]
         );
         for step in 1..observed.len() {
@@ -591,8 +637,9 @@ seq = ProbedSeq(8)
 fn materialize_plans_holds_pending_guard_and_owns_per_column_storage() {
     init_python();
     Python::attach(|py| {
+        use volas_core::materialization::{AllocLayout, BufferLayout, VecLayout};
         let rows = 256usize;
-        let single_col_bytes = volas_core::materialization::buffer_bytes::<f64>(rows);
+        let single_col_bytes = BufferLayout::<f64>::new(rows).exact_bytes().unwrap();
         let globals = PyDict::new(py);
         py.run(
             c"
@@ -656,7 +703,7 @@ b = np.arange(256, dtype=np.float64)
         assert!(labels.is_none());
         assert!(credits.is_empty());
         let both = handle.committed();
-        let payload_bytes = volas_core::materialization::vec_bytes::<f64>(rows);
+        let payload_bytes = VecLayout::<f64>::new(rows).exact_bytes().unwrap();
         assert!(both >= payload_bytes * 2, "expected both columns charged, got {both}");
         let first = cols.remove(0);
         drop(first);
@@ -710,5 +757,191 @@ b = np.arange(256, dtype=np.float64)
             "dropping the owned column must release all budget charges while borrowed column lives"
         );
         drop(cols);
+    });
+}
+
+#[test]
+fn pickle_holds_frame_guard_across_encode_continuation() {
+    // Regression test for V-17(AR5): `pickle_state_in` keeps the frame reservation
+    // live while `encode_continuation` allocates on the same budget, and rolls back
+    // cleanly under a tight cap.
+    init_python();
+    Python::attach(|py| {
+        let rows = 2048usize;
+        let mut table = PyDataFrame::plain(frame(&[(
+            "close",
+            Column::f64((0..rows).map(|i| i as f64 + 1.0).collect()),
+        )]))
+        .unwrap();
+        let ast = (*volas_directive::parse("ma:5").unwrap()).clone();
+        table
+            .inner
+            .install_computed(
+                "ma:5",
+                ast,
+                volas_compute::IndicatorOptions::default(),
+                &mut MemoryBudget::tracked(),
+            )
+            .unwrap();
+
+        let tracked_handle = BudgetLedgerHandle::tracked();
+        let mut tracked_budget = tracked_handle.open_budget();
+        let state = table.pickle_state_in(py, &mut tracked_budget).unwrap();
+        let peak = tracked_handle.report().peak_committed_bytes;
+        assert!(peak > (rows * std::mem::size_of::<f64>()) as u128);
+        drop(state);
+        assert_eq!(tracked_handle.committed(), 0);
+
+        let tight_cap = (peak - 1) as u64;
+        let tight_handle = BudgetLedgerHandle::with_cap(tight_cap);
+        let mut tight_budget = tight_handle.open_budget();
+        let err = table
+            .pickle_state_in(py, &mut tight_budget)
+            .expect_err("cap below peak (frame + continuation + heap) must refuse");
+        assert!(err.is_instance_of::<PyMemoryError>(py), "{err}");
+        assert_eq!(tight_handle.committed(), 0);
+    });
+}
+
+#[test]
+fn sequence_held_rows_does_not_double_charge_list_slots() {
+    // Regression test for V-14: `held_rows_with_layout` must reserve `rows * LIST_SLOT`
+    // once, not twice, so a cap just above 1x list slots + payload succeeds.
+    init_python();
+    Python::attach(|py| {
+        let rows = 1024usize;
+        let globals = PyDict::new(py);
+        py.run(
+            c"
+class CustomSeq:
+    def __len__(self):
+        return 1024
+    def __getitem__(self, idx):
+        if idx < 0 or idx >= 1024:
+            raise IndexError(idx)
+        return float(idx)
+seq = CustomSeq()
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        let seq = globals.get_item("seq").unwrap().unwrap();
+        let list_slots = (rows * crate::sequence::LIST_SLOT) as u128;
+
+        let tracked_handle = BudgetLedgerHandle::tracked();
+        let mut tracked_budget = tracked_handle.open_budget();
+        let (plans, _) = crate::frame_budget::FrameBudget::plan_in(
+            std::slice::from_ref(&seq),
+            None,
+            None,
+            &["x".to_owned()],
+            None,
+            &mut tracked_budget,
+        )
+        .unwrap();
+        let peak = tracked_handle.report().peak_committed_bytes;
+        drop(plans);
+        assert_eq!(tracked_handle.committed(), 0);
+
+        // Peak must reflect 1x list_slots + held boxed float cells + sequence_min_bytes(rows),
+        // strictly excluding a second `rows * LIST_SLOT` charge (V-14).
+        let sample_float = pyo3::types::PyFloat::new(py, 0.0).into_any();
+        let held_cells = (rows as u128) * crate::pyheap::exact_cell_bytes(&sample_float).unwrap();
+        let expected_peak = list_slots + held_cells + (rows as u128);
+        assert_eq!(
+            peak, expected_peak,
+            "expected no double-charge of LIST_SLOT: peak={peak}, expected_1x={expected_peak}"
+        );
+
+        let tight_handle = BudgetLedgerHandle::with_cap(peak as u64);
+        let mut tight_budget = tight_handle.open_budget();
+        let (plans, _) = crate::frame_budget::FrameBudget::plan_in(
+            &[seq],
+            None,
+            None,
+            &["x".to_owned()],
+            None,
+            &mut tight_budget,
+        )
+        .unwrap();
+        drop(plans);
+        assert_eq!(tight_handle.committed(), 0);
+    });
+}
+
+#[test]
+fn repeat_column_cell_in_charges_utf8_payload_on_caller_budget() {
+    // Regression test for V-12: broadcasting a 1-row UTF-8 cell must quote and charge
+    // the repeated UTF-8 payload on the caller's budget via `repeat_first_in`.
+    init_python();
+    Python::attach(|py| {
+        let rows = 512usize;
+        let payload = "abcdefghij".repeat(4); // 40 bytes per row -> 20,480 payload bytes
+        let one = Column::from_str_buffer(
+            {
+                let mut b = volas_core::StrBufferBuilder::try_with_total(1, payload.len() as u128).unwrap();
+                b.push(&payload);
+                b.finish()
+            },
+            volas_core::Validity::dense(),
+        )
+        .unwrap();
+
+        let tight_handle = BudgetLedgerHandle::with_cap(4096);
+        let tight_budget = tight_handle.open_budget();
+        let err = crate::sequence::repeat_column_cell_in(&one, rows, &tight_budget)
+            .expect_err("tight cap below repeated UTF-8 payload must refuse");
+        assert!(err.is_instance_of::<PyMemoryError>(py), "{err}");
+        assert_eq!(tight_handle.committed(), 0);
+
+        let tracked_handle = BudgetLedgerHandle::tracked();
+        let tracked_budget = tracked_handle.open_budget();
+        let repeated = crate::sequence::repeat_column_cell_in(&one, rows, &tracked_budget).unwrap();
+        assert_eq!(repeated.len(), rows);
+        assert!(tracked_handle.committed() >= (rows * payload.len()) as u128);
+        drop(repeated);
+        assert_eq!(tracked_handle.committed(), 0);
+    });
+}
+
+#[test]
+fn render_frame_and_pickle_refuse_below_metadata_floor() {
+    // Regression test for V-15 (M16(b)): `render_frame_in` refuses below `rows * cols`
+    // and `pickle_state_in` refuses below `len * PyObject` before scanning UTF-8 cells.
+    init_python();
+    Python::attach(|py| {
+        let rows = 128usize;
+        let mut builder = volas_core::StrBufferBuilder::try_with_total(rows, (rows * 8) as u128).unwrap();
+        for _ in 0..rows {
+            builder.push("abcdefgh");
+        }
+        let col = Column::from_str_buffer(builder.finish(), volas_core::Validity::dense()).unwrap();
+        let df = frame(&[("a", col.clone()), ("b", col)]);
+
+        let opts = crate::format::DisplayOpts {
+            header: true,
+            index: true,
+            na_rep: crate::format::NA_REPR,
+            float_format: None,
+            dimensions: crate::format::Dimensions::Never,
+            truncate: None,
+        };
+        let render_handle = BudgetLedgerHandle::with_cap((rows * 2 - 1) as u64);
+        let render_budget = render_handle.open_budget();
+        let err = crate::format::render_frame_in(&df, &[0, 1], &opts, &render_budget)
+            .expect_err("cap below rows * cols must refuse");
+        assert!(err.is_instance_of::<PyMemoryError>(py), "{err}");
+        assert_eq!(render_handle.committed(), 0);
+
+        let py_df = PyDataFrame::plain(df).unwrap();
+        let slot_floor = (rows * std::mem::size_of::<Py<PyAny>>()) as u64;
+        let pickle_handle = BudgetLedgerHandle::with_cap(slot_floor - 1);
+        let mut pickle_budget = pickle_handle.open_budget();
+        let err = py_df
+            .pickle_state_in(py, &mut pickle_budget)
+            .expect_err("cap below len * PyObject must refuse");
+        assert!(err.is_instance_of::<PyMemoryError>(py), "{err}");
+        assert_eq!(pickle_handle.committed(), 0);
     });
 }

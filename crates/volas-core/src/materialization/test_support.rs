@@ -133,11 +133,6 @@ pub fn capped_budget(max_bytes: u64) -> (BudgetLedgerHandle, MemoryBudget) {
     (handle, budget)
 }
 
-/// Create a ledgerless host-bounded budget for tests that do not inspect accounting.
-pub fn unbounded_budget() -> MemoryBudget {
-    MemoryBudget::unbounded()
-}
-
 /// Assert that all committed bytes on `handle` have been reclaimed and that the
 /// observed peak reached at least `min_peak`.
 pub fn assert_reclaimed(handle: &BudgetLedgerHandle, min_peak: u128) {
@@ -152,6 +147,43 @@ pub fn assert_reclaimed(handle: &BudgetLedgerHandle, min_peak: u128) {
         "expected peak committed bytes >= {min_peak}, observed {}",
         report.peak_committed_bytes
     );
+}
+
+/// Measure the exact peak committed bytes of `op` on a tracked budget, then assert:
+/// 1. `cap == peak` succeeds and reclaims all committed bytes on drop, and
+/// 2. if `peak > 0`, `cap == peak - 1` fails with an explicit cap refusal and leaves `committed == 0`.
+pub fn assert_exact_cap_boundary<T>(op: impl Fn(&mut MemoryBudget) -> crate::Result<T>) {
+    let (track_h, mut track_budget) = tracked_budget();
+    let result = op(&mut track_budget).expect("operation must succeed on tracked budget");
+    let peak = track_h.report().peak_committed_bytes;
+    drop(result);
+    assert_reclaimed(&track_h, peak);
+
+    let peak_u64 = u64::try_from(peak).expect("measured peak fits in u64");
+    let (exact_h, mut exact_budget) = capped_budget(peak_u64);
+    let exact_res = op(&mut exact_budget)
+        .unwrap_or_else(|err| panic!("operation must succeed at exact peak cap {peak}: {err}"));
+    drop(exact_res);
+    assert_reclaimed(&exact_h, peak);
+
+    if peak_u64 > 0 {
+        let (tight_h, mut tight_budget) = capped_budget(peak_u64 - 1);
+        let err = match op(&mut tight_budget) {
+            Ok(_) => panic!("operation must refuse at cap {} (peak - 1)", peak_u64 - 1),
+            Err(err) => err,
+        };
+        assert!(
+            tight_h.is_explicit_cap_refusal(&err),
+            "expected explicit cap refusal at cap {}, got: {err:?}",
+            peak_u64 - 1
+        );
+        assert_eq!(
+            tight_h.committed(),
+            0,
+            "refused operation at cap {} must roll back to 0 committed bytes",
+            peak_u64 - 1
+        );
+    }
 }
 
 /// Measure `(result, alloc_calls, total_requested_bytes)` for `f`.

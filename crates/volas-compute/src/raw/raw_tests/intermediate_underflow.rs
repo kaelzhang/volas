@@ -35,7 +35,7 @@ fn swma_preserves_a_constant_subnormal_window() {
 
 #[test]
 fn t3_stages_preserve_subnormal_constants_in_batch_and_resume() {
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     for q in [Q, -Q] {

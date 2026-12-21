@@ -339,7 +339,7 @@ mod tests {
     fn directional_decode_rejects_corrupt_core_without_panicking() {
         let (codec, mut words) = capture_directional_words(DirectionalLine::Adx, 3, 8);
         words[super::super::HEADER] = f64::NAN;
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("indicator checkpoint");
         let err = codec.restore(&words, &mut sink).err();
@@ -356,7 +356,7 @@ mod tests {
             "need populated ADXR lag for regression coverage"
         );
 
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("indicator checkpoint");
 

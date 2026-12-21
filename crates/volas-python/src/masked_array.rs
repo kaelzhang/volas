@@ -204,6 +204,10 @@ impl<'py> MaskedArrayPlan<'py> {
         self.contract.budget()
     }
 
+    pub(crate) fn unpriced(&self) -> bool {
+        self.contract.is_unpriced()
+    }
+
     pub(crate) fn admit_single(&self) -> PyResult<()> {
         let budget = self.budget();
         if budget.peak > 0 {

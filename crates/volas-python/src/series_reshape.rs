@@ -276,12 +276,25 @@ impl PySeries {
             .name()
             .map(str::to_owned)
             .unwrap_or_else(|| "0".to_string());
+        let index_col = match self.inner.index().kind() {
+            volas_core::IndexKind::Int64(v) => volas_core::Column::i64(v.as_slice().to_vec()),
+            volas_core::IndexKind::Datetime(v, _) => {
+                volas_core::Column::datetime(v.as_slice().to_vec()).map_err(pyerr)?
+            }
+            volas_core::IndexKind::Str(v) => {
+                volas_core::Column::from_str_buffer(v.clone(), volas_core::Validity::dense())
+                    .map_err(pyerr)?
+            }
+            volas_core::IndexKind::Range { start, len } => {
+                volas_core::Column::i64((0..*len).map(|i| start.wrapping_add(i as i64)).collect())
+            }
+            volas_core::IndexKind::IntRange(r) => {
+                volas_core::Column::i64(r.iter().collect())
+            }
+        };
         let df = volas_core::DataFrame::new(
             vec![label, vname],
-            vec![
-                self.inner.index().to_column().map_err(pyerr)?,
-                self.inner.data().clone(),
-            ],
+            vec![index_col, self.inner.data().clone()],
             Some(
                 Index::new(None, volas_core::IndexKind::Range { start: 0, len: h })
                     .map_err(pyerr)?,

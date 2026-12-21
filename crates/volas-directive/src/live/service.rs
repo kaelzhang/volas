@@ -268,7 +268,7 @@ impl LiveFrame {
                         let mut scope = budget.scope();
                         self.admit_storage_in(&mut scope)
                             .map_err(|e| Failure::Service(e.into()))?;
-                        scope.commit_leased()
+                        scope.commit_leased().map_err(|e| Failure::Service(e.into()))?
                     };
                     let series = self
                         .present_series(CachedColumn::Frame(name.clone()), budget)
@@ -387,7 +387,7 @@ impl LiveFrame {
         let _leases = {
             let mut scope = budget.scope();
             self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let view = self.visible_view();
         let start = view.phys_start().as_usize();

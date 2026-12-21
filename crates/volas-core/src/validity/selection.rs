@@ -190,12 +190,6 @@ impl Validity {
         }
     }
 
-    /// Present-flags over `[start, end)` (slicing). Dense stays dense.
-    #[doc(hidden)]
-    pub fn slice(&self, start: usize, end: usize) -> Result<Validity> {
-        self.slice_in_budget(start, end, &mut MemoryBudget::unbounded())
-    }
-
     /// Present-flags over `[start, end)` funded on `budget`.
     #[doc(hidden)]
     pub fn slice_in_budget(

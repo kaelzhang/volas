@@ -40,24 +40,33 @@ impl FrameSlicePlan<'_> {
             .slice_columns_and_index_in(&self.source.columns, self.start, self.end, &mut scope)?;
         let index =
             SharedIndex::try_new_in_budget(index.with_name(name).with_tz(tz), scope.budget_mut())?;
-        let mut frame = self.source.same_schema_admitted(columns, index)?;
-        frame.admit_schema_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        let mut frame = self.source.same_schema_admitted(columns, index, &mut scope)?;
+        frame.serving_leases.merge(scope.commit_leased()?)?;
         Ok(frame)
     }
 }
 
 impl DataFrame {
     /// Build a frame that shares this frame's names and lookup over already-funded
-    /// `columns` and `index`, validating width, height, and column layouts.
+    /// `columns` and `index`, admitting shared schema/index/columns onto `scope`
+    /// and attaching their [`crate::ServingLeases`] (`V-02`).
     #[doc(hidden)]
     pub fn same_schema_admitted(
         &self,
         columns: AdmittedVec<Column>,
         index: SharedIndex,
+        scope: &mut crate::BudgetScope<'_>,
     ) -> Result<DataFrame> {
         let (columns, owner) = columns.into_parts();
-        self.same_schema_with_charge(columns, StorageCharge::owned(owner), index)
+        let mut frame = self.same_schema_with_charge(columns, StorageCharge::owned(owner), index)?;
+        let mut inner = scope.nested_scope();
+        frame.admit_schema_in(&mut inner)?;
+        frame.index.admit_storage_in(&mut inner)?;
+        for col in &frame.columns {
+            col.admit_storage_in(&mut inner)?;
+        }
+        frame.serving_leases = inner.commit_leased()?;
+        Ok(frame)
     }
 
     pub(super) fn same_schema_with_charge(
@@ -103,24 +112,6 @@ impl DataFrame {
         ((*self.names).clone(), self.columns.clone())
     }
 
-    /// Contiguous row slice `[start, end)` sharing column and index storage when
-    /// covering the full height.
-    #[doc(hidden)]
-    pub fn slice_data(&self, start: usize, end: usize) -> Result<DataFrame> {
-        let start = start.min(self.height);
-        let end = end.max(start).min(self.height);
-        let (columns, index) = if start == 0 && end == self.height {
-            return self.try_clone();
-        } else {
-            let (columns, index) = self.slice_columns_and_index(&self.columns, start, end)?;
-            (columns, SharedIndex::try_new(index)?)
-        };
-        let df = self.same_schema_admitted(columns, index)?;
-        #[cfg(debug_assertions)]
-        df.debug_check();
-        Ok(df)
-    }
-
     /// Materialize scratch rows and report the retained column and index buffer
     /// bytes while they are live.
     #[doc(hidden)]
@@ -131,46 +122,49 @@ impl DataFrame {
         sink: &mut AllocSink<'_, '_>,
         _resident: u128,
     ) -> Result<(DataFrame, u128)> {
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let mut total_bytes = crate::materialization::vec_bytes::<Column>(self.columns.len())
+        let mut total_bytes = VecLayout::<Column>::new(self.columns.len())
+            .exact_bytes()?
             .saturating_add(self.index.slice_batch_bytes(start, end))
             .saturating_add(SharedIndex::BYTES)
             .saturating_add(self.index.name_capacity());
         for col in &self.columns {
             total_bytes = total_bytes.saturating_add(col.slice_with_spare_batch_bytes(start, end, 0)?);
         }
-        let (columns, index, bytes) = {
-            let mut sub_sink =
-                sink.scope_mut()
-                    .pre_reserve("frame slice bytes", end - start, total_bytes)?;
-            let mut columns = sub_sink.vec::<Column>(self.columns.len())?;
-            let mut bytes = 0u128;
-            for col in &self.columns {
-                let sliced = col.slice_in(start, end, &mut sub_sink)?;
-                bytes = bytes.saturating_add(sliced.allocated_bytes());
-                columns.push_reserved(sliced);
+        struct SliceExecLayout<'a> {
+            frame: &'a DataFrame,
+            start: usize,
+            end: usize,
+            total_bytes: u128,
+        }
+        impl AllocLayout for SliceExecLayout<'_> {
+            type Output = (AdmittedVec<Column>, SharedIndex, u128);
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.total_bytes)
             }
-            let index = self.index.try_slice_in(start, end, &mut sub_sink)?;
-            bytes = bytes.saturating_add(index.allocated_bytes());
-            let index = SharedIndex::try_new_in(index, &mut sub_sink)?;
-            (columns, index, bytes)
-        };
-        let frame = self.same_schema_admitted(columns, index)?;
+            fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+                let mut columns = sink.vec::<Column>(self.frame.columns.len())?;
+                let mut bytes = 0u128;
+                for col in &self.frame.columns {
+                    let sliced = col.slice_in(self.start, self.end, sink)?;
+                    bytes = bytes.saturating_add(sliced.allocated_bytes());
+                    columns.push_reserved(sliced);
+                }
+                let index = self.frame.index.try_slice_in(self.start, self.end, sink)?;
+                bytes = bytes.saturating_add(index.allocated_bytes());
+                let index = SharedIndex::try_new_in(index, sink)?;
+                Ok((columns, index, bytes))
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(SliceExecLayout { frame: self, start, end, total_bytes })?;
+        let funded = plan.fund(sink.scope_mut(), "frame slice bytes", end - start)?;
+        let (columns, index, bytes) = funded.alloc(tok)?;
+        drop(funded);
+        let frame = self.same_schema_admitted(columns, index, sink.scope_mut())?;
         Ok((frame, bytes))
-    }
-
-    fn slice_columns_and_index(
-        &self,
-        columns: &[Column],
-        start: usize,
-        end: usize,
-    ) -> Result<(AdmittedVec<Column>, Index)> {
-        let mut budget = MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let (columns, index) = self.slice_columns_and_index_in(columns, start, end, &mut scope)?;
-        scope.commit();
-        Ok((columns, index))
     }
 
     pub(super) fn slice_columns_and_index_in(
@@ -180,18 +174,38 @@ impl DataFrame {
         end: usize,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<(AdmittedVec<Column>, Index)> {
-        let mut total_bytes = crate::materialization::vec_bytes::<Column>(columns.len())
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
+        let mut total_bytes = VecLayout::<Column>::new(columns.len())
+            .exact_bytes()?
             .saturating_add(self.index.slice_batch_bytes(start, end));
         for col in columns {
             total_bytes = total_bytes.saturating_add(col.slice_with_spare_batch_bytes(start, end, 0)?);
         }
-        let mut sink = scope.pre_reserve("frame slice bytes", end - start, total_bytes)?;
-        let mut out = sink.vec::<Column>(columns.len())?;
-        for col in columns {
-            out.push_reserved(col.slice_with_spare_in(start, end, 0, &mut sink)?);
+        struct SliceColsLayout<'a> {
+            frame: &'a DataFrame,
+            columns: &'a [Column],
+            start: usize,
+            end: usize,
+            total_bytes: u128,
         }
-        let index = self.index.try_slice_in(start, end, &mut sink)?;
-        Ok((out, index))
+        impl AllocLayout for SliceColsLayout<'_> {
+            type Output = (AdmittedVec<Column>, Index);
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.total_bytes)
+            }
+            fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+                let mut out = sink.vec::<Column>(self.columns.len())?;
+                for col in self.columns {
+                    out.push_reserved(col.slice_with_spare_in(self.start, self.end, 0, sink)?);
+                }
+                let index = self.frame.index.try_slice_in(self.start, self.end, sink)?;
+                Ok((out, index))
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(SliceColsLayout { frame: self, columns, start, end, total_bytes })?;
+        let funded = plan.fund(scope, "frame slice bytes", end - start)?;
+        funded.alloc(tok)
     }
 
     /// Plan an owned slice for budgeted execution.
@@ -267,9 +281,11 @@ impl DataFrame {
         &self, rows: impl ExactSizeIterator<Item = usize> + Clone, index: Index,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<Self> {
+        use crate::materialization::{AllocLayout, AllocPlan, Utf8BufferLayout, ValidityLayout, VecLayout};
         let count = rows.len();
         let mut last_id: Option<(crate::column::ColumnIdentity, bool, u128)> = None;
-        let mut gather_bytes = crate::materialization::vec_bytes::<Column>(self.width())
+        let mut gather_bytes = VecLayout::<Column>::new(self.width())
+            .exact_bytes()?
             .saturating_add(SharedIndex::BYTES)
             .saturating_add(index.name_capacity());
         for col in &self.columns {
@@ -286,12 +302,12 @@ impl DataFrame {
                                     acc.checked_add(col.str_at(r).map_or(0, str::len))
                                 })
                                 .ok_or_else(|| crate::materialization::capacity_overflow("string bytes"))?;
-                            crate::materialization::utf8_buffer_bytes(count, data_len)
+                            Utf8BufferLayout::new(count, data_len).exact_bytes()?
                         }
                         dtype => crate::column::capacity::fixed_buffer_bytes(dtype, count),
                     };
                     let val = if missing && count > 0 {
-                        crate::materialization::validity_bytes(count)
+                        ValidityLayout::new(count).exact_bytes()?
                     } else {
                         0
                     };
@@ -302,19 +318,34 @@ impl DataFrame {
             };
             gather_bytes = gather_bytes.saturating_add(bytes);
         }
-        let mut inner = scope.nested_scope();
-        let (columns, index) = {
-            let mut sink = inner.pre_reserve("selected frame columns", count, gather_bytes)?;
-            let mut columns = sink.vec::<Column>(self.width())?;
-            for column in &self.columns {
-                columns.push_reserved(column.gather_in(rows.clone(), &mut sink)?);
+        struct GatherLayout<'a, I> {
+            frame: &'a DataFrame,
+            rows: I,
+            index: Index,
+            gather_bytes: u128,
+        }
+        impl<I: ExactSizeIterator<Item = usize> + Clone> AllocLayout for GatherLayout<'_, I> {
+            type Output = (AdmittedVec<Column>, SharedIndex);
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.gather_bytes)
             }
-            let index = SharedIndex::try_new_in(index, &mut sink)?;
-            (columns, index)
-        };
-        let mut frame = self.same_schema_admitted(columns, index)?;
-        frame.admit_storage_in(&mut inner)?;
-        frame.serving_leases = inner.commit_leased();
+            fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+                let mut columns = sink.vec::<Column>(self.frame.width())?;
+                for column in &self.frame.columns {
+                    columns.push_reserved(column.gather_in(self.rows.clone(), sink)?);
+                }
+                let index = SharedIndex::try_new_in(self.index, sink)?;
+                Ok((columns, index))
+            }
+        }
+        let mut inner = scope.nested_scope();
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(GatherLayout { frame: self, rows, index, gather_bytes })?;
+        let funded = plan.fund(&mut inner, "selected frame columns", count)?;
+        let (columns, index) = funded.alloc(tok)?;
+        drop(funded);
+        let mut frame = self.same_schema_admitted(columns, index, &mut inner)?;
+        frame.serving_leases.merge(inner.commit_leased()?)?;
         Ok(frame)
     }
 
@@ -327,17 +358,12 @@ impl DataFrame {
         self.same_schema_with_charge(columns, StorageCharge::default(), self.index.clone())
     }
 
-    /// Select columns `names`, in that order, over all rows.
-    #[doc(hidden)]
-    pub fn select(&self, names: &[String]) -> Result<DataFrame> {
-        self.project_in_budget(names, 0, self.height, &mut MemoryBudget::unbounded())
-    }
-
     /// Project columns `names` over the bounded row range `[start, end)`.
     #[doc(hidden)]
     pub fn project_in_budget(
         &self, names: &[String], start: usize, end: usize, budget: &mut MemoryBudget,
     ) -> Result<Self> {
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
         let mut scope = budget.scope();
@@ -364,7 +390,8 @@ impl DataFrame {
             }
             (columns, self.index.clone())
         } else {
-            let mut total_bytes = crate::materialization::vec_bytes::<Column>(names.len())
+            let mut total_bytes = VecLayout::<Column>::new(names.len())
+                .exact_bytes()?
                 .saturating_add(self.index.slice_batch_bytes(start, end))
                 .saturating_add(SharedIndex::BYTES)
                 .saturating_add(self.index.name_capacity());
@@ -373,55 +400,93 @@ impl DataFrame {
                 total_bytes = total_bytes
                     .saturating_add(column.gather_slice_with_spare_batch_bytes(start, end, 0)?);
             }
-            let mut sink = scope.pre_reserve("projected frame columns", end - start, total_bytes)?;
-            let mut columns = sink.vec::<Column>(names.len())?;
-            for name in names {
-                let column = &self.columns[self.name_to_idx[name]];
-                columns.push_reserved(column.gather_in(start..end, &mut sink)?);
+            struct ProjectLayout<'a> {
+                frame: &'a DataFrame,
+                names: &'a [String],
+                start: usize,
+                end: usize,
+                total_bytes: u128,
             }
-            let index = self.index.try_slice_in(start, end, &mut sink)?;
-            let index = SharedIndex::try_new_in(index, &mut sink)?;
-            (columns, index)
+            impl AllocLayout for ProjectLayout<'_> {
+                type Output = (AdmittedVec<Column>, SharedIndex);
+                fn exact_bytes(&self) -> Result<u128> {
+                    Ok(self.total_bytes)
+                }
+                fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+                    let mut columns = sink.vec::<Column>(self.names.len())?;
+                    for name in self.names {
+                        let column = &self.frame.columns[self.frame.name_to_idx[name]];
+                        columns.push_reserved(column.gather_in(self.start..self.end, sink)?);
+                    }
+                    let index = self.frame.index.try_slice_in(self.start, self.end, sink)?;
+                    let index = SharedIndex::try_new_in(index, sink)?;
+                    Ok((columns, index))
+                }
+            }
+            let mut plan = AllocPlan::empty();
+            let tok = plan.output(ProjectLayout { frame: self, names, start, end, total_bytes })?;
+            let funded = plan.fund(&mut scope, "projected frame columns", end - start)?;
+            funded.alloc(tok)?
         };
         let (columns, owner) = columns.into_parts();
         let copied = Self::fund_names(names.len(), names.iter().map(String::as_str), &mut scope)?;
         let mut frame = Self::assemble_schema(copied, columns, index, end - start, &mut scope)?;
         frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
         frame.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        frame.serving_leases = scope.commit_leased()?;
         Ok(frame)
     }
 
     pub fn isin_many(
         &self, candidates: &[MembershipInput<'_>], budget: &mut MemoryBudget,
     ) -> Result<Self> {
+        use crate::materialization::{AllocLayout, AllocPlan, BufferLayout, VecLayout};
         let mut scope = budget.scope();
         let output_bytes = (self.width() as u128)
-            .saturating_mul(crate::materialization::buffer_bytes::<bool>(self.height))
-            .saturating_add(crate::materialization::vec_bytes::<Column>(self.width()));
-        let columns = {
-            let mut sink = scope.pre_reserve("membership result columns", self.height, output_bytes)?;
-            let mut lookups: [_; crate::DType::ALL.len()] = std::array::from_fn(|_| None);
-            let mut columns = sink.vec::<Column>(self.width())?;
-            for column in &self.columns {
-                let dtype = column.dtype();
-                let index = crate::DType::ALL.iter().position(|&value| value == dtype).expect("canonical dtype");
-                let probes = &mut lookups[index];
-                if probes.is_none() {
-                    *probes = Some(crate::column::Membership::new(dtype, candidates, sink.scope_mut())?);
-                }
-                let output = probes
-                    .as_ref()
-                    .expect("dtype probes")
-                    .apply_in(column, &mut sink)?;
-                columns.push_reserved(output);
+            .saturating_mul(BufferLayout::<bool>::new(self.height).exact_bytes()?)
+            .saturating_add(VecLayout::<Column>::new(self.width()).exact_bytes()?);
+        let output_hold = scope
+            .sink("membership result columns")
+            .reserve(self.height, output_bytes)?;
+        let mut lookups: [_; crate::DType::ALL.len()] = std::array::from_fn(|_| None);
+        for column in &self.columns {
+            let dtype = column.dtype();
+            let index = crate::DType::ALL.iter().position(|&value| value == dtype).expect("canonical dtype");
+            if lookups[index].is_none() {
+                lookups[index] = Some(crate::column::Membership::new(dtype, candidates, &mut scope)?);
             }
-            drop(lookups);
-            columns
-        };
-        let mut frame = self.same_schema_admitted(columns, self.index.clone())?;
-        frame.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        }
+        struct IsinLayout<'a> {
+            frame: &'a DataFrame,
+            lookups: [Option<crate::column::Membership<'a>>; crate::DType::ALL.len()],
+            output_bytes: u128,
+        }
+        impl AllocLayout for IsinLayout<'_> {
+            type Output = AdmittedVec<Column>;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.output_bytes)
+            }
+            fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<Column>> {
+                let mut columns = sink.vec::<Column>(self.frame.width())?;
+                for column in &self.frame.columns {
+                    let dtype = column.dtype();
+                    let index = crate::DType::ALL.iter().position(|&value| value == dtype).expect("canonical dtype");
+                    let output = self.lookups[index]
+                        .as_ref()
+                        .expect("dtype probes")
+                        .apply_in(column, sink)?;
+                    columns.push_reserved(output);
+                }
+                Ok(columns)
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(IsinLayout { frame: self, lookups, output_bytes })?;
+        let funded = plan.fund_with_holds(&mut scope, "membership result columns", self.height, [output_hold])?;
+        let columns = funded.alloc(tok)?;
+        drop(funded);
+        let mut frame = self.same_schema_admitted(columns, self.index.clone(), &mut scope)?;
+        frame.serving_leases.merge(scope.commit_leased()?)?;
         Ok(frame)
     }
 
@@ -441,7 +506,7 @@ impl DataFrame {
             .filter(|&(i, _)| !dropped[i])
             .map(|(_, n)| n.clone())
             .collect();
-        self.select(&keep)
+        self.project_in_budget(&keep, 0, self.height, &mut MemoryBudget::tracked())
     }
 
     // --- renames, casts, index changes -----------------------------------------------------
@@ -467,7 +532,7 @@ impl DataFrame {
         let mut frame = Self::assemble_schema(names, columns, self.index.clone(), self.height(), &mut scope)?;
         frame.columns_charge = StorageCharge::owned(owner);
         frame.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        frame.serving_leases = scope.commit_leased()?;
         Ok(frame)
     }
 
@@ -525,44 +590,72 @@ impl DataFrame {
         role: &'static str,
         budget: &mut crate::MemoryBudget,
     ) -> Result<DataFrame> {
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
         self.validate_cast_positions(targets, budget)?;
         for &(pos, target) in targets {
             target.check(self.columns[pos].dtype())?;
         }
         let mut scope = budget.scope();
-        let mut last: Option<(crate::column::ColumnIdentity, crate::CastTarget<'_>, u128)> = None;
-        let mut cast_bytes = crate::materialization::vec_bytes::<Column>(self.width());
+        let mut last: Option<(crate::column::ColumnIdentity, crate::CastTarget<'_>, u128, u128, bool)> = None;
+        let dir_bytes = VecLayout::<Column>::new(self.width()).exact_bytes()?;
+        let mut cast_bytes = dir_bytes;
+        let mut output_only_bytes = dir_bytes;
+        let mut has_strptime = false;
         for &(pos, target) in targets {
             let col = &self.columns[pos];
             let id = col.storage_identity();
-            let bytes = match last {
-                Some((prev_id, prev_target, cached)) if prev_id == id && prev_target == target => {
-                    cached
+            let (bytes, out_bytes, strptime) = match last {
+                Some((prev_id, prev_target, cached, cached_out, cached_sp))
+                    if prev_id == id && prev_target == target =>
+                {
+                    (cached, cached_out, cached_sp)
                 }
                 _ => {
-                    let computed = crate::column::CastPlan::for_column_target(col, target)?
-                        .peak_bytes();
-                    last = Some((id, target, computed));
-                    computed
+                    let cast_plan = crate::column::CastPlan::for_column_target(col, target)?;
+                    let computed = cast_plan.peak_bytes();
+                    let out = cast_plan.output_only_bytes();
+                    let sp = cast_plan.has_strptime();
+                    last = Some((id, target, computed, out, sp));
+                    (computed, out, sp)
                 }
             };
             cast_bytes = cast_bytes.saturating_add(bytes);
+            output_only_bytes = output_only_bytes.saturating_add(out_bytes);
+            has_strptime |= strptime;
         }
-        let mut result = {
-            let mut sink = scope.pre_reserve(role, self.height, cast_bytes)?;
-            let mut columns = sink.vec::<Column>(self.width())?;
-            for column in &self.columns {
-                columns.push_reserved(column.clone());
+        struct CastColsLayout<'a> {
+            frame: &'a DataFrame,
+            targets: &'a [(usize, crate::CastTarget<'a>)],
+            cast_bytes: u128,
+        }
+        impl AllocLayout for CastColsLayout<'_> {
+            type Output = AdmittedVec<Column>;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.cast_bytes)
             }
-            let mut result = self.same_schema_admitted(columns, self.index.clone())?;
-            for &(pos, target) in targets {
-                result.columns[pos] = self.columns[pos].astype_in(target, &mut sink)?;
+            fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<Column>> {
+                let mut columns = sink.vec::<Column>(self.frame.width())?;
+                for column in &self.frame.columns {
+                    columns.push_reserved(column.clone());
+                }
+                for &(pos, target) in self.targets {
+                    columns.as_mut_slice()[pos] = self.frame.columns[pos].astype_in(target, sink)?;
+                }
+                Ok(columns)
             }
-            result
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(CastColsLayout { frame: self, targets, cast_bytes })?;
+        let fund_role = if has_strptime && scope.ledger().limit() >= output_only_bytes {
+            "strptime format tokens"
+        } else {
+            role
         };
-        // V-07: Admit `result`'s shared storage, never `self`'s replaced source columns.
-        result.admit_shared_storage_in(&mut scope)?;
-        result.serving_leases = scope.commit_leased();
+        let funded = plan.fund(&mut scope, fund_role, self.height)?;
+        let columns = funded.alloc(tok)?;
+        drop(funded);
+        let mut result = self.same_schema_admitted(columns, self.index.clone(), &mut scope)?;
+        result.serving_leases.merge(scope.commit_leased()?)?;
         Ok(result)
     }
 
@@ -599,17 +692,45 @@ impl DataFrame {
         budget: &mut MemoryBudget,
         apply: impl FnMut(usize, &Column, &mut AllocSink<'_, '_>) -> std::result::Result<Column, E>,
     ) -> Result<std::result::Result<AdmittedVec<Column>, E>> {
-        let mut planned = crate::materialization::vec_bytes::<Column>(self.width());
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
+        let mut planned = VecLayout::<Column>::new(self.width()).exact_bytes()?;
         for (pos, col) in self.columns().iter().enumerate() {
             planned = planned.saturating_add(plan.column_bytes(pos, col));
         }
+        struct MapLayout<'a, F> {
+            frame: &'a DataFrame,
+            planned: u128,
+            apply: F,
+        }
+        impl<E, F: FnMut(usize, &Column, &mut AllocSink<'_, '_>) -> std::result::Result<Column, E>> AllocLayout
+            for MapLayout<'_, F>
+        {
+            type Output = std::result::Result<AdmittedVec<Column>, E>;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.planned)
+            }
+            fn allocate(mut self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+                let mut columns = sink.vec::<Column>(self.frame.width())?;
+                for (pos, col) in self.frame.columns().iter().enumerate() {
+                    match (self.apply)(pos, col, sink) {
+                        Ok(out) => columns.push_reserved(out),
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
+                Ok(Ok(columns))
+            }
+        }
+        let mut alloc_plan = AllocPlan::empty();
+        let tok = alloc_plan.output(MapLayout { frame: self, planned, apply })?;
         let mut scope = budget.scope();
-        let res = {
-            let mut sink = scope.pre_reserve(role, self.height, planned)?;
-            self.map_columns_in(&mut sink, apply)?
-        };
+        let funded = alloc_plan.fund(&mut scope, role, self.height)?;
+        let res = funded.alloc(tok)?;
+        drop(funded);
         match res {
             Ok(columns) => {
+                for col in columns.as_slice() {
+                    col.admit_storage_in(&mut scope)?;
+                }
                 scope.commit();
                 Ok(Ok(columns))
             }
@@ -620,33 +741,35 @@ impl DataFrame {
     /// Linearly interpolate every numeric column under one `budget`.
     #[doc(hidden)]
     pub fn interpolate_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<DataFrame> {
+        use crate::materialization::{AllocPlan, BufferLayout, ValidityLayout, VecLayout};
         for col in self.columns() {
             col.require_numeric()?;
         }
         let mut scope = budget.scope();
-        let validity_total = self.columns().iter().fold(0u128, |acc, col| {
-            acc.saturating_add(if col.has_missing() {
-                crate::materialization::validity_bytes(self.height)
-            } else {
-                0
-            })
-        });
-        let output_bytes = (self.width() as u128)
-            .saturating_mul(crate::materialization::buffer_bytes::<f64>(self.height))
-            .saturating_add(validity_total)
-            .saturating_add(crate::materialization::vec_bytes::<Column>(self.width()));
-        let cols = {
-            let mut sink = scope.pre_reserve("interpolated frame bytes", self.height, output_bytes)?;
-            let mut cols = sink.vec::<Column>(self.width())?;
-            for col in self.columns() {
-                cols.push_reserved(col.interpolate_in(&mut sink)?);
+        let mut plan = AllocPlan::empty();
+        let cols_tok = plan.output(VecLayout::<Column>::new(self.width()))?;
+        let mut buf_tok = None;
+        let mut val_tok = None;
+        for col in self.columns() {
+            buf_tok = Some(plan.output(BufferLayout::<f64>::new(self.height))?);
+            if col.has_missing() {
+                val_tok = Some(plan.output(ValidityLayout::new(self.height))?);
             }
-            cols
-        };
-        let mut frame = self.same_schema_admitted(cols, self.index.clone())?;
-        frame.admit_schema_in(&mut scope)?;
-        self.index.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        }
+        let funded = plan.fund(&mut scope, "interpolated frame bytes", self.height)?;
+        let mut cols = funded.alloc(cols_tok)?;
+        if !self.columns().is_empty() {
+            let mut spill = None;
+            let col_buf = buf_tok.expect("non-empty frame has buffer token");
+            for col in self.columns() {
+                let col_val = if col.has_missing() { val_tok } else { None };
+                cols.push_reserved(col.interpolate_funded(&funded, col_buf, col_val, &mut spill)?);
+            }
+            drop(spill);
+        }
+        drop(funded);
+        let mut frame = self.same_schema_admitted(cols, self.index.clone(), &mut scope)?;
+        frame.serving_leases.merge(scope.commit_leased()?)?;
         Ok(frame)
     }
 
@@ -660,19 +783,21 @@ impl DataFrame {
         let width = self.width() - 1;
         let names = Self::fund_names(width, self.names.iter().enumerate()
             .filter(|&(i, _)| i != pos).map(|(_, name)| name.as_str()), &mut scope)?;
-        let index_name_storage = {
+        let index_name = {
             let mut sink = scope.sink("index name");
-            sink.reserve(1, name.len() as u128)?
+            let mut s = sink.string(name.len())?;
+            s.try_push_str(name, &mut sink)?;
+            s
         };
-        let index_name = Self::copy_name(name)?;
         let labels = if labels.dtype() == crate::DType::I32 {
             let widened = labels.convert_lossless(crate::DType::I64, scope.budget_mut())?;
             Index::from_column_tz_in_budget(&widened, crate::Tz::Naive, scope.budget_mut())?
         } else {
             Index::from_column_tz_in_budget(labels, crate::Tz::Naive, scope.budget_mut())?
         };
-        let index = SharedIndex::try_new_in_budget(labels.with_name(Some(index_name)), scope.budget_mut())?;
-        drop(index_name_storage);
+        let (index_name_str, _name_owner) = index_name.into_parts();
+        let index = SharedIndex::try_new_in_budget(labels.with_name(Some(index_name_str)), scope.budget_mut())?;
+        drop(_name_owner);
         let columns = {
             let mut sink = scope.sink("set_index frame columns");
             let mut columns = sink.vec(width)?;
@@ -685,7 +810,7 @@ impl DataFrame {
         let mut frame = Self::assemble_schema(names, columns, index, self.height, &mut scope)?;
         frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
         frame.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        frame.serving_leases = scope.commit_leased()?;
         Ok(frame)
     }
 
@@ -705,7 +830,8 @@ impl DataFrame {
                 self.height
             )));
         }
-        let index = Index::from_column_tz(labels, tz)?.with_name(name);
+        let index = Index::from_column_tz_in_budget(labels, tz, &mut MemoryBudget::tracked())?
+            .with_name(name);
         self.reindexed(index)
     }
 
@@ -744,7 +870,7 @@ impl DataFrame {
         let mut frame = Self::assemble_schema(names, columns, index, self.height, &mut scope)?;
         frame.columns_charge = crate::buffer::StorageCharge::owned(owner);
         frame.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        frame.serving_leases = scope.commit_leased()?;
         Ok(frame)
     }
 
@@ -768,14 +894,30 @@ impl DataFrame {
     }
 
     /// Reinterpret a naive `DatetimeIndex`'s **wall clock** as `tz` (or strip
-    /// the timezone when `tz` is `None`), admitted against `budget`.
+    /// the timezone when `tz` is `None`), admitted against `budget` (`V-07`).
     #[doc(hidden)]
     pub fn tz_localize(
         &self,
         tz: Option<crate::tz::Tz>,
         budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        self.reindexed(self.index.tz_localize_in_budget(tz, budget)?)
+        let mut scope = budget.scope();
+        let index = {
+            let mut sink = scope.sink("tz_localize index");
+            let localized = self.index.tz_localize_in(tz, &mut sink)?;
+            SharedIndex::try_new_in(localized, &mut sink)?
+        };
+        let columns = {
+            let mut col_sink = scope.sink("frame columns");
+            let mut cols = col_sink.vec::<Column>(self.columns.len())?;
+            for col in &self.columns {
+                cols.push_reserved(col.clone());
+            }
+            cols
+        };
+        let mut frame = self.same_schema_admitted(columns, index, &mut scope)?;
+        frame.serving_leases.merge(scope.commit_leased()?)?;
+        Ok(frame)
     }
 
     fn reindexed(&self, index: Index) -> Result<DataFrame> {

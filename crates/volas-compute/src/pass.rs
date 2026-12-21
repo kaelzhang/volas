@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_publication_that_exceeds_its_reserved_words_leaves_no_snapshot() {
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("kernel pass test");
         let mut points = KernelPoints::try_with_in(1, 1, &mut sink).unwrap();
@@ -211,7 +211,7 @@ mod checkpoint_publication_tests {
 
     #[test]
     fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("indicator codec test");
         let mut points = KernelPoints::try_with_in(3, 8, &mut sink).unwrap();
@@ -242,7 +242,7 @@ mod checkpoint_publication_tests {
 
     #[test]
     fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_errors() {
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
         {
             let mut scope = budget.scope();

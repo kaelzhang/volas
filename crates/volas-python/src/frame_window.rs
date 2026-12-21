@@ -31,10 +31,11 @@ pub struct PyEwmFrame {
 }
 
 fn frame_window(py: Python<'_>, frame: &DataFrame, request: WindowRequest) -> PyResult<PyDataFrame> {
+    let mut budget = MemoryBudget::tracked();
     let output = py
-        .detach(|| request.run_frame(frame, &mut MemoryBudget::tracked()))
+        .detach(|| request.run_frame(frame, &mut budget))
         .map_err(pyerr)?;
-    PyDataFrame::plain(output)
+    PyDataFrame::plain_in(output, &mut budget)
 }
 
 impl PyRollingFrame {

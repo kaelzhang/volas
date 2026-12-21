@@ -30,7 +30,7 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
         let lc = label.chars().count();
         lw = lw.max(lc);
         l_extra = l_extra.saturating_add((label.len() - lc) as u128);
-        write_row_value(col, uniform_float, &one, &mut scratch);
+        write_row_value(col, uniform_float, &one, &mut scratch, &budget)?;
         let vc = scratch.chars().count();
         vw = vw.max(vc);
         v_extra = v_extra.saturating_add((scratch.len() - vc) as u128);
@@ -56,7 +56,7 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
         }
         push_ljust(&mut out, label, lw);
         out.push_str("   ");
-        write_row_value(col, uniform_float, &one, &mut scratch);
+        write_row_value(col, uniform_float, &one, &mut scratch, &budget)?;
         push_rjust(&mut out, &scratch, vw);
     }
     out.push_str(&suffix);
@@ -64,18 +64,24 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     Ok(out)
 }
 
-pub(super) fn write_row_value(col: &Column, uniform_float: Option<FloatColMode>, one: &RowSlice, buf: &mut String) {
+pub(super) fn write_row_value(
+    col: &Column,
+    uniform_float: Option<FloatColMode>,
+    one: &RowSlice,
+    buf: &mut String,
+    budget: &MemoryBudget,
+) -> PyResult<()> {
     buf.clear();
     if let Some(mode) = uniform_float {
         if !col.is_valid(0) {
             buf.push_str(NA_REPR);
         } else {
-            write_float_cell(buf, col.get_f64(0), mode, true);
+            write_float_cell(buf, col.get_f64(0), mode, true, budget)?;
         }
-        return;
+        return Ok(());
     }
     let fmt = ColFmt::plan(col, one, None);
-    fmt.write_cell(col, 0, NA_REPR, true, buf);
+    fmt.write_cell(col, 0, NA_REPR, true, buf, budget)
 }
 
 // --- HTML (Jupyter) --------------------------------------------------------
@@ -203,7 +209,7 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
                     }
                 }
                 _ => {
-                    fmt.write_cell(col, i, NA_REPR, false, &mut scratch);
+                    fmt.write_cell(col, i, NA_REPR, false, &mut scratch, budget)?;
                     html_escaped_len(&scratch)
                 }
             };
@@ -266,15 +272,16 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
             } else if let ColumnView::Str(values, _) = col.view() {
                 push_html_escaped(s, values.get(i));
             } else {
-                fmt.write_cell(col, i, NA_REPR, false, scratch);
+                fmt.write_cell(col, i, NA_REPR, false, scratch, budget)?;
                 push_html_escaped(s, scratch);
             }
             s.push_str("</td>\n");
         }
         s.push_str("    </tr>\n");
+        Ok::<_, pyo3::PyErr>(())
     };
     for i in rows.head.clone() {
-        write_html_row(&mut s, i, &mut scratch);
+        write_html_row(&mut s, i, &mut scratch)?;
     }
     if rows.truncated {
         s.push_str("    <tr>\n      <th>...</th>\n");
@@ -284,7 +291,7 @@ pub(crate) fn render_frame_html(df: &DataFrame, budget: &MemoryBudget) -> PyResu
         s.push_str("    </tr>\n");
     }
     for i in rows.tail.clone() {
-        write_html_row(&mut s, i, &mut scratch);
+        write_html_row(&mut s, i, &mut scratch)?;
     }
     s.push_str("  </tbody>\n</table>\n");
     s.push_str(&footer);

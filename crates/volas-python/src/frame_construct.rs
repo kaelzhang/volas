@@ -365,7 +365,21 @@ struct BuildSpec<'a, 'py> {
             volas_core::Index::positional(height).map_err(pyerr)?
         };
         drop(credits);
-        let frame = DataFrame::new_in_budget(names, columns, index, &mut budget).map_err(pyerr)?;
+        let frame = {
+            let admitted_cols = {
+                let mut scope = budget.scope();
+                let mut col_sink = scope.sink("frame columns");
+                let mut ac = col_sink.vec(columns.len()).map_err(pyerr)?;
+                for col in columns {
+                    ac.try_push(col, &mut col_sink).map_err(pyerr)?;
+                }
+                drop(col_sink);
+                scope.commit();
+                ac
+            };
+            DataFrame::new_funded_in_budget(&names, admitted_cols, index, &mut budget)
+                .map_err(pyerr)?
+        };
         let live = LiveFrame::new_in_budget(frame, &mut budget).map_err(service_pyerr)?;
         Self::assemble(live, spec, cast_target, &mut budget)
     }
@@ -485,7 +499,11 @@ struct BuildSpec<'a, 'py> {
             drop(sink);
             scope.commit();
         }
-        let frame = data.same_schema_admitted(columns, data.index().clone()).map_err(pyerr)?;
+        let mut scope = budget.scope();
+        let frame = data
+            .same_schema_admitted(columns, data.index().clone(), &mut scope)
+            .map_err(pyerr)?;
+        scope.commit();
         let forming = self.inner.forming_bar().map(|forming| forming.reseeded(&frame, budget))
             .transpose().map_err(crate::errors::time_pyerr)?;
         let live = Self::with_display(frame, forming, budget)?;

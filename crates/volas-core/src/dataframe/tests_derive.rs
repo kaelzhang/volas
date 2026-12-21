@@ -30,7 +30,7 @@ fn interior_float_copies_keep_column_nan_facts_and_independent_writes() {
     assert_eq!(copy.column("mixed").unwrap().known_has_nan(), None);
     assert!(!copy.column("mixed").unwrap().has_nan());
     assert_eq!(copy.column("mixed").unwrap().known_has_nan(), Some(false));
-    df.set_column("mixed", Column::f64(vec![9.0; 4])).unwrap();
+    df.set_column_in_budget("mixed", Column::f64(vec![9.0; 4]), &mut crate::MemoryBudget::tracked()).unwrap();
     copy.stage_cell_writes(&[CellWrite { col: 0, rows: vec![0], values: Column::f64(vec![8.0]) }], &mut crate::MemoryBudget::tracked())
         .unwrap()
         .land();

@@ -1,12 +1,12 @@
 //! Section decoders and primitive little-endian readers for the `VOLASCT1` envelope.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use volas_compute::{Clock, IndicatorOptions};
+use volas_core::materialization::{AdmittedHashMap, AdmittedHashSet};
 use volas_core::{
     Column, DType, DataFrame, IndexKind, MemoryBudget, NanPolicy, Result, SeededHashBuilder,
-    SeededHashMap, VolasError,
+    VolasError,
 };
 
 use super::super::generation::{GenerationSpan, SourceGeneration, SourceHistory};
@@ -77,7 +77,7 @@ pub(super) fn validate_frame_binding(
     data: &DataFrame,
     bytes: &[u8],
     budget: &mut MemoryBudget,
-) -> std::result::Result<HashSet<String>, ServiceError> {
+) -> std::result::Result<AdmittedHashSet<String>, ServiceError> {
     let mut cursor = bytes;
     let height = read_usize(&mut cursor).map_err(|_| malformed())?;
     let width = read_usize(&mut cursor).map_err(|_| malformed())?;
@@ -86,7 +86,7 @@ pub(super) fn validate_frame_binding(
     }
     let mut scope = budget.scope();
     let mut sink = scope.sink("frame binding metadata");
-    let mut expected_computed = sink.hash_map::<String, (), SeededHashBuilder>(0)?;
+    let mut expected_computed = sink.hash_set::<String, SeededHashBuilder>(0)?;
     for (actual_name, actual_col) in data.names().iter().zip(data.columns()) {
         let name = read_str(&mut cursor).map_err(|_| malformed())?;
         let dtype_name = read_str(&mut cursor).map_err(|_| malformed())?;
@@ -103,7 +103,7 @@ pub(super) fn validate_frame_binding(
             return Err(binding_err(actual_name.clone()));
         }
         if is_computed {
-            expected_computed.try_insert(actual_name.clone(), (), &mut sink)?;
+            expected_computed.try_insert(actual_name.clone(), &mut sink)?;
         }
     }
     let idx_kind = read_u8(&mut cursor)
@@ -126,11 +126,9 @@ pub(super) fn validate_frame_binding(
     if !cursor.is_empty() {
         return Err(malformed());
     }
-    let result: HashSet<String> = expected_computed.keys().cloned().collect();
-    drop(expected_computed);
     drop(sink);
     scope.commit();
-    Ok(result)
+    Ok(expected_computed)
 }
 
 pub(super) fn decode_coordinates(
@@ -152,9 +150,11 @@ pub(super) fn decode_coordinates(
         for _ in 0..count {
             declared.try_push(read_str(&mut cursor).map_err(|_| malformed())?.to_owned(), &mut sink)?;
         }
-        let (declared_vec, _owner) = declared.into_parts();
-        let state = WindowState::restored(win, lookback, declared_vec).map_err(|_| malformed())?;
-        drop(_owner);
+        let state = WindowState::restored_admitted(win, lookback, declared, &mut sink)
+            .map_err(|err| match err {
+                VolasError::Memory(_) => ServiceError::Core(err),
+                _ => malformed(),
+            })?;
         drop(sink);
         scope.commit();
         Some(state)
@@ -199,8 +199,6 @@ pub(super) fn decode_source_history(
     if !cursor.is_empty() {
         return Err(malformed());
     }
-    let (spans, _owner) = spans.into_parts();
-    drop(_owner);
     drop(sink);
     scope.commit();
     Ok(SourceHistory { spans })
@@ -208,7 +206,7 @@ pub(super) fn decode_source_history(
 
 pub(super) fn decode_lead_columns(
     data: &DataFrame,
-    computed_names: &HashSet<String>,
+    computed_names: &AdmittedHashSet<String>,
     lead_rows: usize,
     bytes: &[u8],
     budget: &mut MemoryBudget,
@@ -218,17 +216,32 @@ pub(super) fn decode_lead_columns(
     if lead_rows == 0 && count != 0 {
         return Err(malformed());
     }
-    let mut cols_vec = {
+    let (mut cols, mut seen_names) = {
         let mut scope = budget.scope();
-        let v = scope.sink("decoded lead columns").vec::<(String, Column)>(count.min(1024))?;
+        let pair = {
+            let mut sink = scope.sink("decoded lead columns");
+            let cols = sink.hash_map::<String, Column, SeededHashBuilder>(count.min(1024))?;
+            let seen = sink.hash_set::<String, SeededHashBuilder>(count.min(1024))?;
+            (cols, seen)
+        };
         scope.commit();
-        v
+        pair
     };
-    let mut seen_names: HashSet<String> = HashSet::new();
     for _ in 0..count {
         let name = read_str(&mut cursor).map_err(|_| malformed())?;
         let col_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
-        if computed_names.contains(name) || !data.has_column(name) || !seen_names.insert(name.to_owned()) {
+        let inserted = {
+            let mut scope = budget.scope();
+            let ok = {
+                let mut sink = scope.sink("decoded lead columns");
+                !computed_names.contains(name)
+                    && data.has_column(name)
+                    && seen_names.try_insert(name.to_owned(), &mut sink)?
+            };
+            scope.commit();
+            ok
+        };
+        if !inserted {
             return Err(history_err(name));
         }
         let col = Column::decode_record(col_bytes, budget).map_err(|err| match err {
@@ -242,37 +255,39 @@ pub(super) fn decode_lead_columns(
         let mut compat = HistoryCompat::of(data_col);
         compat.admit(&col).map_err(|_| binding_err(name))?;
         let mut scope = budget.scope();
-        let mut sink = scope.sink("decoded lead columns");
-        cols_vec.try_push((name.to_owned(), col), &mut sink)?;
-        drop(sink);
+        {
+            let mut sink = scope.sink("decoded lead columns");
+            cols.try_insert(name.to_owned(), col, &mut sink)?;
+        }
         scope.commit();
     }
+    drop(seen_names);
     if !cursor.is_empty() {
         return Err(malformed());
     }
     if lead_rows == 0 {
         return Ok(None);
     }
-    let (entries, _owner) = cols_vec.into_parts();
-    let mut cols: SeededHashMap<String, Column> = SeededHashMap::default();
-    for (name, col) in entries {
-        cols.insert(name, col);
-    }
-    drop(_owner);
-    Ok(Some(Lead::new(cols, lead_rows)))
+    let mut scope = budget.scope();
+    let lead = {
+        let mut sink = scope.sink("decoded lead columns");
+        Lead::new_in(cols, lead_rows, &mut sink)?
+    };
+    scope.commit();
+    Ok(Some(lead))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_computed_entries(
     data: &DataFrame,
-    expected_computed: &HashSet<String>,
+    expected_computed: &AdmittedHashSet<String>,
     source_history: &SourceHistory,
     lead: Option<&Lead>,
     origin: usize,
     stale_by_write: bool,
     bytes: &[u8],
     budget: &mut MemoryBudget,
-) -> std::result::Result<SeededHashMap<Arc<str>, ComputedMeta>, ServiceError> {
+) -> std::result::Result<AdmittedHashMap<Arc<str>, ComputedMeta>, ServiceError> {
     let mut cursor = bytes;
     let count = read_usize(&mut cursor).map_err(|_| malformed())?;
     if count != expected_computed.len() {
@@ -280,28 +295,40 @@ pub(super) fn decode_computed_entries(
     }
     let height = data.height();
     let held_end = origin + height;
-    let data_names: HashSet<&str> = data
-        .names()
-        .iter()
-        .map(String::as_str)
-        .filter(|n| !expected_computed.contains(*n))
-        .collect();
-
-    let mut out_vec = {
+    let (data_names, mut out, mut seen) = {
         let mut scope = budget.scope();
-        let v = scope
-            .sink("decoded computed entries")
-            .vec::<(Arc<str>, ComputedMeta)>(count.min(1024))?;
+        let triple = {
+            let mut sink = scope.sink("decoded computed entries");
+            let mut data_names = sink.hash_set::<&str, SeededHashBuilder>(data.width())?;
+            for name in data.names() {
+                if !expected_computed.contains(name.as_str()) {
+                    data_names.try_insert(name.as_str(), &mut sink)?;
+                }
+            }
+            let out =
+                sink.hash_map::<Arc<str>, ComputedMeta, SeededHashBuilder>(count.min(1024))?;
+            let seen = sink.hash_set::<String, SeededHashBuilder>(count.min(1024))?;
+            (data_names, out, seen)
+        };
         scope.commit();
-        v
+        triple
     };
-    let mut seen: HashSet<String> = HashSet::new();
 
     for _ in 0..count {
         let entry_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
         let mut ec = entry_bytes;
         let name = read_str(&mut ec).map_err(|_| malformed())?;
-        if !expected_computed.contains(name) || !seen.insert(name.to_owned()) {
+        let inserted = {
+            let mut scope = budget.scope();
+            let ok = {
+                let mut sink = scope.sink("decoded computed entries");
+                expected_computed.contains(name)
+                    && seen.try_insert(name.to_owned(), &mut sink)?
+            };
+            scope.commit();
+            ok
+        };
+        if !inserted {
             return Err(binding_err(name));
         }
         let binding_key: Arc<str> = read_str(&mut ec).map_err(|_| malformed())?.into();
@@ -450,26 +477,25 @@ pub(super) fn decode_computed_entries(
         );
         meta.set_first_present(first_present);
         meta.attach_endpoints(state, state_before_last);
-        meta.checkpoint = checkpoint.map(Arc::new);
-        meta.pending = pending.map(Arc::new);
-        meta.anchors = Anchors::default();
-        meta.lost = lost;
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("decoded computed entries");
-        out_vec.try_push((Arc::from(name), meta), &mut sink)?;
-        drop(sink);
-        scope.commit();
+        {
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("decoded computed entries");
+                meta.checkpoint = checkpoint.map(|cp| sink.arc(cp)).transpose()?;
+                meta.pending = pending.map(|cp| sink.arc(cp)).transpose()?;
+                meta.anchors = Anchors::default();
+                meta.lost = lost;
+                out.try_insert(Arc::from(name), meta, &mut sink)?;
+            }
+            scope.commit();
+        }
     }
+    drop(seen);
+    drop(data_names);
 
     if !cursor.is_empty() {
         return Err(malformed());
     }
-    let (entries, _owner) = out_vec.into_parts();
-    let mut out: SeededHashMap<Arc<str>, ComputedMeta> = SeededHashMap::default();
-    for (name, meta) in entries {
-        out.insert(name, meta);
-    }
-    drop(_owner);
     Ok(out)
 }
 
@@ -591,7 +617,7 @@ fn decode_opt_checkpoint(
     since: usize,
     stale_by_write: bool,
     source_history: &SourceHistory,
-    expected_computed: &HashSet<String>,
+    expected_computed: &AdmittedHashSet<String>,
     lead: Option<&Lead>,
     origin: usize,
     height: usize,
@@ -633,7 +659,7 @@ fn decode_checkpoint(
     since: usize,
     stale_by_write: bool,
     source_history: &SourceHistory,
-    expected_computed: &HashSet<String>,
+    expected_computed: &AdmittedHashSet<String>,
     lead: Option<&Lead>,
     origin: usize,
     height: usize,
@@ -679,19 +705,38 @@ fn decode_checkpoint(
         if raw_count != expected_raw.len() {
             return Err(history_err(name));
         }
-        let mut seen: HashSet<&str> = HashSet::with_capacity(raw_count);
-        let mut raw = Vec::with_capacity(raw_count);
+        let (mut seen, mut raw) = {
+            let mut scope = budget.scope();
+            let pair = {
+                let mut sink = scope.sink("decoded raw checkpoint");
+                let seen = sink.hash_set::<&str, SeededHashBuilder>(raw_count)?;
+                let raw = sink.vec::<(String, Column)>(raw_count)?;
+                (seen, raw)
+            };
+            scope.commit();
+            pair
+        };
         let data = frame.data();
         for _ in 0..raw_count {
             let col_name = read_str(&mut cursor).map_err(|_| malformed())?;
             let col_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
-            if expected_raw
+            let valid_name = expected_raw
                 .binary_search_by(|n| n.as_str().cmp(col_name))
-                .is_err()
-                || !seen.insert(col_name)
-                || expected_computed.contains(col_name)
-                || !data.has_column(col_name)
-            {
+                .is_ok()
+                && !expected_computed.contains(col_name)
+                && data.has_column(col_name);
+            let inserted = if valid_name {
+                let mut scope = budget.scope();
+                let ok = {
+                    let mut sink = scope.sink("decoded raw checkpoint");
+                    seen.try_insert(col_name, &mut sink)?
+                };
+                scope.commit();
+                ok
+            } else {
+                false
+            };
+            if !inserted {
                 return Err(history_err(name));
             }
             let col = Column::decode_record(col_bytes, budget).map_err(|err| match err {
@@ -716,10 +761,17 @@ fn decode_checkpoint(
                 compat.admit(lead_col).map_err(|_| history_err(name))?;
             }
             compat.admit(&col).map_err(|_| history_err(name))?;
-            raw.push((col_name.to_owned(), col));
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("decoded raw checkpoint");
+                raw.try_push((col_name.to_owned(), col), &mut sink)?;
+            }
+            scope.commit();
         }
+        drop(seen);
         let raw_key = crate::exec_resume::history::checkpoint_key(directive, |col_name| {
-            raw.iter()
+            raw.as_slice()
+                .iter()
                 .find(|(n, _)| n == col_name)
                 .map(|(_, c)| c.dtype())
         })
@@ -727,7 +779,16 @@ fn decode_checkpoint(
         if raw_key.as_ref() != binding.key.as_ref() {
             return Err(history_err(name));
         }
-        Checkpoint::with_raw(binding, raw).map_err(|_| history_err(name))?
+        let mut scope = budget.scope();
+        let cp = {
+            let mut sink = scope.sink("decoded raw checkpoint");
+            Checkpoint::with_raw_in(binding, raw, &mut sink).map_err(|err| match err {
+                VolasError::Memory(_) => ServiceError::Core(err),
+                _ => history_err(name),
+            })?
+        };
+        scope.commit();
+        cp
     };
     if !cursor.is_empty() {
         return Err(malformed());

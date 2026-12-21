@@ -11,15 +11,15 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use volas_core::index::SharedIndex;
 use volas_core::materialization::{
-    capacity_overflow, validity_bytes, vec_bytes, AdmittedVec, AllocationOwner, BudgetScope,
-    MemoryReservation,
+    capacity_overflow, AdmittedString, AdmittedVec, AllocLayout, AllocPlan, BudgetScope,
+    ExternalLayout, MemoryReservation, StringLayout, ValidityLayout, VecLayout,
 };
 use volas_core::{Buffer, Column, DataFrame, Index, MemoryBudget, Result, VolasError};
 
 use crate::arrow_error;
 use crate::c_abi::{
     aligned_struct, arrow_schema_storage, check_array, check_schema_kind, named_columns,
-    stream_fields_in, stream_schema_storage, validate_imported, Imported, SchemaKind,
+    stream_fields_into, stream_schema_storage, validate_imported, Imported, SchemaKind,
 };
 use crate::export::export_stream;
 use crate::import::{
@@ -104,38 +104,45 @@ pub fn import_frame_stream_bytes(schema: &ArrowSchema, chunk_rows: &[usize]) -> 
     };
     let single_batch = batch_slots <= 1;
 
+    let vec_b = |n: usize, size: u128| (n as u128).saturating_mul(size);
     let schema_bytes = arrow_schema_storage(schema);
-    let field_scratch = vec_bytes::<arrow_schema::FieldRef>(width);
+    let field_scratch = VecLayout::<arrow_schema::FieldRef>::new(width)
+        .exact_bytes()
+        .unwrap_or(u128::MAX);
     let phase_schema = schema_bytes.saturating_add(field_scratch);
 
     let name_text_bytes: u128 = schema
         .fields()
         .iter()
-        .map(|field| vec_bytes::<u8>(field.name().len()))
+        .map(|field| StringLayout::new(field.name().len()).exact_bytes().unwrap_or(u128::MAX))
         .fold(0u128, u128::saturating_add);
-    let names_dir = vec_bytes::<String>(width);
-    let name_owners_dir = vec_bytes::<AllocationOwner>(width);
-    let names_total = names_dir
-        .saturating_add(name_owners_dir)
-        .saturating_add(name_text_bytes);
+    let names_dir = VecLayout::<AdmittedString>::new(width)
+        .exact_bytes()
+        .unwrap_or(u128::MAX);
+    let names_total = names_dir.saturating_add(name_text_bytes);
 
     let batch_cap = if batch_slots == 0 {
         0
     } else {
         batch_slots.next_power_of_two()
     };
+    let batch_size = VecLayout::<Batch>::new(1).exact_bytes().unwrap_or(u128::MAX);
     let batches_growth = if batch_cap == 0 {
         0
     } else {
-        vec_bytes::<Batch>(batch_cap).saturating_add(vec_bytes::<Batch>(batch_cap / 2))
+        vec_b(batch_cap, batch_size).saturating_add(vec_b(batch_cap / 2, batch_size))
     };
-    let batches_live = vec_bytes::<Batch>(batch_cap)
-        .saturating_add(vec_bytes::<Imported>(width).saturating_mul(batch_slots as u128));
+    let imported_dir = VecLayout::<Imported>::new(width)
+        .exact_bytes()
+        .unwrap_or(u128::MAX);
+    let batches_live = vec_b(batch_cap, batch_size)
+        .saturating_add(imported_dir.saturating_mul(batch_slots as u128));
     let phase_ingest = schema_bytes
         .saturating_add(names_total)
         .saturating_add(batches_growth)
-        .saturating_add(vec_bytes::<Imported>(width).saturating_mul(batch_slots as u128));
+        .saturating_add(imported_dir.saturating_mul(batch_slots as u128));
 
+    let keepalive_bytes = crate::import::borrow_keepalive_bytes().unwrap_or(u128::MAX);
     let column_storage: u128 = schema
         .fields()
         .iter()
@@ -143,21 +150,14 @@ pub fn import_frame_stream_bytes(schema: &ArrowSchema, chunk_rows: &[usize]) -> 
             let dtype = field.data_type();
             let borrow = single_batch && crate::import::can_borrow_type(dtype);
             let value_bytes = if borrow {
-                Buffer::<f64>::FOREIGN_OWNER_BYTES as u128
+                keepalive_bytes.saturating_add(Buffer::<f64>::FOREIGN_OWNER_BYTES as u128)
             } else {
-                let raw = crate::chunks::owned_lower_bound(dtype, total_rows).unwrap_or(u128::MAX);
-                let headers = if matches!(
-                    dtype,
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                ) {
-                    (Buffer::<u8>::VEC_OWNER_BYTES as u128).saturating_mul(2)
-                } else {
-                    Buffer::<u8>::VEC_OWNER_BYTES as u128
-                };
-                raw.saturating_add(headers)
+                crate::chunks::owned_lower_bound(dtype, total_rows).unwrap_or(u128::MAX)
             };
             let mask_bytes = if field.is_nullable() && total_rows > 0 {
-                validity_bytes(total_rows)
+                ValidityLayout::new(total_rows)
+                    .exact_bytes()
+                    .unwrap_or(u128::MAX)
             } else {
                 0
             };
@@ -165,22 +165,20 @@ pub fn import_frame_stream_bytes(schema: &ArrowSchema, chunk_rows: &[usize]) -> 
         })
         .fold(0u128, u128::saturating_add);
 
-    // Column planning, builder, and output directories live during materialize_batches.
-    let materialize_dirs = vec_bytes::<Column>(width)
-        .saturating_mul(3)
-        .saturating_add(vec_bytes::<usize>(width).saturating_mul(8));
-    let phase_materialize = schema_bytes
-        .saturating_add(names_total)
+    // Column planning, builder, token, output, and lower-hold directories live during materialize_batches.
+    let col_dir = VecLayout::<Column>::new(width)
+        .exact_bytes()
+        .unwrap_or(u128::MAX);
+    let materialize_dirs = crate::import::materialize_dir_bytes(width, batch_cap);
+    let phase_materialize = names_total
         .saturating_add(batches_live)
         .saturating_add(materialize_dirs)
         .saturating_add(column_storage);
 
-    // `name_owners` stays live across `DataFrame::from_admitted_parts` until
-    // the frame takes over schema name charges.
+    // `names` transfers its pre-funded `AdmittedString`s into `DataFrame::from_admitted_parts_funded`
+    // without double-charging name payload bytes (`V-09`).
     let phase_frame = DataFrame::schema_storage_bytes(width, name_text_bytes)
-        .saturating_add(name_owners_dir)
-        .saturating_add(name_text_bytes)
-        .saturating_add(vec_bytes::<Column>(width))
+        .saturating_add(col_dir)
         .saturating_add(column_storage)
         .saturating_add(SharedIndex::BYTES);
 
@@ -209,12 +207,11 @@ unsafe fn consume_frame(
     standalone: bool,
 ) -> Result<DataFrame> {
     let mut scope = budget.scope();
-    let (names, name_owners, columns, height) =
+    let (names, columns, height) =
         unsafe { consume_batches(stream, options, &mut scope, standalone, false)? };
     let index = Index::positional(height)?;
-    let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)
+    let frame = DataFrame::from_admitted_parts_funded(names, columns, index, &mut scope)
         .map_err(|err| map_standalone_cap(standalone, err))?;
-    drop(name_owners);
     scope.commit();
     Ok(frame)
 }
@@ -250,17 +247,15 @@ unsafe fn consume_column(
     standalone: bool,
 ) -> Result<Column> {
     let mut scope = budget.scope();
-    let (_, name_owners, columns, _) =
+    let (_, columns, _) =
         unsafe { consume_batches(stream, options, &mut scope, standalone, true)? };
     let column = columns.into_parts().0.swap_remove(0);
-    drop(name_owners);
     scope.commit();
     Ok(column)
 }
 
 type ConsumedBatches = (
-    AdmittedVec<String>,
-    AdmittedVec<AllocationOwner>,
+    AdmittedVec<AdmittedString>,
     AdmittedVec<Column>,
     usize,
 );
@@ -290,37 +285,40 @@ unsafe fn consume_batches(
         )));
     }
     let schema_bytes = stream_schema_storage(&ffi_schema);
-    let field_scratch = width as u128 * size_of::<arrow_schema::FieldRef>() as u128;
-    let schema_peak = schema_bytes.saturating_add(field_scratch);
+    let mut schema_plan = AllocPlan::empty();
+    let schema_tok = schema_plan
+        .output(ExternalLayout::new(width, schema_bytes))
+        .map_err(|err| map_standalone_cap(standalone, err))?;
+    let fields_tok = schema_plan
+        .scratch(VecLayout::<arrow_schema::FieldRef>::new(width))
+        .map_err(|err| map_standalone_cap(standalone, err))?;
     let (fields, schema_owner) = {
-        let mut field_sink = scope
-            .pre_reserve("Arrow stream schema", width, schema_peak)
+        let funded = schema_plan
+            .fund(scope, "Arrow stream schema", width)
             .map_err(|err| map_standalone_cap(standalone, err))?;
-        let schema_charge = field_sink
-            .reserve(width, schema_bytes)
+        let schema_charge = funded
+            .alloc(schema_tok)
             .map_err(|err| map_standalone_cap(standalone, err))?;
-        let fields = stream_fields_in(&ffi_schema, &mut field_sink)
+        let fields_vec = funded
+            .with_role("Arrow schema fields")
+            .alloc(fields_tok)
+            .map_err(|err| map_standalone_cap(standalone, err))?;
+        let fields = stream_fields_into(&ffi_schema, fields_vec)
             .map_err(|err| map_standalone_cap(standalone, err))?;
         let schema_owner = schema_charge
             .into_owner(schema_bytes)
             .map_err(|err| map_standalone_cap(standalone, err))?;
         (fields, schema_owner)
     };
-    let mut names = import_vec(
+    let mut names = import_vec::<AdmittedString>(
         scope,
         if single_column { 0 } else { width },
         standalone,
         "Arrow stream names",
     )?;
-    let mut name_owners = import_vec(
-        scope,
-        names.capacity(),
-        standalone,
-        "Arrow name owners",
-    )?;
     if !single_column {
         for field in &fields {
-            let (name, owner) = {
+            let owned = {
                 let mut name_sink = scope.sink("Arrow stream name text");
                 let mut owned = name_sink
                     .string(field.name().len())
@@ -328,10 +326,9 @@ unsafe fn consume_batches(
                 owned
                     .try_push_str(field.name(), &mut name_sink)
                     .map_err(|err| map_standalone_cap(standalone, err))?;
-                owned.into_parts()
+                owned
             };
-            push_import(&mut names, name, scope, standalone, "Arrow stream batches")?;
-            push_import(&mut name_owners, owner, scope, standalone, "Arrow stream batches")?;
+            push_import(&mut names, owned, scope, standalone, "Arrow stream names")?;
         }
     }
     let row_type = DataType::Struct(fields.clone());
@@ -400,7 +397,7 @@ unsafe fn consume_batches(
         drop(fields);
         drop(schema_owner);
         let cols = import_vec::<Column>(scope, 0, standalone, "Arrow stream batches")?;
-        return Ok((names, name_owners, cols, height));
+        return Ok((names, cols, height));
     }
     if batches.is_empty() {
         let mut columns = import_vec(scope, width, standalone, "Arrow stream columns")?;
@@ -421,14 +418,13 @@ unsafe fn consume_batches(
             "Arrow stream batches",
         )?;
     }
-    drop(lower_holds);
     drop(row_type);
     drop(fields);
     drop(schema_owner);
     let (batches, batches_directory) = batches.into_parts();
-    let cols = materialize_batches(batches, height, options, scope, standalone)?;
+    let cols = materialize_batches(batches, height, options, scope, standalone, lower_holds)?;
     drop(batches_directory);
-    Ok((names, name_owners, cols, height))
+    Ok((names, cols, height))
 }
 
 impl AsRef<[Imported]> for Batch {
@@ -451,7 +447,8 @@ fn batch_columns(
         "Arrow stream columns",
     )?;
     for column in batch.child_data() {
-        let imported = validate_imported(column.slice(batch.offset(), batch.len()))?;
+        let imported = validate_imported(column.slice(batch.offset(), batch.len()), scope)
+            .map_err(|err| map_standalone_cap(standalone, err))?;
         push_import(&mut columns, imported, scope, standalone, "Arrow stream columns")?;
     }
     Ok(columns)
@@ -523,7 +520,7 @@ mod tests {
     #[test]
     fn zero_column_stream_keeps_rows_in_both_directions() {
         let stream =
-            frame_to_c_stream_in_budget(&[], &[], 3, &mut MemoryBudget::unbounded()).unwrap();
+            frame_to_c_stream_in_budget(&[], &[], 3, &mut MemoryBudget::tracked()).unwrap();
         let frame = unsafe { import_frame_stream(stream, ImportOptions::default()) }.unwrap();
         assert_eq!((frame.width(), frame.height()), (0, 3));
     }
@@ -534,7 +531,7 @@ mod tests {
             &["x".into()],
             &[Column::i64(vec![1])],
             2,
-            &mut MemoryBudget::unbounded()
+            &mut MemoryBudget::tracked()
         )
         .is_err());
     }
@@ -583,7 +580,7 @@ mod tests {
             &["a".into()],
             &[Column::i64(vec![10, 20])],
             2,
-            &mut MemoryBudget::unbounded(),
+            &mut MemoryBudget::tracked(),
         )
         .unwrap();
         let ptr = (&mut raw as *mut FFI_ArrowArrayStream).cast::<std::ffi::c_void>();

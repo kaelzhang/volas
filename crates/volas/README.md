@@ -105,7 +105,7 @@ must also be at most `2^53`. `LiveFrame::append_rows` and
 use volas::{Column, DataFrame, IndicatorOptions, LiveFrame, MemoryBudget};
 use volas::directive::parse;
 
-let mut budget = MemoryBudget::unbounded();
+let mut budget = MemoryBudget::tracked();
 let initial = DataFrame::new(
     vec!["close".into()],
     vec![Column::f64(vec![1.0, 2.0, 3.0])],
@@ -152,14 +152,14 @@ can produce through row selection. Inspect it via `RangeLabels::parts` and use
 `IndexKind::Int64` to supply explicit integer labels.
 
 ```rust
-use volas::SharedIndex;
-use volas::{Column, Index, IndexKind, Series, Tz};
+use volas::{Column, Index, IndexKind, MemoryBudget, Series, SharedIndex, Tz};
 
+let mut budget = MemoryBudget::tracked();
 let index = Index::new(Some("time".into()), IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap();
 let series = Series::new(Some("close".into()), Column::f64(vec![10.0, 11.0]), SharedIndex::try_new(index).unwrap()).unwrap();
 assert_eq!(series.name(), Some("close"));
 assert_eq!(series.data().len(), series.index().len());
-assert!(series.index().take(&[1, 0]).is_err());
+assert!(series.index().take_in_budget(&[1, 0], &mut budget).is_err());
 assert!(Index::new(None, IndexKind::Int64(vec![1, 1].into())).is_err());
 ```
 
@@ -380,7 +380,7 @@ use volas::compute::window::{self, ObsCount, RowSpan, WindowMetric, WindowReques
 use volas::{Column, MemoryBudget, ReductionOptions, VolasError};
 
 let values = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
-let mut budget = MemoryBudget::unbounded();
+let mut budget = MemoryBudget::tracked();
 
 // Convenience function: 2-row trailing rolling mean.
 let avg = window::mean(&values, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
@@ -411,8 +411,6 @@ functions, `volas::LiveFrame`, `volas::time::FormingBar`, and
 `volas::time::Cumulator` streaming methods) check covered allocations against
 a ceiling and return `VolasError::Memory` before exceeding it.
 
-- `MemoryBudget::unbounded()` — zero-allocation host-bounded convenience with
-  no ledger (bounds allocations by the host's physical memory).
 - `MemoryBudget::tracked()` — host-bounded budget with live accounting (inspect
   committed and peak bytes through its `BudgetLedgerHandle`).
 - `MemoryBudget::with_cap(max_bytes: u64)` — caps allocations at
@@ -420,7 +418,7 @@ a ceiling and return `VolasError::Memory` before exceeding it.
 - `BudgetLedgerHandle` — `MemoryBudget` is not `Clone`; construct or share a
   ledger across threads or concurrent transactions via
   `BudgetLedgerHandle::with_cap(max_bytes)`, `BudgetLedgerHandle::tracked()`,
-  or `budget.shared_handle()`, then call `handle.open_budget()`.
+  or `budget.ledger()`, then call `handle.open_budget()`.
 - `handle.limit()`, `handle.committed()`, `handle.report()`, and
   `handle.reset_peak()` — inspect the effective ceiling, currently committed
   bytes, peak/refusal `MemoryReport`, and reset the recorded peak on a

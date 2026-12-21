@@ -3,7 +3,7 @@
 
 
 use pyo3::prelude::*;
-use volas_core::{Column, ColumnIdentity, DType, MemoryBudget};
+use volas_core::{Column, DType, MemoryBudget};
 
 use crate::cell_scalar::CellScalar;
 use crate::convert::DecimalPlaces;
@@ -12,30 +12,6 @@ use crate::frame::{cells, cells_admitted, PyDataFrame};
 use crate::frame_window::{PyEwmFrame, PyExpandingFrame, PyRollingFrame};
 use crate::series_support::{select_output_bytes, FillScalar};
 use crate::series_transform::{replacement_key, ReplacedCells};
-
-/// Sum per-column output bytes with a 4-slot stack cache keyed on
-/// `ColumnIdentity`, propagating any per-column validation error.
-fn sum_column_bytes_checked(
-    cols: &[Column],
-    mut bytes_of: impl FnMut(&Column) -> PyResult<u128>,
-) -> PyResult<u128> {
-    let mut cache: [Option<(ColumnIdentity, u128)>; 4] = [None; 4];
-    let mut next_slot = 0usize;
-    let mut total = 0u128;
-    for col in cols {
-        let id = col.storage_identity();
-        let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == id) {
-            *cached
-        } else {
-            let computed = bytes_of(col)?;
-            cache[next_slot] = Some((id, computed));
-            next_slot = (next_slot + 1) & 3;
-            computed
-        };
-        total = total.saturating_add(bytes);
-    }
-    Ok(total)
-}
 
 struct FnPlan<F>(F);
 
@@ -59,7 +35,7 @@ pub(crate) fn apply_column_op(
             apply(idx, col, sink)
         })
         .map_err(pyerr)??;
-    cells_admitted(df, cols)
+    cells_admitted(df, cols, budget)
 }
 
 /// Apply a column-wise operation whose per-column peak quote may fail (e.g.
@@ -69,21 +45,13 @@ pub(crate) fn try_apply_column_op(
     role: &'static str,
     budget: &mut MemoryBudget,
     mut plan: impl FnMut(usize, &Column) -> PyResult<u128>,
-    mut apply: impl FnMut(usize, &Column, &mut volas_core::AllocSink<'_, '_>) -> PyResult<Column>,
+    apply: impl FnMut(usize, &Column, &mut volas_core::AllocSink<'_, '_>) -> PyResult<Column>,
 ) -> PyResult<PyDataFrame> {
-    let mut planned = volas_core::materialization::vec_bytes::<Column>(df.width());
+    let mut per_col = Vec::with_capacity(df.width());
     for (pos, col) in df.columns().iter().enumerate() {
-        planned = planned.saturating_add(plan(pos, col)?);
+        per_col.push(plan(pos, col)?);
     }
-    let mut scope = budget.scope();
-    let res = {
-        let mut sink = scope.pre_reserve(role, df.height(), planned).map_err(pyerr)?;
-        df.map_columns_in(&mut sink, |idx, col, sink| apply(idx, col, sink))
-            .map_err(pyerr)?
-    };
-    let cols = res?;
-    scope.commit();
-    cells_admitted(df, cols)
+    apply_column_op(df, role, budget, |pos, _| per_col[pos], apply)
 }
 
 #[pymethods]
@@ -163,9 +131,14 @@ impl PyDataFrame {
             drop(_plans_owner);
             drop(olds);
             drop(replaced);
-            df.same_schema_admitted(cols, df.index().clone()).map_err(pyerr)?
+            let mut scope = budget.scope();
+            let inner = df
+                .same_schema_admitted(cols, df.index().clone(), &mut scope)
+                .map_err(pyerr)?;
+            scope.commit();
+            inner
         };
-        PyDataFrame::plain(frame)
+        PyDataFrame::plain_in(frame, &mut budget)
     }
     /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
     pub(crate) fn interpolate(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
@@ -174,7 +147,7 @@ impl PyDataFrame {
         let out = py
             .detach(|| df.interpolate_in_budget(&mut budget))
             .map_err(pyerr)?;
-        PyDataFrame::plain(out)
+        PyDataFrame::plain_in(out, &mut budget)
     }
     /// A fixed-window rolling aggregator over every numeric column (pandas
     /// `df.rolling(window, min_periods, center)`). Compatibility surface —
@@ -322,31 +295,24 @@ impl PyDataFrame {
             return cells(&view, view.columns().to_vec());
         };
         let keep = volas_core::column::selection::Keep::ValidOrBeyondLimit { limit };
-        let total_bytes = sum_column_bytes_checked(view.columns(), |c| {
-            if !c.has_missing() {
-                return Ok(0);
-            }
-            select_output_bytes(c, keep, Some(&fill))
-        })?
-        .saturating_add(volas_core::materialization::vec_bytes::<Column>(view.width()));
-        let mut scope = budget.scope();
-        let cols = {
-            let mut sink = scope
-                .pre_reserve("filled frame bytes", view.height(), total_bytes)
-                .map_err(pyerr)?;
-            let mut cols = sink.vec::<Column>(view.width()).map_err(pyerr)?;
-            for c in view.columns() {
-                let col = if c.has_missing() {
-                    crate::series_support::select_in_sink(c, keep, Some(&fill), &mut sink)?
+        try_apply_column_op(
+            &view,
+            "filled frame bytes",
+            &mut budget,
+            |_, c| {
+                if !c.has_missing() {
+                    return Ok(0);
+                }
+                select_output_bytes(c, keep, Some(&fill))
+            },
+            |_, c, sink| {
+                if c.has_missing() {
+                    crate::series_support::select_in_sink(c, keep, Some(&fill), sink)
                 } else {
-                    c.clone()
-                };
-                cols.try_push(col, &mut sink).map_err(pyerr)?;
-            }
-            cols
-        };
-        scope.commit();
-        cells_admitted(&view, cols)
+                    Ok(c.clone())
+                }
+            },
+        )
     }
 
     /// Forward-fill missing cells in every column (pandas `ffill`), dtype-aware.

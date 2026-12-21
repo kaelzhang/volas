@@ -14,7 +14,7 @@ pub(crate) fn restore_raw_period(
         return FormingBar::seeded(interval, spec, data, budget);
     }
     let display = aggregate_period(data, &spec, interval, &data.index().tz())?;
-    let mut source = MemoryBudget::unbounded();
+    let mut source = MemoryBudget::tracked();
     let forming = FormingBar::from_bars(data.try_clone()?, interval, spec, &mut source)?;
     checkpoint(&forming, &display, budget)
 }
@@ -25,7 +25,7 @@ pub(crate) fn checkpoint(
     display: &DataFrame,
     budget: &mut MemoryBudget,
 ) -> Result<FormingBar, TimeError> {
-    let mut scratch = MemoryBudget::unbounded();
+    let mut scratch = MemoryBudget::tracked();
     let mut scope = scratch.scope();
     let encoded = {
         let mut sink = scope.sink("time checkpoint fixture");

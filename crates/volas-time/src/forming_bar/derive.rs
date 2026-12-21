@@ -44,7 +44,7 @@ impl FormingBar {
         let _held = {
             let mut scope = budget.scope();
             bars.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let aggregate = RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, None, budget)?;
         Self::from_state(tf, spec, FormingState::open(bars, key, Some(aggregate)), budget)

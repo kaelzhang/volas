@@ -1,10 +1,43 @@
 //! Shared byte accounting and rollback scopes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::{host_memory, Result, VolasError};
 
+/// Maximum 48-bit scope identifier stored inline in `LedgerEntry`'s padding.
+pub(super) const MAX_SCOPE_ID: u64 = (1u64 << 48) - 1;
+
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_scope_id() -> u64 {
+    // Saturate below `MAX_SCOPE_ID` so `max_scope` (capped at `MAX_SCOPE_ID`)
+    // would always fall back to `has_pending` if 2^48 scopes were ever reached.
+    let id = NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed);
+    id.min(MAX_SCOPE_ID - 1)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static HAS_PENDING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_has_pending_scans() {
+    HAS_PENDING_SCANS.with(|cell| cell.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn has_pending_scans() -> usize {
+    HAS_PENDING_SCANS.with(|cell| cell.get())
+}
+
 use super::alloc::AllocSink;
+use super::bookkeeping_layout::{PendingAdmissionLayout, ServingLeasesLayout};
+use super::layout::AllocLayout as _;
 use super::ownership::{PendingAdmission, ServingLeases};
 use super::state::{Capacity, StateShare};
+use super::{capacity_overflow, reservation_error, AdmittedVec, MemoryReservation};
 
 /// Public memory admission and peak report for observation and boundary contract assertions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,40 +56,6 @@ pub(super) enum CapSource {
 }
 
 impl CapSource {
-    #[cold]
-    #[inline(never)]
-    pub(super) fn workspace_exhausted(
-        self,
-        count: usize,
-        role: &str,
-        requested_bytes: u128,
-    ) -> VolasError {
-        match self {
-            Self::HostPhysical(host) => {
-                let message = if requested_bytes > 0 {
-                    format!(
-                        "cannot reserve {count} {role}: {requested_bytes} bytes exceed the operation's pre-reserved plan (internal accounting error)"
-                    )
-                } else {
-                    format!(
-                        "cannot reserve {count} {role}: exceeds the operation's pre-reserved plan (internal accounting error)"
-                    )
-                };
-                VolasError::memory_failure(message, false, u128::from(host), requested_bytes)
-            }
-            Self::ExplicitCap { cap, .. } => {
-                let message = if requested_bytes > 0 {
-                    format!(
-                        "cannot reserve {count} {role}: {requested_bytes} bytes exceed the memory budget of {cap} bytes"
-                    )
-                } else {
-                    format!("cannot reserve {count} {role}: exceeds the memory budget of {cap} bytes")
-                };
-                VolasError::memory_failure(message, true, u128::from(cap), requested_bytes)
-            }
-        }
-    }
-
     #[cold]
     #[inline(never)]
     pub(super) fn over_limit(&self, count: usize, role: &str, bytes: u128) -> VolasError {
@@ -90,6 +89,27 @@ impl CapSource {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn spill_over_limit(&self, role: &str) -> VolasError {
+        match self {
+            CapSource::HostPhysical(host) => VolasError::memory_failure(
+                format!(
+                    "cannot reserve 1 {role}: exceeds the host's physical memory of {host} bytes"
+                ),
+                false,
+                u128::from(*host),
+                0,
+            ),
+            CapSource::ExplicitCap { cap, .. } => VolasError::memory_failure(
+                format!("cannot reserve 1 {role}: exceeds the memory budget of {cap} bytes"),
+                true,
+                u128::from(*cap),
+                0,
+            ),
+        }
+    }
+
     pub(super) fn is_explicit_cap_refusal(self, error: &VolasError) -> bool {
         let (Self::ExplicitCap { cap, .. }, VolasError::Memory(failure)) = (self, error) else {
             return false;
@@ -98,19 +118,36 @@ impl CapSource {
     }
 }
 
+/// RAII handle keeping [`Capacity::live_handles`] accurate for every
+/// [`BudgetLedgerHandle`] and [`MemoryBudget`] without counting debits or leases.
 #[derive(Debug)]
-pub(super) enum BudgetLedger {
-    Unbounded { limit: u128 },
-    Shared(StateShare<Capacity>),
+struct LiveLedger(StateShare<Capacity>);
+
+impl LiveLedger {
+    #[inline]
+    fn new(share: StateShare<Capacity>) -> Self {
+        share.get().inc_live_handle();
+        Self(share)
+    }
+
+    #[inline]
+    fn share(&self) -> &StateShare<Capacity> {
+        &self.0
+    }
 }
 
-impl Clone for BudgetLedger {
+impl Clone for LiveLedger {
     #[inline]
     fn clone(&self) -> Self {
-        match self {
-            Self::Unbounded { limit } => Self::Unbounded { limit: *limit },
-            Self::Shared(capacity) => Self::Shared(StateShare::clone(capacity)),
-        }
+        self.0.get().inc_live_handle();
+        Self(StateShare::clone(&self.0))
+    }
+}
+
+impl Drop for LiveLedger {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.get().dec_live_handle();
     }
 }
 
@@ -122,7 +159,7 @@ impl Clone for BudgetLedger {
 /// per-transaction [`MemoryBudget`] with its own rollback journal.
 #[derive(Clone, Debug)]
 pub struct BudgetLedgerHandle {
-    ledger: StateShare<Capacity>,
+    ledger: LiveLedger,
     cap_source: CapSource,
     limit: u128,
 }
@@ -137,7 +174,9 @@ impl BudgetLedgerHandle {
         } else {
             (host, CapSource::HostPhysical(host))
         };
-        let ledger = StateShare::new_infallible(Capacity::new(limit_u64, cap_source, true));
+        let ledger = LiveLedger::new(StateShare::new_infallible(Capacity::new(
+            limit_u64, cap_source,
+        )));
         Self {
             ledger,
             cap_source,
@@ -150,7 +189,7 @@ impl BudgetLedgerHandle {
     pub fn tracked() -> Self {
         let host = host_memory();
         let cap_source = CapSource::HostPhysical(host);
-        let ledger = StateShare::new_infallible(Capacity::new(host, cap_source, true));
+        let ledger = LiveLedger::new(StateShare::new_infallible(Capacity::new(host, cap_source)));
         Self {
             ledger,
             cap_source,
@@ -158,17 +197,40 @@ impl BudgetLedgerHandle {
         }
     }
 
+    /// Fallible variant of [`Self::tracked`] for internal entry points that
+    /// must return `Err(VolasError::Memory)` on allocator failure.
+    #[inline]
+    pub(crate) fn try_tracked() -> Result<Self> {
+        let host = host_memory();
+        let cap_source = CapSource::HostPhysical(host);
+        let ledger = LiveLedger::new(StateShare::try_new(
+            Capacity::new(host, cap_source),
+            "memory budget",
+        )?);
+        Ok(Self {
+            ledger,
+            cap_source,
+            limit: u128::from(host),
+        })
+    }
+
     /// Open a fresh per-thread / per-transaction [`MemoryBudget`] sharing this
     /// ledger's [`Capacity`] with an independent rollback journal.
     #[inline]
     pub fn open_budget(&self) -> MemoryBudget {
         MemoryBudget {
-            ledger: BudgetLedger::Shared(StateShare::clone(&self.ledger)),
+            admissions: AdmittedVec::empty(),
+            ledger: self.ledger.clone(),
             cap_source: self.cap_source,
             limit: self.limit,
-            admissions: Vec::new(),
             scope_depth: 0,
         }
+    }
+
+    /// Stable identity of this ledger for cross-scope ledger equality checks.
+    #[inline]
+    pub fn ledger_id(&self) -> usize {
+        self.ledger.share().identity()
     }
 
     /// Effective cap (`min(cap, host_memory())`).
@@ -180,13 +242,13 @@ impl BudgetLedgerHandle {
     /// Bytes currently charged on this ledger.
     #[inline]
     pub fn committed(&self) -> u128 {
-        u128::from(self.ledger.get().used())
+        u128::from(self.ledger.share().get().used())
     }
 
     /// Snapshot of this ledger's limit, live committed bytes, peak committed bytes, and refusals.
     #[inline]
     pub fn report(&self) -> MemoryReport {
-        let (used, peak, refusal_count) = self.ledger.get().snapshot();
+        let (used, peak, refusal_count) = self.ledger.share().get().snapshot();
         MemoryReport {
             limit_bytes: self.limit,
             committed_bytes: u128::from(used),
@@ -199,7 +261,7 @@ impl BudgetLedgerHandle {
     /// Reset the recorded peak committed bytes to the current live committed bytes.
     #[inline]
     pub fn reset_peak(&self) {
-        self.ledger.get().reset_peak();
+        self.ledger.share().get().reset_peak();
     }
 
     /// Returns `true` iff `error` was produced by an explicit cap refusal on this ledger.
@@ -212,10 +274,10 @@ impl BudgetLedgerHandle {
 /// Per-transaction budget & rollback journal (`!Clone` — share via [`BudgetLedgerHandle`]).
 #[derive(Debug)]
 pub struct MemoryBudget {
-    ledger: BudgetLedger,
+    admissions: AdmittedVec<PendingAdmission>,
+    ledger: LiveLedger,
     cap_source: CapSource,
     limit: u128,
-    admissions: Vec<PendingAdmission>,
     scope_depth: usize,
 }
 
@@ -229,25 +291,11 @@ pub struct MemoryBudget {
 pub struct BudgetScope<'b> {
     budget: &'b mut MemoryBudget,
     entry_admissions: usize,
+    scope_id: u64,
     committed: bool,
 }
 
 impl MemoryBudget {
-    /// Zero-allocation host-bounded budget for unbudgeted operations.
-    /// Enforces per-request `<= host_memory()` only, with no ledger state.
-    #[inline]
-    pub fn unbounded() -> Self {
-        let host = host_memory();
-        let limit = u128::from(host);
-        Self {
-            ledger: BudgetLedger::Unbounded { limit },
-            cap_source: CapSource::HostPhysical(host),
-            limit,
-            admissions: Vec::new(),
-            scope_depth: 0,
-        }
-    }
-
     /// Budget capped at `min(max_bytes, host_memory())`. Never permits raising
     /// the limit above the host's physical memory, and never silently degrades
     /// to an untracked ledger.
@@ -262,23 +310,24 @@ impl MemoryBudget {
         BudgetLedgerHandle::tracked().open_budget()
     }
 
-    /// Return a shareable [`BudgetLedgerHandle`] for `Shared` budgets, or `None`
-    /// for zero-allocation [`Self::unbounded`] budgets.
     #[inline]
-    pub fn shared_handle(&self) -> Option<BudgetLedgerHandle> {
-        match &self.ledger {
-            BudgetLedger::Shared(ledger) => Some(BudgetLedgerHandle {
-                ledger: StateShare::clone(ledger),
-                cap_source: self.cap_source,
-                limit: self.limit,
-            }),
-            BudgetLedger::Unbounded { .. } => None,
+    pub(crate) fn try_tracked() -> Result<Self> {
+        Ok(BudgetLedgerHandle::try_tracked()?.open_budget())
+    }
+
+    /// Return a shareable [`BudgetLedgerHandle`] for this budget's ledger.
+    #[inline]
+    pub fn ledger(&self) -> BudgetLedgerHandle {
+        BudgetLedgerHandle {
+            ledger: self.ledger.clone(),
+            cap_source: self.cap_source,
+            limit: self.limit,
         }
     }
 
     /// Returns `true` iff `error` was produced by an explicit cap refusal on
-    /// this [`MemoryBudget::with_cap`] rather than host physical memory or
-    /// allocator OOM.
+    /// this [`MemoryBudget::with_cap`] rather than host physical memory,
+    /// allocator OOM, or internal plan exhaustion.
     #[inline]
     pub fn is_explicit_cap_refusal(&self, error: &VolasError) -> bool {
         self.cap_source.is_explicit_cap_refusal(error)
@@ -292,56 +341,23 @@ impl MemoryBudget {
         BudgetScope {
             budget: self,
             entry_admissions,
+            scope_id: next_scope_id(),
             committed: false,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_unbounded(&self) -> bool {
-        matches!(self.ledger, BudgetLedger::Unbounded { .. })
-    }
-
-    #[inline]
-    pub(super) fn ledger(&self) -> &BudgetLedger {
-        &self.ledger
-    }
-
-    #[inline]
-    pub(super) fn cap_source(&self) -> CapSource {
-        self.cap_source
-    }
-
-    #[inline]
-    pub(super) fn limit_internal(&self) -> u128 {
-        self.limit
-    }
-
-    pub(super) fn state_capacity(&self, role: &'static str) -> Result<StateShare<Capacity>> {
-        match &self.ledger {
-            BudgetLedger::Shared(capacity) => Ok(capacity.clone()),
-            BudgetLedger::Unbounded { .. } => Err(super::reservation_error(1, role)),
         }
     }
 }
 
 impl<'b> BudgetScope<'b> {
+    /// Return a shareable [`BudgetLedgerHandle`] for this scope's ledger.
+    #[inline]
+    pub fn ledger(&self) -> BudgetLedgerHandle {
+        self.budget.ledger()
+    }
+
     /// Open a direct allocation sink funded against this scope's budget.
     #[inline]
     pub fn sink<'s>(&'s mut self, role: &'static str) -> AllocSink<'s, 'b> {
         AllocSink::direct(self, role)
-    }
-
-    /// Atomically pre-reserve `bytes` on this scope's budget and return a
-    /// pre-funded [`AllocSink`] that carves allocations fail-closed from that
-    /// credit.
-    #[inline]
-    pub fn pre_reserve<'s>(
-        &'s mut self,
-        role: &'static str,
-        count: usize,
-        bytes: u128,
-    ) -> Result<AllocSink<'s, 'b>> {
-        AllocSink::pre_reserved(self, role, count, bytes)
     }
 
     /// Open a rollback-protected nested scope sharing this scope's budget.
@@ -352,6 +368,7 @@ impl<'b> BudgetScope<'b> {
         BudgetScope {
             budget: self.budget,
             entry_admissions,
+            scope_id: next_scope_id(),
             committed: false,
         }
     }
@@ -362,7 +379,7 @@ impl<'b> BudgetScope<'b> {
     pub fn commit(mut self) {
         self.committed = true;
         if self.budget.scope_depth == 1 {
-            for admission in self.budget.admissions.drain(..) {
+            for admission in self.budget.admissions.drain_all() {
                 admission.commit();
             }
         }
@@ -372,19 +389,28 @@ impl<'b> BudgetScope<'b> {
     /// lifetime to the returned [`ServingLeases`]. Dropping the last clone of
     /// the returned leases refunds those foreign entries immediately even while
     /// the source storage remains alive.
-    #[inline]
-    pub fn commit_leased(mut self) -> ServingLeases {
-        self.committed = true;
-        if self.entry_admissions == self.budget.admissions.len() {
-            return ServingLeases::default();
+    ///
+    /// Lease-set bookkeeping is funded on this scope's ledger before allocating
+    /// (`V-03`). On failure, all staged admissions remain uncommitted and are
+    /// rolled back when this scope drops.
+    pub fn commit_leased(mut self) -> Result<ServingLeases> {
+        let count = self.budget.admissions.len() - self.entry_admissions;
+        if count == 0 {
+            self.committed = true;
+            return Ok(ServingLeases::default());
         }
-        let handles = self
-            .budget
-            .admissions
-            .drain(self.entry_admissions..)
-            .map(PendingAdmission::commit_leased)
-            .collect();
-        ServingLeases::from_handles(handles)
+        // Fund and allocate both the handle vector and the Arc node BEFORE
+        // draining `admissions`, so any cap/OOM failure leaves `committed == false`
+        // and rolls back cleanly in `Drop`.
+        let (mut handles, slot) = {
+            let mut sink = self.sink("serving leases");
+            ServingLeasesLayout::new(count).allocate_parts(&mut sink)?
+        };
+        for admission in self.budget.admissions.drain_range(self.entry_admissions..) {
+            handles.push_reserved(admission.commit_leased());
+        }
+        self.committed = true;
+        Ok(ServingLeases::from_handles(handles, slot))
     }
 
     #[inline]
@@ -393,59 +419,73 @@ impl<'b> BudgetScope<'b> {
     }
 
     #[inline]
-    pub(crate) fn is_unbounded(&self) -> bool {
-        self.budget.is_unbounded()
-    }
-
-    #[inline]
-    pub(super) fn ledger(&self) -> &BudgetLedger {
-        self.budget.ledger()
+    pub(super) fn capacity_share(&self) -> &StateShare<Capacity> {
+        self.budget.ledger.share()
     }
 
     #[inline]
     pub(super) fn cap_source(&self) -> CapSource {
-        self.budget.cap_source()
+        self.budget.cap_source
     }
 
     #[inline]
-    pub(super) fn limit_internal(&self) -> u128 {
-        self.budget.limit_internal()
-    }
-
-    #[inline]
-    pub(super) fn state_capacity(&self, role: &'static str) -> Result<StateShare<Capacity>> {
-        self.budget.state_capacity(role)
-    }
-
-    #[inline]
-    pub(super) fn check_unbounded_request(
-        &self,
-        count: usize,
-        bytes: u128,
-        role: &'static str,
-    ) -> Result<()> {
-        if bytes > self.budget.limit {
-            return Err(self.budget.cap_source.over_limit(count, role, bytes));
-        }
-        Ok(())
-    }
-
     pub(super) fn matches_ledger(&self, capacity: &StateShare<Capacity>) -> bool {
-        matches!(
-            &self.budget.ledger,
-            BudgetLedger::Shared(ledger) if ledger.identity() == capacity.identity()
-        )
+        self.budget.ledger.share().identity() == capacity.identity()
     }
 
     pub(super) fn reserve_admission(&mut self, role: &'static str) -> Result<()> {
-        self.budget
-            .admissions
-            .try_reserve(1)
-            .map_err(|_| super::reservation_error(1, role))
+        if self.budget.admissions.len() < self.budget.admissions.capacity() {
+            return Ok(());
+        }
+        let cap = self.budget.admissions.capacity();
+        let needed = cap
+            .checked_add(1)
+            .ok_or_else(|| capacity_overflow(role))?;
+        let capacity = self.budget.ledger.share().clone();
+        let elem_size = std::mem::size_of::<PendingAdmission>();
+        let remaining = capacity.get().remaining();
+        let max_elems = (remaining.min(isize::MAX as u128) as usize) / elem_size.max(1);
+        let target = needed.max(cap.saturating_mul(2).min(max_elems));
+        let (debit, bytes) = PendingAdmissionLayout::new(target).reserve_debit(&capacity, role)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(target)
+            .map_err(|_| reservation_error(target, role))?;
+        let actual = PendingAdmissionLayout::new(values.capacity()).exact_bytes()?;
+        let reservation = MemoryReservation {
+            debit: Some(debit),
+            reserved: bytes,
+            count: target,
+            role,
+        };
+        let owner = reservation.into_owner(actual)?;
+        let mut replacement = AdmittedVec::from_parts(values, owner);
+        replacement.append_from(&mut self.budget.admissions);
+        self.budget.admissions = replacement;
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn scope_id(&self) -> u64 {
+        self.scope_id
+    }
+
+    pub(super) fn has_pending(&self, admissions: &StateShare<super::ownership::Admissions>) -> bool {
+        let id = admissions.identity();
+        let slice = &self.budget.admissions.as_slice()[self.entry_admissions..];
+        #[cfg(test)]
+        HAS_PENDING_SCANS.with(|cell| cell.set(cell.get().saturating_add(slice.len())));
+        slice.iter().any(|p| p.admissions.identity() == id)
     }
 
     pub(super) fn record_admission(&mut self, admission: PendingAdmission) {
-        self.budget.admissions.push(admission);
+        self.budget.admissions.push_reserved(admission);
+    }
+
+    pub(super) fn release_empty_admissions(&mut self) {
+        if self.budget.admissions.is_empty() {
+            self.budget.admissions = AdmittedVec::empty();
+        }
     }
 }
 
@@ -453,13 +493,18 @@ impl Drop for BudgetScope<'_> {
     #[inline]
     fn drop(&mut self) {
         if !self.committed {
-            for admission in self.budget.admissions.drain(self.entry_admissions..).rev() {
+            for admission in self
+                .budget
+                .admissions
+                .drain_range(self.entry_admissions..)
+                .rev()
+            {
                 admission.cancel();
             }
         }
         self.budget.scope_depth -= 1;
-        if self.budget.scope_depth == 0 {
-            self.budget.admissions = Vec::new();
+        if self.budget.scope_depth == 0 || self.budget.admissions.is_empty() {
+            self.budget.admissions = AdmittedVec::empty();
         }
     }
 }
@@ -467,13 +512,26 @@ impl Drop for BudgetScope<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::materialization::{
+        AdmissionsLayout, AllocLayout, AllocPlan, ArcLayout, LedgerEntryLayout,
+        PendingAdmissionLayout, ServingLeasesLayout, VecLayout,
+    };
+
+    fn first_admission_retained_bytes() -> u128 {
+        AdmissionsLayout::new().exact_bytes().unwrap()
+            + LedgerEntryLayout::new().exact_bytes().unwrap()
+    }
+
+    fn first_admission_peak_bytes() -> u128 {
+        first_admission_retained_bytes() + PendingAdmissionLayout::new(1).exact_bytes().unwrap()
+    }
 
     #[test]
     fn budget_ledger_handle_shares_capacity_across_independent_budgets() {
         let handle = BudgetLedgerHandle::with_cap(1024);
         let mut a = handle.open_budget();
         let b = handle.open_budget();
-        let b_handle = b.shared_handle().unwrap();
+        let b_handle = b.ledger();
 
         let held = {
             let mut scope = a.scope();
@@ -493,15 +551,16 @@ mod tests {
     }
 
     #[test]
-    fn shared_handle_is_some_for_tracked_and_capped_and_none_for_unbounded() {
-        assert!(MemoryBudget::unbounded().shared_handle().is_none());
-        assert!(MemoryBudget::tracked().shared_handle().is_some());
-        assert!(MemoryBudget::with_cap(512).shared_handle().is_some());
+    fn ledger_accessor_is_infallible_for_tracked_and_capped() {
+        let tracked = MemoryBudget::tracked();
+        assert_eq!(tracked.ledger().committed(), 0);
+        let capped = MemoryBudget::with_cap(512);
+        assert_eq!(capped.ledger().limit(), 512);
     }
 
     #[test]
     fn dropped_scope_refunds_uncommitted_charges() {
-        let mut source = MemoryBudget::unbounded();
+        let mut source = MemoryBudget::tracked();
         let make_owner = |source: &mut MemoryBudget, bytes: usize| {
             let mut scope = source.scope();
             let mut sink = scope.sink("source owner");
@@ -511,18 +570,19 @@ mod tests {
             v.into_parts().1
         };
 
+        let book_peak = first_admission_peak_bytes();
         let handle = BudgetLedgerHandle::with_cap(1024);
         let mut budget = handle.open_budget();
         let owner128 = make_owner(&mut source, 128);
         {
             let mut scope = budget.scope();
             owner128.admit_in(&mut scope).unwrap();
-            assert_eq!(handle.committed(), 128);
+            assert_eq!(handle.committed(), 128 + book_peak);
         }
         assert_eq!(
             handle.committed(),
             0,
-            "dropping an uncommitted BudgetScope must refund its staged admission"
+            "dropping an uncommitted BudgetScope must refund its staged admission and bookkeeping"
         );
 
         let base = {
@@ -539,7 +599,7 @@ mod tests {
         {
             let mut scope = budget.scope();
             owner64.admit_in(&mut scope).unwrap();
-            assert_eq!(handle.committed(), 32 + 64);
+            assert_eq!(handle.committed(), 32 + 64 + book_peak);
         }
         assert_eq!(handle.committed(), 32);
         drop((base, owner128, owner64));
@@ -594,7 +654,7 @@ mod tests {
 
     #[test]
     fn admitted_arc_inside_scope_is_counted_once_beside_scratch_and_retained_debit() {
-        let arc_cost = super::super::AdmittedArc::<u64>::allocation_bytes();
+        let arc_cost = ArcLayout::<u64>::new().exact_bytes().unwrap();
         let scratch_bytes = 100u128;
         let persistent_plan = 64u128;
         let cap = (scratch_bytes + arc_cost + persistent_plan) as u64;
@@ -627,19 +687,27 @@ mod tests {
     }
 
     #[test]
-    fn pre_reserved_sink_settles_to_net_persistent_debit_on_drop() {
+    fn funded_plan_settles_to_net_persistent_debit_on_drop() {
+        let mut plan = AllocPlan::empty();
+        let scratch_tok = plan.scratch(VecLayout::<u8>::new(80)).unwrap();
+        let kept_tok = plan.output(VecLayout::<u8>::new(48)).unwrap();
+        assert_eq!(plan.peak_bytes(), 128);
+        assert_eq!(plan.retained_bytes(), 48);
+
         let handle = BudgetLedgerHandle::with_cap(256);
         let mut budget = handle.open_budget();
         let kept = {
             let mut scope = budget.scope();
             let kept = {
-                let mut sink = scope.pre_reserve("peak", 1, 128).unwrap();
+                let funded = plan.fund(&mut scope, "peak", 1).unwrap();
                 assert_eq!(handle.committed(), 128);
-                let kept = sink.with_role("net").vec::<u8>(48).unwrap();
-                assert_eq!(sink.remaining_credit(), Some(80));
+                assert_eq!(funded.remaining_credit(), 128);
+                let kept = funded.with_role("net").alloc(kept_tok).unwrap();
+                assert_eq!(funded.remaining_credit(), 80);
+                let _ = scratch_tok;
                 kept
             };
-            // Dropping `sink` refunds unused pre-reserved credit automatically.
+            // Dropping `funded` refunds unused credit automatically.
             assert_eq!(handle.committed(), 48);
             scope.commit();
             kept
@@ -650,21 +718,27 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_repeated_scratch_allocations_do_not_leak_monotonically() {
-        // V-06 regression: unbounded() enforces per-request <= host_memory() only.
-        let mut budget = MemoryBudget::unbounded();
+    fn repeated_scratch_allocations_release_on_tracked_budget() {
+        let handle = BudgetLedgerHandle::tracked();
+        let mut budget = handle.open_budget();
         let mut scope = budget.scope();
-        for _ in 0..32 {
-            let mut sink = scope.sink("scratch");
-            let v = sink.vec::<u8>(4096).unwrap();
-            drop(v);
+        {
+            let mut sink = scope.sink("loop scratch");
+            for _ in 0..32 {
+                let scratch = sink.vec::<u8>(4_096).unwrap();
+                assert_eq!(handle.committed(), 4_096);
+                drop(scratch);
+                assert_eq!(handle.committed(), 0);
+            }
         }
         scope.commit();
+        assert_eq!(handle.committed(), 0);
+        assert_eq!(handle.report().peak_committed_bytes, 4_096);
     }
 
     #[test]
     fn commit_leased_refunds_foreign_entry_when_lease_drops_while_source_lives() {
-        let mut source = MemoryBudget::unbounded();
+        let mut source = MemoryBudget::tracked();
         let owner = {
             let mut scope = source.scope();
             let mut sink = scope.sink("source owner");
@@ -674,24 +748,31 @@ mod tests {
             v.into_parts().1
         };
 
+        let expected_live = 256
+            + first_admission_retained_bytes()
+            + ServingLeasesLayout::new(1).exact_bytes().unwrap();
         let handle = BudgetLedgerHandle::tracked();
         let mut view_budget = handle.open_budget();
         let lease = {
             let mut scope = view_budget.scope();
             owner.admit_in(&mut scope).unwrap();
-            scope.commit_leased()
+            scope.commit_leased().unwrap()
         };
-        assert_eq!(handle.committed(), 256);
+        assert_eq!(handle.committed(), expected_live);
 
         let lease_clone = lease.clone();
         drop(lease);
-        assert_eq!(handle.committed(), 256, "cloned lease must keep debit alive");
+        assert_eq!(
+            handle.committed(),
+            expected_live,
+            "cloned lease must keep debit alive"
+        );
 
         drop(lease_clone);
         assert_eq!(
             handle.committed(),
             0,
-            "dropping last ServingLeases must refund foreign entry even while source owner lives"
+            "dropping last ServingLeases must refund foreign entry and bookkeeping even while source owner lives"
         );
         drop(owner);
     }

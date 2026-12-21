@@ -23,7 +23,7 @@ fn a_large_prior_checkpoint_requires_room_before_initial_publication() {
     assert!(cum.last(&mut budget).unwrap().is_none());
     assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
     assert_eq!(handle.committed(), 0);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     cum.append(&fine, &mut budget).unwrap();
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 2);
@@ -97,7 +97,7 @@ fn unknown_rename_sources_leave_the_established_aggregator_unchanged() {
     ).unwrap();
     let mut spec = AggSpec::ohlcv();
     spec.set("close", CombineOp::Keep);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let original = FormingBar::from_bars(input.clone(), TimeFrame::Sec1, spec, &mut budget).unwrap();
     for destination in ["x", "close"] {
         let mapping = HashMap::from([("ghost".to_owned(), destination.to_owned())]);
@@ -125,7 +125,7 @@ fn explicit_overrides_are_checked_even_when_equal_to_the_baseline() {
     let tf = TimeFrame::Sec1;
     let mut explicit = AggSpec::ohlcv();
     explicit.set("volume", CombineOp::Sum);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     assert!(matches!(explicit.check(&input), Err(volas_time::TimeError::MissingOverrideColumn { column }) if column == "volume"));
     for err in [
         cumulate(&input, tf, &explicit).unwrap_err(),
@@ -146,7 +146,7 @@ fn count_uses_validity_for_empty_selections_and_omitted_rows() {
         Validity::from_valid_iter(3, [false, true, true]).unwrap(),
     ).unwrap();
     let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
-    let result = samples.reduce_selection(CombineOp::Count, &[], options).unwrap();
+    let result = samples.reduce_selection_in_budget(CombineOp::Count, &[], options, &mut MemoryBudget::tracked()).unwrap();
     assert!(result.is_valid(0));
     assert_eq!(result.as_i64().unwrap(), [0]);
     let input = |labels: &[i64], samples: Option<Column>| {
@@ -166,11 +166,11 @@ fn count_uses_validity_for_empty_selections_and_omitted_rows() {
     let coarse = aggregate_period(&fine, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
     assert_eq!(coarse.column("samples").unwrap().as_i64().unwrap(), [2]);
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
     for row in 0..fine.height() {
         cum.append(
-            &fine.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget,
+            &fine.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget,
         ).unwrap();
         let result = cum.last(&mut budget).unwrap().unwrap();
         assert_eq!(result.column("samples").unwrap().as_i64().unwrap(), [[0, 1, 2][row]]);

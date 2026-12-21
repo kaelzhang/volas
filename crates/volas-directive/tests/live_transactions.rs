@@ -71,7 +71,7 @@ fn refresh_rolls_back_the_first_cache_when_the_second_cache_fails() {
         assert!(live.frame().column(name).unwrap().equals(&expected));
     }
     assert!(!live.refresh_cached(None, &mut budget).unwrap().changed);
-    assert!(old_view.data().equals(&live.frame().column("signal").unwrap().slice(0, 3).unwrap()));
+    assert!(old_view.data().equals(&live.frame().column("signal").unwrap().slice_in_budget(0, 3, &mut budget).unwrap()));
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn failed_series_materialization_publishes_neither_new_nor_stale_cache_entries()
 
 #[test]
 fn bounded_compaction_and_equivalent_contiguous_selections_continue_the_same_history() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let request = "ema:2";
     let all = (1..=24).map(f64::from).collect::<Vec<_>>();
     let data = |start: usize, end: usize| rows(all[start..end].to_vec(), vec![1; end - start]);
@@ -132,7 +132,7 @@ fn bounded_compaction_and_equivalent_contiguous_selections_continue_the_same_his
     ] {
         let selected = live.select_rows(selection, &mut budget).unwrap();
         assert_eq!(selected.origin(), 22);
-        assert!(selected.frame().column(request).unwrap().equals(&reference.slice(22, 24).unwrap()));
+        assert!(selected.frame().column(request).unwrap().equals(&reference.slice_in_budget(22, 24, &mut budget).unwrap()));
     }
     let disjoint = live.select_rows(RowSelection::Positions(&[0, 2]), &mut budget).unwrap();
     assert_eq!(disjoint.origin(), 0);
@@ -187,7 +187,7 @@ fn forming_frame_derivations_admit_their_storage_on_the_supplied_budget() {
         vec![Column::f64(vec![8.0, 9.0])],
         Some(Index::new(None, IndexKind::Datetime(vec![0, 60_000_000_000].into(), Tz::Utc)).unwrap()),
     ).unwrap();
-    let mut owner = MemoryBudget::unbounded();
+    let mut owner = MemoryBudget::tracked();
     let source = LiveFrame::new_in_budget(data, &mut owner).unwrap()
         .cumulate(TimeFrame::Min1, AggSpec::ohlcv(), &mut owner).unwrap();
     let budget_handle = volas_core::BudgetLedgerHandle::with_cap(0);

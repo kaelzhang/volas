@@ -1,30 +1,39 @@
-use super::{BudgetLedgerHandle, MemoryBudget};
+use super::test_support::{capped_budget as capped, tracked_budget as tracked};
+use super::{
+    AdmissionsLayout, AllocLayout, AllocPlan, BudgetLedgerHandle, BufferLayout, ExternalLayout,
+    LedgerEntryLayout, MemoryBudget, PendingAdmissionLayout, ServingLeasesLayout, StringLayout,
+    VecLayout, WideSpillLayout,
+};
 use crate::{Buffer, VolasError};
 use std::ptr::NonNull;
 use std::sync::{Arc, Barrier};
 
-fn tracked() -> (BudgetLedgerHandle, MemoryBudget) {
-    let handle = BudgetLedgerHandle::tracked();
-    let budget = handle.open_budget();
-    (handle, budget)
+fn first_admission_retained_bytes() -> u128 {
+    AdmissionsLayout::new().exact_bytes().unwrap() + LedgerEntryLayout::new().exact_bytes().unwrap()
 }
-
-fn capped(cap: u64) -> (BudgetLedgerHandle, MemoryBudget) {
-    let handle = BudgetLedgerHandle::with_cap(cap);
-    let budget = handle.open_budget();
-    (handle, budget)
+fn pending_admission_bytes() -> u128 {
+    PendingAdmissionLayout::new(1).exact_bytes().unwrap()
+}
+fn first_admission_peak_bytes() -> u128 {
+    first_admission_retained_bytes() + pending_admission_bytes()
+}
+fn serving_lease_bytes(count: usize) -> u128 {
+    ServingLeasesLayout::new(count).exact_bytes().unwrap()
 }
 
 #[test]
 fn publication_validates_the_ledger_and_the_funded_bound() {
-    let (source_h, mut source) = capped(32);
+    let book_peak = first_admission_peak_bytes();
+    let book_retained = first_admission_retained_bytes();
+    let cap = (32 + book_peak) as u64;
+    let (source_h, mut source) = capped(cap);
     let mut source_scope = source.scope();
-    let (other_h, mut other) = capped(32);
+    let (other_h, mut other) = capped(cap);
     let mut other_scope = other.scope();
     // Even equal caps and an initialized destination cannot redeem a foreign debit.
-    let reservation = source_scope.sink("storage").reserve(1, 32).unwrap();
+    let reservation = source_scope.sink("storage").reserve(1, u128::from(cap)).unwrap();
     assert!(matches!(
-        reservation.publish_from_scope(&mut other_scope, 32),
+        reservation.publish_from_scope(&mut other_scope, u128::from(cap)),
         Err(VolasError::Value(_))
     ));
     assert_eq!((source_h.committed(), other_h.committed()), (0, 0));
@@ -36,13 +45,18 @@ fn publication_validates_the_ledger_and_the_funded_bound() {
     ));
     assert_eq!(source_h.committed(), 0);
 
-    let reservation = source_scope.sink("storage").reserve(1, 32).unwrap();
+    // Fill the entire source cap; publishing 24 must refund unused credit in time
+    // to fund bookkeeping and leave exactly 8 bytes of headroom.
+    let reservation = source_scope.sink("storage").reserve(1, u128::from(cap)).unwrap();
+    assert_eq!(source_h.committed(), u128::from(cap));
     let owner = reservation
         .publish_from_scope(&mut source_scope, 24)
         .unwrap();
     assert_eq!(owner.bytes(), 24);
+    assert_eq!(source_h.committed(), 24 + book_peak);
     assert_eq!(source_h.limit() - source_h.committed(), 8);
     source_scope.commit();
+    assert_eq!(source_h.committed(), 24 + book_retained);
     drop(owner);
     assert_eq!(source_h.committed(), 0);
 }
@@ -113,19 +127,22 @@ fn typed_storage_does_not_fund_existing_spare_or_zero_sized_elements() {
 
 #[test]
 fn publishing_to_live_storage_rolls_back_even_if_the_owner_survives() {
-    let (h, mut budget) = capped(16);
+    let book_peak = first_admission_peak_bytes();
+    let book_retained = first_admission_retained_bytes();
+    let (h, mut budget) = capped((16 + book_peak) as u64);
     let owner = {
         let mut scope = budget.scope();
         let reservation = scope.sink("input").reserve(1, 16).unwrap();
         let owner = reservation.publish_from_scope(&mut scope, 16).unwrap();
-        assert_eq!(h.committed(), 16);
+        assert_eq!(h.committed(), 16 + book_peak);
         owner
     };
     assert_eq!(h.committed(), 0);
     let mut scope = budget.scope();
     owner.admit_in(&mut scope).unwrap();
-    assert_eq!(h.committed(), 16);
+    assert_eq!(h.committed(), 16 + book_peak);
     scope.commit();
+    assert_eq!(h.committed(), 16 + book_retained);
     drop(owner);
     assert_eq!(h.committed(), 0);
 }
@@ -173,7 +190,7 @@ fn is_explicit_cap_refusal_distinguishes_cap_sources_and_errors() {
     let (host_h, mut host_budget) = tracked();
     let host = host_h.limit();
 
-    let (cap_err, spill_err, host_err_on_capped, alloc_err, overflow_err, value_err) = {
+    let (cap_err, spill_err, host_err_on_capped, alloc_err, overflow_err, value_err, plan_err) = {
         let mut scope = capped.scope();
         let mut sink = scope.sink("payload");
         let cap_err = sink.reserve(1, 65).unwrap_err();
@@ -182,16 +199,9 @@ fn is_explicit_cap_refusal_distinguishes_cap_sources_and_errors() {
         let alloc_err = super::reservation_error(1, "payload");
         let overflow_err = sink.vec::<u64>(usize::MAX).unwrap_err();
         let value_err = VolasError::Value("not memory".into());
-        (
-            cap_err,
-            spill_err,
-            host_err_on_capped,
-            alloc_err,
-            overflow_err,
-            value_err,
-        )
+        let plan_err = VolasError::PlanExhausted { role: "payload", count: 1, requested_bytes: 65 };
+        (cap_err, spill_err, host_err_on_capped, alloc_err, overflow_err, value_err, plan_err)
     };
-
     assert!(capped.is_explicit_cap_refusal(&cap_err));
     assert!(capped.is_explicit_cap_refusal(&spill_err));
     assert!(!other_cap.is_explicit_cap_refusal(&cap_err));
@@ -200,12 +210,8 @@ fn is_explicit_cap_refusal_distinguishes_cap_sources_and_errors() {
     assert!(!capped.is_explicit_cap_refusal(&alloc_err));
     assert!(!capped.is_explicit_cap_refusal(&overflow_err));
     assert!(!capped.is_explicit_cap_refusal(&value_err));
-
-    let host_err = {
-        let mut host_scope = host_budget.scope();
-        let err = host_scope.sink("payload").reserve(1, host + 1).unwrap_err();
-        err
-    };
+    assert!(!capped.is_explicit_cap_refusal(&plan_err));
+    let host_err = host_budget.scope().sink("payload").reserve(1, host + 1).unwrap_err();
     assert!(!host_budget.is_explicit_cap_refusal(&host_err));
     assert!(!host_budget.is_explicit_cap_refusal(&cap_err));
     assert!(!MemoryBudget::with_cap(u64::MAX).is_explicit_cap_refusal(&host_err));
@@ -223,18 +229,25 @@ fn untracked_owner_preserves_full_u64_byte_range_without_48bit_truncation() {
 }
 
 #[test]
-fn pre_reserved_sink_drop_refunds_unused_credit_while_outputs_stay_live() {
+fn funded_plan_drop_refunds_unused_credit_while_outputs_stay_live() {
+    let mut plan = AllocPlan::empty();
+    let scratch_tok = plan.scratch(VecLayout::<u64>::new(6)).unwrap();
+    let kept_tok = plan.output(VecLayout::<u64>::new(2)).unwrap();
+    assert_eq!(plan.peak_bytes(), 64);
+
     let (h, mut budget) = capped(100);
     let kept = {
         let mut scope = budget.scope();
         let kept = {
-            let mut sink = scope.pre_reserve("batch", 8, 64).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(64));
+            let funded = plan.fund(&mut scope, "batch", 8).unwrap();
             assert_eq!(h.committed(), 64);
-
-            let kept = sink.with_role("kept").vec::<u64>(2).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(48));
-            assert_eq!(h.committed(), 64);
+            assert_eq!(funded.remaining_credit(), 64);
+            let kept = funded.with_role("kept").alloc(kept_tok).unwrap();
+            assert_eq!(funded.remaining_credit(), 48);
+            let scratch = funded.alloc_scratch(scratch_tok).unwrap();
+            assert_eq!(funded.remaining_credit(), 0);
+            drop(scratch);
+            assert_eq!(funded.remaining_credit(), 48);
             kept
         };
         assert_eq!(h.committed(), 16);
@@ -247,164 +260,112 @@ fn pre_reserved_sink_drop_refunds_unused_credit_while_outputs_stay_live() {
 }
 
 #[test]
-fn pre_reserved_sink_enforces_peak_reclaims_scratch_with_provenance_and_refunds_remainder() {
-    let peak = super::buffer_bytes::<u64>(4) + super::vec_bytes::<u64>(4);
+fn funded_plan_enforces_peak_reclaims_scratch_via_guard_and_refunds_remainder() {
+    let scratch_bytes = VecLayout::<u64>::new(4).exact_bytes().unwrap();
+    let buf_bytes = BufferLayout::<u64>::new(4).exact_bytes().unwrap();
+    let phase2_bytes = VecLayout::<u64>::new(2).exact_bytes().unwrap();
+    let peak = scratch_bytes + buf_bytes;
+    let retained = buf_bytes + phase2_bytes;
+
+    let mut plan = AllocPlan::empty();
+    let scratch_tok = plan.scratch(VecLayout::<u64>::new(4)).unwrap();
+    let buf_tok = plan.output(BufferLayout::<u64>::new(4)).unwrap();
+    plan.release_scratch(&scratch_tok);
+    let phase2_tok = plan.output(VecLayout::<u64>::new(2)).unwrap();
+    assert_eq!(plan.peak_bytes(), peak);
+    assert_eq!(plan.retained_bytes(), retained);
+
     let (h, mut budget) = capped(peak as u64);
 
+    // A plan requiring peak + 1 must fail at fund() without raising the ledger peak.
     {
+        let mut over = plan.clone();
+        let bump = (peak - retained + 1) as usize;
+        let _ = over.output(VecLayout::<u8>::new(bump)).unwrap();
+        assert_eq!(over.peak_bytes(), peak + 1);
         let mut scope = budget.scope();
         assert!(matches!(
-            scope.pre_reserve("batch", 1, peak + 1),
+            over.fund(&mut scope, "batch", 1),
             Err(VolasError::Memory(_))
         ));
-        assert_eq!(h.committed(), 0);
+        assert_eq!((h.committed(), h.report().peak_committed_bytes), (0, 0));
         scope.commit();
     }
+
+    let mut extra_plan = AllocPlan::empty();
+    let extra_tok = extra_plan.output(VecLayout::<u8>::new(1)).unwrap();
 
     let (buf, phase2) = {
         let mut scope = budget.scope();
         let (buf, phase2) = {
-            let mut sink = scope.pre_reserve("batch", 8, peak).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(peak));
-            assert_eq!(h.committed(), peak);
+            let funded = plan.fund(&mut scope, "batch", 8).unwrap();
+            assert_eq!((h.committed(), funded.remaining_credit()), (peak, peak));
 
-            let scratch = sink.with_role("scratch").vec::<u64>(4).unwrap();
-            let mut out = sink.with_role("out").vec::<u64>(4).unwrap();
-            out.try_extend_from_slice(&[1, 2, 3, 4], &mut sink).unwrap();
-            let buf = sink.buffer(out).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(0));
-            // Exhausted credit fails closed before allocating.
+            let scratch_plan = funded.with_role("scratch");
+            let scratch = scratch_plan.alloc_scratch(scratch_tok).unwrap();
+            assert_eq!(funded.remaining_credit(), buf_bytes);
+            let mut out = funded.with_role("out").alloc(buf_tok).unwrap();
+            out.extend_from_slice(&[1, 2, 3, 4]);
+            let buf = out.finish().unwrap();
+            assert_eq!(funded.remaining_credit(), 0);
+
+            // Exhausted plan fails closed with PlanExhausted before allocating.
             assert!(matches!(
-                sink.with_role("over").vec::<u8>(1),
-                Err(VolasError::Memory(_))
+                funded.with_role("over").alloc(extra_tok),
+                Err(VolasError::PlanExhausted { .. })
             ));
+            assert_eq!(funded.remaining_credit(), 0);
 
-            // Reclaiming scratch from another sink/unbounded source must be rejected.
-            let mut foreign_budget = MemoryBudget::unbounded();
-            let foreign_vec = {
-                let mut fscope = foreign_budget.scope();
-                let v = fscope.sink("foreign").vec::<u64>(4).unwrap();
-                fscope.commit();
-                v
-            };
-            assert!(matches!(
-                sink.reclaim_scratch(foreign_vec),
-                Err(VolasError::Value(_))
-            ));
-            assert_eq!(sink.remaining_credit(), Some(0));
+            // Dropping ScratchGuard returns its bytes directly to FundedPlan credit.
+            drop(scratch);
+            assert_eq!((h.committed(), funded.remaining_credit()), (peak, scratch_bytes));
 
-            // Reclaiming own scratch returns its debit directly to the credit.
-            sink.reclaim_scratch(scratch).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(super::vec_bytes::<u64>(4)));
-            assert_eq!(h.committed(), peak);
-
-            let phase2 = sink.with_role("phase2").vec::<u64>(2).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(super::vec_bytes::<u64>(2)));
+            let phase2 = funded.with_role("phase2").alloc(phase2_tok).unwrap();
+            assert_eq!(funded.remaining_credit(), scratch_bytes - phase2_bytes);
             (buf, phase2)
         };
-        assert_eq!(
-            h.committed(),
-            super::buffer_bytes::<u64>(4) + super::vec_bytes::<u64>(2)
-        );
+        assert_eq!(h.committed(), retained);
         scope.commit();
         (buf, phase2)
     };
-    assert_eq!(
-        h.committed(),
-        super::buffer_bytes::<u64>(4) + super::vec_bytes::<u64>(2)
-    );
+    assert_eq!(h.committed(), retained);
     drop(phase2);
-    assert_eq!(h.committed(), super::buffer_bytes::<u64>(4));
+    assert_eq!(h.committed(), buf_bytes);
     drop(buf);
     assert_eq!(h.committed(), 0);
 }
 
 #[test]
-fn extend_credit_is_atomic_records_refusal_and_enforces_unbounded_limit() {
-    let (h, mut budget) = capped(64);
-    {
-        let mut scope = budget.scope();
-        let kept = {
-            let mut sink = scope.pre_reserve("batch", 4, 32).unwrap();
-            let before = h.report();
-            assert_eq!(before.committed_bytes, 32);
-            assert_eq!(before.peak_committed_bytes, 32);
-            assert_eq!(before.refusal_count, 0);
+fn funded_string_carves_exact_capacity() {
+    let mut plan = AllocPlan::empty();
+    let str_tok = plan.output(StringLayout::new(10)).unwrap();
+    let rem_tok = plan.output(StringLayout::new(6)).unwrap();
+    assert_eq!(plan.peak_bytes(), 16);
+    let mut over_plan = AllocPlan::empty();
+    let over_tok = over_plan.output(StringLayout::new(7)).unwrap();
 
-            let err = sink.with_role("extra").extend_credit(4, 33).unwrap_err();
-            assert!(h.is_explicit_cap_refusal(&err));
-            assert_eq!(sink.remaining_credit(), Some(32));
-            let after_refusal = h.report();
-            assert_eq!(after_refusal.committed_bytes, 32);
-            assert_eq!(after_refusal.peak_committed_bytes, 32);
-            assert_eq!(after_refusal.refusal_count, 1);
-
-            let overflow_err = sink
-                .with_role("huge")
-                .extend_credit(1, u128::from(u64::MAX) + 1)
-                .unwrap_err();
-            assert!(matches!(overflow_err, VolasError::Memory(_)));
-            assert_eq!(sink.remaining_credit(), Some(32));
-            let after_huge = h.report();
-            assert_eq!(after_huge.committed_bytes, 32);
-            assert_eq!(after_huge.peak_committed_bytes, 32);
-            assert_eq!(after_huge.refusal_count, 2);
-
-            sink.with_role("zero").extend_credit(0, 0).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(32));
-            assert_eq!(h.committed(), 32);
-
-            sink.with_role("extra").extend_credit(4, 32).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(64));
-            let after_grow = h.report();
-            assert_eq!(after_grow.committed_bytes, 64);
-            assert_eq!(after_grow.peak_committed_bytes, 64);
-
-            let kept = sink.with_role("kept").vec::<u8>(48).unwrap();
-            assert_eq!(sink.remaining_credit(), Some(16));
-            assert_eq!(h.committed(), 64);
-            kept
-        };
-        assert_eq!(h.committed(), 48);
-        scope.commit();
-        drop(kept);
-    }
-    assert_eq!(h.committed(), 0);
-
-    let mut unbounded = MemoryBudget::unbounded();
-    let limit = BudgetLedgerHandle::tracked().limit();
-    let half = limit / 2 + 1;
-    let mut scope = unbounded.scope();
-    {
-        let mut sink = scope.pre_reserve("unbounded", 1, half).unwrap();
-        assert!(matches!(
-            sink.extend_credit(1, half),
-            Err(VolasError::Memory(_))
-        ));
-    }
-    scope.commit();
-}
-
-#[test]
-fn pre_reserved_string_carves_exact_capacity() {
     let (h, mut budget) = capped(16);
-    let s = {
+    let (s, s2) = {
         let mut scope = budget.scope();
-        let s = {
-            let mut sink = scope.pre_reserve("batch", 1, 16).unwrap();
-            let s = sink.with_role("name").string(10).unwrap();
-            assert_eq!(s.capacity(), 10);
-            assert_eq!(sink.remaining_credit(), Some(6));
+        let (s, s2) = {
+            let funded = plan.fund(&mut scope, "batch", 1).unwrap();
+            assert_eq!(funded.remaining_credit(), 16);
+            let s = funded.with_role("name").alloc(str_tok).unwrap();
+            assert_eq!((s.capacity(), funded.remaining_credit()), (10, 6));
             assert!(matches!(
-                sink.with_role("over").string(7),
-                Err(VolasError::Memory(_))
+                funded.with_role("over").alloc(over_tok),
+                Err(VolasError::PlanExhausted { .. })
             ));
-            s
+            assert_eq!(funded.remaining_credit(), 6);
+            let s2 = funded.with_role("rem").alloc(rem_tok).unwrap();
+            assert_eq!((s2.capacity(), funded.remaining_credit()), (6, 0));
+            (s, s2)
         };
-        assert_eq!(h.committed(), 10);
+        assert_eq!(h.committed(), 16);
         scope.commit();
-        s
+        (s, s2)
     };
+    drop(s2);
     assert_eq!(h.committed(), 10);
     drop(s);
     assert_eq!(h.committed(), 0);
@@ -425,23 +386,32 @@ fn v01_concurrent_budgets_from_shared_handle_retain_committed_debit_on_peer_roll
     let mut budget_a = handle.open_budget();
     let mut budget_b = handle.open_budget();
 
+    let book_retained = first_admission_retained_bytes();
+    let book_peak = first_admission_peak_bytes();
+    let pending = pending_admission_bytes();
+
     // Order 1: scope B commits, then scope A rolls back.
     {
         let mut scope_a = budget_a.scope();
         let mut scope_b = budget_b.scope();
         owner.admit_in(&mut scope_a).unwrap();
         owner.admit_in(&mut scope_b).unwrap();
-        assert_eq!(handle.committed(), 64, "shared owner must only debit once");
+        assert_eq!(
+            handle.committed(),
+            64 + book_retained + 2 * pending,
+            "same-ledger concurrent scopes must share one 64-byte debit"
+        );
         scope_b.commit();
         drop(scope_a);
+        assert_eq!(
+            handle.committed(),
+            64 + book_retained,
+            "rolling back scope A must not evict debit committed by scope B"
+        );
     }
-    assert_eq!(
-        handle.committed(),
-        64,
-        "rolling back scope A must not evict debit committed by scope B"
-    );
 
-    // Order 2: scope A rolls back before scope B commits.
+    // Order 2: scope A rolls back before scope B commits (second foreign ledger
+    // carries its own bookkeeping debit without disturbing ledger 1).
     let handle2 = BudgetLedgerHandle::with_cap(1024);
     let mut a2 = handle2.open_budget();
     let mut b2 = handle2.open_budget();
@@ -450,18 +420,21 @@ fn v01_concurrent_budgets_from_shared_handle_retain_committed_debit_on_peer_roll
         let mut scope_b = b2.scope();
         owner.admit_in(&mut scope_a).unwrap();
         owner.admit_in(&mut scope_b).unwrap();
-        assert_eq!(handle2.committed(), 64);
+        assert_eq!(handle.committed(), 64 + book_retained);
+        assert_eq!(handle2.committed(), 64 + book_retained + 2 * pending);
         drop(scope_a);
         assert_eq!(
             handle2.committed(),
-            64,
+            64 + book_retained + pending,
             "debit must stay alive while scope B still holds a pending admission"
         );
         scope_b.commit();
     }
-    assert_eq!(handle2.committed(), 64);
+    assert_eq!(handle.committed(), 64 + book_retained);
+    assert_eq!(handle2.committed(), 64 + book_retained);
 
-    // Order 3: nested scope commits (scope_depth > 1), then outer rolls back.
+    // Order 3: nested scope commits (scope_depth > 1) on the previously admitted owner,
+    // then outer rolls back without disturbing either earlier ledger's retained debit.
     let handle3 = BudgetLedgerHandle::with_cap(1024);
     let mut b3 = handle3.open_budget();
     {
@@ -469,42 +442,52 @@ fn v01_concurrent_budgets_from_shared_handle_retain_committed_debit_on_peer_roll
         {
             let mut inner = outer.nested_scope();
             owner.admit_in(&mut inner).unwrap();
-            assert_eq!(handle3.committed(), 64);
+            assert_eq!(handle3.committed(), 64 + book_peak);
             inner.commit();
         }
-        assert_eq!(handle3.committed(), 64);
+        assert_eq!(handle3.committed(), 64 + book_peak);
     }
     assert_eq!(
         handle3.committed(),
         0,
         "nested commit must remain provisional until outermost scope commits"
     );
+    assert_eq!(handle.committed(), 64 + book_retained);
+    assert_eq!(handle2.committed(), 64 + book_retained);
 
     drop(owner);
     assert_eq!(handle.committed(), 0);
     assert_eq!(handle2.committed(), 0);
+    assert_eq!(handle3.committed(), 0);
     assert_eq!(source_h.committed(), 0);
 }
 
 #[test]
-fn v06_pre_reserved_admit_wide_spill_carves_from_pre_credit() {
+fn v06_funded_wide_spill_carves_from_pre_funded_plan() {
     let spill_cap = 256u128;
-    let total = super::wide_spill_bytes() + spill_cap;
+    let total = WideSpillLayout::new().exact_bytes().unwrap() + spill_cap;
+    let mut plan = AllocPlan::empty();
+    let spill_tok = plan.output(WideSpillLayout::new()).unwrap();
+    let _room = plan.scratch(ExternalLayout::new(1, spill_cap)).unwrap();
+    assert_eq!(plan.peak_bytes(), total);
+
     let (h, mut budget) = capped(total as u64);
     let mut scope = budget.scope();
     {
-        let mut sink = scope.pre_reserve("wide spill", 1, total).unwrap();
+        let funded = plan.fund(&mut scope, "wide spill", 1).unwrap();
         assert_eq!(h.committed(), total);
-        let spill = sink.admit_wide_spill().unwrap();
-        assert_eq!(sink.remaining_credit(), Some(spill_cap));
-        // Acquiring within pre-credit succeeds even though Capacity has 0 headroom left.
+        assert_eq!(funded.remaining_credit(), total);
+        let spill = funded.alloc(spill_tok).unwrap();
+        assert_eq!(funded.remaining_credit(), spill_cap);
+        // Acquiring within pre-funded credit succeeds even though Capacity has 0 headroom left.
         let guard = volas_numeric::SpillVec::<u8>::try_with_capacity(128, &spill).unwrap();
-        assert_eq!(sink.remaining_credit(), Some(spill_cap - 128));
+        assert_eq!(funded.remaining_credit(), spill_cap - 128);
         assert_eq!(h.committed(), total);
-        // Exceeding remaining pre-credit is refused.
+        // Exceeding remaining pre-funded credit is refused.
         assert!(volas_numeric::SpillVec::<u8>::try_with_capacity(129, &spill).is_err());
+        assert_eq!(funded.remaining_credit(), spill_cap - 128);
         drop(guard);
-        assert_eq!(sink.remaining_credit(), Some(spill_cap));
+        assert_eq!(funded.remaining_credit(), spill_cap);
     }
     assert_eq!(h.committed(), 0);
     scope.commit();
@@ -512,21 +495,22 @@ fn v06_pre_reserved_admit_wide_spill_carves_from_pre_credit() {
 
 #[test]
 fn v07_commit_leased_loop_does_not_accumulate_entries_on_source_owner() {
-    let mut source = MemoryBudget::unbounded();
+    let mut source = MemoryBudget::tracked();
     let owner = {
         let mut scope = source.scope();
         let v = scope.sink("src").vec::<u8>(128).unwrap();
         scope.commit();
         v.into_parts().1
     };
+    let expected_live = 128 + first_admission_retained_bytes() + serving_lease_bytes(1);
     for _ in 0..32 {
         let (h, mut view_budget) = tracked();
         let leases = {
             let mut scope = view_budget.scope();
             owner.admit_in(&mut scope).unwrap();
-            scope.commit_leased()
+            scope.commit_leased().unwrap()
         };
-        assert_eq!(h.committed(), 128);
+        assert_eq!(h.committed(), expected_live);
         assert_eq!(owner.admitted_entry_count(), 1);
         drop(leases);
         assert_eq!(h.committed(), 0);
@@ -537,7 +521,7 @@ fn v07_commit_leased_loop_does_not_accumulate_entries_on_source_owner() {
 
 #[test]
 fn v08_concurrent_first_admission_does_not_require_2x_headroom() {
-    let mut source = MemoryBudget::unbounded();
+    let mut source = MemoryBudget::tracked();
     let owner = Arc::new({
         let mut scope = source.scope();
         let v = scope.sink("shared").vec::<u8>(1024).unwrap();
@@ -545,9 +529,16 @@ fn v08_concurrent_first_admission_does_not_require_2x_headroom() {
         v.into_parts().1
     });
 
+    let expected_retained =
+        1024 + first_admission_retained_bytes() + 4 * serving_lease_bytes(1);
+    let cap_1x = expected_retained + 4 * pending_admission_bytes();
+    assert!(
+        cap_1x < 2048,
+        "1x cap ({cap_1x}) must stay strictly below 2x payload (2048)"
+    );
     for _ in 0..16 {
-        // 1.5x cap: fits 1x (1024 B) but never 2x (2048 B).
-        let handle = BudgetLedgerHandle::with_cap(1536);
+        // Exact 1x + bookkeeping cap: fits 1x but never 2x (2048 B).
+        let handle = BudgetLedgerHandle::with_cap(cap_1x as u64);
         let barrier = Arc::new(Barrier::new(4));
         let mut threads = Vec::new();
         for _ in 0..4 {
@@ -558,12 +549,13 @@ fn v08_concurrent_first_admission_does_not_require_2x_headroom() {
                 let mut budget = h.open_budget();
                 b.wait();
                 let mut scope = budget.scope();
-                o.admit_in(&mut scope).expect("must not spuriously refuse at 1.5x cap");
-                scope.commit_leased()
+                o.admit_in(&mut scope)
+                    .expect("must not spuriously refuse at 1x + bookkeeping cap");
+                scope.commit_leased().unwrap()
             }));
         }
         let leases: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-        assert_eq!(handle.committed(), 1024);
+        assert_eq!(handle.committed(), expected_retained);
         drop(leases);
         assert_eq!(handle.committed(), 0);
     }
@@ -583,7 +575,10 @@ fn v09_into_admitted_vec_charges_destination_on_foreign_or_rolled_back_owner() {
         scope.commit();
         b
     };
-    assert_eq!(h_a.committed(), super::buffer_bytes::<u64>(8));
+    assert_eq!(
+        h_a.committed(),
+        BufferLayout::<u64>::new(8).exact_bytes().unwrap()
+    );
 
     // Transfer to foreign ledger B: must charge B (64 B) and release A when `buf` moves.
     let (h_b, mut budget_b) = capped(64);
@@ -604,7 +599,7 @@ fn v09_into_admitted_vec_charges_destination_on_foreign_or_rolled_back_owner() {
 
 #[test]
 fn v10_shares_ledger_is_false_for_uncommitted_concurrent_admission() {
-    let mut source = MemoryBudget::unbounded();
+    let mut source = MemoryBudget::tracked();
     let owner = {
         let mut scope = source.scope();
         let v = scope.sink("src").vec::<u8>(64).unwrap();
@@ -628,7 +623,7 @@ fn v10_shares_ledger_is_false_for_uncommitted_concurrent_admission() {
         );
     }
 
-    let leases = scope_a.commit_leased();
+    let leases = scope_a.commit_leased().unwrap();
     {
         let mut scope_b = b.scope();
         let sink_b = scope_b.sink("probe");
@@ -653,7 +648,32 @@ fn v10_shares_ledger_is_false_for_uncommitted_concurrent_admission() {
 fn borrowed_foreign_buffers_charge_only_header_and_foreign_owned_charges_owner_bytes() {
     let len = 128usize;
     let payload_bytes = (len * std::mem::size_of::<f64>()) as u128;
+    let header_bytes = Buffer::<f64>::foreign_header_bytes();
+    let book_retained = first_admission_retained_bytes();
+    let book_peak = first_admission_peak_bytes();
+    let borrowed_peak = header_bytes + book_peak;
+    let borrowed_retained = header_bytes + book_retained;
+    assert!(borrowed_peak < payload_bytes);
 
+    let check_borrowed = |buf: Buffer<f64>| {
+        let (tight_h, mut tight) = capped(borrowed_peak as u64 - 1);
+        {
+            let mut scope = tight.scope();
+            assert!(matches!(buf.admit_storage_in(&mut scope), Err(VolasError::Memory(_))));
+        }
+        assert_eq!(tight_h.committed(), 0);
+        let (exact_h, mut exact) = capped(borrowed_peak as u64);
+        for _ in 0..2 {
+            let mut scope = exact.scope();
+            buf.admit_storage_in(&mut scope).unwrap();
+            scope.commit();
+            assert_eq!(exact_h.committed(), borrowed_retained);
+        }
+        drop(buf);
+        assert_eq!(exact_h.committed(), 0);
+    };
+
+    // One-byte-short refusal and exact-cap success for foreign borrowed buffer.
     let backing = Arc::new(vec![1.5_f64; len]);
     let foreign_buf = unsafe {
         Buffer::from_foreign(
@@ -662,76 +682,14 @@ fn borrowed_foreign_buffers_charge_only_header_and_foreign_owned_charges_owner_b
             Arc::clone(&backing) as Arc<dyn std::any::Any + Send + Sync>,
         )
     };
-    let (measure_h, mut measure_budget) = tracked();
-    {
-        let mut scope = measure_budget.scope();
-        foreign_buf.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    let header_bytes = measure_h.committed();
-    assert!(
-        header_bytes > 0 && header_bytes < payload_bytes,
-        "borrowed foreign admission must charge only header (< {payload_bytes}), got {header_bytes}"
-    );
-    {
-        let mut scope = measure_budget.scope();
-        foreign_buf.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    assert_eq!(measure_h.committed(), header_bytes);
+    check_borrowed(foreign_buf);
 
-    let (tight_h, mut tight) = capped(header_bytes as u64 - 1);
-    {
-        let mut scope = tight.scope();
-        assert!(matches!(
-            foreign_buf.admit_storage_in(&mut scope),
-            Err(VolasError::Memory(_))
-        ));
-    }
-    assert_eq!(tight_h.committed(), 0);
-
-    let (exact_h, mut exact) = capped(header_bytes as u64);
-    {
-        let mut scope = exact.scope();
-        foreign_buf.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    assert_eq!(exact_h.committed(), header_bytes);
-    drop(foreign_buf);
-    assert_eq!(exact_h.committed(), 0);
-    assert_eq!(measure_h.committed(), 0);
-
+    // Separate one-byte-short refusal and exact-cap success for shared borrowed storage.
     let shared_vec = Arc::new(vec![2.5_f64; len]);
     let shared_buf = Buffer::from_shared_range(shared_vec, 10..len).unwrap();
-    let (shared_h, mut shared_measure) = tracked();
-    {
-        let mut scope = shared_measure.scope();
-        shared_buf.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    assert_eq!(shared_h.committed(), header_bytes);
+    check_borrowed(shared_buf);
 
-    let (tight_shared_h, mut tight_shared) = capped(header_bytes as u64 - 1);
-    {
-        let mut scope = tight_shared.scope();
-        assert!(matches!(
-            shared_buf.admit_storage_in(&mut scope),
-            Err(VolasError::Memory(_))
-        ));
-    }
-    assert_eq!(tight_shared_h.committed(), 0);
-
-    let (exact_shared_h, mut exact_shared) = capped(header_bytes as u64);
-    {
-        let mut scope = exact_shared.scope();
-        shared_buf.admit_storage_in(&mut scope).unwrap();
-        scope.commit();
-    }
-    assert_eq!(exact_shared_h.committed(), header_bytes);
-    drop(shared_buf);
-    assert_eq!(exact_shared_h.committed(), 0);
-    assert_eq!(shared_h.committed(), 0);
-
+    // Foreign-owned buffer charges both header and owned payload bytes.
     let (source_h, mut source) = tracked();
     let owned_backing = Arc::new(vec![3.5_f64; len]);
     let owned_buf = {
@@ -757,10 +715,12 @@ fn borrowed_foreign_buffers_charge_only_header_and_foreign_owned_charges_owner_b
         scope.commit();
         buf
     };
-    let exact_owned = header_bytes + payload_bytes;
-    assert_eq!(source_h.committed(), exact_owned);
+    assert_eq!(source_h.committed(), payload_bytes + header_bytes);
 
-    let (tight_owned_h, mut tight_owned) = capped(exact_owned as u64 - 1);
+    let owned_retained = header_bytes + payload_bytes + 2 * book_retained;
+    let owned_peak = owned_retained + 2 * pending_admission_bytes();
+
+    let (tight_owned_h, mut tight_owned) = capped(owned_peak as u64 - 1);
     {
         let mut scope = tight_owned.scope();
         assert!(matches!(
@@ -770,58 +730,206 @@ fn borrowed_foreign_buffers_charge_only_header_and_foreign_owned_charges_owner_b
     }
     assert_eq!(tight_owned_h.committed(), 0);
 
-    let (exact_owned_h, mut exact_owned_budget) = capped(exact_owned as u64);
+    let (exact_owned_h, mut exact_owned_budget) = capped(owned_peak as u64);
     {
         let mut scope = exact_owned_budget.scope();
         owned_buf.admit_storage_in(&mut scope).unwrap();
         scope.commit();
     }
-    assert_eq!(exact_owned_h.committed(), exact_owned);
+    assert_eq!(exact_owned_h.committed(), owned_retained);
     drop(owned_buf);
     assert_eq!(exact_owned_h.committed(), 0);
     assert_eq!(source_h.committed(), 0);
 }
 
 #[test]
-fn pre_reserved_plan_exhaustion_reports_internal_plan_and_requested_bytes() {
-    let mut unbounded = MemoryBudget::unbounded();
+fn funded_plan_exhaustion_returns_plan_exhausted_never_explicit_cap_refusal() {
+    let mut small = AllocPlan::empty();
+    let _ = small.output(ExternalLayout::new(1, 16)).unwrap();
+    let mut large = AllocPlan::empty();
+    let large_tok = large.output(ExternalLayout::new(5, 64)).unwrap();
+
+    let mut tracked_budget = MemoryBudget::tracked();
     let err = {
-        let mut scope = unbounded.scope();
-        let mut sink = scope.pre_reserve("plan", 1, 16).unwrap();
-        let err = sink.with_role("fold checkpoint").reserve(5, 64).unwrap_err();
+        let mut scope = tracked_budget.scope();
+        let funded = small.fund(&mut scope, "plan", 1).unwrap();
+        let err = funded
+            .with_role("fold checkpoint")
+            .alloc(large_tok)
+            .unwrap_err();
         err
     };
-    match err {
-        VolasError::Memory(failure) => {
-            assert!(!failure.explicit_cap);
-            assert_eq!(failure.requested_bytes, 64);
-            assert!(
-                failure.message.contains("pre-reserved plan"),
-                "unexpected message: {}",
-                failure.message
-            );
-            assert!(
-                !failure.message.contains("physical memory"),
-                "unbounded plan exhaustion must not claim host physical memory: {}",
-                failure.message
-            );
+    assert_eq!(
+        err,
+        VolasError::PlanExhausted {
+            role: "fold checkpoint",
+            count: 5,
+            requested_bytes: 64,
         }
-        other => panic!("expected Memory error, got {other:?}"),
+    );
+    assert!(!tracked_budget.is_explicit_cap_refusal(&err));
+
+    let (cap_h, mut capped_budget) = capped(1024);
+    let cap_err = {
+        let mut scope = capped_budget.scope();
+        let funded = small.fund(&mut scope, "plan", 1).unwrap();
+        let err = funded
+            .with_role("fold checkpoint")
+            .alloc(large_tok)
+            .unwrap_err();
+        err
+    };
+    assert_eq!(
+        cap_err,
+        VolasError::PlanExhausted {
+            role: "fold checkpoint",
+            count: 5,
+            requested_bytes: 64,
+        }
+    );
+    assert!(!cap_h.is_explicit_cap_refusal(&cap_err));
+    assert_eq!(cap_h.committed(), 0);
+}
+
+#[test]
+fn attach_charge_sublinear_for_leased_duplicate_and_nested_scopes() {
+    use super::budget::{has_pending_scans, reset_has_pending_scans};
+
+    assert_eq!(LedgerEntryLayout::new().exact_bytes().unwrap(), 40);
+
+    let mut source_budget = MemoryBudget::tracked();
+    let mut owners = Vec::with_capacity(512);
+    {
+        let mut scope = source_budget.scope();
+        let mut sink = scope.sink("source owners");
+        for _ in 0..512 {
+            let v = sink.vec::<u64>(8).unwrap();
+            let (_raw, owner) = v.into_parts();
+            owners.push(owner);
+        }
+        scope.commit();
     }
 
-    let (cap_h, mut capped) = capped(1024);
-    let cap_err = {
-        let mut scope = capped.scope();
-        let mut sink = scope.pre_reserve("plan", 1, 16).unwrap();
-        let err = sink.with_role("fold checkpoint").reserve(5, 64).unwrap_err();
-        err
-    };
-    assert!(cap_h.is_explicit_cap_refusal(&cap_err));
-    match cap_err {
-        VolasError::Memory(failure) => {
-            assert_eq!(failure.requested_bytes, 64);
-            assert!(failure.message.contains("1024 bytes"));
+    let target_h = BudgetLedgerHandle::tracked();
+    let mut target_budget = target_h.open_budget();
+
+    // First admit onto target with commit_leased -> every entry has leases = 1, pending = 0.
+    let leases1 = {
+        let mut scope = target_budget.scope();
+        for owner in &owners {
+            owner.admit_in(&mut scope).unwrap();
         }
-        other => panic!("expected Memory error, got {other:?}"),
-    }
+        scope.commit_leased().unwrap()
+    };
+
+    // Re-admitting already-leased owners (drop_columns -> project_names pattern),
+    // duplicate admissions in the same scope, and nested scope admissions must all
+    // avoid linear scans of `budget.admissions`.
+    reset_has_pending_scans();
+    let leases2 = {
+        let mut scope = target_budget.scope();
+        for owner in &owners {
+            owner.admit_in(&mut scope).unwrap();
+        }
+        assert_eq!(has_pending_scans(), 0);
+
+        for owner in &owners {
+            owner.admit_in(&mut scope).unwrap();
+        }
+        assert_eq!(has_pending_scans(), 0);
+
+        {
+            let mut nested = scope.nested_scope();
+            for owner in &owners {
+                owner.admit_in(&mut nested).unwrap();
+            }
+            assert_eq!(has_pending_scans(), 0);
+            // Roll back nested scope.
+        }
+
+        {
+            let mut nested2 = scope.nested_scope();
+            for owner in &owners {
+                owner.admit_in(&mut nested2).unwrap();
+            }
+            assert_eq!(has_pending_scans(), 0);
+            let _nested_leases = nested2.commit_leased().unwrap();
+        }
+
+        // Re-admitting in outer scope after child scopes ran still deduplicates cleanly.
+        owners[0].admit_in(&mut scope).unwrap();
+        scope.commit_leased().unwrap()
+    };
+
+    drop(leases1);
+    drop(leases2);
+    assert_eq!(target_h.committed(), 0);
+    drop(owners);
 }
+
+#[test]
+fn dead_ephemeral_ledgers_are_reclaimed_from_owner_and_leases() {
+    let mut source = MemoryBudget::tracked();
+    let owner = {
+        let mut scope = source.scope();
+        let mut sink = scope.sink("shared backing");
+        let v = sink.vec::<u8>(128).unwrap();
+        drop(sink);
+        scope.commit();
+        v.into_parts().1
+    };
+
+    // Keep one live external ledger attached via ServingLeases.
+    let live_handle = BudgetLedgerHandle::tracked();
+    let mut live_leases = {
+        let mut b = live_handle.open_budget();
+        let mut scope = b.scope();
+        owner.admit_in(&mut scope).unwrap();
+        scope.commit_leased().unwrap()
+    };
+    assert!(live_leases.is_ledger_live());
+    assert!(live_handle.committed() >= 128);
+    assert_eq!(owner.admitted_entry_count(), 1);
+
+    // Repeatedly admit and commit (both pinned and leased) on ephemeral budgets
+    // that immediately drop; dead entries must be reclaimed on subsequent admissions.
+    for _ in 0..32 {
+        let mut ephemeral = MemoryBudget::tracked();
+        let mut scope = ephemeral.scope();
+        owner.admit_in(&mut scope).unwrap();
+        let dead_lease = scope.commit_leased().unwrap();
+        drop(ephemeral);
+        assert!(!dead_lease.is_ledger_live());
+        live_leases.merge(dead_lease).unwrap();
+    }
+
+    for _ in 0..32 {
+        let mut ephemeral = MemoryBudget::tracked();
+        let mut scope = ephemeral.scope();
+        owner.admit_in(&mut scope).unwrap();
+        scope.commit();
+        drop(ephemeral);
+    }
+
+    // One more live admission triggers pruning of all dead pinned entries.
+    let probe_handle = BudgetLedgerHandle::tracked();
+    {
+        let mut probe_budget = probe_handle.open_budget();
+        let mut scope = probe_budget.scope();
+        owner.admit_in(&mut scope).unwrap();
+        assert_eq!(owner.admitted_entry_count(), 2);
+        // Uncommitted scope rolls back cleanly.
+    }
+    assert_eq!(owner.admitted_entry_count(), 1);
+    assert_eq!(probe_handle.committed(), 0);
+    assert!(live_handle.committed() >= 128);
+
+    drop(live_leases);
+    assert_eq!(owner.admitted_entry_count(), 0);
+    assert_eq!(live_handle.committed(), 0);
+    drop(owner);
+}
+
+
+
+

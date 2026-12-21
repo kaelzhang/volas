@@ -3,6 +3,7 @@
 //! absolute-origin admission.
 
 use volas_compute::IndicatorOptions;
+use volas_core::materialization::{AdmittedArc, AdmittedVec, AllocSink, AllocationOwner};
 use volas_core::{Column, DataFrame, MemoryBudget, PhysicalRow, Result, VolasError};
 
 use super::history::History;
@@ -11,6 +12,18 @@ use super::{
     DeclarableConflictKind, LiveFrame,
 };
 use crate::types::Ast;
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct OwnerHold(AdmittedArc<AllocationOwner>);
+
+impl PartialEq for OwnerHold {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for OwnerHold {}
 
 /// A bounded frame's retention configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +38,8 @@ pub(crate) struct WindowState {
     bound: usize,
     /// The columns the frame keeps by declaration (canonical names).
     declared: Vec<String>,
+    /// Retained allocation owner for `declared` when restored under a budget.
+    declared_owner: Option<OwnerHold>,
 }
 
 impl WindowState {
@@ -45,6 +60,7 @@ impl WindowState {
             capacity,
             bound,
             declared: Vec::new(),
+            declared_owner: None,
         })
     }
 
@@ -56,9 +72,24 @@ impl WindowState {
     }
 
     /// Construct a restored retention with its `declared` columns.
+    #[allow(dead_code)]
     pub fn restored(window: usize, lookback: usize, declared: Vec<String>) -> Result<Self> {
         let mut state = Self::new(window, lookback)?;
         state.declared = declared;
+        Ok(state)
+    }
+
+    /// Construct a restored retention while retaining the budget owner of `declared`.
+    pub fn restored_admitted(
+        window: usize,
+        lookback: usize,
+        declared: AdmittedVec<String>,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Self> {
+        let mut state = Self::new(window, lookback)?;
+        let (declared_vec, owner) = declared.into_parts();
+        state.declared = declared_vec;
+        state.declared_owner = Some(OwnerHold(sink.arc(owner)?));
         Ok(state)
     }
 
@@ -372,13 +403,13 @@ impl LiveFrame {
         options: BoundedOptions,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        Self::new_in_budget(frame, budget)?.into_bounded(options, None, budget)
+        Self::new_in_budget(frame, budget)?.into_bounded_in_budget(options, budget)
     }
 
     /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
     /// installing the window, materializing declared directives, and running
     /// initial compaction if past the drop bound.
-    pub fn into_bounded(
+    pub fn into_bounded_in_budget(
         mut self,
         BoundedOptions {
             state,
@@ -386,12 +417,17 @@ impl LiveFrame {
             options,
             require_directive,
         }: BoundedOptions,
-        reservation: Option<volas_core::materialization::MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        let _reservation = reservation;
         self.install_window_structured(state, budget)?;
-        let mut nodes = Vec::with_capacity(declared.len());
+        let mut nodes = {
+            let mut scope = budget.scope();
+            let v = scope
+                .sink("bounded declared directives")
+                .vec::<(String, Ast)>(declared.len())?;
+            scope.commit();
+            v
+        };
         for text in &declared {
             let parsed = crate::parse(text)?;
             let node = super::bind_live_frame(&self, &parsed)?;
@@ -403,12 +439,17 @@ impl LiveFrame {
             }
             let storage = crate::stringify(&node);
             self.check_declarable(&storage, text)?;
-            nodes.push((storage, node));
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("bounded declared directives");
+                nodes.try_push((storage, node), &mut sink)?;
+            }
+            scope.commit();
         }
         if require_directive && nodes.is_empty() {
             return Err(BoundedError::MissingDirectiveDeclaration);
         }
-        for (canonical, node) in &nodes {
+        for (canonical, node) in nodes.as_slice() {
             if self.is_computed(canonical) {
                 self.require_cached_options(canonical, options)?;
             } else {
@@ -416,6 +457,7 @@ impl LiveFrame {
             }
             self.declare_window_column(canonical.clone());
         }
+        drop(nodes);
         self.maybe_compact(budget)?;
         Ok(self)
     }
@@ -453,21 +495,31 @@ impl LiveFrame {
         let mut tx = super::transaction::FrameTransaction::begin(self, budget)?;
         let candidate = tx.candidate_mut();
         let retained_start = candidate.retained_start();
-        for meta in candidate.computed.values_mut() {
-            if meta.checkpoint.is_none()
-                && meta.lost.is_none()
-                && meta.since < retained_start
+        {
+            let mut scope = budget.scope();
             {
-                if let (Some(st), Some(binding)) = (&meta.state, &meta.state_binding) {
-                    if candidate.source.proves_binding(binding) {
-                        if let Ok(cp) =
-                            super::Checkpoint::with_state(binding.clone(), std::sync::Arc::clone(st))
+                let mut sink = scope.sink("window checkpoint");
+                for name in candidate.frame.names() {
+                    if let Some(meta) = candidate.computed.get_mut(name.as_str()) {
+                        if meta.checkpoint.is_none()
+                            && meta.lost.is_none()
+                            && meta.since < retained_start
                         {
-                            meta.checkpoint = Some(std::sync::Arc::new(cp));
+                            if let (Some(st), Some(binding)) = (&meta.state, &meta.state_binding) {
+                                if candidate.source.proves_binding(binding) {
+                                    if let Ok(cp) = super::Checkpoint::with_state(
+                                        binding.clone(),
+                                        std::sync::Arc::clone(st),
+                                    ) {
+                                        meta.checkpoint = Some(sink.arc(cp)?);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+            scope.commit();
         }
         candidate.set_window(state);
         let _ = tx.publish();
@@ -558,7 +610,7 @@ impl LiveFrame {
         let _leases = {
             let mut input = budget.scope();
             values.admit_storage_in(&mut input)?;
-            input.commit_leased()
+            input.commit_leased()?
         };
         let dtype = values.dtype();
         let hidden_msg = || {
@@ -685,7 +737,7 @@ mod tests {
     fn install_window_rejects_existing_cached_column_exceeding_margin() {
         let mut live = sample_live(10);
         let ast = bind_ast(&live, "ma:8");
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         live.install_computed(
             "ma:8",
             ast,
@@ -724,7 +776,7 @@ mod tests {
         .unwrap();
         let live = LiveFrame::with_window(df, WindowState::new(2, 3).unwrap()).unwrap();
 
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let (col, protected) = live
             .prepare_whole_column("exact", Column::f32(vec![10.0, 20.0]), &mut budget)
             .unwrap();

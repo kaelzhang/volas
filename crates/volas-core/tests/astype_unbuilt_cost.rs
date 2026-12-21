@@ -1,8 +1,12 @@
 //! A cast priced before its column is built — from the column's rows and its dtype when
 //! known — never needs less than the same cast of the column once built.
 use volas_core::column::CastPlan;
-use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes};
-use volas_core::{BudgetLedgerHandle, CastTarget, Column, ColumnView, DType, MemoryBudget};
+use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout, ValidityLayout};
+use volas_core::{BudgetLedgerHandle, CastTarget, Column, ColumnView, DType, Element, MemoryBudget};
+
+fn buffer_bytes<T: Element>(n: usize) -> u128 { BufferLayout::<T>::new(n).exact_bytes().unwrap() }
+fn utf8_buffer_bytes(rows: usize, payload: usize) -> u128 { Utf8BufferLayout::new(rows, payload).exact_bytes().unwrap() }
+fn validity_bytes(n: usize) -> u128 { ValidityLayout::new(n).exact_bytes().unwrap() }
 
 /// Columns of every dtype holding their widest cells, with and without a missing one.
 fn built() -> Vec<Column> {
@@ -16,7 +20,7 @@ fn built() -> Vec<Column> {
         Column::bool_from_options([Some(false), None]),
         Column::bool(vec![false, true]),
         { let values = vec![i64::MAX, volas_core::datetime::NAT]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
-        Column::str_from_options([Some("text".to_owned()), None]),
+        Column::str_from_options_in_budget([Some("text".to_owned()), None], &mut MemoryBudget::tracked()).unwrap(),
         Column::str(vec!["12".to_owned(), "x".to_owned()]),
     ]
 }
@@ -40,6 +44,7 @@ fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
                             let mut scope = admitted.scope();
                             col.admit_storage_in(&mut scope).unwrap();
                             scope.commit();
+                            admitted_h.reset_peak();
                             let before = admitted_h.report().committed_bytes;
                             let reused = col.astype_in_budget(cast_target, &mut admitted).unwrap();
                             assert_eq!(admitted_h.report().committed_bytes, before, "{at}");

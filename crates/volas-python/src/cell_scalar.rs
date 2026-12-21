@@ -200,7 +200,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
 
     pub(crate) fn datetime_cell(instant: i64) -> PyResult<Column> {
         if instant == NAT {
-            Column::na_of(DType::Datetime, 1).map_err(pyerr)
+            na_column(DType::Datetime, 1)
         } else {
             Column::datetime(vec![instant]).map_err(pyerr)
         }
@@ -230,17 +230,12 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     }
 
     /// Assignment/append conversion with a fixed target dtype.
-    #[inline]
-    pub(crate) fn write(&self, target: DType) -> PyResult<Column> {
-        self.write_in_budget(target, &mut volas_core::MemoryBudget::tracked())
-    }
-
     pub(crate) fn write_in_budget(
         &self, target: DType, budget: &mut volas_core::MemoryBudget,
     ) -> PyResult<Column> {
         if self.is_missing_symbol() {
             self.require_missing_operand_dtype(target)?;
-            return Column::na_of(target, 1).map_err(pyerr);
+            return na_column(target, 1);
         }
         let v = self.value();
         if self.source == Source::Other && crate::array_detect::is_array(v)? {
@@ -283,15 +278,36 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
     }
 
-    /// Compare a column against this scalar. String columns compare directly
-    /// against the borrowed `&str`; every other column reads the one typed cell
-    /// in place, so the scalar is never repeated across the rows.
-    pub(crate) fn compare_column(&self, col: &Column, op: CmpOp) -> PyResult<Column> {
-        match self.prepare_compare(col.dtype())? {
-            PreparedCompare::Str(text) => col.compare_str_scalar(&text, op).map_err(pyerr),
-            PreparedCompare::DatetimeText(text) => crate::series_support::compare_datetime_text(col, &text, op, &mut volas_core::MemoryBudget::tracked()),
-            PreparedCompare::Cell(cell) => col.compare(Operand::Cell { cell: &cell, reflected: false }, op).map_err(pyerr),
+    /// Compare a column against this scalar on the caller's budget.
+    pub(crate) fn compare_column_in(
+        &self,
+        col: &Column,
+        op: CmpOp,
+        budget: &mut volas_core::MemoryBudget,
+    ) -> PyResult<Column> {
+        if col.dtype() == DType::Datetime {
+            if let Some(text) = self.text()? {
+                let text = text.to_cow()?;
+                return crate::series_support::compare_datetime_text(col, &text, op, budget);
+            }
         }
+        let cell = if col.dtype() == DType::Utf8 {
+            if let Some(text) = self.text()? {
+                crate::sequence::repeated_str_column_in(text, 1, None, budget)?
+            } else {
+                self.comparison_in(col.dtype(), budget)?
+            }
+        } else {
+            self.comparison_in(col.dtype(), budget)?
+        };
+        let _cell_guard = crate::frame_budget::reserve_in_budget(
+            budget,
+            1,
+            cell.allocated_bytes(),
+            "comparison scalar",
+        )?;
+        col.compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, op, budget)
+            .map_err(pyerr)
     }
 
     pub(crate) fn compare_column_detached_in(
@@ -307,7 +323,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         let cell = if let Some(text) = text {
             crate::sequence::repeated_str_column_in(text, 1, None, budget)?
         } else {
-            self.comparison(col.dtype())?
+            self.comparison_in(col.dtype(), budget)?
         };
         let _cell_guard = crate::frame_budget::reserve_in_budget(
             budget,
@@ -319,22 +335,16 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             .map_err(pyerr)
     }
 
-    fn prepare_compare(&self, dtype: DType) -> PyResult<PreparedCompare<'_>> {
-        if dtype == DType::Utf8 {
-            if let Some(text) = self.text()? { return Ok(PreparedCompare::Str(text.to_cow()?)); }
-        }
-        if dtype == DType::Datetime {
-            if let Some(text) = self.text()? { return Ok(PreparedCompare::DatetimeText(text.to_cow()?)); }
-        }
-        Ok(PreparedCompare::Cell(self.comparison(dtype)?))
-    }
-
     /// The one-row comparison operand: a number by its own numeric dtype, or a
     /// parsed string / instant for the corresponding column type.
-    pub(crate) fn comparison(&self, dtype: DType) -> PyResult<Column> {
+    pub(crate) fn comparison_in(
+        &self,
+        dtype: DType,
+        budget: &mut volas_core::MemoryBudget,
+    ) -> PyResult<Column> {
         if self.is_missing_symbol() {
             self.require_missing_operand_dtype(dtype)?;
-            return Column::na_of(dtype, 1).map_err(pyerr);
+            return na_column(dtype, 1);
         }
         match dtype {
             DType::Utf8 => {
@@ -343,7 +353,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                         "cannot compare a str column with a non-string scalar".into(),
                     ))
                 })?;
-                crate::sequence::repeated_str_column(text, 1, None)
+                crate::sequence::repeated_str_column_in(text, 1, None, budget)
             }
             DType::Datetime => Self::datetime_cell(self.datetime()?),
             _ => {
@@ -361,7 +371,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         if self.is_missing_symbol() {
             self.require_missing_operand_dtype(series_dtype)?;
             // A missing operand propagates with the Series' dtype.
-            return Column::na_of(series_dtype, 1).map_err(pyerr);
+            return na_column(series_dtype, 1);
         }
         if let Some(b) = self.bool_value() {
             return Ok(Column::bool(vec![b]));
@@ -403,7 +413,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         if scalar.is_missing_symbol() {
             scalar.require_missing_operand_dtype(series_dtype)?;
             let dtype = crate::coerce::missing_bitwise_dtype(value, series_dtype)?;
-            return Column::na_of(dtype, 1).map_err(pyerr);
+            return na_column(dtype, 1);
         }
         if item.get_type().hasattr("__float__")? {
             return Err(pyerr(volas_core::bitwise_dtype_error()));
@@ -426,7 +436,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         if let Ok(integer) = v.cast_exact::<PyInt>() {
             return match crate::convert::try_py_int_i64(integer) {
                 Some(i) => Ok(Column::i64(vec![i])),
-                None => self.write(DType::F64),
+                None => self.write_in_budget(DType::F64, &mut volas_core::MemoryBudget::tracked()),
             };
         }
         if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
@@ -476,11 +486,11 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 Source::Bool(b) => Column::bool(vec![b]),
                 Source::Text => unreachable!("text was broadcast directly"),
                 Source::Instant => Column::datetime(vec![parse_ts(v)?]).map_err(pyerr)?,
-                Source::MissingInstant => Column::na_of(DType::Datetime, 1).map_err(pyerr)?,
-                Source::Missing => Column::na_of(
+                Source::MissingInstant => na_column(DType::Datetime, 1)?,
+                Source::Missing => na_column(
                     if value.is_instance_of::<PyUntypedArray>() { DType::F64 } else { existing.unwrap_or(DType::F64) },
                     1,
-                ).map_err(pyerr)?,
+                )?,
                 Source::Other => {
                     if let Ok(integer) = v.cast::<PyInt>() {
                         let i = crate::convert::try_py_int_i64(integer).ok_or_else(crate::coerce::int64_overflow)?;
@@ -633,7 +643,9 @@ fn numpy_numeric_column(
         if let Some(integer) = crate::convert::index_integer(item)? {
             return match crate::convert::try_py_int_i64(&integer) {
                 Some(i) => Ok(Some(Column::i64(vec![i]))),
-                None if exact_f64_fallback => scalar.write(DType::F64).map(Some),
+                None if exact_f64_fallback => {
+                    scalar.write_in_budget(DType::F64, &mut volas_core::MemoryBudget::tracked()).map(Some)
+                }
                 None => Err(crate::coerce::int64_overflow()),
             };
         }
@@ -651,10 +663,28 @@ fn numpy_numeric_column(
     }
 }
 
-enum PreparedCompare<'a> {
-    Str(Cow<'a, str>),
-    DatetimeText(Cow<'a, str>),
-    Cell(Column),
+/// Build a small (`0` or `1` row) all-NA column of `dtype` using public constructors.
+pub(crate) fn na_column(dtype: DType, len: usize) -> PyResult<Column> {
+    let validity = if len == 0 {
+        volas_core::Validity::dense()
+    } else {
+        volas_core::Validity::from_valid_iter(len, std::iter::repeat_n(false, len)).map_err(pyerr)?
+    };
+    match dtype {
+        DType::F64 => Column::f64_with(vec![0.0; len], validity).map_err(pyerr),
+        DType::F32 => Column::f32_with(vec![0.0; len], validity).map_err(pyerr),
+        DType::I64 => Column::i64_with(vec![0; len], validity).map_err(pyerr),
+        DType::I32 => Column::i32_with(vec![0; len], validity).map_err(pyerr),
+        DType::Bool => Column::bool_with(vec![false; len], validity).map_err(pyerr),
+        DType::Datetime => Column::datetime_with(vec![NAT; len], validity).map_err(pyerr),
+        DType::Utf8 => {
+            let mut builder = volas_core::StrBufferBuilder::try_with_total(len, 0).map_err(pyerr)?;
+            for _ in 0..len {
+                builder.push("");
+            }
+            Column::from_str_buffer(builder.finish(), validity).map_err(pyerr)
+        }
+    }
 }
 
 /// Outcome of parsing a datetime text literal as an equality operand (`==`, `isin`, `replace`).

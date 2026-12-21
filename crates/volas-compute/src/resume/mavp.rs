@@ -583,7 +583,7 @@ mod tests {
             options,
         )
         .unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut workspace = scope.sink("EMA bank comparison");
 
@@ -674,7 +674,7 @@ mod tests {
             options,
         )
         .unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut workspace = scope.sink("MAVP decode validation");
 

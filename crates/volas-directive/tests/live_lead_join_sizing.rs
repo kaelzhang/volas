@@ -85,16 +85,16 @@ fn lead_history_join_allocates_exact_single_capacity() {
         &format!("ma:{}@x", n + 1),
         ma_ast,
         volas_compute::IndicatorOptions::default(),
-        &mut volas_core::MemoryBudget::unbounded(),
+        &mut volas_core::MemoryBudget::tracked(),
     )
     .unwrap();
 
     // First slice creates a shared lead of n + 1 rows; second slice joins n older rows + 1 own row.
-    let sub1 = base.slice_rows(n + 1, 2 * n + 2, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+    let sub1 = base.slice_rows(n + 1, 2 * n + 2, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert!(sub1.origin() == n + 1);
 
     let exact_bytes = (n + 1) * std::mem::size_of::<f64>();
-    let (sub2, _, _, largest) = measure_allocs(|| sub1.slice_rows(1, 2, &mut volas_core::MemoryBudget::unbounded()));
+    let (sub2, _, _, largest) = measure_allocs(|| sub1.slice_rows(1, 2, &mut volas_core::MemoryBudget::tracked()));
     let _sub2 = sub2.unwrap();
     assert!(
         largest <= exact_bytes + 4096,

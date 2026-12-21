@@ -81,7 +81,7 @@ fn a_future_missing_value_never_changes_an_earlier_extremum() {
             let b = if is_min { rmin(&later, 3) } else { rmax(&later, 3) };
             assert_eq!(bits(&a), bits(&b[..3]), "{x:?}");
         }
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         let (hh, ll) = kernels::rolling_max_min_in(&later, &later, 3, &mut ws, 0).unwrap();

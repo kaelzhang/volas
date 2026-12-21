@@ -72,11 +72,12 @@ pub(crate) fn with_membership<R>(
         Source::Items { values, as_list, mode } => {
             let len = crate::sequence::declared_cells(&values)?
                 .ok_or_else(|| isin_values_type_error(&values))?;
+            let snap_budget = budget.ledger().open_budget();
             let (_snapshot, _text_credit, probes) = {
                 let mut scope = budget.scope();
                 let res = {
                     let mut sink = scope.sink(VALUES);
-                    let _snapshot = sink.reserve(len, len as u128 * (crate::sequence::LIST_SLOT + size_of::<Bound<'_, PyAny>>()) as u128)
+                    let _snapshot = sink.reserve(len, len as u128 * crate::sequence::LIST_SLOT as u128)
                         .map_err(pyerr)?;
                     let items = if as_list {
                         let list = values.call_method0("tolist")?.cast_into::<PyList>()?;
@@ -88,9 +89,9 @@ pub(crate) fn with_membership<R>(
                         PyList::empty(values.py())
                     };
                     let items = if as_list {
-                        crate::sequence::SequenceSnapshot::from_list(&items, VALUES)?
+                        crate::sequence::SequenceSnapshot::from_list_in(&items, VALUES, &snap_budget)?
                     } else if let Ok(list) = values.cast_exact::<PyList>() {
-                        crate::sequence::SequenceSnapshot::from_list(list, VALUES)?
+                        crate::sequence::SequenceSnapshot::from_list_in(list, VALUES, &snap_budget)?
                     } else {
                         if mode == FloatNaNMode::AsNA {
                             // Read pandas integer-backed cells by position. Its iterator may
@@ -106,7 +107,7 @@ pub(crate) fn with_membership<R>(
                                 items.append(item?)?;
                             }
                         }
-                        crate::sequence::SequenceSnapshot::from_list(&items, VALUES)?
+                        crate::sequence::SequenceSnapshot::from_list_in(&items, VALUES, &snap_budget)?
                     };
                     let mut utf8 = crate::sequence::Utf8Counter::default();
                     let (text_count, text_bytes) = preflight_text_bytes(items.as_slice(), &mut utf8)?;

@@ -5,7 +5,12 @@ use std::cell::Cell;
 use std::ptr;
 use std::sync::Arc;
 
-use volas_core::materialization::{wide_spill_bytes, BudgetLedgerHandle};
+mod support;
+
+use volas_core::materialization::{
+    AdmissionsLayout, AllocLayout, AllocPlan, BudgetLedgerHandle, DirectWideSpillLayout,
+    LedgerEntryLayout, PendingAdmissionLayout, WideSpillLayout,
+};
 use volas_core::{Buffer, Column, DataFrame, SliceMode, Validity, VolasError};
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
@@ -120,15 +125,23 @@ fn transfers_coalesce_and_release_on_final_drop() {
     };
     let view = Arc::clone(&backing);
 
-    let target_h = BudgetLedgerHandle::with_cap(24);
+    let book_retained = AdmissionsLayout::new().exact_bytes().unwrap()
+        + LedgerEntryLayout::new().exact_bytes().unwrap();
+    let book_peak = book_retained + PendingAdmissionLayout::new(1).exact_bytes().unwrap();
+    let expected_peak = 24 + book_peak;
+    let expected_retained = 24 + book_retained;
+
+    let target_h = BudgetLedgerHandle::with_cap(512);
     let mut target = target_h.open_budget();
     let mut scope = target.scope();
-    let blocker = scope.sink("blocker").reserve(1, 1).unwrap();
+    // Leave exactly one byte less headroom than the 24-byte transfer + bookkeeping requires.
+    let blocker_bytes = 512 - (expected_peak - 1);
+    let blocker = scope.sink("blocker").reserve(1, blocker_bytes).unwrap();
     assert!(matches!(
         backing.1.admit_in(&mut scope),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!((source_h.committed(), target_h.committed()), (24, 1));
+    assert_eq!((source_h.committed(), target_h.committed()), (24, blocker_bytes));
     assert_eq!(view.0, [1, 2, 3]);
 
     drop(blocker);
@@ -138,25 +151,33 @@ fn transfers_coalesce_and_release_on_final_drop() {
         nested.commit();
     }
     backing.1.admit_in(&mut scope).unwrap();
-    assert_eq!(target_h.committed(), 24);
+    assert_eq!(target_h.committed(), expected_peak);
     drop(scope);
     assert_eq!((source_h.committed(), target_h.committed()), (24, 0));
 
     let mut scope = target.scope();
     backing.1.admit_in(&mut scope).unwrap();
     scope.commit();
+    assert_eq!(target_h.committed(), expected_retained);
     let mut same_target = target.scope();
     backing.1.admit_in(&mut same_target).unwrap();
-    assert_eq!(target_h.committed(), 24);
+    assert_eq!(target_h.committed(), expected_retained);
     drop(same_target);
     drop(backing);
-    assert_eq!((source_h.committed(), target_h.committed()), (24, 24));
+    assert_eq!(
+        (source_h.committed(), target_h.committed()),
+        (24, expected_retained)
+    );
     drop(view);
     assert_eq!((source_h.committed(), target_h.committed()), (0, 0));
 }
 
 #[test]
 fn v01_shared_ledger_handle_ref_counts_provisional_vs_committed_admissions() {
+    let book_retained = AdmissionsLayout::new().exact_bytes().unwrap()
+        + LedgerEntryLayout::new().exact_bytes().unwrap();
+    let pending = PendingAdmissionLayout::new(1).exact_bytes().unwrap();
+
     let source_h = BudgetLedgerHandle::with_cap(64);
     let mut source = source_h.open_budget();
     let (_vals, owner) = {
@@ -166,7 +187,9 @@ fn v01_shared_ledger_handle_ref_counts_provisional_vs_committed_admissions() {
         v.into_parts()
     };
 
-    let handle = BudgetLedgerHandle::with_cap(128);
+    // Preserve the original 96-byte headroom (128 - 32) above the layout-derived bookkeeping.
+    let cap = (128 + book_retained + 2 * pending) as u64;
+    let handle = BudgetLedgerHandle::with_cap(cap);
     let mut tx_a = handle.open_budget();
     let mut tx_b = handle.open_budget();
     {
@@ -174,11 +197,11 @@ fn v01_shared_ledger_handle_ref_counts_provisional_vs_committed_admissions() {
         let mut scope_b = tx_b.scope();
         owner.admit_in(&mut scope_a).unwrap();
         owner.admit_in(&mut scope_b).unwrap();
-        assert_eq!(handle.committed(), 32);
+        assert_eq!(handle.committed(), 32 + book_retained + 2 * pending);
         scope_b.commit();
         // scope_a drops uncommitted -> must NOT remove B's committed debit
     }
-    assert_eq!(handle.committed(), 32);
+    assert_eq!(handle.committed(), 32 + book_retained);
     drop(owner);
     assert_eq!(handle.committed(), 0);
     assert_eq!(source_h.committed(), 0);
@@ -243,16 +266,70 @@ fn numeric_spill_and_ordinary_growth_compete_for_the_same_peak() {
     let spill = control.report().live_bytes;
     assert!(spill > 0);
 
-    let spill_header = wide_spill_bytes();
+    // 1. Direct-sink spill and ordinary growth competing under one tight cap.
+    let direct_header = DirectWideSpillLayout::new().exact_bytes().unwrap();
+    assert!(direct_header > 0);
+    {
+        let h = BudgetLedgerHandle::with_cap((direct_header + spill + 7) as u64);
+        let mut budget = h.open_budget();
+        let mut scope = budget.scope();
+        {
+            let mut sink = scope.sink("mixed storage");
+            let spill_budget = sink.admit_wide_spill().unwrap();
+            assert_eq!(h.committed(), direct_header);
+            let mut values = sink.vec(3).unwrap();
+            values
+                .try_extend_from_slice(&[1u8, 2, 3], &mut sink)
+                .unwrap();
+            let blocker = sink.vec::<u8>(5).unwrap();
+            {
+                let mut denied = WideExpansion::with_budget(&spill_budget);
+                assert_eq!(add_words(&mut denied), Err(SpillExhausted));
+                assert_eq!(spill_budget.report().live_bytes, 0);
+                assert_eq!(h.committed(), direct_header + 8);
+            }
+            drop(blocker);
+
+            let mut sum = WideExpansion::with_budget(&spill_budget);
+            add_words(&mut sum).unwrap();
+            assert_eq!(h.committed(), direct_header + spill + 3);
+            assert_eq!(sum.cmp_zero(), reference.cmp_zero());
+            assert!(matches!(
+                values.try_reserve_exact(2, &mut sink),
+                Err(VolasError::Memory(_))
+            ));
+            values.try_reserve_exact(1, &mut sink).unwrap();
+            assert_eq!(h.committed(), direct_header + spill + 4);
+            assert_eq!(values.as_slice(), [1, 2, 3]);
+
+            drop(sum);
+            assert_eq!(h.committed(), direct_header + 4);
+            values.try_reserve_exact(2, &mut sink).unwrap();
+            assert_eq!(h.committed(), direct_header + 5);
+            drop(spill_budget);
+            assert_eq!(h.committed(), 5);
+            drop(values);
+            assert_eq!(h.committed(), 0);
+        }
+        scope.commit();
+    }
+
+    // 2. Funded-plan spill and ordinary growth competing under one tight cap.
+    let spill_header = WideSpillLayout::new().exact_bytes().unwrap();
     assert!(spill_header > 0);
 
     let h = BudgetLedgerHandle::with_cap((spill_header + spill + 7) as u64);
     let mut budget = h.open_budget();
     let mut scope = budget.scope();
     {
-        let mut sink = scope.sink("mixed storage");
-        let spill_budget = sink.admit_wide_spill().unwrap();
+        let mut plan = AllocPlan::empty();
+        let spill_tok = plan.output(WideSpillLayout::new()).unwrap();
+        let spill_budget = {
+            let funded = plan.fund(&mut scope, "spill", 1).unwrap();
+            funded.alloc(spill_tok).unwrap()
+        };
         assert_eq!(h.committed(), spill_header);
+        let mut sink = scope.sink("mixed storage");
         let mut values = sink.vec(3).unwrap();
         values
             .try_extend_from_slice(&[1u8, 2, 3], &mut sink)
@@ -303,29 +380,31 @@ fn admit_wide_spill_refuses_zero_cap_before_allocating() {
     }
     assert_eq!(zero_h.committed(), 0);
 
-    let header_bytes = wide_spill_bytes();
+    let header_bytes = DirectWideSpillLayout::new().exact_bytes().unwrap();
     assert!(header_bytes > 0);
 
-    let tight_h = BudgetLedgerHandle::with_cap((header_bytes - 1) as u64);
-    let mut tight = tight_h.open_budget();
+    let short_h = BudgetLedgerHandle::with_cap((header_bytes - 1) as u64);
+    let mut short = short_h.open_budget();
     {
-        let mut scope = tight.scope();
+        let mut scope = short.scope();
         let err = scope.sink("spill").admit_wide_spill().unwrap_err();
-        assert!(tight_h.is_explicit_cap_refusal(&err));
-        assert_eq!(tight_h.committed(), 0);
+        assert!(short_h.is_explicit_cap_refusal(&err));
+        assert_eq!(short_h.committed(), 0);
         scope.commit();
     }
+    assert_eq!(short_h.committed(), 0);
 
     let exact_h = BudgetLedgerHandle::with_cap(header_bytes as u64);
     let mut exact = exact_h.open_budget();
-    {
+    let spill = {
         let mut scope = exact.scope();
         let spill = scope.sink("spill").admit_wide_spill().unwrap();
-        assert_eq!(exact_h.committed(), header_bytes);
-        drop(spill);
-        assert_eq!(exact_h.committed(), 0);
         scope.commit();
-    }
+        spill
+    };
+    assert_eq!(exact_h.committed(), header_bytes);
+    drop(spill);
+    assert_eq!(exact_h.committed(), 0);
 }
 
 #[test]

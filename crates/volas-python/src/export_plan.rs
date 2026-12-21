@@ -150,13 +150,7 @@ impl ExportPlan {
         peak
     }
 
-    /// Admit the peak against the host under `role`, before any buffer exists;
-    /// then build by the plan.
-    pub(crate) fn admit(self, role: &'static str) -> PyResult<Build> {
-        self.admit_in(role, &volas_core::MemoryBudget::tracked())
-    }
-
-    /// Admit the same plan against the caller's export budget.
+    /// Admit the plan against the caller's export budget.
     pub(crate) fn admit_in(self, role: &'static str, budget: &volas_core::MemoryBudget) -> PyResult<Build> {
         let credit = crate::frame_budget::reserve_shared(budget, self.cells, self.peak(), role)?;
         let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
@@ -250,7 +244,7 @@ mod tests {
             let mut plan = ExportPlan::new(3);
             plan.hold(Buffer::Mask(3));
             plan.hold(Buffer::Values { cells: 3, itemsize: 8 });
-            let mut build = plan.admit("test cells").unwrap();
+            let mut build = plan.admit_in("test cells", &volas_core::MemoryBudget::tracked()).unwrap();
             // the listed mask, allocated
             let built = build.matrix(py, &mask, &[3]).unwrap();
             assert_eq!(built.len().unwrap(), 3);
@@ -266,11 +260,11 @@ mod tests {
             // a listed buffer left unbuilt is refused
             let mut plan = ExportPlan::new(1);
             plan.hold(Buffer::Pointers(1));
-            assert!(plan.admit("test cells").unwrap().finish().unwrap_err().to_string().contains("never builds"));
+            assert!(plan.admit_in("test cells", &volas_core::MemoryBudget::tracked()).unwrap().finish().unwrap_err().to_string().contains("never builds"));
             // a plan past the host is refused before anything is built
             let mut plan = ExportPlan::new(1);
             plan.priced(Buffer::Objects(1), u128::MAX);
-            assert!(plan.admit("test cells").is_err());
+            assert!(plan.admit_in("test cells", &volas_core::MemoryBudget::tracked()).is_err());
         });
     }
 

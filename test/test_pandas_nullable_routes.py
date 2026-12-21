@@ -1,5 +1,6 @@
 """Admission and callbacks at the public pandas input entry points."""
 
+import math
 import textwrap
 
 import numpy as np
@@ -52,11 +53,12 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
                        "boolean": pd.arrays.BooleanArray}
             return classes[dtype](values, flags, copy=False)
 
-        # Under A.0, every Buffer/Bitmap Arc header and DataFrame directory is
-        # charged to the serving budget (a small O(1) constant <= 2048 bytes,
-        # independent of row count). Verify each route fits with only payload +
-        # constant header overhead (no O(rows) intermediate, no dense bitmap)
-        # and refuses at the exact rows + 1 boundary.
+        # Every Buffer/Bitmap Arc header, DataFrame directory, and ledger
+        # bookkeeping structure is charged to the serving budget (an O(1)
+        # constant independent of row count, verified across two cap sizes).
+        # Verify each route fits with only payload + constant header overhead
+        # (no O(rows) intermediate, no dense bitmap) and refuses at the exact
+        # rows + 1 boundary.
         routes = (
             ("dict-array", lambda array: {"v": array}, volas.DataFrame),
             ("dict-series", lambda array: {"v": pd.Series(array, copy=False)}, volas.DataFrame),
@@ -65,7 +67,7 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
         )
         raw_boundary = last_fitting_rows(0)
         for label, prepare, build in routes:
-            lo, hi = last_fitting_rows(2048), raw_boundary + 1
+            lo, hi = 0, raw_boundary + 1
             while lo + 1 < hi:
                 mid = (lo + hi) // 2
                 try:
@@ -76,7 +78,7 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
                     lo = mid
             rows = lo
             overhead = cap - output_bound(rows)
-            assert 0 <= overhead <= 2048, (label, dtype, rows, overhead, cap)
+            assert rows > 0 and overhead >= 0, (label, dtype, rows, overhead, cap)
             assert cap < output_bound(rows) + overhead + np.dtype(np.intp).itemsize * rows
             if bitmap and not missing:
                 assert cap < output_bound(rows) + overhead + ((rows + 63) // 64) * 8
@@ -98,9 +100,39 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
                     if not missing:
                         assert values[1] == array[1]
                 assert sample.isna().to_list() == ([False, missing, False] if n else [])
+            print(f"MEASURED {label} {cap} {rows} {overhead}")
     """)
-    code, stdout, stderr, rss, killed = run_capped(body, host_cap_library)
-    assert code == 0 and not killed, (code, stdout, stderr, rss)
+    # Choose two cap sizes separated by an exact multiple of one 64-row payload
+    # block so `rows2 - rows1` and `overhead1 == overhead2` hold with zero
+    # bitmap-boundary rounding. Scale pages with element width so 1-byte bool
+    # probes stay well inside `run_capped`'s 30 s timeout while still exercising
+    # tens of thousands of rows.
+    block_bytes = 64 * width + (8 if bitmap and missing else 0)
+    base_pages = max(8, 4 * width)
+    step_pages = block_bytes // math.gcd(block_bytes, 64)
+    delta_pages = step_pages
+    if delta_pages < base_pages:
+        delta_pages *= (base_pages + delta_pages - 1) // delta_pages
+    measured = []
+    for pages in (base_pages, base_pages + delta_pages):
+        code, stdout, stderr, rss, killed = run_capped(body, host_cap_library, pages=pages)
+        assert code == 0 and not killed, (code, stdout, stderr, rss)
+        by_route = {}
+        for line in stdout.splitlines():
+            if line.startswith("MEASURED "):
+                _, label, cap_s, rows_s, overhead_s = line.split()
+                by_route[label] = (int(cap_s), int(rows_s), int(overhead_s))
+        assert set(by_route) == {"dict-array", "dict-series", "from-pandas"}, by_route
+        measured.append(by_route)
+    small, large = measured
+    for label in ("dict-array", "dict-series", "from-pandas"):
+        cap1, rows1, overhead1 = small[label]
+        cap2, rows2, overhead2 = large[label]
+        delta_cap = cap2 - cap1
+        assert delta_cap % block_bytes == 0, (delta_cap, block_bytes)
+        delta_rows = (delta_cap // block_bytes) * 64
+        assert rows2 - rows1 == delta_rows, (label, dtype, rows1, rows2, delta_rows)
+        assert overhead1 == overhead2, (label, dtype, overhead1, overhead2)
 
 
 def test_frame_floor_refuses_before_reading_pandas_column_values(host_cap_library):

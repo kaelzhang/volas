@@ -151,13 +151,13 @@ fn slice_index_and_column_alloc_failures_return_memory_error_atomically() {
         Column::str(vec!["a".repeat(16); 128]),
     ];
     for col in &cols {
-        let (res, fired) = fail_alloc(1024, 0, || col.slice(0, col.len()));
+        let (res, fired) = fail_alloc(1024, 0, || col.slice_in_budget(0, col.len(), &mut volas_core::MemoryBudget::tracked()));
         assert!(fired && matches!(res, Err(VolasError::Memory(_))), "col={col:?} res={res:?}");
     }
     // Validity::try_slice and try_take_indices fail cleanly on bitmap word allocation NULL.
     let big_valid = Validity::from_valid_iter(8192, (0..8192).map(|i| i != 0)).unwrap();
     let col_null_bool = Column::bool_with(vec![true; 8192], big_valid).unwrap();
-    let (res, fired) = fail_alloc(1024, 1, || col_null_bool.slice(0, 8192));
+    let (res, fired) = fail_alloc(1024, 1, || col_null_bool.slice_in_budget(0, 8192, &mut volas_core::MemoryBudget::tracked()));
     assert!(fired && matches!(res, Err(VolasError::Memory(_))));
     let idx_all: Vec<usize> = (0..8192).collect();
     let (res, fired) = fail_alloc(1024, 0, || col_null_bool.take(&idx_all));
@@ -172,10 +172,10 @@ fn slice_index_and_column_alloc_failures_return_memory_error_atomically() {
     )
     .unwrap();
     for idx in [int_idx, dt_idx, str_idx] {
-        let (res, fired) = fail_alloc(1024, 0, || idx.try_slice(128, 256));
+        let (res, fired) = fail_alloc(1024, 0, || idx.try_slice_in_budget(128, 256, &mut volas_core::MemoryBudget::tracked()));
         assert!(fired && matches!(res, Err(VolasError::Memory(_))));
         let df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0; 256])], Some(idx)).unwrap();
-        let (res, fired) = fail_alloc(1024, 0, || df.slice_rows_in_budget(128, 256, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::unbounded()));
+        let (res, fired) = fail_alloc(1024, 0, || df.slice_rows_in_budget(128, 256, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::tracked()));
         assert!(fired && matches!(res, Err(VolasError::Memory(_))));
         assert_eq!(df.height(), 256);
     }

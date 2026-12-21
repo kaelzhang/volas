@@ -157,10 +157,11 @@ impl LiveFrame {
 
         // 3. Source generations in coordinate order
         let retained = self.retained_start()..self.origin + self.height();
-        let source_history = self.source.snapshot(retained);
+        let source_history = self.source.snapshot_in(retained, &mut sink)?;
         write_section(&mut out, TAG_SOURCE_GENERATIONS, &mut sink, |buf, ws| {
             encode_source_history(&source_history, buf, ws)
         })?;
+        drop(source_history);
 
         // 4. Retained lead columns in physical schema order
         drop(sink);
@@ -168,7 +169,7 @@ impl LiveFrame {
             Some(lead) if lead.len() > 0 => {
                 lead.export_ordered_in(self.frame.names(), &mut scope)?
             }
-            _ => Vec::new(),
+            _ => AdmittedVec::empty(),
         };
         let mut sink = scope.sink("live continuation envelope");
         write_section(&mut out, TAG_LEAD_COLUMNS, &mut sink, |buf, ws| {
@@ -235,7 +236,7 @@ impl LiveFrame {
         let leases = {
             let mut scope = budget.scope();
             data.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
 
         let expected_computed = validate_frame_binding(&data, frame_binding_bytes, budget)?;
@@ -276,17 +277,19 @@ impl LiveFrame {
             budget,
         )?;
         if coords.window.is_some() {
-            for (name, meta) in computed.iter_mut() {
-                if meta.reach.history.recursive()
-                    && meta.since < retained_start
-                    && meta.checkpoint.is_none()
-                    && meta.state.is_none()
-                    && meta.state_before_last.is_none()
-                    && meta.lost.is_none()
-                {
-                    meta.lost = Some(super::LostError::Core(VolasError::Value(format!(
-                        "cannot recompute '{name}' exactly: its history before row {retained_start} is missing"
-                    ))));
+            for name in data.names() {
+                if let Some(meta) = computed.get_mut(name.as_str()) {
+                    if meta.reach.history.recursive()
+                        && meta.since < retained_start
+                        && meta.checkpoint.is_none()
+                        && meta.state.is_none()
+                        && meta.state_before_last.is_none()
+                        && meta.lost.is_none()
+                    {
+                        meta.lost = Some(super::LostError::Core(VolasError::Value(format!(
+                            "cannot recompute '{name}' exactly: its history before row {retained_start} is missing"
+                        ))));
+                    }
                 }
             }
         }
@@ -304,7 +307,7 @@ impl LiveFrame {
         let mut live = Self {
             frame: data,
             forming: None,
-            computed,
+            computed: super::ComputedMap::from_map(computed),
             first_computed: None,
             origin: coords.origin,
             stale_by: if coords.stale_by_write {
@@ -315,8 +318,8 @@ impl LiveFrame {
             lead,
             source,
             window: coords.window.map(Box::new),
-            serving_leases: leases,
-            column_leases: volas_core::ServingLeases::default(),
+            serving_leases: super::LedgerLeases::from_one(budget.ledger().ledger_id(), leases),
+            column_leases: super::ColumnLeases::default(),
         };
         live.refresh_first_computed();
         super::namespace::validate_schema(&live)?;
@@ -510,7 +513,7 @@ fn encode_source_history(
     ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     write_u64(out, history.spans.len() as u64, ws)?;
-    for span in &history.spans {
+    for span in history.spans.as_slice() {
         write_u64(out, span.rows.start as u64, ws)?;
         write_u64(out, span.rows.end as u64, ws)?;
         for word in span.generation.words() {
@@ -521,13 +524,13 @@ fn encode_source_history(
 }
 
 fn encode_lead_columns(
-    entries: Vec<(String, Column)>,
+    entries: AdmittedVec<(String, Column)>,
     out: &mut AdmittedVec<u8>,
     ws: &mut AllocSink<'_, '_>,
 ) -> Result<()> {
     write_u64(out, entries.len() as u64, ws)?;
-    for (name, col) in entries {
-        write_str(out, &name, ws)?;
+    for (name, col) in entries.as_slice() {
+        write_str(out, name, ws)?;
         let mut col_bytes = ws.vec::<u8>(0)?;
         col.encode_record(&mut col_bytes, ws)?;
         write_u64(out, col_bytes.len() as u64, ws)?;

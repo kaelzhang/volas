@@ -736,7 +736,7 @@ mod tests {
             for i in [4, 21, 40] {
                 high[i] = [f64::NAN, f64::INFINITY, -f64::MAX][i % 3];
             }
-            let mut budget = volas_core::MemoryBudget::unbounded();
+            let mut budget = volas_core::MemoryBudget::tracked();
             let mut scope = budget.scope();
             let mut sink = scope.sink("candle test");
             let mut mem = CandleMem::new(&mut sink);
@@ -762,7 +762,7 @@ mod tests {
             let [o, h, l, c] = ohlc(n);
             for s in [BODY_LONG, BODY_DOJI, SHADOW_SHORT, SHADOW_LONG, NEAR] {
                 let r: Vec<f64> = (0..n).map(|i| range_at(s.range, &o, &h, &l, &c, i)).collect();
-                let mut budget = volas_core::MemoryBudget::unbounded();
+                let mut budget = volas_core::MemoryBudget::tracked();
                 let mut scope = budget.scope();
                 let mut sink = scope.sink("candle test");
                 let mut mem = CandleMem::new(&mut sink);
@@ -786,7 +786,7 @@ mod tests {
                 if n == 60 {
                     for start in [7, 13, 20] {
                         let tail = |x: &[f64]| x[start..].to_vec();
-                        let mut budget = volas_core::MemoryBudget::unbounded();
+                        let mut budget = volas_core::MemoryBudget::tracked();
                         let mut scope = budget.scope();
                         let mut sink = scope.sink("candle test");
                         let mut mem = CandleMem::new(&mut sink);
@@ -810,7 +810,7 @@ mod tests {
     fn a_missing_candle_reaches_only_the_bars_that_read_it() {
         let [o, h, l, c] = ohlc(80);
         let run = |o: &[f64], h: &[f64], l: &[f64], c: &[f64]| {
-            let mut budget = volas_core::MemoryBudget::unbounded();
+            let mut budget = volas_core::MemoryBudget::tracked();
             let mut scope = budget.scope();
             let mut sink = scope.sink("candle test");
             let mut mem = CandleMem::new(&mut sink);

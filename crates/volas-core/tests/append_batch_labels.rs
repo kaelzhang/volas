@@ -25,7 +25,7 @@ fn ordered_and_unordered_batches_replace_consecutive_resends() {
         // Repeated labels inside the incoming frame fail at its construction.
         for labels in [vec![2, 3, 4], vec![2, 1, 0], vec![2, 4, 3]] {
             let mut target = frame(&[8, 2], strings);
-            target.append(&frame(&labels, strings)).unwrap();
+            target.append_in_window(&frame(&labels, strings), 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
             let kept: Vec<i64> = [vec![8], labels.clone()].concat();
             assert!(target.index().label_eq(frame(&kept, strings).index()));
             let values: Vec<f64> = [vec![0.], (0..labels.len()).map(|i| i as f64).collect()].concat();
@@ -45,7 +45,7 @@ fn separated_duplicates_reject_the_whole_batch() {
         }
         let mut target = frame(&[8, 2], strings);
         let before = target.clone();
-        let err = target.append(&frame(&[4, 3, 8], strings)).unwrap_err();
+        let err = target.append_in_window(&frame(&[4, 3, 8], strings), 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
         assert!(err.to_string().contains("an earlier row has that label"), "{err}");
         assert!(target.equals(&before));
     }
@@ -60,7 +60,7 @@ fn conversion_errors_keep_their_priority_and_atomicity() {
         Some(Index::new(None, IndexKind::Int64(vec![2, 3].into())).unwrap()),
     ).unwrap();
     let before = target.clone();
-    let err = target.append(&rows).unwrap_err();
+    let err = target.append_in_window(&rows, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
     assert!(err.to_string().contains("not exactly representable"), "{err}");
     assert!(target.equals(&before));
 }

@@ -12,7 +12,9 @@ use arrow_array::{make_array, ArrayRef, OffsetSizeTrait};
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, Field, Fields};
-use volas_core::materialization::{AllocSink, BudgetScope};
+use volas_core::materialization::{
+    AdmittedVec, AllocLayout, AllocationOwner, BudgetScope, VecLayout,
+};
 use volas_core::{Column, Result, VolasError};
 
 use crate::align::{self, present, View};
@@ -58,9 +60,26 @@ pub(crate) enum SchemaKind {
     Values,
 }
 
+/// A validated readable `ArrayRef` paired with any admitted alignment/validation
+/// directory owners so their debits remain live until the array drops (`V-08`, `V-11`).
+pub(crate) struct ReadableArray {
+    array: ArrayRef,
+    _owners: Option<AdmittedVec<AllocationOwner>>,
+}
+
+impl std::ops::Deref for ReadableArray {
+    type Target = ArrayRef;
+
+    #[inline]
+    fn deref(&self) -> &ArrayRef {
+        &self.array
+    }
+}
+
 /// One column of Arrow data an import reads.
 pub(crate) struct Imported {
     inner: ImportedKind,
+    _owners: Option<AdmittedVec<AllocationOwner>>,
 }
 
 enum ImportedKind {
@@ -75,11 +94,11 @@ enum ImportedKind {
 
 impl Imported {
     pub(crate) fn from_readable(src: ArrayRef) -> Self {
-        Self { inner: ImportedKind::Readable(src) }
+        Self { inner: ImportedKind::Readable(src), _owners: None }
     }
 
     pub(crate) fn from_unaligned(data: ArrayData) -> Self {
-        Self { inner: ImportedKind::Unaligned { data } }
+        Self { inner: ImportedKind::Unaligned { data }, _owners: None }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -132,11 +151,19 @@ impl Imported {
     }
 
     /// Read in place, or realign the checked window on the serving ledger before validating it.
-    pub(crate) fn readable(&self, scope: &mut BudgetScope<'_>) -> Result<ArrayRef> {
+    pub(crate) fn readable(&self, scope: &mut BudgetScope<'_>) -> Result<ReadableArray> {
         match &self.inner {
-            ImportedKind::Readable(src) => Ok(src.clone()),
+            ImportedKind::Readable(src) => Ok(ReadableArray {
+                array: src.clone(),
+                _owners: None,
+            }),
             ImportedKind::Unaligned { data } => {
-                Ok(make_array(validate_array_data(align::realigned(data, scope)?)?))
+                let mut aligned = align::realigned(data, scope)?;
+                let validated = validate_array_data_into(aligned.data, &mut aligned.owners, scope)?;
+                Ok(ReadableArray {
+                    array: make_array(validated),
+                    _owners: Some(aligned.owners),
+                })
             }
         }
     }
@@ -670,26 +697,41 @@ fn string_views(a: &RawArray, n_buffers: usize, start: usize, end: usize) -> Res
 /// Admit a foreign `ArrayData`: check Arrow alignment and validate immediately
 /// when every buffer lies on Rust's required alignment, otherwise keep as
 /// unaligned until the admitted import copies its live slices.
-pub(crate) fn validate_imported(data: ArrayData) -> Result<Imported> {
+pub(crate) fn validate_imported(data: ArrayData, scope: &mut BudgetScope<'_>) -> Result<Imported> {
     match align::unborrowable(&data)? {
-        None => Ok(Imported::from_readable(make_array(validate_array_data(data)?))),
+        None => {
+            let mut owners = scope.sink("Arrow validation owners").vec::<AllocationOwner>(0)?;
+            let validated = validate_array_data_into(data, &mut owners, scope)?;
+            Ok(Imported {
+                inner: ImportedKind::Readable(make_array(validated)),
+                _owners: Some(owners),
+            })
+        }
         Some(_) => Ok(Imported::from_unaligned(data)),
     }
 }
 
-/// Check imported `ArrayData` in full once every buffer is borrowable in place.
-pub(crate) fn validate_array_data(data: ArrayData) -> Result<ArrayData> {
+/// Check imported `ArrayData` in full once every buffer is borrowable in place,
+/// funding any rebuilt child-data directory on `scope` (`V-11`).
+fn validate_array_data_into(
+    data: ArrayData,
+    owners: &mut AdmittedVec<AllocationOwner>,
+    scope: &mut BudgetScope<'_>,
+) -> Result<ArrayData> {
     let dtype = data.data_type();
     if matches!(dtype, DataType::Utf8 | DataType::LargeUtf8) && data.is_empty() {
         return Ok(ArrayData::new_empty(dtype));
     }
     if !data.child_data().is_empty() {
-        let children = data
-            .child_data()
-            .iter()
-            .cloned()
-            .map(validate_array_data)
-            .collect::<Result<Vec<_>>>()?;
+        let mut children = scope
+            .sink("Arrow validation children")
+            .vec::<ArrayData>(data.child_data().len())?;
+        for child in data.child_data() {
+            let validated = validate_array_data_into(child.clone(), owners, scope)?;
+            children.try_push(validated, &mut scope.sink("Arrow validation children"))?;
+        }
+        let (children, children_owner) = children.into_parts();
+        owners.try_push(children_owner, &mut scope.sink("Arrow validation owners"))?;
         return data.into_builder().child_data(children).build().map_err(arrow_error);
     }
     data.validate().map_err(arrow_error)?;
@@ -797,48 +839,44 @@ fn string_views_valid(data: &ArrayData) -> Result<()> {
     Ok(())
 }
 
+fn layout_vec_bytes<T>(cap: usize) -> u128 {
+    VecLayout::<T>::new(cap).exact_bytes().unwrap_or(u128::MAX)
+}
+
 /// Shared byte formula for owned Arrow `Fields` storage.
 fn schema_storage_bytes(width: usize, names: u128, type_bytes: u128) -> u128 {
-    use volas_core::materialization::vec_bytes;
-
     if width == 0 {
         return 0;
     }
-    let arc_header = vec_bytes::<usize>(2);
+    let arc_header = layout_vec_bytes::<usize>(2);
     arc_header
-        .saturating_add(vec_bytes::<Field>(width))
+        .saturating_add(layout_vec_bytes::<Field>(width))
         .saturating_add(arc_header.saturating_mul(width as u128))
-        .saturating_add(vec_bytes::<arrow_schema::FieldRef>(width))
+        .saturating_add(layout_vec_bytes::<arrow_schema::FieldRef>(width))
         .saturating_add(names)
         .saturating_add(type_bytes)
 }
 
 fn timezone_storage_bytes(zone: &str) -> u128 {
-    use volas_core::materialization::vec_bytes;
-
     if zone.is_empty() {
         0
     } else {
-        vec_bytes::<u8>(zone.len())
-            .saturating_add(vec_bytes::<usize>(3))
+        layout_vec_bytes::<u8>(zone.len())
+            .saturating_add(layout_vec_bytes::<usize>(3))
             .saturating_sub(1)
     }
 }
 
 fn dictionary_storage_bytes(child_bytes: u128) -> u128 {
-    use volas_core::materialization::vec_bytes;
-
-    vec_bytes::<DataType>(2).saturating_add(child_bytes)
+    layout_vec_bytes::<DataType>(2).saturating_add(child_bytes)
 }
 
 /// Byte estimate for the owned `Fields` built from a stream's `FFI_ArrowSchema`.
 pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> u128 {
-    use volas_core::materialization::vec_bytes;
-
     let width = schema.children().count();
     let names = schema
         .children()
-        .map(|child| vec_bytes::<u8>(child.name().map_or(0, str::len)))
+        .map(|child| layout_vec_bytes::<u8>(child.name().map_or(0, str::len)))
         .fold(0u128, u128::saturating_add);
     let type_bytes = schema
         .children()
@@ -849,13 +887,11 @@ pub(crate) fn stream_schema_storage(schema: &FFI_ArrowSchema) -> u128 {
 
 /// Byte estimate for the owned `Fields` of a materialized `arrow_schema::Schema`.
 pub(crate) fn arrow_schema_storage(schema: &arrow_schema::Schema) -> u128 {
-    use volas_core::materialization::vec_bytes;
-
     let width = schema.fields().len();
     let names = schema
         .fields()
         .iter()
-        .map(|field| vec_bytes::<u8>(field.name().len()))
+        .map(|field| layout_vec_bytes::<u8>(field.name().len()))
         .fold(0u128, u128::saturating_add);
     let type_bytes = schema
         .fields()
@@ -885,30 +921,29 @@ fn arrow_type_storage(dtype: &DataType) -> u128 {
     }
 }
 
-/// Build a stream schema's `Fields` funded from the caller's `sink`.
+/// Build a stream schema's `Fields` using a pre-funded `fields` vector.
 ///
 /// The caller must hold a reservation for [`stream_schema_storage`] on the same
-/// sink/scope across this call so the constructed `Field` names, `DataType`s,
+/// scope across this call so the constructed `Field` names, `DataType`s,
 /// and `Fields` `Arc` remain funded without a drop-before-publish gap.
-pub(crate) fn stream_fields_in(
+pub(crate) fn stream_fields_into(
     schema: &FFI_ArrowSchema,
-    sink: &mut AllocSink<'_, '_>,
+    mut fields: AdmittedVec<arrow_schema::FieldRef>,
 ) -> Result<Fields> {
-    let count = schema.children().count();
-    if count == 0 {
+    if fields.capacity() == 0 {
         return Ok(Fields::empty());
     }
-    let mut fields = sink
-        .with_role("Arrow schema fields")
-        .vec::<arrow_schema::FieldRef>(count)?;
     for child in schema.children() {
         let raw_name = child.name().unwrap_or("");
         let dtype = DataType::try_from(child).map_err(arrow_error)?;
-        fields.try_push(
-            std::sync::Arc::new(Field::new(raw_name, dtype, child.nullable())),
-            &mut sink.with_role("Arrow schema fields"),
-        )?;
+        fields.push_reserved(std::sync::Arc::new(Field::new(
+            raw_name,
+            dtype,
+            child.nullable(),
+        )));
     }
-    let (fields, _scratch_owner) = fields.into_parts();
-    Ok(fields.into())
+    let (fields, scratch_owner) = fields.into_parts();
+    let out: Fields = fields.into();
+    drop(scratch_owner);
+    Ok(out)
 }

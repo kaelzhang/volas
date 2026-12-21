@@ -30,7 +30,7 @@ fn assert_invalid_state<T>(result: volas_core::Result<T>, context: &str) {
 }
 
 fn assert_all_decode_paths_reject(codec: &IndicatorCodec, words: &[f64], ws: &mut AllocSink<'_, '_>, label: &str) {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut sink = scope.sink("indicator checkpoint");
     assert_invalid_state(codec.restore(words, &mut sink), &format!("{label}: restore"));
@@ -61,7 +61,7 @@ fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
         assert_eq!(&words[RESIDUAL_OFFSET..RESIDUAL_OFFSET + 3], &[0.0, 0.0, 0.0]);
 
         // Sanity-check: untampered checkpoint decodes cleanly on every path.
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("indicator checkpoint");
         assert!(codec.restore(&words, &mut sink).is_ok());

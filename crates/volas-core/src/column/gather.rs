@@ -18,20 +18,6 @@ impl Column {
         role: &'static str,
         sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Column> {
-        fn contiguous_range(mut rows: impl ExactSizeIterator<Item = usize>) -> Option<(usize, usize)> {
-            let len = rows.len();
-            let Some(first) = rows.next() else {
-                return Some((0, 0));
-            };
-            let mut expected = first.checked_add(1)?;
-            for row in rows {
-                if row != expected {
-                    return None;
-                }
-                expected = expected.checked_add(1)?;
-            }
-            Some((first, first + len))
-        }
         fn select<T: crate::Element>(
             rows: impl ExactSizeIterator<Item = usize> + Clone,
             values: &Buffer<T>,
@@ -39,13 +25,6 @@ impl Column {
             role: &'static str,
             sink: &mut crate::AllocSink<'_, '_>,
         ) -> Result<Buffer<T>> {
-            if spare == 0 && values.is_borrowed() && sink.remaining_credit().is_none() {
-                if let Some((start, end)) = contiguous_range(rows.clone()) {
-                    if let Some(view) = values.slice_borrowed_in(start, end, sink.scope_mut())? {
-                        return Ok(view);
-                    }
-                }
-            }
             let capacity = rows
                 .len()
                 .checked_add(spare)
@@ -104,10 +83,11 @@ impl Column {
         end: usize,
         spare: usize,
     ) -> Result<u128> {
+        use crate::materialization::{AllocLayout as _, ValidityLayout};
         let count = end - start;
         let payload = self.slice_payload_batch_bytes(start, end, spare)?;
         let validity = if self.has_missing() && !self.validity.has_inline_missing_prefix() {
-            crate::materialization::validity_bytes(count)
+            ValidityLayout::new(count).exact_bytes()?
         } else {
             0
         };
@@ -120,16 +100,16 @@ impl Column {
         end: usize,
         spare: usize,
     ) -> Result<u128> {
-        use crate::materialization::{buffer_bytes, utf8_buffer_bytes};
+        use crate::materialization::{AllocLayout as _, BufferLayout, Utf8BufferLayout, ValidityLayout};
         let count = end - start;
         let payload = match &self.data {
-            ColumnValues::F64(_) => buffer_bytes::<f64>(super::fold::reserved_capacity::<f64>(count, spare)),
-            ColumnValues::F32(_) => buffer_bytes::<f32>(super::fold::reserved_capacity::<f32>(count, spare)),
-            ColumnValues::Bool(_) => buffer_bytes::<bool>(super::fold::reserved_capacity::<bool>(count, spare)),
+            ColumnValues::F64(_) => BufferLayout::<f64>::new(super::fold::reserved_capacity::<f64>(count, spare)).exact_bytes()?,
+            ColumnValues::F32(_) => BufferLayout::<f32>::new(super::fold::reserved_capacity::<f32>(count, spare)).exact_bytes()?,
+            ColumnValues::Bool(_) => BufferLayout::<bool>::new(super::fold::reserved_capacity::<bool>(count, spare)).exact_bytes()?,
             ColumnValues::I64(_) | ColumnValues::Datetime(_) => {
-                buffer_bytes::<i64>(super::fold::reserved_capacity::<i64>(count, spare))
+                BufferLayout::<i64>::new(super::fold::reserved_capacity::<i64>(count, spare)).exact_bytes()?
             }
-            ColumnValues::I32(_) => buffer_bytes::<i32>(super::fold::reserved_capacity::<i32>(count, spare)),
+            ColumnValues::I32(_) => BufferLayout::<i32>::new(super::fold::reserved_capacity::<i32>(count, spare)).exact_bytes()?,
             ColumnValues::Str(v) => {
                 let val = &self.validity;
                 let size: u128 = (start..end)
@@ -138,11 +118,11 @@ impl Column {
                 let (row_cap, data_cap) = str_gather_capacities(count, size, spare, 0)?;
                 let data_cap = usize::try_from(data_cap)
                     .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
-                utf8_buffer_bytes(row_cap, data_cap)
+                Utf8BufferLayout::new(row_cap, data_cap).exact_bytes()?
             }
         };
         let validity = if self.has_missing() {
-            crate::materialization::validity_bytes(count)
+            ValidityLayout::new(count).exact_bytes()?
         } else {
             0
         };
@@ -164,31 +144,25 @@ impl Column {
     }
 
     fn slice_payload_batch_bytes(&self, start: usize, end: usize, spare: usize) -> Result<u128> {
-        use crate::materialization::{buffer_bytes, utf8_buffer_bytes};
+        use crate::materialization::{AllocLayout as _, BufferLayout, Utf8BufferLayout};
         let count = end - start;
         let float_cap = || {
             count
                 .checked_add(spare)
                 .ok_or_else(|| crate::materialization::capacity_overflow("buffer slice values"))
         };
-        Ok(match &self.data {
-            ColumnValues::F64(_) => buffer_bytes::<f64>(float_cap()?),
-            ColumnValues::F32(_) => buffer_bytes::<f32>(float_cap()?),
-            ColumnValues::Bool(_) => buffer_bytes::<bool>(count),
-            ColumnValues::I64(_) | ColumnValues::Datetime(_) => buffer_bytes::<i64>(count),
-            ColumnValues::I32(_) => buffer_bytes::<i32>(count),
+        match &self.data {
+            ColumnValues::F64(_) => BufferLayout::<f64>::new(float_cap()?).exact_bytes(),
+            ColumnValues::F32(_) => BufferLayout::<f32>::new(float_cap()?).exact_bytes(),
+            ColumnValues::Bool(_) => BufferLayout::<bool>::new(count).exact_bytes(),
+            ColumnValues::I64(_) | ColumnValues::Datetime(_) => BufferLayout::<i64>::new(count).exact_bytes(),
+            ColumnValues::I32(_) => BufferLayout::<i32>::new(count).exact_bytes(),
             ColumnValues::Str(v) => {
                 let bytes = usize::try_from(v.slice_payload_bytes(start, end))
                     .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
-                utf8_buffer_bytes(count, bytes)
+                Utf8BufferLayout::new(count, bytes).exact_bytes()
             }
-        })
-    }
-
-    /// A contiguous `[start, end)` slice (a fresh buffer, admitting and reserving fallibly).
-    #[doc(hidden)]
-    pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
-        self.slice_in_budget(start, end, &mut crate::MemoryBudget::unbounded())
+        }
     }
 
     #[doc(hidden)]
@@ -283,19 +257,10 @@ impl Column {
 
     /// Gather into the final buffers with room for rows the builder will append.
     pub(super) fn take_with_spare(&self, idx: &[usize], spare: usize, bytes: usize) -> Result<Column> {
-        self.gather(idx.iter().copied(), spare, bytes)
-    }
-
-    pub(crate) fn gather(
-        &self,
-        rows: impl ExactSizeIterator<Item = usize> + Clone,
-        spare: usize,
-        bytes: usize,
-    ) -> Result<Column> {
-        let mut budget = crate::MemoryBudget::unbounded();
+        let mut budget = crate::MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("column values");
-        let out = self.gather_with_spare_in(rows, spare, bytes, &mut sink)?;
+        let out = self.gather_with_spare_in(idx.iter().copied(), spare, bytes, &mut sink)?;
         drop(sink);
         scope.commit();
         Ok(out)
@@ -401,6 +366,7 @@ fn live_validity_batch_bytes(len: usize, spare: usize) -> Result<u128> {
     if crate::validity::words_for(total) <= 1 {
         Ok(crate::Bitmap::SHARED_BYTES as u128)
     } else {
-        Ok(crate::materialization::validity_bytes(total))
+        use crate::materialization::{AllocLayout as _, ValidityLayout};
+        ValidityLayout::new(total).exact_bytes()
     }
 }

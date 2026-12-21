@@ -37,7 +37,7 @@ fn obv_mismatches(mut check: impl FnMut(&[f64], &[f64])) {
 #[test]
 fn obv_typed_gap_preserves_last_observation() {
     let codec = obv_codec();
-    let mut ws_budget = MemoryBudget::unbounded();
+    let mut ws_budget = MemoryBudget::tracked();
     let mut scope = ws_budget.scope();
     let mut workspace = scope.sink("OBV extent test");
     let prefix = [Column::f64(REAL[..FROM].to_vec()), Column::f64(VOLUME[..FROM].to_vec())];
@@ -69,7 +69,7 @@ fn obv_typed_gap_preserves_last_observation() {
 #[test]
 fn typed_observation_rejects_unaligned_extents_before_reading_operands() {
     let codec = obv_codec();
-    let mut ws_budget = MemoryBudget::unbounded();
+    let mut ws_budget = MemoryBudget::tracked();
     let mut scope = ws_budget.scope();
     let mut workspace = scope.sink("OBV extent test");
     obv_mismatches(|real, volume| {
@@ -94,7 +94,7 @@ fn typed_observation_rejects_unaligned_extents_before_reading_operands() {
     let mut state = codec.start(0, &mut workspace).unwrap();
     let mut before = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut before).unwrap();
-    let one_na = Column::na_of(volas_core::DType::F64, 1).unwrap();
+    let one_na = Column::na_of_in_budget(volas_core::DType::F64, 1, &mut MemoryBudget::tracked()).unwrap();
     let one_val = Column::f64(vec![REAL[0]]);
     for col in [&one_na, &one_val] {
         assert!(matches!(

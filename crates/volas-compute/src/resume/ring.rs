@@ -423,6 +423,7 @@ pub(super) struct WindowGrowth {
     values: Option<RowValues>,
     auxiliary: Option<Auxiliary>,
     bytes: u128,
+    _resident_hold: Option<volas_core::materialization::MemoryReservation>,
 }
 
 impl WindowGrowth {
@@ -499,11 +500,18 @@ impl Window {
         &self, spec: WindowSpec, workspace: &mut AllocSink<'_, '_>, resident: u128,
     ) -> Result<Option<WindowGrowth>> {
         if spec.extent <= self.extent { return Ok(None); }
-        let _resident_hold = (resident > 0 && !self.rows._positions_owner.shares_ledger(workspace))
+        let resident_hold = (resident > 0 && !self.rows._positions_owner.shares_ledger(workspace))
             .then(|| workspace.reserve(self.extent.max(1), resident))
             .transpose()?;
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
-        let mut growth = WindowGrowth { extent: spec.extent, positions: None, values: None, auxiliary: None, bytes: 0 };
+        let mut growth = WindowGrowth {
+            extent: spec.extent,
+            positions: None,
+            values: None,
+            auxiliary: None,
+            bytes: 0,
+            _resident_hold: resident_hold,
+        };
         if spec.extent > self.rows.positions.capacity() {
             let (mut next, owner) = crate::buf::alloc_deque::<usize>(spec.extent, workspace)?;
             next.extend(self.rows.positions.iter().copied());
@@ -585,13 +593,22 @@ impl Window {
 
     pub(super) fn install_extent(&mut self, growth: Option<WindowGrowth>) {
         let Some(growth) = growth else { return; };
-        if let Some((positions, owner)) = growth.positions {
+        let WindowGrowth {
+            extent,
+            positions,
+            values,
+            auxiliary,
+            bytes: _,
+            _resident_hold,
+        } = growth;
+        if let Some((positions, owner)) = positions {
             self.rows.positions = positions;
             self.rows._positions_owner = owner;
         }
-        if let Some(values) = growth.values { self.rows.values = values; }
-        if let Some(auxiliary) = growth.auxiliary { self.auxiliary = auxiliary; }
-        self.extent = growth.extent;
+        if let Some(values) = values { self.rows.values = values; }
+        if let Some(auxiliary) = auxiliary { self.auxiliary = auxiliary; }
+        self.extent = extent;
+        drop(_resident_hold);
     }
 
     pub(super) fn storage_spec(&self, spec: WindowSpec) -> WindowSpec { spec.for_prefix(self.extent) }

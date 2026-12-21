@@ -21,7 +21,7 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
         Validity::from_valid_iter(10, [true, false, true, true, true, true, false, true, true, true]).unwrap(),
     )
     .unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut ws = scope.sink("resume parity");
     let kernels = [
@@ -38,7 +38,7 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
                     recursive_clock: clock,
                 };
                 let codec = IndicatorCodec::new(kernel.clone(), options).unwrap();
-                let batch = codec.column(&[&prices], volas_core::PhysicalRow(0), &mut MemoryBudget::unbounded()).unwrap();
+                let batch = codec.column(&[&prices], volas_core::PhysicalRow(0), &mut MemoryBudget::tracked()).unwrap();
                 for cut in [0, 3, 5, 7] {
                     let cap = codec
                         .prepare_capture(CaptureRequest {

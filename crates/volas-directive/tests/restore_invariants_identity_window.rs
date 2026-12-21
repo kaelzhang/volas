@@ -34,11 +34,10 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let handle = budget
-        .shared_handle()
-        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let cloned = data.clone();
+    let handle = budget.ledger();
     let committed = handle.committed();
-    let err = match LiveFrame::restore(data.clone(), record, budget) {
+    let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };

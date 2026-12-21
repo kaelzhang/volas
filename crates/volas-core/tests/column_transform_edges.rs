@@ -7,7 +7,7 @@ use volas_core::column::selection::{Keep, Replacement, Selection};
 fn select(source: &Column, condition: &[bool], replacement: Replacement<'_>) -> volas_core::Result<Column> {
     let values = Column::bool(condition.to_vec());
     Selection::new(source, Keep::Condition { values: &values, keep_on_true: true }, replacement)?
-        .execute(&mut volas_core::MemoryBudget::unbounded())
+        .execute(&mut volas_core::MemoryBudget::tracked())
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn floating_comparisons_keep_ieee_and_nullable_order_semantics() {
             Column::f64(b.to_vec()),
             Column::f32(b.map(|x| x as f32).to_vec()),
         ] {
-            assert_eq!(left.order_rows(&right).unwrap(), expected);
+            assert_eq!(left.order_rows_in_budget(&right, &mut volas_core::MemoryBudget::tracked()).unwrap().as_slice(), expected);
             for op in [
                 CmpOp::Eq,
                 CmpOp::Ne,
@@ -88,7 +88,7 @@ fn floating_comparisons_keep_ieee_and_nullable_order_semantics() {
                         CmpOp::Ge => x >= y,
                     })
                     .collect();
-                let out = left.compare(&right, op).unwrap();
+                let out = left.compare_in_budget((&right).into(), op, &mut volas_core::MemoryBudget::tracked()).unwrap();
                 assert_eq!(out.as_bool().unwrap(), want);
                 assert_eq!(out.null_count(), 0);
             }

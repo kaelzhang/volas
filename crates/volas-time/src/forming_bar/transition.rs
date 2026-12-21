@@ -3,21 +3,48 @@
 use std::borrow::Cow;
 
 use volas_core::dataframe::PreparedRowAppend;
+use volas_core::materialization::{AdmittedVec, AllocLayout, AllocPlan, AllocSink};
 use volas_core::{
-    DataFrame, InstantNs, MemoryBudget, Result, ServingLeases, SliceMode, Tz, VolasError,
+    Column, DataFrame, Index, InstantNs, MemoryBudget, Result, ServingLeases, SliceMode, Tz,
+    VolasError,
 };
 
 use crate::error::TimeError;
 use crate::fold_input::single_row_slice;
 use crate::fold_plan::{
-    check_column_i64, own_slice, own_slice_bytes, own_slice_parts_in, row_positions, CheckI64, ROLE,
+    check_column_i64, checked_add_bytes, own_slice, row_positions, CheckI64, FrameFoldError,
+    OwnSliceLayout, ROLE,
 };
 use crate::time_frame::require_datetime;
 
 use super::{
     check_tz_awareness, FoldOutcome, FormingBar, FormingState, RunningAggregate,
-    RunningAggregatePlan,
+    RunningAggregateLayout, RunningAggregateParts, RunningAggregatePlan,
 };
+
+struct StageNewPeriodLayout<'a, 'g, 's, 'c, 'd> {
+    slice: OwnSliceLayout<'s>,
+    aggregate: RunningAggregateLayout<'a, 'g, 's, 'c, 'd>,
+}
+
+impl AllocLayout for StageNewPeriodLayout<'_, '_, '_, '_, '_> {
+    type Output = (
+        (AdmittedVec<String>, AdmittedVec<Column>, Index),
+        std::result::Result<RunningAggregateParts, FrameFoldError>,
+    );
+
+    fn exact_bytes(&self) -> Result<u128> {
+        checked_add_bytes(self.slice.exact_bytes()?, self.aggregate.exact_bytes()?, ROLE)
+    }
+
+    fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+        let (bar_names, bar_cols, bar_index) = self.slice.allocate(sink)?;
+        let agg = self
+            .aggregate
+            .allocate_with_share(Some(bar_cols.as_slice()), sink)?;
+        Ok(((bar_names, bar_cols, bar_index), agg))
+    }
+}
 
 /// A proposed change to the retained fine rows.
 pub enum FormingEdit<'a> {
@@ -115,7 +142,7 @@ impl FormingBar {
                 let _held = {
                     let mut scope = budget.scope();
                     self.admit_in(&mut scope)?;
-                    scope.commit_leased()
+                    scope.commit_leased()?
                 };
                 let state = self.follow_state(before, after, empty_next, budget)?;
                 if let Some(after) = after.filter(|_| before.is_some()) {
@@ -129,7 +156,7 @@ impl FormingBar {
                     if let Some(state) = &state {
                         state.admit_in(&mut scope)?;
                     }
-                    scope.commit_leased()
+                    scope.commit_leased()?
                 };
                 self.transition_with_leases(state, None, false, leases)
             }
@@ -137,7 +164,7 @@ impl FormingBar {
                 let leases = {
                     let mut scope = budget.scope();
                     self.admit_in(&mut scope)?;
-                    scope.commit_leased()
+                    scope.commit_leased()?
                 };
                 let FormingState::Open { bars, aggregate, .. } = &mut self.state else {
                     return Err(VolasError::Value("cumulation period has no bars".into()).into());
@@ -203,7 +230,7 @@ impl FormingBar {
         let leases = {
             let mut scope = budget.scope();
             self.admit_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let raw = self.raw_bars_or_seed();
         let tz = raw.map_or_else(|| target_tz.clone(), |raw| raw.index().tz());
@@ -238,10 +265,10 @@ impl FormingBar {
             let FormingState::Open { bars, aggregate: Some(aggregate), .. } = &mut self.state else {
                 unreachable!("checked open aggregate");
             };
-            let next = aggregate.advance(borrowed, &self.spec, replace_fine, check, budget)?;
-            let row = next.current().try_clone_in_budget(budget)?;
             let plan = bars.index().admit_input(borrowed.index())?.row_plan(0, 0)?;
             let append = bars.prepare_row_append(borrowed, true, plan, budget)?;
+            let next = aggregate.advance(borrowed, &self.spec, replace_fine, check, budget)?;
+            let row = next.current().try_clone_in_budget(budget)?;
             return Ok(FormingTransition {
                 publication: Publication::Tail {
                     append,
@@ -288,9 +315,8 @@ impl FormingBar {
                 let mut next = bars.try_clone_in_budget(budget)?;
                 let replace_fine = Some(stamps[0]) == last_ts;
                 let aggregate = if let (1, Some(aggregate)) = (stamps.len(), aggregate) {
-                    let aggregate = aggregate.advance(&run, &self.spec, replace_fine, check, budget)?;
                     append_raw(&mut next, &run, budget)?;
-                    aggregate
+                    aggregate.advance(&run, &self.spec, replace_fine, check, budget)?
                 } else {
                     append_raw(&mut next, &run, budget)?;
                     RunningAggregate::new_in_budget(
@@ -308,23 +334,17 @@ impl FormingBar {
                     &self.spec,
                     budget,
                 )?;
-                let run_bytes = own_slice_bytes(&run, 0..run.height(), stamps);
-                let agg_bytes = plan.output_bytes(&self.spec);
-                let total_bytes = run_bytes.saturating_add(agg_bytes);
                 let mut scope = budget.scope();
                 let ((bar_names, bar_cols, bar_index), (agg_names, agg_cols, agg_index, checkpoint)) = {
-                    let mut sink = scope.pre_reserve(ROLE, run.width(), total_bytes)?;
-                    let (bar_names, bar_cols, bar_index) =
-                        own_slice_parts_in(&run, 0..run.height(), stamps, name, &tz, &mut sink)?;
-                    let agg = plan.execute_parts_in(
-                        &self.spec,
-                        name,
-                        &tz,
-                        Some(check),
-                        Some(bar_cols.as_slice()),
-                        &mut sink,
-                    ).map_err(VolasError::from)?;
-                    ((bar_names, bar_cols, bar_index), agg)
+                    let mut alloc_plan = AllocPlan::empty();
+                    let stage_tok = alloc_plan.output(StageNewPeriodLayout {
+                        slice: OwnSliceLayout::new(&run, 0..run.height(), stamps, name, &tz),
+                        aggregate: plan.into_layout(&self.spec, name, &tz, Some(check)),
+                    })?;
+                    let funded = alloc_plan.fund(&mut scope, ROLE, run.width())?;
+                    let (bar_parts, agg_res) = funded.alloc(stage_tok)?;
+                    let agg_parts = agg_res.map_err(VolasError::from)?;
+                    (bar_parts, agg_parts)
                 };
                 let bars = DataFrame::from_admitted_parts(bar_names, bar_cols, bar_index, &mut scope)?;
                 let aggregate = RunningAggregate::from_parts(
@@ -385,7 +405,7 @@ impl FormingBar {
         let _held = {
             let mut scope = budget.scope();
             self.admit_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let key = InstantNs(self.time_frame.period_start(timestamps[0], &tz)?);
         if rollover_only && closed.is_some_and(|closed| key <= closed) {

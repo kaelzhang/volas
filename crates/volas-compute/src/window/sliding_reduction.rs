@@ -5,7 +5,10 @@ use std::cmp::Ordering;
 
 use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use crate::raw::exact_average::Numerator;
-use volas_core::materialization::{AdmittedDeque, AdmittedVec, AllocSink};
+use volas_core::materialization::{
+    AdmittedDeque, AdmittedVec, AllocPlan, AllocSink, DequeLayout, FundedPlan, LayoutToken,
+    ScratchGuard, VecLayout,
+};
 use volas_core::{Column, DType, NanPolicy, Reduction, ReductionOptions, Result, Scalar, VolasError};
 use volas_numeric::exact::{Csum, SliceSum};
 use volas_numeric::moments::{Dispersion, FixedVariance};
@@ -28,47 +31,104 @@ struct Entry {
     y: f64,
 }
 
+type PairTokens = [LayoutToken<VecLayout<(f64, f64)>>; 2];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SlidingTokens {
+    rows: LayoutToken<DequeLayout<Entry>>,
+    extreme: Option<LayoutToken<DequeLayout<(usize, Scalar)>>>,
+    pair: Option<PairTokens>,
+    power: Option<[LayoutToken<VecLayout<f64>>; 2]>,
+}
+
+impl SlidingTokens {
+    pub(super) fn plan_scratch(
+        reduction: Reduction,
+        source: Option<&Column>,
+        active: usize,
+        plan: &mut AllocPlan,
+    ) -> Result<Self> {
+        let borrow = source.is_some_and(|col| SlidingReduction::can_borrow(reduction, col));
+        let rows = plan.scratch(DequeLayout::<Entry>::new(if borrow { 0 } else { active }))?;
+        let extreme = matches!(reduction, Reduction::Min | Reduction::Max)
+            .then(|| plan.scratch(DequeLayout::<(usize, Scalar)>::new(active)))
+            .transpose()?;
+        let direct_cap = active.min(super::moments::DIRECT_ROWS);
+        let pair = matches!(reduction, Reduction::Cov { .. } | Reduction::Corr)
+            .then(|| {
+                Ok::<_, VolasError>([
+                    plan.scratch(VecLayout::<(f64, f64)>::new(direct_cap))?,
+                    plan.scratch(VecLayout::<(f64, f64)>::new(direct_cap))?,
+                ])
+            })
+            .transpose()?;
+        let power = matches!(reduction, Reduction::Skew | Reduction::Kurt)
+            .then(|| {
+                Ok::<_, VolasError>([
+                    plan.scratch(VecLayout::<f64>::new(direct_cap))?,
+                    plan.scratch(VecLayout::<f64>::new(direct_cap))?,
+                ])
+            })
+            .transpose()?;
+        Ok(Self { rows, extreme, pair, power })
+    }
+
+    pub(super) fn release(&self, plan: &mut AllocPlan) {
+        plan.release_scratch(&self.rows);
+        if let Some(tok) = &self.extreme {
+            plan.release_scratch(tok);
+        }
+        if let Some([a, b]) = &self.pair {
+            plan.release_scratch(a);
+            plan.release_scratch(b);
+        }
+        if let Some([a, b]) = &self.power {
+            plan.release_scratch(a);
+            plan.release_scratch(b);
+        }
+    }
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "retain inline storage without an additional heap allocation"
 )]
-enum Accumulator<'a> {
+enum Accumulator<'f, 'a> {
     Integer(i128),
     Sum(SliceSum),
     Mean {
         narrow: Csum,
         exact: Numerator,
     },
-    Extreme(AdmittedDeque<(usize, Scalar)>),
+    Extreme(ScratchGuard<'f, AdmittedDeque<(usize, Scalar)>>),
     Variance(FixedVariance),
-    Pair(SlidingPairState<'a>, RefCell<DirectScratch<(f64, f64)>>),
-    Power(SlidingPowerState<'a>, RefCell<DirectScratch<f64>>),
+    Pair(SlidingPairState<'a>, RefCell<DirectScratch<'f, (f64, f64)>>),
+    Power(SlidingPowerState<'a>, RefCell<DirectScratch<'f, f64>>),
 }
 
-struct DirectScratch<T> {
-    values: AdmittedVec<T>,
-    normalized: AdmittedVec<T>,
+struct DirectScratch<'f, T> {
+    values: ScratchGuard<'f, AdmittedVec<T>>,
+    normalized: ScratchGuard<'f, AdmittedVec<T>>,
 }
 
-impl<T: Default> DirectScratch<T> {
-    fn new(window: usize, sink: &mut AllocSink<'_, '_>) -> Result<RefCell<Self>> {
-        let capacity = window.min(super::moments::DIRECT_ROWS);
-        let mut values = sink.vec::<T>(capacity)?;
-        let mut normalized = sink.vec::<T>(capacity)?;
+impl<'f, T: Default> DirectScratch<'f, T> {
+    fn new(
+        tokens: [LayoutToken<VecLayout<T>>; 2],
+        funded: &'f FundedPlan<'_, '_>,
+        aux_sink: &mut AllocSink<'_, '_>,
+    ) -> Result<RefCell<Self>> {
+        let mut values = funded.alloc_scratch(tokens[0])?;
+        let mut normalized = funded.alloc_scratch(tokens[1])?;
+        let capacity = values.capacity();
         for _ in 0..capacity {
-            values.try_push(T::default(), sink)?;
-            normalized.try_push(T::default(), sink)?;
+            values.try_push(T::default(), aux_sink)?;
+            normalized.try_push(T::default(), aux_sink)?;
         }
         Ok(RefCell::new(Self { values, normalized }))
     }
-
-    fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        sink.reclaim_scratch(self.values)?;
-        sink.reclaim_scratch(self.normalized)
-    }
 }
 
-pub(super) struct SlidingReduction<'a> {
+pub(super) struct SlidingReduction<'f, 'a> {
     reduction: Reduction,
     options: ReductionOptions,
     dtype: DType,
@@ -76,7 +136,7 @@ pub(super) struct SlidingReduction<'a> {
     result_dtype: DType,
     window: usize,
     borrowed: Option<(&'a Column, &'a [f64])>,
-    rows: AdmittedDeque<Entry>,
+    rows: ScratchGuard<'f, AdmittedDeque<Entry>>,
     active: usize,
     last: Option<usize>,
     inserted: usize,
@@ -86,10 +146,10 @@ pub(super) struct SlidingReduction<'a> {
     positive: usize,
     negative: usize,
     spill: &'a volas_numeric::SpillBudget,
-    accumulator: Accumulator<'a>,
+    accumulator: Accumulator<'f, 'a>,
 }
 
-impl<'a> SlidingReduction<'a> {
+impl<'f, 'a> SlidingReduction<'f, 'a> {
     pub(super) fn can_borrow(reduction: Reduction, source: &Column) -> bool {
         matches!(
             reduction,
@@ -97,43 +157,16 @@ impl<'a> SlidingReduction<'a> {
         ) && source.as_f64().is_some()
     }
 
-    pub(super) fn structural_bytes(reduction: Reduction, source: &Column, active: usize) -> u128 {
-        let deque_cap = |n: usize| if n == 0 { 0 } else { n.max(4).next_power_of_two() } as u128;
-        let rows = if Self::can_borrow(reduction, source) {
-            0
-        } else {
-            deque_cap(active).saturating_mul(size_of::<Entry>() as u128)
-        };
-        let acc = match reduction {
-            Reduction::Min | Reduction::Max => {
-                deque_cap(active).saturating_mul(size_of::<(usize, Scalar)>() as u128)
-            }
-            Reduction::Cov { .. } | Reduction::Corr => (active.min(super::moments::DIRECT_ROWS) as u128)
-                .saturating_mul(2 * size_of::<(f64, f64)>() as u128),
-            Reduction::Skew | Reduction::Kurt => (active.min(super::moments::DIRECT_ROWS) as u128)
-                .saturating_mul(2 * size_of::<f64>() as u128),
-            _ => 0,
-        };
-        rows.saturating_add(acc)
-    }
-
-    pub(super) fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        match self.accumulator {
-            Accumulator::Pair(_, scratch) => scratch.into_inner().reclaim_in(sink)?,
-            Accumulator::Power(_, scratch) => scratch.into_inner().reclaim_in(sink)?,
-            _ => {}
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub(super) fn new_funded(
         reduction: Reduction,
         options: ReductionOptions,
         dtype: DType,
         other: Option<DType>,
         window: usize,
-        sink: &mut AllocSink<'_, '_>,
+        tokens: SlidingTokens,
+        funded: &'f FundedPlan<'_, '_>,
+        aux_sink: &mut AllocSink<'_, '_>,
         spill: &'a volas_numeric::SpillBudget,
         source: Option<&'a Column>,
     ) -> Result<Self> {
@@ -166,7 +199,7 @@ impl<'a> SlidingReduction<'a> {
         let borrowed = source
             .filter(|col| Self::can_borrow(reduction, col))
             .and_then(|col| col.as_f64().map(|data| (col, data)));
-        let rows = sink.deque(if borrowed.is_none() { window } else { 0 })?;
+        let rows = funded.alloc_scratch(tokens.rows)?;
         let accumulator = match reduction {
             Reduction::Sum if integer(dtype) => Accumulator::Integer(0),
             Reduction::Sum => Accumulator::Sum(SliceSum::default()),
@@ -174,16 +207,16 @@ impl<'a> SlidingReduction<'a> {
                 narrow: Csum::default(),
                 exact: Numerator::default(),
             },
-            Reduction::Min | Reduction::Max => {
-                Accumulator::Extreme(sink.deque(window)?)
-            }
+            Reduction::Min | Reduction::Max => Accumulator::Extreme(
+                funded.alloc_scratch(tokens.extreme.expect("extreme deque token"))?,
+            ),
             Reduction::Cov { .. } | Reduction::Corr => Accumulator::Pair(
                 SlidingPairState::with_budget(spill),
-                DirectScratch::new(window, sink)?,
+                DirectScratch::new(tokens.pair.expect("pair scratch tokens"), funded, aux_sink)?,
             ),
             Reduction::Skew | Reduction::Kurt => Accumulator::Power(
                 SlidingPowerState::with_budget(spill),
-                DirectScratch::new(window, sink)?,
+                DirectScratch::new(tokens.power.expect("power scratch tokens"), funded, aux_sink)?,
             ),
             _ => Accumulator::Variance(FixedVariance::new()),
         };
@@ -327,7 +360,7 @@ impl<'a> SlidingReduction<'a> {
     fn update(&mut self, entry: Entry, entering: bool, sink: &mut AllocSink<'_, '_>) -> Result<()> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-        fn update(this: &mut SlidingReduction<'_>, entry: Entry, entering: bool, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        fn update(this: &mut SlidingReduction<'_, '_>, entry: Entry, entering: bool, sink: &mut AllocSink<'_, '_>) -> Result<()> {
             let count = |n: &mut usize| if entering { *n += 1 } else { *n -= 1 };
             match entry.class {
                 JointCellFact::Na => { count(&mut this.gaps); return Ok(()); }
@@ -398,7 +431,7 @@ impl<'a> SlidingReduction<'a> {
     pub(super) fn current(&self, sink: &AllocSink<'_, '_>) -> Result<Scalar> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-        fn current(this: &SlidingReduction<'_>, sink: &AllocSink<'_, '_>) -> Result<Scalar> {
+        fn current(this: &SlidingReduction<'_, '_>, sink: &AllocSink<'_, '_>) -> Result<Scalar> {
             let mathematical = this.reduction.minimum_observations();
             if let Some(value) = volas_core::column::reduce::reduction_special(
                 this.result_dtype, this.present, this.gaps != 0, this.nans != 0, this.options, mathematical,
@@ -581,16 +614,24 @@ mod tests {
 
     #[test]
     fn exact_integer_min_and_sum_remove_the_original_scalar() {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
+        let ledger = budget.ledger();
         let mut scope = budget.scope();
-        let mut sink = scope.sink("sliding test workspace");
+        let mut aux_budget = ledger.open_budget();
+        let mut aux_scope = aux_budget.scope();
+        let mut sink = aux_scope.sink("sliding test workspace");
         let spill = sink.admit_wide_spill().unwrap();
         let options = ReductionOptions::default();
         let large = SlidingObservation::Single(Scalar::I64((1 << 54) + 1));
         let next = SlidingObservation::Single(Scalar::I64((1 << 54) + 2));
-        let mut min =
-            SlidingReduction::new(Reduction::Min, options, DType::I64, None, 2, &mut sink, &spill, None)
-                .unwrap();
+
+        let mut min_plan = AllocPlan::empty();
+        let min_tokens = SlidingTokens::plan_scratch(Reduction::Min, None, 2, &mut min_plan).unwrap();
+        let min_funded = min_plan.fund(&mut scope, "sliding test workspace", 2).unwrap();
+        let mut min = SlidingReduction::new_funded(
+            Reduction::Min, options, DType::I64, None, 2, min_tokens, &min_funded, &mut sink, &spill, None,
+        )
+        .unwrap();
         min.insert(1, large, &mut sink).unwrap();
         min.insert(2, next, &mut sink).unwrap();
         assert_eq!(min.current(&sink).unwrap(), left(large));
@@ -598,9 +639,16 @@ mod tests {
         assert_eq!(min.current(&sink).unwrap(), left(large));
         min.remove(1, large, &mut sink).unwrap();
         assert_eq!(min.current(&sink).unwrap(), left(next));
-        let mut sum =
-            SlidingReduction::new(Reduction::Sum, options, DType::I64, None, 2, &mut sink, &spill, None)
-                .unwrap();
+        drop(min);
+        drop(min_funded);
+
+        let mut sum_plan = AllocPlan::empty();
+        let sum_tokens = SlidingTokens::plan_scratch(Reduction::Sum, None, 2, &mut sum_plan).unwrap();
+        let sum_funded = sum_plan.fund(&mut scope, "sliding test workspace", 2).unwrap();
+        let mut sum = SlidingReduction::new_funded(
+            Reduction::Sum, options, DType::I64, None, 2, sum_tokens, &sum_funded, &mut sink, &spill, None,
+        )
+        .unwrap();
         sum.insert(1, large, &mut sink).unwrap();
         sum.insert(2, next, &mut sink).unwrap();
         assert_eq!(sum.current(&sink).unwrap(), Scalar::I64((1 << 55) + 3));
@@ -610,20 +658,28 @@ mod tests {
 
     #[test]
     fn pair_admission_raises_only_for_joint_observations_and_rejects_wrong_removal() {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
+        let ledger = budget.ledger();
         let mut scope = budget.scope();
-        let mut sink = scope.sink("sliding test workspace");
+        let mut aux_budget = ledger.open_budget();
+        let mut aux_scope = aux_budget.scope();
+        let mut sink = aux_scope.sink("sliding test workspace");
         let spill = sink.admit_wide_spill().unwrap();
         let options = ReductionOptions {
             nan_policy: NanPolicy::Raise,
             ..ReductionOptions::default()
         };
-        let mut cov = SlidingReduction::new(
+        let mut plan = AllocPlan::empty();
+        let tokens = SlidingTokens::plan_scratch(Reduction::Cov { ddof: 1 }, None, 3, &mut plan).unwrap();
+        let funded = plan.fund(&mut scope, "sliding test workspace", 3).unwrap();
+        let mut cov = SlidingReduction::new_funded(
             Reduction::Cov { ddof: 1 },
             options,
             DType::F64,
             Some(DType::F64),
             3,
+            tokens,
+            &funded,
             &mut sink,
             &spill,
             None,
@@ -647,18 +703,26 @@ mod tests {
     #[test]
     fn pair_and_power_respect_spill_budget() {
         let window = super::super::moments::DIRECT_ROWS + 4;
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
+        let ledger = budget.ledger();
         let mut scope = budget.scope();
-        let mut sink = scope.sink("tight spill workspace");
+        let mut aux_budget = ledger.open_budget();
+        let mut aux_scope = aux_budget.scope();
+        let mut sink = aux_scope.sink("tight spill workspace");
         let zero_spill = volas_numeric::SpillBudget::new(0);
         let options = ReductionOptions::default();
 
-        let mut corr = SlidingReduction::new(
+        let mut corr_plan = AllocPlan::empty();
+        let corr_tokens = SlidingTokens::plan_scratch(Reduction::Corr, None, window, &mut corr_plan).unwrap();
+        let corr_funded = corr_plan.fund(&mut scope, "tight spill workspace", window).unwrap();
+        let mut corr = SlidingReduction::new_funded(
             Reduction::Corr,
             options,
             DType::F64,
             Some(DType::F64),
             window,
+            corr_tokens,
+            &corr_funded,
             &mut sink,
             &zero_spill,
             None,
@@ -679,13 +743,20 @@ mod tests {
             matches!(pair_err, Some(VolasError::Memory(_))),
             "expected Memory error for Pair with zero spill budget, got {pair_err:?}"
         );
+        drop(corr);
+        drop(corr_funded);
 
-        let mut kurt = SlidingReduction::new(
+        let mut kurt_plan = AllocPlan::empty();
+        let kurt_tokens = SlidingTokens::plan_scratch(Reduction::Kurt, None, window, &mut kurt_plan).unwrap();
+        let kurt_funded = kurt_plan.fund(&mut scope, "tight spill workspace", window).unwrap();
+        let mut kurt = SlidingReduction::new_funded(
             Reduction::Kurt,
             options,
             DType::F64,
             None,
             window,
+            kurt_tokens,
+            &kurt_funded,
             &mut sink,
             &zero_spill,
             None,

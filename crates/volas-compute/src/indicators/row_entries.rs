@@ -193,7 +193,7 @@ pub fn ichimoku(
                 _ => senkou_b,
             };
             let lookback = warmup(period).saturating_add(kijun);
-            batch::evaluate_with_support([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], sink| {
+            batch::evaluate_with_support_admitted([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], sink| {
                 // These two lines do not use the close.
                 raw::ichimoku_in(high, low, high, tenkan, kijun, senkou_b, line, false, sink)
             })
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn increase_raise_keeps_exact_i64_and_reports_origin() {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let raise_obs = IndicatorOptions {
             nan_policy: NanPolicy::Raise,
             window_clock: Clock::Observations,

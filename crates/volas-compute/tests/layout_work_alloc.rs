@@ -129,7 +129,7 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
     let output = output.unwrap();
     assert!(measured <= u128::from(high) + 512, "measured {measured} > high {high} + 512");
     for (original, column) in frame.columns().iter().zip(output.columns()) {
-        let standalone = request.run(original, None, &mut MemoryBudget::unbounded()).unwrap();
+        let standalone = request.run(original, None, &mut MemoryBudget::tracked()).unwrap();
         assert!((0..frame.height()).all(|i| column.is_valid(i) == standalone.is_valid(i)));
         let expected = (0..frame.height()).map(|i| {
             if standalone.is_valid(i) { standalone.get_f64(i) } else { f64::NAN }

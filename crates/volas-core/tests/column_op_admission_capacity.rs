@@ -2,11 +2,16 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::{measure, measure_peak};
-use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes};
+use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout, ValidityLayout, VecLayout};
 use volas_core::{
-    BudgetLedgerHandle, CastTarget, Column, ColumnView, DType, DataFrame, MemoryBudget, Tz,
-    VolasError,
+    BudgetLedgerHandle, CastTarget, Column, ColumnView, DType, DataFrame, Element, MemoryBudget,
+    Tz, VolasError,
 };
+
+fn buffer_bytes<T: Element>(n: usize) -> u128 { BufferLayout::<T>::new(n).exact_bytes().unwrap() }
+fn utf8_buffer_bytes(rows: usize, payload: usize) -> u128 { Utf8BufferLayout::new(rows, payload).exact_bytes().unwrap() }
+fn validity_bytes(n: usize) -> u128 { ValidityLayout::new(n).exact_bytes().unwrap() }
+fn vec_bytes<T>(n: usize) -> u128 { VecLayout::<T>::new(n).exact_bytes().unwrap() }
 
 /// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
 /// included (64 KiB) — so far above the few bytes of bookkeeping beside it
@@ -130,7 +135,7 @@ fn every_kind() -> Vec<(&'static str, Column)> {
         ("dense bool", Column::bool((0..ROWS).map(|i| i % 3 == 0).collect())),
         ("datetime", { let values: Vec<_> = (0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect(); let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
         ("dense datetime", Column::datetime((0..ROWS as i64).map(|i| i * 1_000_000_007).collect()).unwrap()),
-        ("str", Column::str_from_options((0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))))),
+        ("str", Column::str_from_options_in_budget((0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))), &mut MemoryBudget::tracked()).unwrap()),
         ("dense str", Column::str((0..ROWS).map(|i| format!("cell-{}", i % 97)).collect())),
     ]
 }
@@ -163,7 +168,7 @@ fn a_cast_admits_its_plan_for_every_source_and_target() {
         CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc },
     ];
     let mut kinds = every_kind();
-    kinds.push(("numeric str", Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| (i as i64 - 2000).to_string())))));
+    kinds.push(("numeric str", Column::str_from_options_in_budget((0..ROWS).map(|i| (i != 3).then(|| (i as i64 - 2000).to_string())), &mut MemoryBudget::tracked()).unwrap()));
     kinds.push(("dense numeric str", Column::str((0..ROWS).map(|i| (i as i64 - 2000).to_string()).collect())));
     for (kind, col) in kinds {
         for target in targets {
@@ -172,7 +177,7 @@ fn a_cast_admits_its_plan_for_every_source_and_target() {
         }
     }
     // Text parses to datetime (by an explicit format too); an epoch column scales by its unit.
-    let stamps = Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| format!("2024-01-{:02}", i % 28 + 1))));
+    let stamps = Column::str_from_options_in_budget((0..ROWS).map(|i| (i != 3).then(|| format!("2024-01-{:02}", i % 28 + 1))), &mut MemoryBudget::tracked()).unwrap();
     for target in [
         CastTarget::Datetime { unit: volas_core::datetime::EpochUnit::Nanoseconds },
         CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Nanoseconds, format: None, tz: &Tz::Utc },
@@ -201,12 +206,12 @@ fn an_explicit_format_parses_into_one_exact_buffer_inside_its_admission() {
     // The format parse writes each row into the admitted slot (no doubling
     // collect); a mismatching cell raises from inside the plan, and an
     // unparseable format holds nothing row-sized.
-    let stamps = Column::str_from_options((0..ROWS).map(|i| match i {
+    let stamps = Column::str_from_options_in_budget((0..ROWS).map(|i| match i {
         3 => None,
         5 => Some(" ".to_string()),
         7 => Some("NaT".to_string()),
         _ => Some(format!("2024/01/{:02}", i % 28 + 1)),
-    }));
+    }), &mut MemoryBudget::tracked()).unwrap();
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y/%m/%d"), tz: &Tz::Utc };
     let base_peak = (buffer_bytes::<i64>(ROWS) + validity_bytes(ROWS)) as u64;
     let short_h = BudgetLedgerHandle::with_cap(base_peak - 1);
@@ -226,7 +231,7 @@ fn a_replacement_counts_its_rows_then_admits_the_rewritten_column() {
     // Every third row matches; the written cell is present, then missing.
     for (kind, col) in every_kind() {
         for missing in [false, true] {
-            let cell = if missing { Column::na_of(col.dtype(), 1).unwrap() } else { col.take(&[6]).unwrap() };
+            let cell = if missing { Column::na_of_in_budget(col.dtype(), 1, &mut MemoryBudget::tracked()).unwrap() } else { col.take(&[6]).unwrap() };
             let hit = |i: usize| i % 3 == 1;
             let matched = (0..ROWS).filter(|&i| hit(i)).count();
             let peak = match col.view() {
@@ -264,6 +269,7 @@ fn a_replacement_counts_its_rows_then_admits_the_rewritten_column() {
         let mut scope = admitted.scope();
         col.admit_storage_in(&mut scope).unwrap();
         scope.commit();
+        admitted_h.reset_peak();
         let before = admitted_h.report().committed_bytes;
         let (out, _, bytes) = measure(|| unmatched.run_in_budget(&mut admitted));
         let out = out.unwrap();
@@ -340,7 +346,7 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
 fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Seconds, format: None, tz: &Tz::Utc };
     let columns = [
-        Column::str_from_options((0..ROWS).map(|i| Some(format!("2024-01-{:02}", i % 28 + 1)))),
+        Column::str_from_options_in_budget((0..ROWS).map(|i| Some(format!("2024-01-{:02}", i % 28 + 1))), &mut MemoryBudget::tracked()).unwrap(),
         Column::i64((0..ROWS as i64).collect()),
         Column::i32((0..ROWS as i32).collect()),
         Column::f64(vec![1.5; ROWS]),
@@ -356,6 +362,7 @@ fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
             let mut scope = admitted.scope();
             col.admit_storage_in(&mut scope).unwrap();
             scope.commit();
+            admitted_h.reset_peak();
             let before = admitted_h.report().committed_bytes;
             let reused = col.astype_in_budget(target, &mut admitted).unwrap();
             assert_eq!(reused.storage_identity(), col.storage_identity());
@@ -377,7 +384,7 @@ fn an_ingestion_reads_zone_less_text_in_its_zone() {
     // Zone-less text is read in the target's zone; text with an offset, a
     // datetime and an epoch are absolute. Parsed with or without a format.
     let new_york = Tz::parse("America/New_York").unwrap();
-    let text = |cells: &[&str]| Column::str_from_options(cells.iter().map(|s| Some(s.to_string())).chain([None]));
+    let text = |cells: &[&str]| Column::str_from_options_in_budget(cells.iter().map(|s| Some(s.to_string())).chain([None]), &mut MemoryBudget::tracked()).unwrap();
     let (utc_930, hour) = (1_704_187_800_000_000_000i64, 3_600_000_000_000i64);
     let ingest = |format| CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: volas_core::datetime::EpochUnit::Nanoseconds, format, tz: &new_york };
     let parsed = text(&["2024-01-02 09:30", "2024-01-02 09:30+01:00", "", "NaT"]).astype(ingest(None)).unwrap();
@@ -422,7 +429,7 @@ fn unicode_extrema_admit_owned_text_and_typed_missing_values() {
     assert_eq!(selected.str_at(0), Some(text.as_str()));
 
     for dtype in [DType::Utf8, DType::Datetime] {
-        let source = Column::na_of(dtype, 1).unwrap();
+        let source = Column::na_of_in_budget(dtype, 1, &mut MemoryBudget::tracked()).unwrap();
         let tight_h = BudgetLedgerHandle::with_cap(0);
         let mut tight = tight_h.open_budget();
         assert!(matches!(source.reduce_extreme(true, options, &mut tight), Err(VolasError::Memory(_))));

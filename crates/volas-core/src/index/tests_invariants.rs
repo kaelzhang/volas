@@ -53,18 +53,30 @@ fn unique_unordered_integer_and_string_labels_are_valid() {
     assert!(frame(IndexKind::Str(["z", "a", "m"].into_iter().collect())).is_ok());
 }
 
+fn i64_labels(idx: &Index) -> Result<Vec<i64>> {
+    let mut b = crate::MemoryBudget::tracked();
+    let mut scope = b.scope();
+    let out = {
+        let mut sink = scope.sink("labels");
+        idx.to_i64_labels_in(&mut sink)
+    };
+    if out.is_ok() { scope.commit(); }
+    out.map(|v| v.as_slice().to_vec())
+}
+
 #[test]
 fn take_rechecks_labels_before_constructing_a_frame() {
+    let mut budget = crate::MemoryBudget::tracked();
     let datetime = frame(IndexKind::Datetime(vec![1, 2, 3].into(), Tz::Utc)).unwrap();
     let invalid = [&[1usize, 0][..], &[0, 0], &[9]];
     for positions in invalid {
-        assert!(datetime.index().take(positions).is_err());
-        assert!(datetime.take_in_budget(positions, &mut crate::MemoryBudget::tracked()).is_err());
+        assert!(datetime.index().take_in_budget(positions, &mut budget).is_err());
+        assert!(datetime.take_in_budget(positions, &mut budget).is_err());
     }
-    assert!(datetime.take_in_budget(&[0, 2], &mut crate::MemoryBudget::tracked()).unwrap().index().is_strict_datetime());
-    assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().take(&[0, 0]).is_err());
+    assert!(datetime.take_in_budget(&[0, 2], &mut budget).unwrap().index().is_strict_datetime());
+    assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().take_in_budget(&[0, 0], &mut budget).is_err());
     let string = Index::new(None, IndexKind::Str(["a", "b"].into_iter().collect())).unwrap();
-    assert!(string.take(&[0, 0]).is_err());
+    assert!(string.take_in_budget(&[0, 0], &mut budget).is_err());
 }
 
 #[test]
@@ -106,8 +118,8 @@ fn explicit_ranges_check_label_overflow() {
 #[test]
 fn range_extension_checks_overflow_without_mutating() {
     let mut index = Index::new(None, IndexKind::Range { start: i64::MAX, len: 1 }).unwrap();
-    assert_eq!(index.to_i64_labels().unwrap(), vec![i64::MAX]);
-    assert_eq!(index.to_column().unwrap().as_i64().unwrap(), &[i64::MAX]);
+    assert_eq!(i64_labels(&index).unwrap(), vec![i64::MAX]);
+    assert_eq!(index.to_column_in_budget(&mut crate::MemoryBudget::tracked()).unwrap().as_i64().unwrap(), &[i64::MAX]);
     let before = index.clone();
     assert!(index.extend(&Index::new(None, IndexKind::Range { start: 0, len: 1 }).unwrap()).is_err());
     assert_eq!(index, before);
@@ -116,15 +128,16 @@ fn range_extension_checks_overflow_without_mutating() {
 
 #[test]
 fn contiguous_slices_inherit_valid_labels_and_clamp_bounds() {
+    let mut budget = crate::MemoryBudget::tracked();
     let datetime = Index::new(None, IndexKind::Datetime(vec![1, 2, 3].into(), Tz::Utc)).unwrap();
-    assert_eq!(datetime.try_slice(usize::MAX, 0).unwrap().len(), 0);
-    assert_eq!(datetime.try_slice(0, usize::MAX).unwrap(), datetime);
-    assert!(datetime.try_slice(1, 0).unwrap().is_strict_datetime());
+    assert_eq!(datetime.try_slice_in_budget(usize::MAX, 0, &mut budget).unwrap().len(), 0);
+    assert_eq!(datetime.try_slice_in_budget(0, usize::MAX, &mut budget).unwrap(), datetime);
+    assert!(datetime.try_slice_in_budget(1, 0, &mut budget).unwrap().is_strict_datetime());
     let last = Index::new(None, IndexKind::Range { start: i64::MAX, len: 1 }).unwrap();
-    assert!(last.try_slice(1, 1).unwrap().is_empty());
-    assert!(last.try_slice(usize::MAX, 0).unwrap().is_empty());
+    assert!(last.try_slice_in_budget(1, 1, &mut budget).unwrap().is_empty());
+    assert!(last.try_slice_in_budget(usize::MAX, 0, &mut budget).unwrap().is_empty());
     let frame = frame(IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
-    assert!(frame.take_in_budget(&[usize::MAX, 0], &mut crate::MemoryBudget::tracked()).is_err());
+    assert!(frame.take_in_budget(&[usize::MAX, 0], &mut budget).is_err());
 }
 
 #[test]
@@ -190,7 +203,7 @@ fn zero_column_frame_rejects_unmaterializable_append_without_mutation() {
     let rows = DataFrame::new(vec![], vec![], Some(index)).unwrap();
     let mut target = DataFrame::new(vec![], vec![], Some(Index::new(None, IndexKind::Int64(vec![].into())).unwrap())).unwrap();
     let before = target.clone();
-    assert!(matches!(target.append(&rows), Err(VolasError::Memory(f)) if f.message.contains("integer index labels")));
+    assert!(matches!(target.append_in_window(&rows, 0, 0, &mut crate::MemoryBudget::tracked()), Err(VolasError::Memory(f)) if f.message.contains("integer index labels")));
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (0, 0));
 }
@@ -239,7 +252,7 @@ fn range_append_column_capacity_error_preserves_frame() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
     let before = target.clone();
-    let result = target.append(&rows);
+    let result = target.append_in_window(&rows, 0, 0, &mut crate::MemoryBudget::tracked());
     assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
@@ -268,16 +281,17 @@ fn every_storage_capacity_returns_error_without_publication() {
     // the target's row and these make as many rows as a frame holds: each column's
     // storage cannot grow to them
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
+    let mut budget = crate::MemoryBudget::tracked();
     let columns = [
         Column::f64(vec![1.]), Column::f32(vec![1.]), Column::i64(vec![1]),
         Column::i32(vec![1]), Column::bool(vec![true]), Column::str(vec!["x".into()]),
         Column::datetime(vec![1]).unwrap(), Column::i64_from_options([None]),
-        Column::bool_from_options([None]), Column::str_from_options([None]),
+        Column::bool_from_options([None]), Column::str_from_options_in_budget([None], &mut budget).unwrap(),
     ];
     for column in columns {
         let mut target = DataFrame::new(vec!["x".into()], vec![column], None).unwrap();
         let before = target.clone();
-        assert!(matches!(target.append(&rows), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
+        assert!(matches!(target.append_in_window(&rows, 0, 0, &mut budget), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
         assert!(target.equals(&before));
         assert!(target.index().ptr_eq(before.index()));
         assert_eq!(target.height(), target.index().len());
@@ -290,7 +304,7 @@ fn physical_column_extent_carries_positional_capacity() {
     let extent = column.extent();
     assert_eq!(extent.len(), 2);
     let index = Index::for_extent(extent);
-    assert_eq!(index.to_i64_labels().unwrap(), [0, 1]);
+    assert_eq!(i64_labels(&index).unwrap(), [0, 1]);
     let empty = Column::str(vec![]);
     assert!(Index::for_extent(empty.extent()).is_empty());
     assert!(Index::positional(usize::MAX).is_err());
@@ -332,7 +346,7 @@ fn unordered_index_and_selection_grow_progressively_past_initial_chunk() {
     assert_eq!(str_idx.order, LabelOrder::NONE);
 
     let positions: Vec<usize> = (0..n).step_by(2).chain((1..n).step_by(2)).collect();
-    let taken = Index::positional(n).unwrap().take(&positions).unwrap();
+    let taken = Index::positional(n).unwrap().take_in_budget(&positions, &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(taken.len(), n);
     assert_eq!(taken.order, LabelOrder::NONE);
 }

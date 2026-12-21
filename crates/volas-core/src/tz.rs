@@ -244,18 +244,6 @@ impl Tz {
         Ok(out)
     }
 
-    /// Localize an array using interval cursors, keeping fractions and NaT.
-    #[doc(hidden)]
-    pub fn localize_values(&self, values: &[i64], from: &Tz) -> Result<Vec<i64>> {
-        let mut budget = crate::MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("localized datetime values");
-        let out = self.localize_values_in(values, from, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        Ok(out.into_parts().0)
-    }
-
     /// Replace civil fields, keeping the side of a fold when the destination
     /// repeats. A gap still has no instant.
     #[doc(hidden)]

@@ -408,7 +408,7 @@ mod tests {
         let clock = Clock::Positions;
         let options = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
         let codec = IndicatorCodec::new(IndicatorKernel::Beta { period: 2 }, options).unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut storage = scope.sink("beta position jump");
 

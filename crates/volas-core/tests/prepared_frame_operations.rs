@@ -2,10 +2,22 @@
 
 mod support;
 
-use support::{assert_reclaimed, capped_budget, tracked_budget, unbounded_budget};
+use support::{assert_reclaimed, capped_budget, tracked_budget};
 use volas_core::{
-    CastTarget, Column, DType, DataFrame, DuplicateKeep, Index, IndexKind, Scalar, Tz, VolasError,
+    CastTarget, Column, DType, DataFrame, DuplicateKeep, Index, IndexKind, MemoryBudget, Scalar,
+    Tz, VolasError,
 };
+
+fn index_i64_labels(idx: &Index) -> Vec<i64> {
+    let mut budget = MemoryBudget::tracked();
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("test index labels");
+    let out = idx.to_i64_labels_in(&mut sink).unwrap();
+    let (vec, _owner) = out.into_parts();
+    drop(sink);
+    scope.commit();
+    vec
+}
 
 #[test]
 fn weak_index_observers_cannot_block_range_or_datetime_appends() {
@@ -53,14 +65,14 @@ fn a_plan_for_one_row_cannot_land_on_a_five_row_target() {
     ));
     assert_eq!(budget_h.committed(), 0);
     assert_eq!(wrong.height(), 5);
-    assert_eq!(wrong.index().to_i64_labels().unwrap(), [0, 1, 2, 3, 4]);
+    assert_eq!(index_i64_labels(wrong.index()), [0, 1, 2, 3, 4]);
     assert_eq!(wrong.columns()[0].as_i64().unwrap(), [1, 2, 3, 4, 5]);
 
     let mut staged = frame(vec![10], None);
     let (rows, leads, plan) = initial.plan_append_in_window(&incoming, 0, 0, &mut budget).unwrap();
     staged.prepare_row_append(&rows, leads, plan, &mut budget).unwrap().land();
     assert_eq!(staged.height(), 2);
-    assert_eq!(staged.index().to_i64_labels().unwrap(), [0, 1]);
+    assert_eq!(index_i64_labels(staged.index()), [0, 1]);
     assert_eq!(staged.columns()[0].as_i64().unwrap(), [10, 20]);
 }
 
@@ -80,14 +92,14 @@ fn a_compacted_target_still_checks_retained_label_overlap() {
         Err(VolasError::DuplicateIndexLabel { .. }),
     ));
     assert_eq!(budget_h.committed(), 0);
-    assert_eq!(overlapping.index().to_i64_labels().unwrap(), [10, 30]);
+    assert_eq!(index_i64_labels(overlapping.index()), [10, 30]);
     assert_eq!(overlapping.columns()[0].as_i64().unwrap(), [1, 3]);
 
     let (rows, leads, plan) = initial.plan_append_in_window(&incoming, 1, 1, &mut budget).unwrap();
     let mut suffix = labelled(vec![10, 20], vec![1, 2]);
     suffix.prepare_row_append(&rows, leads, plan, &mut budget).unwrap().land();
     assert_eq!(suffix.height(), 3);
-    assert_eq!(suffix.index().to_i64_labels().unwrap(), [10, 20, 30]);
+    assert_eq!(index_i64_labels(suffix.index()), [10, 20, 30]);
     assert_eq!(suffix.columns()[0].as_i64().unwrap(), [1, 2, 4]);
 }
 
@@ -106,11 +118,12 @@ fn upgraded_index_observers_keep_old_labels_during_refusal_and_landing() {
         let (tight_h, mut tight) = capped_budget(0);
         assert!(matches!(target.append_in_window(&incoming, 0, 0, &mut tight), Err(VolasError::Memory(_))));
         assert_eq!(tight_h.committed(), 0);
-        assert_eq!(target.index().to_i64_labels().unwrap(), old_labels);
-        target.append(&incoming).unwrap();
-        assert_eq!(target.index().to_i64_labels().unwrap(), expected);
+        assert_eq!(index_i64_labels(target.index()), old_labels);
+        let mut append_budget = MemoryBudget::tracked();
+        target.append_in_window(&incoming, 0, 0, &mut append_budget).unwrap();
+        assert_eq!(index_i64_labels(target.index()), expected);
         assert_eq!(target.columns()[0].as_i64().unwrap(), [1, 2, 3]);
-        assert_eq!(held.to_i64_labels().unwrap(), old_labels);
+        assert_eq!(index_i64_labels(&held), old_labels);
         assert!(!target.index().ptr_eq(&held));
         drop(held);
     }
@@ -132,7 +145,7 @@ fn staged_cells_bind_coordinates_and_refund_conversion_on_drop() {
 
     let mut candidate = frame.try_clone().unwrap();
     let staged = candidate.stage_cell_writes(&writes, &mut budget).unwrap();
-    assert_eq!(staged.frame().index().to_i64_labels().unwrap(), [0, 1, 2]);
+    assert_eq!(index_i64_labels(staged.frame().index()), [0, 1, 2]);
     staged.land();
     assert_eq!(candidate.columns()[0].as_f64().unwrap(), [8., 2., 9.]);
     assert_eq!(frame.columns()[0].as_f64().unwrap(), [1., 2., 3.]);
@@ -147,43 +160,49 @@ fn same_schema_rejects_mismatched_width_and_column_height() {
     )
     .unwrap();
 
-    let make_cols = |cols: Vec<Column>| {
-        let mut budget = unbounded_budget();
-        let mut scope = budget.scope();
-        let out = {
-            let mut sink = scope.sink("cols");
-            let mut v = sink.vec::<Column>(cols.len()).unwrap();
-            for c in cols {
-                v.try_push(c, &mut sink).unwrap();
-            }
-            v
-        };
-        scope.commit();
-        out
+    let make_cols = |cols: Vec<Column>, scope: &mut volas_core::BudgetScope<'_>| {
+        let mut sink = scope.sink("cols");
+        let mut v = sink.vec::<Column>(cols.len()).unwrap();
+        for c in cols {
+            v.try_push(c, &mut sink).unwrap();
+        }
+        v
     };
 
+    let (_h, mut budget) = tracked_budget();
     // Mismatched width (1 column for a 2-column schema) must fail with Shape.
-    let err_width = df
-        .same_schema_admitted(make_cols(vec![Column::i64(vec![1, 2, 3])]), df.index().clone())
-        .unwrap_err();
-    assert!(matches!(err_width, VolasError::Shape(_)), "{err_width:?}");
+    {
+        let mut scope = budget.scope();
+        let cols = make_cols(vec![Column::i64(vec![1, 2, 3])], &mut scope);
+        let err_width = df
+            .same_schema_admitted(cols, df.index().clone(), &mut scope)
+            .unwrap_err();
+        assert!(matches!(err_width, VolasError::Shape(_)), "{err_width:?}");
+    }
 
     // Mismatched column height (2 rows vs 3-row index) must fail with Shape.
-    let err_height = df
-        .same_schema_admitted(
-            make_cols(vec![Column::i64(vec![1, 2, 3]), Column::i64(vec![4, 5])]),
-            df.index().clone(),
-        )
-        .unwrap_err();
-    assert!(matches!(err_height, VolasError::Shape(_)), "{err_height:?}");
+    {
+        let mut scope = budget.scope();
+        let cols = make_cols(vec![Column::i64(vec![1, 2, 3]), Column::i64(vec![4, 5])], &mut scope);
+        let err_height = df
+            .same_schema_admitted(cols, df.index().clone(), &mut scope)
+            .unwrap_err();
+        assert!(matches!(err_height, VolasError::Shape(_)), "{err_height:?}");
+    }
 
     // Matching width and height succeeds and supports column lookup cleanly.
-    let ok = df
-        .same_schema_admitted(
-            make_cols(vec![Column::i64(vec![10, 20, 30]), Column::i64(vec![40, 50, 60])]),
-            df.index().clone(),
-        )
-        .unwrap();
+    let ok = {
+        let mut scope = budget.scope();
+        let cols = make_cols(
+            vec![Column::i64(vec![10, 20, 30]), Column::i64(vec![40, 50, 60])],
+            &mut scope,
+        );
+        let frame = df
+            .same_schema_admitted(cols, df.index().clone(), &mut scope)
+            .unwrap();
+        scope.commit();
+        frame
+    };
     assert_eq!(ok.column("b").unwrap().as_i64().unwrap(), [40, 50, 60]);
 }
 
@@ -283,9 +302,9 @@ fn derived_views_and_from_admitted_parts_refund_on_drop_while_source_lives() {
             names.try_push("price".into(), &mut sink).unwrap();
             names.try_push("volume".into(), &mut sink).unwrap();
             let mut cols = sink.vec::<Column>(2).unwrap();
-            cols.try_push(source.columns()[0].slice(0, 1).unwrap(), &mut sink)
+            cols.try_push(source.columns()[0].slice_in(0, 1, &mut sink).unwrap(), &mut sink)
                 .unwrap();
-            cols.try_push(source.columns()[1].slice(0, 1).unwrap(), &mut sink)
+            cols.try_push(source.columns()[1].slice_in(0, 1, &mut sink).unwrap(), &mut sink)
                 .unwrap();
             (names, cols)
         };
@@ -316,13 +335,17 @@ fn index_new_in_funds_from_passed_sink_and_reclaims_on_drop() {
     }
     assert_eq!(cap_h.committed(), 0);
 
-    // 2. Tracked pre-reserved sink funds index validation + storage without double-charging
-    //    and reclaims all committed bytes on drop.
-    let (track_h, mut track_b) = tracked_budget();
+    // 2. Bounded 4,096-byte sink funds index validation + storage without double-charging,
+    //    directly charges unordered integer-index validation, and reclaims on drop.
+    use volas_core::materialization::{AllocLayout, BufferLayout, HashSetLayout};
+    let buf_cost = BufferLayout::<i64>::new(4).exact_bytes().unwrap();
+    let expected_val_peak = HashSetLayout::<&i64>::new(3).exact_bytes().unwrap()
+        + HashSetLayout::<&i64>::new(7).exact_bytes().unwrap();
+    let (track_h, mut track_b) = capped_budget(4_096);
     let (dt_index, int_index) = {
         let mut scope = track_b.scope();
         let indexes = {
-            let mut sink = scope.pre_reserve("index new_in tracked", 4, 4096).unwrap();
+            let mut sink = scope.sink("index new_in bounded");
 
             let mut ts = sink.vec::<i64>(4).unwrap();
             ts.try_extend_from_slice(&[10, 20, 30, 40], &mut sink).unwrap();
@@ -333,13 +356,19 @@ fn index_new_in_funds_from_passed_sink_and_reclaims_on_drop() {
                 &mut sink,
             )
             .unwrap();
+            assert_eq!(track_h.committed(), buf_cost);
 
             let mut raw = sink.vec::<i64>(4).unwrap();
             raw.try_extend_from_slice(&[3, 1, 2, 0], &mut sink).unwrap();
             let raw_buf = sink.buffer(raw).unwrap();
-            let before_check_credit = sink.remaining_credit().unwrap();
+            assert_eq!(track_h.committed(), 2 * buf_cost);
+            track_h.reset_peak();
             let int_index = Index::new_in(None, IndexKind::Int64(raw_buf), &mut sink).unwrap();
-            assert!(sink.remaining_credit().unwrap() < before_check_credit);
+            assert_eq!(
+                track_h.report().peak_committed_bytes - 2 * buf_cost,
+                expected_val_peak,
+                "unordered integer-index validation must charge exact hash-set rehash peak"
+            );
 
             (dt_index, int_index)
         };
@@ -350,8 +379,80 @@ fn index_new_in_funds_from_passed_sink_and_reclaims_on_drop() {
     assert_eq!(dt_index.len(), 4);
     assert_eq!(dt_index.name(), Some("ts"));
     assert_eq!(int_index.len(), 4);
+    assert_eq!(track_h.committed(), 2 * buf_cost);
     let peak = track_h.report().peak_committed_bytes;
-    assert!(track_h.committed() > 0);
     drop((dt_index, int_index));
     assert_reclaimed(&track_h, peak);
+}
+
+#[test]
+fn scalar_write_rejects_oob_and_tracks_cow_without_raw_validity() {
+    // Critical regression test (V-01):
+    // - raw stage_scalar_validity / publish_scalar_validity symbols are deleted;
+    // - OOB col pos, OOB row, and wrong dtype fail cleanly without mutating;
+    // - shared column scalar writes debit the caller's ledger via sink-funded COW
+    //   and refuse under a 0-byte cap without untracked unshare().
+    let mut df = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::i64(vec![10, 20, 30, 40])],
+        None,
+    )
+    .unwrap();
+    let snapshot = df.try_clone().unwrap();
+
+    // OOB pos, OOB row, and wrong dtype fail cleanly.
+    let (check_h, mut check_b) = tracked_budget();
+    {
+        let mut scope = check_b.scope();
+        let mut sink = scope.sink("scalar check");
+        assert!(matches!(
+            df.write_admitted_scalar_at(1, 0, Scalar::I64(99), &mut sink),
+            Err(VolasError::Index(_))
+        ));
+        assert!(matches!(
+            df.write_admitted_scalar_at(0, 4, Scalar::I64(99), &mut sink),
+            Err(VolasError::Index(_))
+        ));
+        assert!(matches!(
+            df.write_admitted_scalar_at(0, 1, Scalar::F64(1.5), &mut sink),
+            Err(VolasError::DType(_))
+        ));
+    }
+    assert_eq!(check_h.committed(), 0);
+    assert_eq!(df.columns()[0].as_i64().unwrap(), [10, 20, 30, 40]);
+
+    // Shared column write under 0-byte cap refuses COW without mutating df or snapshot.
+    let (tight_h, mut tight_b) = capped_budget(0);
+    {
+        let mut scope = tight_b.scope();
+        let mut sink = scope.sink("scalar cow tight");
+        let err = df
+            .write_admitted_scalar_at(0, 1, Scalar::I64(99), &mut sink)
+            .unwrap_err();
+        assert!(tight_h.is_explicit_cap_refusal(&err), "got {err:?}");
+    }
+    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(df.columns()[0].as_i64().unwrap(), [10, 20, 30, 40]);
+    assert_eq!(snapshot.columns()[0].as_i64().unwrap(), [10, 20, 30, 40]);
+
+    // Shared column write on a tracked budget debits the COW copy on the caller ledger.
+    let (cow_h, mut cow_b) = tracked_budget();
+    {
+        let mut scope = cow_b.scope();
+        let mut sink = scope.sink("scalar cow tracked");
+        df.write_admitted_scalar_at(0, 1, Scalar::I64(99), &mut sink)
+            .unwrap();
+        df.write_admitted_scalar_at(0, 2, Scalar::NA(DType::I64), &mut sink)
+            .unwrap();
+        drop(sink);
+        scope.commit();
+    }
+    let cow_peak = cow_h.report().peak_committed_bytes;
+    assert!(cow_h.committed() > 0, "COW value + validity allocation must be debited");
+    assert_eq!(df.columns()[0].as_i64().unwrap()[1], 99);
+    assert!(!df.columns()[0].is_valid(2));
+    assert_eq!(snapshot.columns()[0].as_i64().unwrap(), [10, 20, 30, 40]);
+    assert!(snapshot.columns()[0].is_valid(2));
+    drop(df);
+    assert_reclaimed(&cow_h, cow_peak);
 }

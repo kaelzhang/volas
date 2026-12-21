@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn dense_wma_reads_every_row_and_recovers_when_a_nan_expires() {
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("weighted window");
         let values = crate::raw::indicators::wma_pass(&[2.0, f64::NAN, 4.0, 7.0], 2, &mut sink).unwrap();

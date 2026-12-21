@@ -33,7 +33,7 @@ fn gather_with_spare_uses_the_minimum_fixed_width_capacity() {
 
 #[test]
 fn forward_fill_keeps_an_unfilled_leading_string_mask() {
-    let column = Column::str_from_options([None, Some("é".into()), None]);
+    let column = Column::str_from_options_in_budget([None, Some("é".into()), None], &mut volas_core::MemoryBudget::tracked()).unwrap();
     // Four offsets, two copies of the two UTF-8 bytes and one validity word.
     let result = column.fill_dir(true).unwrap();
     assert_eq!(result.storage_bytes(), 4 * 8 + 4 + 8);
@@ -54,9 +54,11 @@ fn forward_fill_of_a_dense_column_charges_no_output_storage() {
         .unwrap();
     assert_eq!(zero_h.report().peak_committed_bytes, 0);
     assert_eq!(budgeted.storage_identity(), column.storage_identity());
+    let (ledger_calls, ledger_bytes) = allocation::measure_ledger();
     let (out, calls, bytes) = allocation::measure(|| column.fill_dir(true).unwrap());
     assert_eq!(out.storage_identity(), column.storage_identity());
-    assert_eq!((calls, bytes), (0, 0));
+    // M15/M19: unbudgeted `fill_dir` allocates exactly 1 tracked ledger and 0 output bytes.
+    assert_eq!((calls, bytes), (ledger_calls, ledger_bytes));
 }
 
 #[test]
@@ -69,7 +71,7 @@ fn a_dense_optional_integer_gather_keeps_its_dtype_and_has_no_mask() {
 
 #[test]
 fn a_string_gather_preserves_source_nulls_and_missing_positions() {
-    let source = Column::str_from_options([Some("é".into()), None]);
+    let source = Column::str_from_options_in_budget([Some("é".into()), None], &mut volas_core::MemoryBudget::tracked()).unwrap();
     let result = gather_positions(&source, &[Some(1), Some(0), None]).unwrap();
     assert_eq!(result.len(), 3);
     assert!(!result.is_valid(0));
@@ -114,6 +116,7 @@ fn same_dtype_casts_plan_zero_persistent_and_transient_storage() {
         let mut scope = budget.scope();
         col.admit_storage_in(&mut scope).unwrap();
         scope.commit();
+        budget_h.reset_peak();
         let before = budget_h.report().committed_bytes;
         let output = col.astype_in_budget(volas_core::CastTarget::DType(dtype), &mut budget).unwrap();
         assert_eq!(budget_h.report().committed_bytes, before);
@@ -126,7 +129,7 @@ fn same_dtype_casts_plan_zero_persistent_and_transient_storage() {
 fn a_dense_optional_gather_never_builds_a_validity_mask() {
     for source in [Column::bool(vec![false, true]), Column::i64(vec![11, 13])] {
         let result = gather_positions(&source, &[Some(1)]).unwrap();
-        let expected = source.slice(1, 2).unwrap();
+        let expected = source.slice_in_budget(1, 2, &mut volas_core::MemoryBudget::tracked()).unwrap();
         assert!(result.equals(&expected));
         assert_eq!(result.null_count(), 0);
         assert_eq!(result.storage_bytes(), expected.storage_bytes());

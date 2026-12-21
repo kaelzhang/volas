@@ -7,8 +7,11 @@
 
 mod support;
 
-use support::{assert_reclaimed, capped_budget, tracked_budget};
-use volas_core::{Column, DataFrame, DuplicateKeep, Index, IndexKind, VolasError};
+use support::{assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget};
+use volas_core::materialization::{
+    AllocLayout, AllocPlan, BufferLayout, ExternalLayout, Utf8BufferLayout,
+};
+use volas_core::{Column, DataFrame, DuplicateKeep, Index, IndexKind, StrBufferBuilder, Validity, VolasError};
 use volas_directive::live::{ContinuationIndexKind, LiveFrame, VisRow};
 
 #[test]
@@ -35,7 +38,12 @@ fn duplicate_keep_from_name_accepts_none() {
 
 #[test]
 fn arrow_text_export_runs_through_volas_arrow_and_refunds_budget() {
-    let col = Column::str_from_options([Some("alpha".into()), None, Some("beta".into())]);
+    let mut builder = StrBufferBuilder::try_with_total(3, 9).unwrap();
+    builder.push("alpha");
+    builder.push("");
+    builder.push("beta");
+    let validity = Validity::from_valid_iter(3, [true, false, true]).unwrap();
+    let col = Column::from_str_buffer(builder.finish(), validity).unwrap();
     let (handle, mut budget) = tracked_budget();
     let exported = volas_arrow::column_to_c_data_in(&col, &mut budget).unwrap();
     drop(exported);
@@ -93,7 +101,6 @@ fn visible_view_and_continuation_index_kind_replace_raw_offsets_and_tags() {
 
 #[test]
 fn multi_column_unary_transforms_enforce_shared_memory_budget() {
-    use volas_core::materialization::buffer_bytes;
     use volas_core::{ClipBound, RankMethod, UnaryOp};
 
     const ROWS: usize = 1024;
@@ -106,7 +113,7 @@ fn multi_column_unary_transforms_enforce_shared_memory_budget() {
     .unwrap();
 
     // Each column is >30% of the cap (cap fits 2 columns, not 4).
-    let per_col = buffer_bytes::<f64>(ROWS);
+    let per_col = BufferLayout::<f64>::new(ROWS).exact_bytes().unwrap();
     let tight_cap = (per_col * 2) as u64;
 
     let ops = [
@@ -184,4 +191,72 @@ fn python_ingress_and_html_hold_reservations_under_cap() {
 
     drop(prior);
     assert_reclaimed(&handle, 1536);
+}
+
+#[test]
+fn frame_budget_holds_pending_guard_mid_build() {
+    // Regression test for V-17(AR5): a pending column guard stays held on the
+    // shared ledger while the active column builds, so simultaneous peak
+    // `pending + active` is enforced without a TOCTOU drop gap.
+    const ROWS: usize = 256;
+    let col_bytes = BufferLayout::<f64>::new(ROWS).exact_bytes().unwrap();
+    let cap = (col_bytes * 2 - 1) as u64;
+    let (handle, mut budget) = capped_budget(cap);
+
+    let pending = {
+        let mut plan = AllocPlan::empty();
+        let tok = plan
+            .output(ExternalLayout::new(ROWS, col_bytes))
+            .unwrap();
+        let mut scope = budget.scope();
+        let funded = plan.fund(&mut scope, "frame input bytes", ROWS).unwrap();
+        let guard = funded.alloc(tok).unwrap();
+        drop(funded);
+        scope.commit();
+        guard
+    };
+    assert_eq!(handle.committed(), col_bytes);
+
+    // Building the active column while `pending` is held must refuse under 2x - 1.
+    {
+        let mut plan = AllocPlan::empty();
+        let _tok = plan.output(BufferLayout::<f64>::new(ROWS)).unwrap();
+        let mut scope = budget.scope();
+        let err = plan
+            .fund(&mut scope, "frame input bytes", ROWS)
+            .unwrap_err();
+        assert!(
+            matches!(err, VolasError::Memory(_)),
+            "expected Memory refusal while pending guard is held, got {err:?}"
+        );
+    }
+    assert_eq!(handle.committed(), col_bytes);
+    drop(pending);
+    assert_reclaimed(&handle, col_bytes);
+}
+
+#[test]
+fn planned_source_admit_cells_and_text_refuse_under_tight_cap() {
+    // Regression test for V-17(AR5): combined cell-hold + UTF-8 column build
+    // hits the exact cap boundary and rolls back to zero on refusal.
+    const ROWS: usize = 128;
+    const PAYLOAD: usize = 1024;
+    let held_slots = (ROWS * std::mem::size_of::<usize>()) as u128;
+    assert_exact_cap_boundary(|budget| {
+        let mut plan = AllocPlan::empty();
+        let held_tok = plan.scratch(ExternalLayout::new(ROWS, held_slots))?;
+        let text_tok = plan.output(Utf8BufferLayout::new(ROWS, PAYLOAD))?;
+        let mut scope = budget.scope();
+        let funded = plan.fund(&mut scope, "str values", ROWS)?;
+        let _held = funded.alloc_scratch(held_tok)?;
+        let mut builder = funded.alloc(text_tok)?;
+        for _ in 0..ROWS {
+            builder.push("abcdefgh")?;
+        }
+        let buf = builder.finish()?;
+        drop(_held);
+        drop(funded);
+        scope.commit();
+        Ok(buf)
+    });
 }

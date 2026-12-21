@@ -23,11 +23,11 @@ fn single_column_padding_checks_host_memory_in_both_append_routes() {
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let before = target.clone();
 
-    let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::unbounded()).unwrap_err();
+    let err = target.admit_data_rows_in_budget(&empty_cols, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 
-    let err = target.append(&empty_cols).unwrap_err();
+    let err = target.append_in_window(&empty_cols, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 }
@@ -45,7 +45,7 @@ fn joint_column_and_index_growth_admits_combined_bytes_against_host_memory() {
     .unwrap();
     let before = target.clone();
 
-    let err = target.append(&incoming).unwrap_err();
+    let err = target.append_in_window(&incoming, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.message.contains("physical memory")), "{err:?}");
     assert!(target.equals(&before));
 }
@@ -115,7 +115,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth() {
 #[test]
 fn empty_scatter_leaves_cells_unchanged() {
     let mut col = Column::i64(vec![1, 2, 3]);
-    col.scatter(&[], &Column::i64(vec![9])).unwrap();
+    col.scatter_in_budget(&[], &Column::i64(vec![9]), &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert_eq!(col.as_i64().unwrap(), &[1, 2, 3]);
 
 }
@@ -131,8 +131,8 @@ fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
     df.stage_cell_writes(&[
         CellWrite { col: 0, rows: vec![2], values: Column::i64(vec![99]) },
         CellWrite { col: 0, rows: vec![0], values: Column::i64_from_options([None]) },
-        CellWrite { col: 1, rows: vec![1], values: Column::str_from_options([None]) },
-    ], &mut volas_core::MemoryBudget::unbounded())
+        CellWrite { col: 1, rows: vec![1], values: Column::str_from_options_in_budget([None], &mut volas_core::MemoryBudget::tracked()).unwrap() },
+    ], &mut volas_core::MemoryBudget::tracked())
     .unwrap()
     .land();
     assert!(!df.column("i").unwrap().is_valid(0));
@@ -145,7 +145,7 @@ fn a_batch_can_write_missing_text_and_repeat_a_fixed_width_column() {
 fn appending_empty_positional_rows_leaves_the_height_unchanged() {
     let mut range_df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     let empty_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
-    range_df.append(&empty_range).unwrap();
+    range_df.append_in_window(&empty_range, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert_eq!(range_df.height(), 1);
 }
 
@@ -158,7 +158,7 @@ fn append_new_extends_a_negative_start_positional_index() {
     )
     .unwrap();
     let more_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut budget = volas_core::MemoryBudget::tracked();
     neg_range.append_new_with_budget(&more_range, &mut budget).unwrap();
     assert_eq!(neg_range.height(), 2);
 
@@ -178,7 +178,7 @@ fn appending_empty_explicit_integer_rows_leaves_the_height_unchanged() {
         Some(Index::new(None, IndexKind::Int64(vec![].into())).unwrap()),
     )
     .unwrap();
-    int_df.append(&empty_int).unwrap();
+    int_df.append_in_window(&empty_int, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert_eq!(int_df.height(), 1);
 
 }
@@ -204,7 +204,7 @@ fn omitted_integer_and_boolean_cells_are_padded_with_na() {
         None,
     ).unwrap();
     let narrow = DataFrame::new(vec!["value".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    frame.append(&narrow).unwrap();
+    frame.append_in_window(&narrow, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert_eq!(frame.columns()[1].dtype(), volas_core::DType::I64);
     assert_eq!(frame.columns()[2].dtype(), volas_core::DType::Bool);
     for column in [&frame.columns()[1], &frame.columns()[2]] {
@@ -213,5 +213,5 @@ fn omitted_integer_and_boolean_cells_are_padded_with_na() {
         assert_eq!(column.null_count(), 1);
     }
     let extra = DataFrame::new(vec!["extra".into()], vec![Column::bool(vec![false])], None).unwrap();
-    assert!(matches!(frame.append(&extra), Err(VolasError::Value(message)) if message.contains("NA-padded")));
+    assert!(matches!(frame.append_in_window(&extra, 0, 0, &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Value(message)) if message.contains("NA-padded")));
 }

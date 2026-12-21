@@ -18,8 +18,8 @@ pub enum MikeLine {
 pub(crate) fn mike_in(
     high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool,
     workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<Vec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return workspace.vec(0); }
     let start = n.saturating_sub(1).min(high.len());
     let complete = complete && (1..=high.len()).contains(&n);
     let (hh, ll) = match line {
@@ -44,25 +44,30 @@ fn mike_level(
     [high, low, close]: [&[f64]; 3], start: usize, complete: bool,
     extremes: impl Fn(usize) -> [f64; 2], weights: [f64; 5], line: MikeLine,
     workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let n = high.len();
-    let (mut out, _out_owner) = workspace.vec(n)?.into_parts();
-    out.resize(start.min(n), f64::NAN);
-    out.extend((start.min(n)..n).map(|i| {
+    let mut out = workspace.vec(n)?;
+    let prefix = start.min(n);
+    for _ in 0..prefix {
+        out.try_push(f64::NAN, workspace)?;
+    }
+    for i in prefix..n {
         let [a, b] = extremes(i);
         let values = [high[i], low[i], close[i], a, b];
-        if values.iter().all(|&value| value == 0.0) {
+        let val = if values.iter().all(|&value| value == 0.0) {
             let typical = (values[0] + values[1] + values[2]) / 3.0;
-            return match line {
+            match line {
                 MikeLine::WeakR => typical + (typical - b),
                 MikeLine::MidR => typical + (a - b),
                 MikeLine::WeakS => typical - (a - typical),
                 MikeLine::MidS => typical - (a - b),
                 MikeLine::StrongR | MikeLine::StrongS => unreachable!(),
-            };
-        }
-        super::super::trend::finite_linear::project_with(values, weights, 3.0, complete)
-    }));
+            }
+        } else {
+            super::super::trend::finite_linear::project_with(values, weights, 3.0, complete)
+        };
+        out.try_push(val, workspace)?;
+    }
     Ok(out)
 }
 
@@ -71,20 +76,21 @@ fn mike_level(
 fn mike_strong(
     first: &[f64], second: &[f64], period: usize,
     workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let n = first.len();
     let start = period.saturating_sub(1).min(n);
     let mut finite = missing::Finiteness::default();
-    let (mut out, _out_owner) = workspace.vec(n)?.into_parts();
-    out.resize(start, f64::NAN);
-    let rows = first[start..].iter().zip(&second[start..n]);
-    out.extend(rows.map(|(&a, &b)| {
+    let mut out = workspace.vec(n)?;
+    for _ in 0..start {
+        out.try_push(f64::NAN, workspace)?;
+    }
+    for (&a, &b) in first[start..].iter().zip(&second[start..n]) {
         let value = mike_strong_value(a, b);
         finite.record(value);
-        value
-    }));
+        out.try_push(value, workspace)?;
+    }
     if !finite.all_finite() {
-        volas_numeric::algebra::settle(&mut out, start, |i| volas_numeric::algebra::fitted_value::<3, 2>(
+        volas_numeric::algebra::settle(out.as_mut_slice(), start, |i| volas_numeric::algebra::fitted_value::<3, 2>(
             [first[i], second[i]], |[a, b]| mike_strong_value(a, b)));
     }
     Ok(out)
@@ -138,14 +144,14 @@ pub(crate) fn ichimoku_in(
     line: IchimokuLine,
     complete: bool,
     workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<Vec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
-    let mut midpoint = |period| -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return workspace.vec(0); }
+    let mut midpoint = |period| -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
         let (mut out, ll) = kernels::rolling_max_min_in(high, low, period, workspace, 0)?;
         for (h, l) in out.iter_mut().zip(ll) {
             *h = volas_numeric::algebra::midpoint(*h, l);
         }
-        Ok(out)
+        crate::buf::admit_f64_vec(out, workspace)
     };
     match line {
         IchimokuLine::Tenkan => midpoint(tenkan),
@@ -159,15 +165,14 @@ pub(crate) fn ichimoku_in(
             }
             drop((tl, kh, kl));
             shift_forward_in_place(&mut th, kijun);
-            Ok(th)
+            crate::buf::admit_f64_vec(th, workspace)
         }
         IchimokuLine::SenkouB => {
             let mut out = midpoint(senkou_b)?;
-            shift_forward_in_place(&mut out, kijun);
+            shift_forward_in_place(out.as_mut_slice(), kijun);
             Ok(out)
         }
-        IchimokuLine::Chikou => missing::map_terms_in(close.len(), 0, complete, workspace, |i| [close[i]], |_, [c]| c)
-            .map(|v| v.into_parts().0),
+        IchimokuLine::Chikou => missing::map_terms_in(close.len(), 0, complete, workspace, |i| [close[i]], |_, [c]| c),
     }
 }
 

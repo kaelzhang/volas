@@ -96,7 +96,7 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
         let mut snap = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut snap).unwrap();
         {
-            let mut b = MemoryBudget::unbounded();
+            let mut b = MemoryBudget::tracked();
             let mut s = b.scope();
             let mut chk = s.sink("indicator checkpoint");
             codec.restore(&snap, &mut chk).unwrap();
@@ -151,7 +151,7 @@ fn directional_stage_poisoned_without_extremes_roundtrips() {
     codec.write_words(&state, &mut words).unwrap();
 
     {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut s = budget.scope();
         let mut chk = s.sink("indicator checkpoint");
         codec.restore(&words, &mut chk).unwrap();
@@ -289,7 +289,7 @@ fn naive_lagrange_comoment(xs: &[f64], ys: &[f64]) -> f64 {
 /// mixed-magnitude history, matching independent exact/rational oracles.
 #[test]
 fn second_moment_windows_are_bit_identical_after_overflow_and_mixed_magnitude_history() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut ws_budget = MemoryBudget::with_cap(4 << 20);
     let mut ws_scope = ws_budget.scope();
     let mut sink = ws_scope.sink("window healing and resume contracts");
@@ -496,7 +496,7 @@ fn ultosc_and_imi_ieee_infinity_batch_and_resume() {
     let mut ws_scope = ws_budget.scope();
     let mut sink = ws_scope.sink("window healing and resume contracts");
     let opt = IndicatorOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     // ULTOSC: high[4] = +inf => tr[4] = +inf, bp[4] finite => all 3 period ratios = 0.0 => 0.0!
     let h = Column::f64(vec![12.0, 13.0, 14.0, 15.0, f64::INFINITY, 17.0, 18.0]);
@@ -582,7 +582,7 @@ fn increase_unified_batch_and_resume() {
     let mut ws_budget = MemoryBudget::with_cap(1 << 20);
     let mut ws_scope = ws_budget.scope();
     let mut sink = ws_scope.sink("window healing and resume contracts");
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let data = col_opt_f64(&[Some(1.0), Some(2.0), None, Some(3.0), Some(2.5), Some(4.0)]);
 
     for clock in [Clock::Observations, Clock::Positions] {
@@ -841,7 +841,7 @@ fn bollinger_extreme_magnitude_batch_matches_step() {
     let mut ws_scope = ws_budget.scope();
     let mut sink = ws_scope.sink("window healing and resume contracts");
     let opt = IndicatorOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let series = [
         vec![1.01508e-298, 99.871, 9.9851e-299, 98.962, 100.976, 98.402, 1.01304e-298],
         vec![1e-300, 1e300, 1e-300, 1e300, 1e150, 1e-150, 1e150, 1e-150],

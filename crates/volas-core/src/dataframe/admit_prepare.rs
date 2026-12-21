@@ -113,7 +113,12 @@ impl FoldTargetPlan {
         for &(dst, _, _) in &self.slots {
             crate::bounds::check_pos(dst, frame.width(), "column position")?;
         }
-        let mut guard = FoldCleanup { frame, ops, staged: Vec::new(), active: !self.slots.is_empty() };
+        let mut guard = FoldCleanup {
+            frame,
+            ops,
+            staged: crate::materialization::AdmittedVec::empty(),
+            active: !self.slots.is_empty(),
+        };
         let mut sink = scope.sink("staged fold columns");
         let mut staged = sink.vec(self.slots.len())?;
         for &(dst, text_bytes, missing) in &self.slots {
@@ -123,7 +128,7 @@ impl FoldTargetPlan {
                 staged.try_push((dst, column), &mut sink)?;
             }
         }
-        guard.staged = staged.into_parts().0;
+        guard.staged = staged;
         Ok(guard)
     }
 }
@@ -138,7 +143,7 @@ where
 {
     frame: &'a mut DataFrame,
     ops: O,
-    staged: Vec<(usize, crate::Column)>,
+    staged: crate::materialization::AdmittedVec<(usize, crate::Column)>,
     active: bool,
 }
 
@@ -149,7 +154,9 @@ where
 {
     #[doc(hidden)]
     pub fn land<'v>(mut self, values: impl IntoIterator<Item = FoldValue<'v>>) {
-        self.frame.install_staged_columns(std::mem::take(&mut self.staged));
+        let staged = std::mem::replace(&mut self.staged, crate::materialization::AdmittedVec::empty());
+        let (vec, _owner) = staged.into_parts();
+        self.frame.install_staged_columns(vec);
         self.frame.commit_fold_values(self.ops.clone(), values);
     }
 }
@@ -258,6 +265,7 @@ impl DataFrame {
             return Ok(PreparedRowStorage { index, columns: None });
         }
 
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
         let mut scope = budget.scope();
         let mut peak = 0u128;
         let mut staged_count = 0usize;
@@ -271,74 +279,118 @@ impl DataFrame {
                     peak = peak.saturating_add(bytes);
                 }
             }
+            if staged_count > 0 {
+                peak = peak.saturating_add(
+                    VecLayout::<(usize, crate::Column)>::new(staged_count).exact_bytes()?,
+                );
+            }
         }
+        let needs_new_shared_index = append.is_some_and(|_| stage_index || shared_index)
+            || (append.is_none() && extends_range && shared_index);
         if let Some(plan) = append {
             if stage_index || shared_index {
                 peak = peak.saturating_add(self.index.append_growth_bytes(plan)?);
             }
+        }
+        if needs_new_shared_index {
+            // V-12: price SharedIndex + name capacity BEFORE cloning `*self.index`.
+            peak = peak.saturating_add(
+                SharedIndex::BYTES.saturating_add(self.index.plain_name_capacity()),
+            );
         }
         let role = if self.columns.is_empty() {
             self.index.growth_role()
         } else {
             "column growth"
         };
-        let mut sink = scope.pre_reserve(role, self.height.saturating_add(added), peak)?;
-        let mut columns = None;
-        if !cols_ready {
-            let mut staged = None;
-            for (pos, column) in self.columns.iter().enumerate() {
-                let source = Self::source_of(&self.names[pos], pos, rows, leads)
-                    .map(|index| &rows.columns[index]);
-                if let Some(candidate) = column.stage_row_growth_in(
-                    added,
-                    source,
-                    replaces,
-                    &mut sink,
-                )? {
-                    if staged.is_none() {
-                        let dir_bytes = crate::materialization::vec_bytes::<(usize, crate::Column)>(
-                            staged_count,
-                        );
-                        let mut dir_sink = sink.with_role("staged frame columns");
-                        dir_sink.extend_credit(staged_count, dir_bytes)?;
-                        staged = Some(dir_sink.vec(staged_count)?);
-                    }
-                    staged
-                        .as_mut()
-                        .expect("staged directory")
-                        .push_reserved((pos, candidate));
-                }
-            }
-            columns = staged;
+        struct RowGrowthLayout<'a> {
+            frame: &'a DataFrame,
+            rows: &'a DataFrame,
+            leads: bool,
+            added: usize,
+            replaces: bool,
+            cols_ready: bool,
+            staged_count: usize,
+            append: Option<&'a AppendPlan<'a>>,
+            stage_index: bool,
+            shared_index: bool,
+            extends_range: bool,
+            peak: u128,
         }
-        let index = if let Some(plan) = append {
-            if stage_index || shared_index {
-                let mut candidate = (*self.index).clone();
-                let prepared = candidate.prepare_append_in(plan, &mut sink)?;
-                let index_bytes = SharedIndex::BYTES.saturating_add(candidate.name_capacity());
-                let mut idx_sink = sink.with_role("shared index");
-                idx_sink.extend_credit(1, index_bytes)?;
-                PreparedFrameIndex::Staged(SharedIndex::try_new_in(candidate, &mut idx_sink)?, prepared)
-            } else {
-                PreparedFrameIndex::InPlace(PreparedIndex::InPlace)
+        impl AllocLayout for RowGrowthLayout<'_> {
+            type Output = PreparedRowStorage;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.peak)
             }
-        } else if extends_range {
-            let candidate = if shared_index {
-                let cloned = (*self.index).clone();
-                let index_bytes = SharedIndex::BYTES.saturating_add(cloned.name_capacity());
-                let mut idx_sink = sink.with_role("shared index");
-                idx_sink.extend_credit(1, index_bytes)?;
-                Some(SharedIndex::try_new_in(cloned, &mut idx_sink)?)
-            } else {
-                None
-            };
-            PreparedFrameIndex::Range(candidate)
-        } else {
-            PreparedFrameIndex::Unchanged
-        };
-        drop(sink);
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<PreparedRowStorage> {
+                let mut columns = None;
+                if !self.cols_ready {
+                    let mut staged = None;
+                    for (pos, column) in self.frame.columns.iter().enumerate() {
+                        let source = DataFrame::source_of(&self.frame.names[pos], pos, self.rows, self.leads)
+                            .map(|index| &self.rows.columns[index]);
+                        if let Some(candidate) = column.stage_row_growth_in(
+                            self.added,
+                            source,
+                            self.replaces,
+                            sink,
+                        )? {
+                            if staged.is_none() {
+                                let mut dir_sink = sink.with_role("staged frame columns");
+                                staged = Some(dir_sink.vec(self.staged_count)?);
+                            }
+                            staged
+                                .as_mut()
+                                .expect("staged directory")
+                                .push_reserved((pos, candidate));
+                        }
+                    }
+                    columns = staged;
+                }
+                let index = if let Some(plan) = self.append {
+                    if self.stage_index || self.shared_index {
+                        let mut candidate = (*self.frame.index).clone();
+                        let prepared = candidate.prepare_append_in(plan, sink)?;
+                        let mut idx_sink = sink.with_role("shared index");
+                        PreparedFrameIndex::Staged(SharedIndex::try_new_in(candidate, &mut idx_sink)?, prepared)
+                    } else {
+                        PreparedFrameIndex::InPlace(PreparedIndex::InPlace)
+                    }
+                } else if self.extends_range {
+                    let candidate = if self.shared_index {
+                        let cloned = (*self.frame.index).clone();
+                        let mut idx_sink = sink.with_role("shared index");
+                        Some(SharedIndex::try_new_in(cloned, &mut idx_sink)?)
+                    } else {
+                        None
+                    };
+                    PreparedFrameIndex::Range(candidate)
+                } else {
+                    PreparedFrameIndex::Unchanged
+                };
+                Ok(PreparedRowStorage { index, columns })
+            }
+        }
+        let mut alloc_plan = AllocPlan::empty();
+        let tok = alloc_plan.output(RowGrowthLayout {
+            frame: self,
+            rows,
+            leads,
+            added,
+            replaces,
+            cols_ready,
+            staged_count,
+            append,
+            stage_index,
+            shared_index,
+            extends_range,
+            peak,
+        })?;
+        let funded = alloc_plan.fund(&mut scope, role, self.height.saturating_add(added))?;
+        let storage = funded.alloc(tok)?;
+        drop(funded);
         scope.commit();
-        Ok(PreparedRowStorage { index, columns })
+        Ok(storage)
     }
 
     fn install_staged_columns(&mut self, staged: Vec<(usize, crate::Column)>) {

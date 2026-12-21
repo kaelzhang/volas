@@ -189,7 +189,7 @@ fn borrowed_into_admitted_vec_copies() {
         drop(sink);
         scope.commit();
     }
-    assert_eq!(budget.shared_handle().unwrap().report().committed_bytes, 0);
+    assert_eq!(budget.ledger().report().committed_bytes, 0);
 }
 
 // --- the NaN fact: a stale `false` would hide a missing row, so every write

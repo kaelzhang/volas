@@ -79,10 +79,6 @@ impl RowSel {
 }
 
 impl PyDataFrame {
-    pub(crate) fn derive_rows(&self, view: &Fresh, sel: &RowSel) -> PyResult<PyDataFrame> {
-        self.derive_rows_in(view, sel, &mut MemoryBudget::tracked())
-    }
-
     pub(crate) fn derive_rows_in(
         &self, view: &Fresh, sel: &RowSel, budget: &mut MemoryBudget,
     ) -> PyResult<PyDataFrame> {

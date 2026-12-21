@@ -117,7 +117,11 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
         }
         Ok(())
     };
-    if let Some(snap) = crate::sequence::SequenceSnapshot::try_from_container(labels, "list")? {
+    if let Some(snap) = crate::sequence::SequenceSnapshot::try_from_container_in(
+        labels,
+        "list",
+        &MemoryBudget::tracked(),
+    )? {
         for item in snap.as_slice() {
             inspect(item)?;
         }
@@ -312,10 +316,6 @@ pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result
 /// at the NumPy boundary; such a label read back is the same instant, see
 /// [`Zone::Unzoned`]); a string index becomes an object array. Built by
 /// [`index_plan`].
-pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyAny>> {
-    index_values_in(py, index, &MemoryBudget::tracked())
-}
-
 pub(crate) fn index_values_in<'py>(
     py: Python<'py>, index: &Index, budget: &MemoryBudget,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -347,9 +347,38 @@ pub(crate) fn build_index<'py>(py: Python<'py>, build: &mut crate::export_plan::
                 n,
             )?
             .call_method1("view", ("datetime64[ns]",))?,
-        IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-            build.values(py, || index.to_i64_labels().map_err(pyerr), n)?
-        }
+        IndexKind::Int64(v) => build.values(
+            py,
+            || {
+                let mut out = Vec::new();
+                crate::errors::reserve_exact_vec(&mut out, v.len(), "integer index labels")?;
+                out.extend_from_slice(v);
+                Ok(out)
+            },
+            n,
+        )?,
+        IndexKind::Range { start, len } => build.values(
+            py,
+            || {
+                let mut out = Vec::new();
+                crate::errors::reserve_exact_vec(&mut out, *len, "integer index labels")?;
+                for i in 0..*len {
+                    out.push(start.wrapping_add(i as i64));
+                }
+                Ok(out)
+            },
+            n,
+        )?,
+        IndexKind::IntRange(range) => build.values(
+            py,
+            || {
+                let mut out = Vec::new();
+                crate::errors::reserve_exact_vec(&mut out, range.len(), "integer index labels")?;
+                out.extend(range.iter());
+                Ok(out)
+            },
+            n,
+        )?,
         IndexKind::Str(v) => build.object_array(py, n, |i| {
             Ok(crate::pyheap::text_object(py, v.get(i))?.unbind())
         })?,

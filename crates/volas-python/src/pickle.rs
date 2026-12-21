@@ -337,20 +337,58 @@ fn pickle_frame_bytes(frame: &DataFrame, layout: &crate::pyheap::Layout) -> u128
     cols.saturating_add(idx).saturating_add(names)
 }
 
-impl PyDataFrame {
-    fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        self.pickle_state_in(py, &mut MemoryBudget::tracked())
-    }
+/// O(1) metadata lower bound for `pickle_frame_bytes` before scanning UTF-8 strings (`M16(b)`).
+fn pickle_frame_floor_bytes(frame: &DataFrame) -> u128 {
+    let slot = std::mem::size_of::<Py<PyAny>>() as u128;
+    let cols = frame.columns().iter().fold(0u128, |acc, column| {
+        let valid = if column.has_missing() {
+            column.len() as u128
+        } else {
+            0
+        };
+        let payload = if column.dtype() == volas_core::DType::Utf8 {
+            (column.len() as u128).saturating_mul(slot)
+        } else {
+            column.storage_bytes()
+        };
+        acc.saturating_add(payload).saturating_add(valid)
+    });
+    let idx = match frame.index().kind() {
+        IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
+        IndexKind::Str(_) => (frame.height() as u128).saturating_mul(slot),
+        _ => frame.index().slice_bytes(0, frame.height()),
+    };
+    let names = (frame.width() as u128).saturating_mul(slot);
+    cols.saturating_add(idx).saturating_add(names)
+}
 
+impl PyDataFrame {
     pub(crate) fn pickle_state_in<'py>(&self, py: Python<'py>, budget: &mut MemoryBudget) -> PyResult<Bound<'py, PyDict>> {
         let frame = self.inner.frame();
         let heap = PickleHeap::new(py)?;
+        let floor_bytes = pickle_frame_floor_bytes(frame);
+        let _floor_guard = crate::frame_budget::reserve_in_budget(
+            budget,
+            frame.height(),
+            floor_bytes,
+            "pickle state bytes",
+        )?;
         let frame_bytes = pickle_frame_bytes(frame, heap.layout());
-        let frame_guard = crate::frame_budget::reserve_in_budget(budget, frame.height(), frame_bytes, "pickle state bytes")?;
+        let frame_delta = frame_bytes.saturating_sub(floor_bytes);
+        let _frame_delta_guard = crate::frame_budget::reserve_in_budget(
+            budget,
+            frame.height(),
+            frame_delta,
+            "pickle state bytes",
+        )?;
         let record = self.inner.encode_continuation(budget).map_err(service_pyerr)?;
-        let bytes = frame_bytes.saturating_add(heap.frame(py, frame, record.as_bytes().len())?);
-        drop(frame_guard);
-        let _transport = crate::frame_budget::reserve_in_budget(budget, frame.height(), bytes, "pickle state bytes")?;
+        let heap_bytes = heap.frame(py, frame, record.as_bytes().len())?;
+        let _heap_guard = crate::frame_budget::reserve_in_budget(
+            budget,
+            frame.height(),
+            heap_bytes,
+            "pickle state bytes",
+        )?;
         let state = state_of(py, "DataFrame")?;
         state.set_item("index", index_state(py, frame.index())?)?;
         let columns = PyList::empty(py);
@@ -400,7 +438,7 @@ impl PyDataFrame {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
-        reduced(self.pickle_state(py)?)
+        reduced(self.pickle_state_in(py, &mut MemoryBudget::tracked())?)
     }
 }
 

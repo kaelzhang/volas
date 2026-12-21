@@ -201,17 +201,10 @@ pub(crate) fn index_order_in(
     index: &Index, ascending: bool, budget: &mut MemoryBudget,
 ) -> PyResult<AdmittedVec<usize>> {
     const ROLE: &str = "row positions for index sorting";
-    let count = index.len();
-    let bytes = (count as u128)
-        .checked_mul(size_of::<usize>() as u128)
-        .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow(ROLE)))?;
     let mut scope = budget.scope();
     let out = {
-        let mut sink = scope.pre_reserve(ROLE, count, bytes).map_err(pyerr)?;
-        let order = index.argsort(ascending).map_err(pyerr)?;
-        let mut out = sink.vec::<usize>(order.len()).map_err(pyerr)?;
-        out.try_extend_from_slice(&order, &mut sink).map_err(pyerr)?;
-        out
+        let mut sink = scope.sink(ROLE);
+        index.argsort_in(ascending, &mut sink).map_err(pyerr)?
     };
     scope.commit();
     Ok(out)
@@ -223,17 +216,18 @@ pub(crate) fn top_positions_in(
     const ROLE: &str = "sort positions";
     column.require_numeric().map_err(pyerr)?;
     let count = column.len();
-    let bytes = (count as u128)
-        .checked_mul(size_of::<usize>() as u128)
-        .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow(ROLE)))?;
+    let mut plan = volas_core::materialization::AllocPlan::empty();
+    let out_tok = plan
+        .output(volas_core::materialization::VecLayout::<usize>::new(count))
+        .map_err(pyerr)?;
     let mut scope = budget.scope();
-    let out = {
-        let mut sink = scope.pre_reserve(ROLE, count, bytes).map_err(pyerr)?;
-        let order = column.top_positions(n, ascending).map_err(pyerr)?;
-        let mut out = sink.vec::<usize>(order.len()).map_err(pyerr)?;
-        out.try_extend_from_slice(&order, &mut sink).map_err(pyerr)?;
-        out
-    };
+    let funded = plan.fund(&mut scope, ROLE, count).map_err(pyerr)?;
+    let mut out = funded.alloc(out_tok).map_err(pyerr)?;
+    let order = column.top_positions(n, ascending).map_err(pyerr)?;
+    for &pos in &order {
+        out.push_reserved(pos);
+    }
+    drop(funded);
     scope.commit();
     Ok(out)
 }

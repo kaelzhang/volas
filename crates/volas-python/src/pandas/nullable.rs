@@ -55,10 +55,19 @@ pub(super) fn public_nullable_column(
     let scratch = public_list_scratch(dtype, rows, public_mask);
     let peak = contract.budget().retained.saturating_add(scratch);
     let col = {
+        use volas_core::materialization::{AllocPlan, ExternalLayout};
+        let mut plan = AllocPlan::empty();
+        let scratch_tok = plan
+            .scratch(ExternalLayout::new(rows, public_list_slots(rows, public_mask)))
+            .map_err(pyerr)?;
+        let out_extra = peak.saturating_sub(public_list_slots(rows, public_mask));
+        let _out_tok = plan
+            .output(ExternalLayout::new(rows, out_extra))
+            .map_err(pyerr)?;
         let mut scope = budget.scope();
-        let mut sink = scope.pre_reserve("column values", rows, peak).map_err(pyerr)?;
+        let funded = plan.fund(&mut scope, "column values", rows).map_err(pyerr)?;
         // The scalar list and flags remain live during admission of the typed output.
-        let _scratch = sink.reserve(rows, public_list_slots(rows, public_mask)).map_err(pyerr)?;
+        let _scratch = funded.alloc_scratch(scratch_tok).map_err(pyerr)?;
         let mask = if public_mask { Some(read_public_mask(obj, &contract)?) } else { None };
         let raw = obj.call_method0("tolist")?;
         let list = expect_list(&raw, "pandas column tolist()")?;
@@ -73,15 +82,18 @@ pub(super) fn public_nullable_column(
         } else {
             crate::array_like::NaSentinel::new(None)
         };
-        let mut cells = SequenceSnapshot::from_list_in(list, contract.source(), &contract.open_budget())?.into_vec();
+        let (mut cells, _snap_guard) =
+            SequenceSnapshot::from_list_in(list, contract.source(), &contract.open_budget())?
+                .into_parts();
         for (i, cell) in cells.iter_mut().enumerate() {
             if mask.as_deref().is_some_and(|mask| mask[i]) || sentinel.matches(cell) {
                 *cell = obj.py().None().into_bound(obj.py());
             }
         }
         let col = crate::sequence::declared_column(&cells, read_as, Some(&contract))?;
+        drop(_snap_guard);
         drop(_scratch);
-        drop(sink);
+        drop(funded);
         scope.commit();
         (col, read_as)
     };

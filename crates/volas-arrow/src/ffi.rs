@@ -11,7 +11,7 @@ pub use crate::import::ArrowInput;
 
 /// Export owned C Data handles with the standalone host budget.
 pub fn column_to_c_data(column: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    column_to_c_data_in(column, &mut MemoryBudget::unbounded())
+    column_to_c_data_in(column, &mut MemoryBudget::tracked())
 }
 
 /// Export owned C Data handles whose allocations stay funded through release.
@@ -24,7 +24,7 @@ pub fn column_to_c_data_in(
 
 /// Just the C-Data schema for a column (the `__arrow_c_schema__` half).
 pub fn column_to_c_schema(col: &Column) -> Result<FFI_ArrowSchema> {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let schema = crate::export::funded_schema(
         &Field::new("", crate::export::arrow_type(col.dtype()), true),

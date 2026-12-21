@@ -31,13 +31,25 @@ def test_frame_and_series_windows_use_the_same_admission(host_cap_library):
 
         n = cap // 16
         values = np.arange(n, dtype=np.float64)
-        probe_table = pa.table({"x": np.array([0.0], dtype=np.float64)})
+        probe_small = pa.table({"x": np.array([0.0], dtype=np.float64)})
+        probe_wide = pa.table({"x": np.arange(1024, dtype=np.float64)})
         overhead = _find_exact_cap(
-            lambda limit: volas.DataFrame.from_arrow(probe_table, copy=False, max_bytes=limit),
+            lambda limit: volas.DataFrame.from_arrow(probe_small, copy=False, max_bytes=limit),
             _stream_directory_bytes(1) + 2048,
         )
-        assert _stream_directory_bytes(1) <= overhead <= _stream_directory_bytes(1) + 512, overhead
-        large = volas.DataFrame.from_arrow(pa.table({"x": values}), copy=False, max_bytes=overhead)
+        overhead_wide = _find_exact_cap(
+            lambda limit: volas.DataFrame.from_arrow(probe_wide, copy=False, max_bytes=limit),
+            _stream_directory_bytes(1) + 2048,
+        )
+        assert overhead == overhead_wide >= _stream_directory_bytes(1), (overhead, overhead_wide)
+        full_table = pa.table({"x": values})
+        try:
+            volas.DataFrame.from_arrow(full_table, copy=False, max_bytes=overhead - 1)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("borrowed frame succeeded below its exact O(1) cap")
+        large = volas.DataFrame.from_arrow(full_table, copy=False, max_bytes=overhead)
         for owner in (large, large["x"]):
             for operation in (owner.rolling(n, min_periods=1, center=True).mean,
                               owner.expanding().median):

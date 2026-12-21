@@ -230,46 +230,6 @@ impl<T: Element> Buffer<T> {
         }
     }
 
-    /// Slice an uncharged foreign buffer zero-copy, funding only the small
-    /// `ForeignAllocation` header on `scope`. Returns `None` for owned buffers
-    /// or charged internal slabs.
-    pub(crate) fn slice_borrowed_in(
-        &self,
-        start: usize,
-        end: usize,
-        scope: &mut BudgetScope<'_>,
-    ) -> Result<Option<Self>> {
-        let Owner::Foreign(owner) = &self.owner else {
-            return Ok(None);
-        };
-        if owner.values_owner.is_tracked() {
-            return Ok(None);
-        }
-        let Some(slice) = self.as_slice().get(start..end) else {
-            return Ok(None);
-        };
-        let ptr = NonNull::new(slice.as_ptr() as *mut T).unwrap_or(NonNull::dangling());
-        let len = slice.len();
-        let bytes = (len as u128).saturating_mul(size_of::<T>() as u128);
-        let foreign = scope.sink("borrowed buffer owner").arc(ForeignAllocation {
-            guard: Arc::clone(&owner.guard),
-            values_owner: AllocationOwner::untracked("borrowed buffer values"),
-            bytes,
-        })?;
-        let out = Buffer::with(
-            ptr,
-            len,
-            Owner::Foreign(foreign),
-            if self.nan_state() == NO_NAN {
-                NO_NAN
-            } else {
-                UNKNOWN
-            },
-        );
-        out.set_input_state(self.subrange_input_state());
-        Ok(Some(out))
-    }
-
     pub(crate) fn visit_owners(&self, f: &mut impl FnMut(OwnerVisit<'_>)) {
         match &self.owner {
             Owner::Shared(shared) => {

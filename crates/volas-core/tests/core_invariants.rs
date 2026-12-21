@@ -125,7 +125,7 @@ fn row_groups_distinguishes_empty_group_from_out_of_bounds_index() {
 
 #[test]
 fn write_domain_matrix_agrees_across_all_owners_and_entries() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let cond = Column::bool(vec![false]);
     let keep = Keep::Condition { values: &cond, keep_on_true: true };
 
@@ -181,12 +181,12 @@ fn write_domain_matrix_agrees_across_all_owners_and_entries() {
 
 #[test]
 fn column_isin_many_rejects_incomparable_dtypes_like_comparison() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for left_dt in DType::ALL {
         let left = sample_column(left_dt);
         for right_dt in DType::ALL {
             let right = sample_column(right_dt);
-            let cmp_ok = left.compare(&right, CmpOp::Eq).is_ok();
+            let cmp_ok = left.compare_in_budget((&right).into(), CmpOp::Eq, &mut budget).is_ok();
             if (left_dt, right_dt) == (DType::Datetime, DType::Utf8) { continue; }
             let isin_res = left.isin_many(&[volas_core::MembershipInput::Column(&right)], &mut budget);
             assert_eq!(
@@ -250,7 +250,7 @@ fn selection_bool_column_rejects_aligned_numeric_replacement() {
     }
 
     // Matching Bool replacement still succeeds.
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let replacement = Column::bool(vec![false, true, false]);
     let out = Selection::new(&source, keep, Replacement::Aligned(&replacement))
         .unwrap()
@@ -292,11 +292,12 @@ fn bounds_and_oob_return_index_error() {
     ];
     let idx = Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap();
     // Reversed and OOB ranges in period_rows return Index error (never panic).
+    let mut budget = MemoryBudget::tracked();
     #[allow(clippy::reversed_empty_ranges)]
-    let rev_period = idx.period_rows("2024-01", PeriodGranularity::YearMonth, 2..1);
+    let rev_period = idx.period_rows_in_budget("2024-01", PeriodGranularity::YearMonth, 2..1, &mut budget);
     assert!(matches!(rev_period, Err(VolasError::Index(_))));
     assert!(matches!(
-        idx.period_rows("2024-01", PeriodGranularity::YearMonth, 0..3),
+        idx.period_rows_in_budget("2024-01", PeriodGranularity::YearMonth, 0..3, &mut budget),
         Err(VolasError::Index(_))
     ));
 
@@ -325,20 +326,20 @@ fn bounds_and_oob_return_index_error() {
 
     // scatter / take / reduce_selection / dataframe OOB return VolasError::Index.
     let mut mut_col = col.clone();
-    assert!(matches!(mut_col.scatter(&[2], &Column::i64(vec![9])), Err(VolasError::Index(_))));
-    assert!(matches!(mut_col.write_rows(3, &Column::i64(vec![9]), &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Index(_))));
-    assert!(matches!(idx.take(&[2]), Err(VolasError::Index(_))));
+    assert!(matches!(mut_col.scatter_in_budget(&[2], &Column::i64(vec![9]), &mut budget), Err(VolasError::Index(_))));
+    assert!(matches!(mut_col.write_rows(3, &Column::i64(vec![9]), &mut budget), Err(VolasError::Index(_))));
+    assert!(matches!(idx.take_in_budget(&[2], &mut budget), Err(VolasError::Index(_))));
     assert!(matches!(
-        col.reduce_selection(CombineOp::Sum, &[2], ReductionOptions::default()),
+        col.reduce_selection_in_budget(CombineOp::Sum, &[2], ReductionOptions::default(), &mut budget),
         Err(VolasError::Index(_))
     ));
 
     let mut df = DataFrame::new(vec!["x".into()], vec![col.clone()], None).unwrap();
     assert!(matches!(df.replace_column_at(1, col.clone()), Err(VolasError::Index(_))));
-    assert!(matches!(df.write_column_rows(1, 0, &col, &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Index(_))));
+    assert!(matches!(df.write_column_rows(1, 0, &col, &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Index(_))));
     let source = df.clone();
     assert!(matches!(append_replacement(&mut df, &source, 5), Err(VolasError::Index(_))));
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     assert!(matches!(
         df.stage_cell_writes(
             &[CellWrite { col: 1, rows: vec![0], values: Column::i64(vec![1]) }],
@@ -402,7 +403,7 @@ fn describe_and_reduce_columns_honor_tight_budget() {
 fn reduce_scalars_i64_f64_na_early_exit_and_rescale_exact_overflow() {
     let inexact_i64 = (1_i64 << 53) + 1;
     let opts = ReductionOptions { skipna: false, ..ReductionOptions::default() };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let values = [Scalar::I64(inexact_i64), Scalar::F64(1.0), Scalar::NA(DType::F64)];
     assert!(matches!(
         reduce_scalars(&values, Reduction::Sum, opts, &mut budget),
@@ -548,7 +549,7 @@ fn reduction_any_and_all_follow_kleene_three_valued_logic() {
 #[test]
 fn validate_quantile_checks_unit_interval() {
     let input = Column::f64(vec![1.0, 2.0]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for q in [0.0, 0.5, 1.0, -0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let result = input.reduce(
             Reduction::Quantile { q, interpolation: volas_core::QuantileMethod::Linear },
@@ -582,7 +583,7 @@ fn scalar_truth_matches_pandas_truthiness() {
 
 #[test]
 fn column_value_counts_mode_and_isin() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let col = Column::i64_with(
         vec![2, 1, 2, 0, 1, 3],
         Validity::from_valid_iter(6, [true, true, true, false, true, true]).unwrap(),
@@ -613,7 +614,7 @@ fn column_value_counts_mode_and_isin() {
 
 #[test]
 fn dataframe_row_duplicated_honors_keep_and_subset() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let df = DataFrame::new(
         vec!["a".into(), "b".into()],
         vec![
@@ -656,7 +657,7 @@ fn f16_bits_to_f64_decodes_specials_subnormals_and_normals() {
 
 #[test]
 fn series_tz_localize_and_tz_convert() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let ns = volas_core::datetime::parse_ns("2021-01-01 12:00:00").unwrap();
     let naive_idx = SharedIndex::try_new(
         Index::new(None, IndexKind::Datetime(vec![ns].into(), Tz::Naive)).unwrap(),
@@ -704,7 +705,7 @@ fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
         ] {
             assert_eq!(location.cmp_target(op), TextInstantCmp::Const(expected));
         }
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let formatted = volas_core::datetime::Strptime::new_in_budget("%Y-%m-%d %H:%M:%S%.f", &mut budget).unwrap();
         assert!(matches!(parse_ns(text), Err(VolasError::PrecisionLoss(_))));
         assert!(matches!(formatted.parse_in_budget(text, &Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut budget), Err(VolasError::PrecisionLoss(_))));
@@ -745,7 +746,7 @@ fn mapping_error_detail_preserves_structured_payloads() {
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
-    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut budget = volas_core::MemoryBudget::tracked();
     Ok(volas_core::datetime::Strptime::new_in_budget(format, &mut budget)?
         .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut budget)?
         .expect("strict explicit parse yields an instant"))

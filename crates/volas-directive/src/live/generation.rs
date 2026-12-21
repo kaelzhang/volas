@@ -8,7 +8,7 @@ use std::sync::{
     Arc, OnceLock,
 };
 
-use volas_core::materialization::{AllocSink, AllocationOwner, BudgetScope};
+use volas_core::materialization::{AdmittedVec, AllocSink, AllocationOwner, BudgetScope};
 #[cfg(test)]
 use volas_core::MemoryBudget;
 use volas_core::{Result, VolasError};
@@ -57,9 +57,9 @@ pub(crate) struct GenerationSpan {
     pub(crate) generation: SourceGeneration,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct SourceHistory {
-    pub(crate) spans: Vec<GenerationSpan>,
+    pub(crate) spans: AdmittedVec<GenerationSpan>,
 }
 
 #[cfg(test)]
@@ -69,11 +69,11 @@ fn generation_at(spans: &[GenerationSpan], absolute: usize) -> Option<SourceGene
     span.rows.contains(&absolute).then_some(span.generation)
 }
 
-fn spans_intersect_in(
+fn spans_intersect_vec_in(
     spans: &[GenerationSpan],
     range: Range<usize>,
     sink: &mut AllocSink<'_, '_>,
-) -> Result<(Vec<GenerationSpan>, Option<AllocationOwner>)> {
+) -> Result<AdmittedVec<GenerationSpan>> {
     let start_idx = spans.partition_point(|span| span.rows.end <= range.start);
     let mut count = 0usize;
     for span in &spans[start_idx..] {
@@ -87,7 +87,7 @@ fn spans_intersect_in(
         }
     }
     if count == 0 {
-        return Ok((Vec::new(), None));
+        return Ok(AdmittedVec::empty());
     }
     let mut out = sink.vec::<GenerationSpan>(count)?;
     for span in &spans[start_idx..] {
@@ -105,6 +105,18 @@ fn spans_intersect_in(
                 sink,
             )?;
         }
+    }
+    Ok(out)
+}
+
+fn spans_intersect_in(
+    spans: &[GenerationSpan],
+    range: Range<usize>,
+    sink: &mut AllocSink<'_, '_>,
+) -> Result<(Vec<GenerationSpan>, Option<AllocationOwner>)> {
+    let out = spans_intersect_vec_in(spans, range, sink)?;
+    if out.is_empty() {
+        return Ok((Vec::new(), None));
     }
     let (vec, owner) = out.into_parts();
     Ok((vec, Some(owner)))
@@ -170,8 +182,14 @@ fn spans_intersect(spans: &[GenerationSpan], range: Range<usize>) -> Vec<Generat
 }
 
 pub(super) fn trim_generations(generations: &mut Vec<GenerationSpan>, min_row: usize) {
-    if generations.first().is_some_and(|s| s.rows.start < min_row) {
-        *generations = spans_intersect(generations, min_row..usize::MAX);
+    let start_idx = generations.partition_point(|span| span.rows.end <= min_row);
+    if start_idx > 0 {
+        generations.drain(..start_idx);
+    }
+    if let Some(first) = generations.first_mut() {
+        if first.rows.start < min_row {
+            first.rows.start = min_row;
+        }
     }
 }
 
@@ -179,7 +197,7 @@ impl SourceHistory {
     pub(crate) fn validate(&self, retained: Range<usize>) -> Result<()> {
         let mut prior_end = 0;
         let mut covered = retained.start;
-        for span in &self.spans {
+        for span in self.spans.as_slice() {
             if span.rows.is_empty() || span.rows.start < prior_end || span.rows.end > retained.end {
                 return Err(VolasError::Value("invalid source history spans".into()));
             }
@@ -195,7 +213,8 @@ impl SourceHistory {
     }
 
     pub(crate) fn proves(&self, binding: &CheckpointBinding) -> bool {
-        binding.valid_extent() && spans_match(&self.spans, &binding.covered, &binding.generations)
+        binding.valid_extent()
+            && spans_match(self.spans.as_slice(), &binding.covered, &binding.generations)
     }
 }
 
@@ -248,7 +267,7 @@ impl SourceDirectory {
 
     pub(super) fn from_history_in(
         history: SourceHistory,
-        sink: &mut AllocSink<'_, '_>,
+        _sink: &mut AllocSink<'_, '_>,
     ) -> Result<Self> {
         if history.spans.is_empty() {
             return Ok(Self {
@@ -256,11 +275,7 @@ impl SourceDirectory {
                 owner: None,
             });
         }
-        let mut out = sink.vec::<GenerationSpan>(history.spans.len())?;
-        for span in history.spans {
-            out.try_push(span, sink)?;
-        }
-        let (spans, owner) = out.into_parts();
+        let (spans, owner) = history.spans.into_parts();
         Ok(Self {
             spans,
             owner: Some(owner),
@@ -407,10 +422,14 @@ impl SourceDirectory {
         Ok(Self { spans, owner })
     }
 
-    pub(super) fn snapshot(&self, retained: Range<usize>) -> SourceHistory {
-        SourceHistory {
-            spans: spans_intersect(&self.spans, retained),
-        }
+    pub(super) fn snapshot_in(
+        &self,
+        retained: Range<usize>,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<SourceHistory> {
+        Ok(SourceHistory {
+            spans: spans_intersect_vec_in(&self.spans, retained, sink)?,
+        })
     }
 
     pub(super) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
@@ -492,7 +511,7 @@ mod tests {
 
     #[test]
     fn source_directory_tracks_appends_and_writes() {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("source directory test");
         let mut dir = SourceDirectory::new_in(0..5, &mut sink).unwrap();

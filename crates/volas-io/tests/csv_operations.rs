@@ -2,7 +2,7 @@ mod support;
 
 use std::io::{self, Read, Write};
 
-use support::{assert_reclaimed, capped_budget, tracked_budget, unbounded_budget};
+use support::{assert_reclaimed, capped_budget, tracked_budget};
 use volas_core::{IndexKind, Tz, VolasError, datetime::EpochUnit};
 use volas_io::{
     CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, ReadCsvOptions,
@@ -38,8 +38,9 @@ fn chunked_read_resolves_negative_index_and_prefers_its_explicit_parser() {
                 parse: Some(DateParse::Epoch(EpochUnit::Nanoseconds)),
             }),
         };
+        let (_, mut budget) = tracked_budget();
         let frame = read_csv_reader_in(
-            Chunks { bytes: csv, length }, &ReadCsvOptions::default(), selection, &mut unbounded_budget(),
+            Chunks { bytes: csv, length }, &ReadCsvOptions::default(), selection, &mut budget,
         ).unwrap();
         assert_eq!(frame.names(), ["value", "note"]);
         assert_eq!(frame.index().name(), Some("epoch"));

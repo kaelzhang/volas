@@ -4,8 +4,11 @@ use std::ptr;
 
 use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{ObsCount, RowSpan, WindowSpan};
-use volas_core::materialization::{validity_bytes, vec_bytes};
+use volas_core::materialization::{AllocLayout, ValidityLayout, VecLayout};
 use volas_core::{Column, MemoryBudget, ReductionOptions, VolasError};
+
+fn validity_bytes(n: usize) -> u128 { ValidityLayout::new(n).exact_bytes().unwrap() }
+fn vec_bytes<T>(n: usize) -> u128 { VecLayout::<T>::new(n).exact_bytes().unwrap() }
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };

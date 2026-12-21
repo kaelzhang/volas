@@ -227,10 +227,6 @@ impl Column {
 
     /// Prepare COW and allocation before index/replacement/cache publication.
     /// Values and input facts stay unchanged, including on a reservation error.
-    pub(crate) fn prepare_growth(&mut self, added: usize, source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Result<()> {
-        self.prepare_growth_in_budget(added, source, cell, replaces, &mut crate::MemoryBudget::unbounded())
-    }
-
     pub(crate) fn prepare_growth_in_budget(
         &mut self,
         added: usize,
@@ -284,7 +280,10 @@ impl Column {
                 off_bytes.saturating_add(data_bytes)
             }
         );
-        Ok((true, data_bytes))
+        let validity_bytes = self
+            .validity
+            .growth_bytes_for_edit_after_clone(len, added, missing, replacement)?;
+        Ok((true, data_bytes.saturating_add(validity_bytes)))
     }
 
     pub(crate) fn stage_row_growth_in(
@@ -343,7 +342,7 @@ impl Column {
                 buffer.prepare_growth_in(added, net, replaces, sink)?;
             }
         );
-        self.validity.prepare_growth_funded(len, added, missing, replacement, sink.scope_mut())
+        self.validity.prepare_growth_in(len, added, missing, replacement, sink)
     }
 
     pub(crate) fn mark_growth_prepared(&mut self) {
@@ -368,10 +367,6 @@ impl Column {
         )
     }
 
-    pub(crate) fn install_scalar_validity(&mut self, validity: crate::Validity) {
-        self.validity = validity;
-    }
-
     pub(crate) fn finish_growth(&mut self) {
         self.validity.finish_growth();
     }
@@ -383,22 +378,7 @@ pub(crate) fn reserve_buffer_in<T: crate::Element>(
     additional: usize,
     sink: &mut crate::AllocSink<'_, '_>,
 ) -> Result<()> {
-    if buf.is_reserved_from(from, additional) {
-        return Ok(());
-    }
-    if sink.remaining_credit().is_some() {
-        if let Some(bytes) = buf.growth_replacement_bytes(from, additional, false)? {
-            if bytes > 0 {
-                let elem = std::mem::size_of::<T>() as u128;
-                let payload = bytes.saturating_sub(Buffer::<T>::VEC_OWNER_BYTES as u128);
-                let target_cap = (payload / elem) as usize;
-                let spare = target_cap.saturating_sub(buf.len());
-                *buf = buf.try_slice_with_spare_in(0, buf.len(), spare, sink)?;
-                return Ok(());
-            }
-        }
-    }
-    buf.try_reserve_from_funded(from, additional, sink.scope_mut())
+    buf.try_reserve_from_in(from, additional, sink)
 }
 
 pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
@@ -410,14 +390,14 @@ pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
     }
 }
 
-pub(crate) const fn fixed_buffer_bytes(dtype: DType, len: usize) -> u128 {
-    use crate::materialization::buffer_bytes;
+pub(crate) fn fixed_buffer_bytes(dtype: DType, len: usize) -> u128 {
+    use crate::materialization::{AllocLayout as _, BufferLayout};
     match dtype {
-        DType::F64 => buffer_bytes::<f64>(len),
-        DType::F32 => buffer_bytes::<f32>(len),
-        DType::I64 | DType::Datetime => buffer_bytes::<i64>(len),
-        DType::I32 => buffer_bytes::<i32>(len),
-        DType::Bool => buffer_bytes::<bool>(len),
+        DType::F64 => BufferLayout::<f64>::new(len).exact_bytes().unwrap_or(u128::MAX),
+        DType::F32 => BufferLayout::<f32>::new(len).exact_bytes().unwrap_or(u128::MAX),
+        DType::I64 | DType::Datetime => BufferLayout::<i64>::new(len).exact_bytes().unwrap_or(u128::MAX),
+        DType::I32 => BufferLayout::<i32>::new(len).exact_bytes().unwrap_or(u128::MAX),
+        DType::Bool => BufferLayout::<bool>::new(len).exact_bytes().unwrap_or(u128::MAX),
         DType::Utf8 => 0,
     }
 }
@@ -432,7 +412,7 @@ mod tests {
         assert!(matches!(buffer.try_reserve(usize::MAX), Err(VolasError::Overflow(_))));
         assert_eq!(buffer, before);
         let mut validity = Validity::dense();
-        let mut budget = crate::MemoryBudget::unbounded();
+        let mut budget = crate::MemoryBudget::tracked();
         let mut scope = budget.scope();
         assert!(matches!(
             validity.prepare_growth_funded(usize::MAX, 1, true, None, &mut scope),

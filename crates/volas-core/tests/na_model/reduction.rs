@@ -6,10 +6,10 @@ use volas_core::{
 
 #[test]
 fn ordered_extremes_share_prefix_and_whole_column_participation() {
-    let text = Column::str_from_options([Some("b"), Some("a"), None, Some("a"), Some("c")].map(|v| v.map(str::to_owned)));
+    let mut budget = MemoryBudget::tracked();
+    let text = Column::str_from_options_in_budget([Some("b"), Some("a"), None, Some("a"), Some("c")].map(|v| v.map(str::to_owned)), &mut budget).unwrap();
     let epoch = 9_007_199_254_740_992;
     let dates = Column::datetime_with(vec![epoch + 1, epoch, i64::MIN, epoch, epoch + 2], mask(&[true, true, false, true, true])).unwrap();
-    let mut budget = MemoryBudget::tracked();
     let defaults = ReductionOptions::default();
     let skip_none = ReductionOptions { skipna: false, ..defaults };
     let min_two = ReductionOptions { min_count: 2, ..defaults };
@@ -22,7 +22,7 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
         assert_eq!(source.arg_extreme_with_options(true, skip_none).unwrap(), None);
         assert_eq!(source.arg_extreme_with_options(false, min_five).unwrap(), None);
         for rows in [0, 2] {
-            let empty = Column::na_of(source.dtype(), rows).unwrap();
+            let empty = Column::na_of_in_budget(source.dtype(), rows, &mut budget).unwrap();
             assert_eq!(empty.arg_extreme_with_options(true, min_zero).unwrap(), None);
             let cumulative = empty.cumulatively_reduce(Reduction::Min, min_zero, &mut budget).unwrap();
             assert_eq!(cumulative.dtype(), source.dtype());
@@ -31,7 +31,7 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
 
         let minimum = source.cumulatively_reduce(Reduction::Min, min_two, &mut budget).unwrap();
         let expected = match source.dtype() {
-            DType::Utf8 => Column::str_from_options([None, Some("a".into()), None, Some("a".into()), Some("a".into())]),
+            DType::Utf8 => Column::str_from_options_in_budget([None, Some("a".into()), None, Some("a".into()), Some("a".into())], &mut budget).unwrap(),
             DType::Datetime => Column::datetime_with(vec![i64::MIN, epoch, i64::MIN, epoch, epoch], mask(&[false, true, false, true, true])).unwrap(),
             _ => unreachable!(),
         };
@@ -40,7 +40,7 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
         assert!(minimum.equals(&expected));
         let maximum = source.cumulatively_reduce(Reduction::Max, skip_none, &mut budget).unwrap();
         let expected = match source.dtype() {
-            DType::Utf8 => Column::str_from_options([Some("b".into()), Some("b".into()), None, None, None]),
+            DType::Utf8 => Column::str_from_options_in_budget([Some("b".into()), Some("b".into()), None, None, None], &mut budget).unwrap(),
             DType::Datetime => Column::datetime_with(vec![epoch + 1, epoch + 1, i64::MIN, i64::MIN, i64::MIN], mask(&[true, true, false, false, false])).unwrap(),
             _ => unreachable!(),
         };
@@ -84,7 +84,7 @@ fn arg_extreme_with_options_propagates_valid_nan_and_ignores_masked_nan() {
 fn reductions_distinguish_empty_identity_nan_and_exact_integer_results() {
     let mut budget = MemoryBudget::tracked();
     let defaults = ReductionOptions::default();
-    let empty = Column::na_of(DType::F32, 2).unwrap();
+    let empty = Column::na_of_in_budget(DType::F32, 2, &mut budget).unwrap();
     assert_eq!(empty.reduce(Reduction::Sum, None, defaults, &mut budget).unwrap(), Scalar::NA(DType::F32));
     let identity = ReductionOptions { min_count: 0, ..defaults };
     assert_eq!(empty.reduce(Reduction::Sum, None, identity, &mut budget).unwrap(), Scalar::F32(0.0));
@@ -282,10 +282,11 @@ fn scalar_reductions_promote_participants_and_check_required_conversions() {
 fn selection_and_numeric_folds_report_same_raise_error_on_valid_nan() {
     let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
     let expected = VolasError::Value("reduction input contains NaN".into());
+    let mut budget = MemoryBudget::tracked();
     for source in [Column::f64(vec![1.0, f64::NAN, 3.0]), Column::f32(vec![1.0, f32::NAN, 3.0])] {
-        let first_err = source.reduce_selection(CombineOp::Keep, &[0, 1, 2], raise).unwrap_err();
-        let last_err = source.reduce_selection(CombineOp::Replace, &[0, 1, 2], raise).unwrap_err();
-        let max_err = source.reduce_selection(CombineOp::Max, &[0, 1, 2], raise).unwrap_err();
+        let first_err = source.reduce_selection_in_budget(CombineOp::Keep, &[0, 1, 2], raise, &mut budget).unwrap_err();
+        let last_err = source.reduce_selection_in_budget(CombineOp::Replace, &[0, 1, 2], raise, &mut budget).unwrap_err();
+        let max_err = source.reduce_selection_in_budget(CombineOp::Max, &[0, 1, 2], raise, &mut budget).unwrap_err();
         assert_eq!(first_err, expected);
         assert_eq!(last_err, expected);
         assert_eq!(max_err, expected);

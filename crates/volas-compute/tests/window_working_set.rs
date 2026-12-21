@@ -4,10 +4,10 @@ use std::ptr;
 
 mod support;
 
-use support::{assert_reclaimed, capped_budget, tracked_budget};
+use support::{assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget};
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowPlan, WindowRequest};
-use volas_core::materialization::{buffer_bytes, vec_bytes};
-use volas_core::{Buffer, Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_core::materialization::{AllocLayout, BufferLayout, VecLayout};
+use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
 use volas_compute::Clock;
 use volas_numeric::wide::{Wide, WideExpansion};
 
@@ -113,7 +113,7 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
     let minimum = 4;
     use WindowMetric::*;
     let opts = ReductionOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let unpaired = [
         (Count, w::count(&x, window, minimum, false, &mut budget), DType::I64),
         (Sum, w::sum(&x, window, minimum, opts, &mut budget), DType::F64),
@@ -221,7 +221,7 @@ fn ewm_admits_an_output_and_only_the_needed_conversions() {
     let y = Column::f64_with(values.clone(), validity).unwrap();
     let alpha = 0.15;
     let minimum = 3;
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let metrics = [
         (EwmMetric::Sum, None, w::ewm_sum(&y, alpha, Clock::Observations, minimum, NanPolicy::Propagate, &mut budget)),
         (EwmMetric::Mean, None, w::ewm_mean(&y, alpha, true, Clock::Observations, minimum, NanPolicy::Propagate, &mut budget)),
@@ -252,10 +252,10 @@ fn frame_admission_counts_all_results_before_materializing_a_column() {
     assert!(allocated < 4096, "allocated {allocated} bytes before refusal");
 
     let planned_frame = request.planned_frame_bytes(&frame).unwrap();
-    assert_eq!(
-        planned_frame,
-        single as u128 + buffer_bytes::<f64>(rows) + vec_bytes::<Column>(2),
-    );
+    let expected_frame = single as u128
+        + BufferLayout::<f64>::new(rows).exact_bytes().unwrap()
+        + VecLayout::<Column>::new(2).exact_bytes().unwrap();
+    assert_eq!(planned_frame, expected_frame);
     let cap = u64::try_from(planned_frame).unwrap();
     let (below_h, mut below_frame) = capped_budget(cap - 1);
     assert!(matches!(request.run_frame(&frame, &mut below_frame), Err(VolasError::Memory(_))));
@@ -264,13 +264,38 @@ fn frame_admission_counts_all_results_before_materializing_a_column() {
     let output = request.run_frame(&frame, &mut out_budget).unwrap();
     assert_eq!(output.columns()[0], output.columns()[1]);
     // V-05: frame's admitted column directory owner stays live until output drops.
-    assert!(out_h.committed() >= vec_bytes::<Column>(2));
+    assert!(out_h.committed() >= VecLayout::<Column>::new(2).exact_bytes().unwrap());
     drop(output);
     assert_reclaimed(&out_h, planned_frame);
 }
 
 #[test]
 fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
+    use volas_core::index::SharedIndex;
+    use volas_core::materialization::{
+        AdmissionsLayout, DequeLayout, LedgerEntryLayout, PendingAdmissionLayout,
+        ServingLeasesLayout, ValidityLayout, WideSpillLayout,
+    };
+    use volas_core::missing::JointCellFact;
+    use volas_core::Scalar;
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    enum SlidingObservationLayout {
+        Single(Scalar),
+        Pair(Scalar, Scalar),
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    struct SlidingEntryLayout {
+        row: usize,
+        original: SlidingObservationLayout,
+        class: JointCellFact,
+        x: f64,
+        y: f64,
+    }
+
     let rows = 8192;
     let input = || {
         let mut values = (0..rows).map(|row| row as f64).collect::<Vec<_>>();
@@ -278,16 +303,50 @@ fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
         Column::f64(values)
     };
     let request = WindowRequest::Trailing {
-        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: true, metric: WindowMetric::Mean, options: ReductionOptions::default(),
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(3),
+        center: true,
+        metric: WindowMetric::Mean,
+        options: ReductionOptions::default(),
     };
-    let cap = (request.planned_bytes(&input(), None) + vec_bytes::<Column>(1)) as u64;
+    let dir_bytes = VecLayout::<Column>::new(1).exact_bytes().unwrap();
+    let retained_col = BufferLayout::<f64>::new(rows).exact_bytes().unwrap()
+        + ValidityLayout::new(rows).exact_bytes().unwrap();
+    let work_col = retained_col
+        + WideSpillLayout::new().exact_bytes().unwrap()
+        + DequeLayout::<SlidingEntryLayout>::new(3).exact_bytes().unwrap();
+    // V-02/V-03: `run_frame` leases 4 foreign owners (names vec, names payload, schema directory,
+    // shared index) on `same_schema_admitted`.
+    let foreign_owner_bookkeeping = AdmissionsLayout::new().exact_bytes().unwrap()
+        + LedgerEntryLayout::new().exact_bytes().unwrap();
+    let schema_index_lease = DataFrame::schema_storage_bytes(1, 1)
+        + SharedIndex::BYTES
+        + 4 * foreign_owner_bookkeeping
+        + PendingAdmissionLayout::new(4).exact_bytes().unwrap()
+        + ServingLeasesLayout::new(4).exact_bytes().unwrap();
+
+    let sample = input();
+    let plan = WindowPlan::build(&request, &sample, None).unwrap();
+    assert_eq!(plan.planned_bytes(), work_col);
+    assert_eq!(plan.retained_bytes(), retained_col);
+
+    let work_peak = work_col + dir_bytes;
+    let publish_peak = retained_col + dir_bytes + schema_index_lease;
+    let cap = u64::try_from(work_peak.max(publish_peak)).unwrap();
+    let short_frame = DataFrame::new(vec!["x".into()], vec![input()], None).unwrap();
+    let (short_h, mut short_budget) = capped_budget(cap - 1);
+    assert!(matches!(request.run_frame(&short_frame, &mut short_budget), Err(VolasError::Memory(_))));
+    assert_eq!(short_h.committed(), 0);
     let source = input();
     assert!(source.known_input_fact().is_none());
     let frame = DataFrame::new(vec!["x".into()], vec![source], None).unwrap();
-    let result = request.run_frame(&frame, &mut MemoryBudget::with_cap(cap)).unwrap();
+    let (exact_h, mut exact_budget) = capped_budget(cap);
+    let result = request.run_frame(&frame, &mut exact_budget).unwrap();
     let output = &result.columns()[0];
     assert_eq!(output.get_f64(2).to_bits(), 2.0_f64.to_bits());
     assert!(output.is_valid(rows / 2) && output.get_f64(rows / 2).is_nan());
+    drop(result);
+    assert_reclaimed(&exact_h, u128::from(cap));
 }
 
 #[test]
@@ -300,7 +359,7 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
     let minimum = 4;
     use WindowMetric::*;
     let opts = ReductionOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     for (metric, right, expected) in [
         (Sum, None, w::sum(&source, window, minimum, opts, &mut budget)),
@@ -349,8 +408,8 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
 #[test]
 fn spill_grant_covers_clones_and_releases_finished_expansions() {
     let words = WideExpansion::INLINE_WORDS + 1;
-    let initial_spill = vec_bytes::<Wide>(2 * WideExpansion::INLINE_WORDS);
-    let copy = vec_bytes::<Wide>(words);
+    let initial_spill = VecLayout::<Wide>::new(2 * WideExpansion::INLINE_WORDS).exact_bytes().unwrap();
+    let copy = VecLayout::<Wide>::new(words).exact_bytes().unwrap();
     let kernel = |bytes| -> Result<_, volas_numeric::SpillExhausted> {
         use volas_numeric::SpillBudget;
         use volas_numeric::wide::WideExpansion;
@@ -418,7 +477,7 @@ fn centered_dense_var_and_std_refuse_before_kernel_execution() {
     let forward = (WINDOW - WINDOW / 2 - 1).min(N);
     let padded = N + forward;
     let source = Column::f64((0..N).map(|i| (i as f64) * 0.25).collect());
-    let short_cap = (vec_bytes::<f64>(padded) + 1) as u64;
+    let short_cap = (VecLayout::<f64>::new(padded).exact_bytes().unwrap() + 1) as u64;
 
     for metric in [WindowMetric::Var(1), WindowMetric::Std(1)] {
         let request = WindowRequest::Trailing {
@@ -452,7 +511,7 @@ fn utf8_first_and_last_refuse_before_gather_copy() {
     const WINDOW: usize = 5;
     let payload = "x".repeat(512);
     let source = Column::str((0..N).map(|_| payload.clone()).collect());
-    let offsets_only_cap = (vec_bytes::<i64>(N + 1) + Buffer::<i64>::VEC_OWNER_BYTES as u128) as u64;
+    let offsets_only_cap = BufferLayout::<i64>::new(N + 1).exact_bytes().unwrap() as u64;
 
     for metric in [WindowMetric::First, WindowMetric::Last] {
         let request = WindowRequest::Trailing {
@@ -482,7 +541,7 @@ fn utf8_first_and_last_refuse_before_gather_copy() {
 }
 
 /// Critical test (V-04): `WindowPlan::build` binds operands into a non-`Copy` plan so
-/// `execute_in(&mut sink)` cannot mismatch or panic on paired or dense routes.
+/// `execute_in(&mut scope)` cannot mismatch or panic on paired or dense routes.
 #[test]
 fn window_plan_owns_validated_operands_without_panic() {
     let x = Column::f64(vec![1.0, 2.0, 4.0, 8.0, 16.0]);
@@ -521,18 +580,102 @@ fn window_plan_owns_validated_operands_without_panic() {
     let (handle, mut budget) = tracked_budget();
     {
         let mut scope = budget.scope();
-        let mut sink = scope.sink("bound window plans");
-        let cov = paired_plan.execute_in(&mut sink).unwrap();
-        let var = dense_plan.execute_in(&mut sink).unwrap();
-        let ewm = ewm_plan.execute_in(&mut sink).unwrap();
+        let cov = paired_plan.execute_in(&mut scope).unwrap();
+        let var = dense_plan.execute_in(&mut scope).unwrap();
+        let ewm = ewm_plan.execute_in(&mut scope).unwrap();
         assert_eq!(cov.len(), x.len());
         assert_eq!(var.len(), x.len());
         assert_eq!(ewm.len(), x.len());
-        drop(sink);
         scope.commit();
         drop((cov, var, ewm));
     }
     assert_reclaimed(&handle, 1);
+}
+
+/// Critical test (V-02 compute): `WindowRequest::run_frame` admits foreign schema and
+/// index storage onto the caller's scope and retains `ServingLeases` until drop.
+#[test]
+fn window_run_frame_leases_foreign_schema_and_index_until_drop() {
+    let (foreign_h, mut foreign_budget) = tracked_budget();
+    let frame = {
+        let mut scope = foreign_budget.scope();
+        let mut sink = scope.sink("foreign frame columns");
+        let mut x = sink.vec::<f64>(16).unwrap();
+        let mut y = sink.vec::<f64>(16).unwrap();
+        for i in 0..16 {
+            x.try_push(i as f64, &mut sink).unwrap();
+            y.try_push((i * 2) as f64, &mut sink).unwrap();
+        }
+        let col_x = Column::from_f64_buffer(sink.buffer(x).unwrap(), Validity::dense()).unwrap();
+        let col_y = Column::from_f64_buffer(sink.buffer(y).unwrap(), Validity::dense()).unwrap();
+        drop(sink);
+        scope.commit();
+        DataFrame::new_in_budget(
+            vec!["alpha_col".into(), "beta_col".into()],
+            vec![col_x, col_y],
+            volas_core::Index::positional(16).unwrap(),
+            &mut foreign_budget,
+        )
+        .unwrap()
+    };
+    assert!(foreign_h.committed() > 0);
+
+    let request = WindowRequest::Trailing {
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(1),
+        center: false,
+        metric: WindowMetric::Mean,
+        options: ReductionOptions::default(),
+    };
+    let (caller_h, mut caller_budget) = tracked_budget();
+    let derived = request.run_frame(&frame, &mut caller_budget).unwrap();
+    // Dropping the source frame must not drop foreign schema/index leases while derived lives.
+    drop(frame);
+    assert!(
+        foreign_h.committed() > 0,
+        "foreign ledger must stay debited while derived window frame holds shared schema/index"
+    );
+    assert_eq!(derived.width(), 2);
+    assert_eq!(derived.height(), 16);
+    drop(derived);
+    assert_eq!(foreign_h.committed(), 0, "foreign ledger must reclaim to 0 on derived drop");
+    assert_eq!(caller_h.committed(), 0, "caller ledger must reclaim to 0 on derived drop");
+}
+
+/// Regression test (V-05 observation): `run_with_options` on observation clock holds a live
+/// `FundedPlan` capability and enforces exact cap boundaries without check-and-drop gaps.
+#[test]
+fn observation_window_holds_budget_capability_and_enforces_exact_cap() {
+    let request = WindowRequest::Trailing {
+        span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
+        min_periods: volas_compute::ObsCount(2),
+        center: false,
+        metric: WindowMetric::Mean,
+        options: ReductionOptions::default(),
+    };
+    let options = volas_compute::IndicatorOptions {
+        window_clock: Clock::Observations,
+        nan_policy: NanPolicy::Omit,
+        ..volas_compute::IndicatorOptions::default()
+    };
+
+    // Case 1: all-missing column (count == 0)
+    let all_missing = Column::f64_with(
+        vec![0.0; 64],
+        Validity::missing_prefix(64, 64),
+    )
+    .unwrap();
+    assert_exact_cap_boundary(|budget| {
+        request.run_with_options(&all_missing, None, 0, options, budget)
+    });
+
+    // Case 2: column with interior gaps (count > 0)
+    let values: Vec<f64> = (0..64).map(|i| (i + 1) as f64).collect();
+    let valid = Validity::from_valid_iter(64, (0..64).map(|i| i % 3 != 0)).unwrap();
+    let gapped = Column::f64_with(values, valid).unwrap();
+    assert_exact_cap_boundary(|budget| {
+        request.run_with_options(&gapped, None, 0, options, budget)
+    });
 }
 
 #[test]

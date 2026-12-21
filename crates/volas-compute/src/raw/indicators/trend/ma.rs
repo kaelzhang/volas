@@ -297,7 +297,7 @@ pub(crate) fn vwma_recover_window(
 /// Fallible workspace-admitted version of [`swma_with`].
 pub(crate) fn swma_in(
     close: &[f64], bounded: bool, workspace: &mut AllocSink<'_, '_>,
-) -> VolasResult<Vec<f64>> {
+) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
     if close.iter().any(|x| x.abs() < 6.0 * f64::MIN_POSITIVE && *x != 0.0) {
         swma_series::<true>(close, bounded, workspace)
     } else {
@@ -307,20 +307,22 @@ pub(crate) fn swma_in(
 
 fn swma_series<const SMALL: bool>(
     close: &[f64], bounded: bool, workspace: &mut AllocSink<'_, '_>,
-) -> VolasResult<Vec<f64>> {
+) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
     let n = close.len();
     let start = 3.min(n);
-    let (mut out, _out_owner) = workspace.vec(n)?.into_parts();
-    out.resize(start, f64::NAN);
+    let mut out = workspace.vec(n)?;
+    for _ in 0..start {
+        out.try_push(f64::NAN, workspace)?;
+    }
     let rows = |i: usize| [close[i - 3], close[i - 2], close[i - 1], close[i]];
     let mut recover = false;
     for i in start..n {
         let value = swma_mean::<SMALL>(rows(i));
         recover |= !bounded && !value.is_finite();
-        out.push(value);
+        out.try_push(value, workspace)?;
     }
     if recover {
-        for (offset, slot) in out[start..].iter_mut().enumerate() {
+        for (offset, slot) in out.as_mut_slice()[start..].iter_mut().enumerate() {
             if !slot.is_finite() {
                 let window = rows(start + offset);
                 *slot = if window.iter().all(|x| x.is_finite()) {
@@ -499,7 +501,7 @@ mod tests {
                 wma_row_in(2, row, &|j| data[j], &expected_after, &mut next, &budget).unwrap().unwrap();
                 expected_after = next;
             }
-            let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+            let mut _ws_budget = volas_core::MemoryBudget::tracked();
             let mut _ws_scope = _ws_budget.scope();
             let mut ws = _ws_scope.sink("indicator codec test");
             let values = wma_pass(&data, 2, &mut ws).unwrap();
@@ -532,7 +534,7 @@ mod tests {
         assert_eq!(candidate.map(f64::to_bits), next.map(f64::to_bits));
         let mut input = data.clone();
         input.extend([-f64::MAX, -f64::MAX, 0.0, 1.0]);
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         assert!(matches!(wma_finite_admitted(&input, period, &mut ws, &zero), Err(volas_core::VolasError::Memory(_))));
@@ -571,7 +573,7 @@ mod tests {
         let stage = crate::raw::indicators::MaStage::new(2, 2).unwrap();
         let opt = prop_options();
         let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), opt).unwrap();
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         let bits = |v: &[f64]| v.iter().map(|value| value.to_bits()).collect::<Vec<_>>();

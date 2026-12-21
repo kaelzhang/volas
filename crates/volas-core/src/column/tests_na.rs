@@ -179,7 +179,7 @@ fn na_binary_and_select_propagate() {
     );
     // division funnels through f64 (NA -> NaN automatically)
     assert_na(
-        &a.div(&Column::f64(vec![2.0, 2.0, 2.0])).unwrap(),
+        &a.arith_in_budget(Operand::Column(&Column::f64(vec![2.0, 2.0, 2.0])), ArithOp::Div, &mut crate::MemoryBudget::tracked()).unwrap(),
         &[0.5, f64::NAN, 1.5],
     );
     // select carries the chosen side's validity
@@ -270,19 +270,20 @@ fn na_shift_and_diff() {
 
 #[test]
 fn na_take_slice_append_preserve_validity() {
+    let mut budget = crate::MemoryBudget::tracked();
     let c = na_i64(&[1, 0, 3, 0, 5], &[true, false, true, false, true]); // 1,NA,3,NA,5
-    assert_na(&c.slice(1, 4).unwrap(), &[f64::NAN, 3.0, f64::NAN]);
+    assert_na(&c.slice_in_budget(1, 4, &mut budget).unwrap(), &[f64::NAN, 3.0, f64::NAN]);
     assert_na(&c.take(&[4, 1, 0]).unwrap(), &[5.0, f64::NAN, 1.0]);
     // dense slice / take stay dense (the validity fast path)
-    assert_eq!(Column::i64(vec![1, 2, 3]).slice(0, 2).unwrap().null_count(), 0);
+    assert_eq!(Column::i64(vec![1, 2, 3]).slice_in_budget(0, 2, &mut budget).unwrap().null_count(), 0);
     assert_eq!(Column::i64(vec![1, 2, 3]).take(&[2, 0]).unwrap().null_count(), 0);
     // append concatenates validity (NA ++ NA)
     let mut a = na_i64(&[1, 0], &[true, false]);
-    a.append(&na_i64(&[0, 4], &[false, true])).unwrap();
+    a.append_in_budget(&na_i64(&[0, 4], &[false, true]), &mut budget).unwrap();
     assert_na(&a, &[1.0, f64::NAN, f64::NAN, 4.0]);
     // dense ++ dense stays dense
     let mut d = Column::i64(vec![1, 2]);
-    d.append(&Column::i64(vec![3])).unwrap();
+    d.append_in_budget(&Column::i64(vec![3]), &mut budget).unwrap();
     assert_eq!(d.null_count(), 0);
     // append_na grows bool placeholder rows MISSING (never a present `false`),
     // from a dense mask and from one that already has holes
@@ -384,7 +385,7 @@ fn scatter_preserves_validity() {
     // a typed-NA source (what the binding builds for None / NaN into bool) marks
     // the cell NA, keeping bool
     let bn = Column::bool(vec![true, false])
-        .scattered(&[0], &Column::na_of(DType::Bool, 1).unwrap())
+        .scattered(&[0], &Column::na_of_in_budget(DType::Bool, 1, &mut crate::MemoryBudget::tracked()).unwrap())
         .unwrap();
     assert!(bn.dtype() == DType::Bool && !bn.is_valid(0) && bn.is_valid(1));
 }
@@ -407,10 +408,11 @@ fn write_rows_copies_a_shared_full_bitmap_word() {
 #[test]
 fn na_of_and_select_edge_arms() {
     // `na_of` (the where/mask default `other`) for the remaining dtypes
-    assert_eq!(Column::na_of(DType::F32, 2).unwrap().dtype(), DType::F32);
-    let i32na = Column::na_of(DType::I32, 2).unwrap();
+    let mut budget = crate::MemoryBudget::tracked();
+    assert_eq!(Column::na_of_in_budget(DType::F32, 2, &mut budget).unwrap().dtype(), DType::F32);
+    let i32na = Column::na_of_in_budget(DType::I32, 2, &mut budget).unwrap();
     assert!(i32na.dtype() == DType::I32 && !i32na.is_valid(0) && !i32na.is_valid(1));
-    let bna = Column::na_of(DType::Bool, 2).unwrap();
+    let bna = Column::na_of_in_budget(DType::Bool, 2, &mut budget).unwrap();
     assert!(bna.dtype() == DType::Bool && !bna.is_valid(0));
     // `select` errors when the str / datetime arm gets a mismatched `other`
     let cond = vec![true, false];
@@ -524,22 +526,23 @@ fn na_logical_kleene_and_not() {
     ); // T,F,NA
     let t = Column::bool(vec![true, true, true]);
     let f = Column::bool(vec![false, false, false]);
+    let mut budget = crate::MemoryBudget::tracked();
     // Kleene AND: NA & True = NA, NA & False = False
-    assert_na(&b.logical(&t, BoolOp::And).unwrap(), &[1.0, 0.0, f64::NAN]);
-    assert_na(&b.logical(&f, BoolOp::And).unwrap(), &[0.0, 0.0, 0.0]);
+    assert_na(&b.logical_in_budget(Operand::Column(&t), BoolOp::And, &mut budget).unwrap(), &[1.0, 0.0, f64::NAN]);
+    assert_na(&b.logical_in_budget(Operand::Column(&f), BoolOp::And, &mut budget).unwrap(), &[0.0, 0.0, 0.0]);
     // Kleene OR: NA | True = True, NA | False = NA
-    assert_na(&b.logical(&t, BoolOp::Or).unwrap(), &[1.0, 1.0, 1.0]);
-    assert_na(&b.logical(&f, BoolOp::Or).unwrap(), &[1.0, 0.0, f64::NAN]);
+    assert_na(&b.logical_in_budget(Operand::Column(&t), BoolOp::Or, &mut budget).unwrap(), &[1.0, 1.0, 1.0]);
+    assert_na(&b.logical_in_budget(Operand::Column(&f), BoolOp::Or, &mut budget).unwrap(), &[1.0, 0.0, f64::NAN]);
     // XOR: missing if either is missing
-    assert_na(&b.logical(&t, BoolOp::Xor).unwrap(), &[0.0, 1.0, f64::NAN]);
+    assert_na(&b.logical_in_budget(Operand::Column(&t), BoolOp::Xor, &mut budget).unwrap(), &[0.0, 1.0, f64::NAN]);
     // NOT propagates NA
     assert_na(&b.not().unwrap(), &[0.0, 1.0, f64::NAN]);
     // Integer complement preserves width. An explicit cast enables Kleene logic.
     let i = Column::i64(vec![1, 0, 5]);
     assert_eq!(i.not().unwrap(), Column::i64(vec![-2, -1, -6]));
-    assert!(matches!(b.logical(&i, BoolOp::And), Err(VolasError::DType(message))
+    assert!(matches!(b.logical_in_budget(Operand::Column(&i), BoolOp::And, &mut budget), Err(VolasError::DType(message))
         if message.contains("convert explicitly")));
-    assert_na(&b.logical(&i.cast(DType::Bool).unwrap(), BoolOp::And).unwrap(), &[1.0, 0.0, f64::NAN]);
+    assert_na(&b.logical_in_budget(Operand::Column(&i.cast(DType::Bool).unwrap()), BoolOp::And, &mut budget).unwrap(), &[1.0, 0.0, f64::NAN]);
 }
 
 #[test]
@@ -583,14 +586,15 @@ fn na_str_carries_validity() {
     assert!(!sh.is_valid(0) && sh.is_valid(1) && !sh.is_valid(2));
     assert_eq!(sh.str_at(1).unwrap(), "a");
     // slice / take carry validity
-    assert!(!s.slice(1, 3).unwrap().is_valid(0) && s.slice(1, 3).unwrap().is_valid(1));
+    let mut budget = crate::MemoryBudget::tracked();
+    assert!(!s.slice_in_budget(1, 3, &mut budget).unwrap().is_valid(0) && s.slice_in_budget(1, 3, &mut budget).unwrap().is_valid(1));
     assert!(!s.take(&[1, 0]).unwrap().is_valid(0) && s.take(&[1, 0]).unwrap().is_valid(1));
     // append concatenates validity
     let mut a = Column::str_masked(
         vec!["x".into(), String::new()],
         Validity::from_valid_iter(2, [true, false]).unwrap(),
     );
-    a.append(&Column::str(vec!["y".into()])).unwrap();
+    a.append_in_budget(&Column::str(vec!["y".into()]), &mut budget).unwrap();
     assert!(a.len() == 3 && a.is_valid(0) && !a.is_valid(1) && a.is_valid(2));
     // int + NA -> str carries the missing cell
     let i = na_i64(&[1, 0, 3], &[true, false, true])
@@ -616,13 +620,25 @@ fn truth_values_carry_validity() {
         assert!(matches!(result, Err(VolasError::DType(message))
             if message == "bitwise operands require boolean or integer dtype"));
     };
-    dtype_error(t.logical(&f, BoolOp::And));
-    dtype_error(Column::bool(vec![false, true, false]).logical(&f, BoolOp::Or));
-    dtype_error(t.logical(&f, BoolOp::Xor));
+    let mut budget = crate::MemoryBudget::tracked();
+    dtype_error(t.logical_in_budget(Operand::Column(&f), BoolOp::And, &mut budget));
+    dtype_error(Column::bool(vec![false, true, false]).logical_in_budget(Operand::Column(&f), BoolOp::Or, &mut budget));
+    dtype_error(t.logical_in_budget(Operand::Column(&f), BoolOp::Xor, &mut budget));
 }
 
 #[test]
 fn na_of_and_repeat_first_admit_combined_bytes_across_all_dtypes() {
+    let mut budget = crate::MemoryBudget::tracked();
+    let repeat_first = |col: &Column, len: usize| {
+        let mut b = crate::MemoryBudget::tracked();
+        let mut scope = b.scope();
+        let out = {
+            let mut sink = scope.sink("repeat_first");
+            col.repeat_first_in(len, &mut sink)
+        };
+        if out.is_ok() { scope.commit(); }
+        out
+    };
     let host = crate::host_memory();
     let over_u8 = usize::try_from(host).unwrap_or(usize::MAX).saturating_add(1);
     let exact_i64 = usize::try_from(host / 8).unwrap();
@@ -636,25 +652,32 @@ fn na_of_and_repeat_first_admit_combined_bytes_across_all_dtypes() {
         DType::Datetime,
     ] {
         // Every dtype builds cleanly at 0 and 2 rows, and refuses over-host and usize::MAX without allocating.
-        let zero = Column::na_of(dtype, 0).unwrap();
+        let zero = Column::na_of_in_budget(dtype, 0, &mut budget).unwrap();
         assert_eq!((zero.dtype(), zero.len(), zero.null_count()), (dtype, 0, 0));
-        let two = Column::na_of(dtype, 2).unwrap();
+        let two = Column::na_of_in_budget(dtype, 2, &mut budget).unwrap();
         assert_eq!((two.dtype(), two.len(), two.null_count()), (dtype, 2, 2));
-        assert!(matches!(Column::na_of(dtype, over_u8), Err(VolasError::Memory(f)) if f.message.contains("physical memory")), "{dtype} {over_u8}");
-        assert!(matches!(Column::na_of(dtype, usize::MAX), Err(VolasError::Overflow(m)) if m == "cannot reserve missing column values: capacity overflow"), "{dtype}");
+        assert!(matches!(Column::na_of_in_budget(dtype, over_u8, &mut budget), Err(VolasError::Memory(f)) if f.message.contains("physical memory")), "{dtype} {over_u8}");
+        let expected_role = if dtype == DType::Utf8 { "string offsets" } else { "buffer values" };
+        assert!(
+            matches!(
+                Column::na_of_in_budget(dtype, usize::MAX, &mut budget),
+                Err(VolasError::Overflow(m)) if m == format!("cannot reserve {expected_role}: capacity overflow")
+            ),
+            "{dtype}"
+        );
     }
     // Nullable value + validity combined bytes: values alone fit host_memory(), validity pushes past it.
-    assert!(matches!(Column::na_of(DType::I64, exact_i64), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
-    assert!(matches!(Column::na_of(DType::Utf8, exact_i64), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
+    assert!(matches!(Column::na_of_in_budget(DType::I64, exact_i64, &mut budget), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
+    assert!(matches!(Column::na_of_in_budget(DType::Utf8, exact_i64, &mut budget), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
     // Broadcasting a missing cell goes through the same na_of owner and admission rule.
-    let one_na_i64 = Column::na_of(DType::I64, 1).unwrap();
-    assert_eq!(one_na_i64.repeat_first(3).unwrap(), Column::na_of(DType::I64, 3).unwrap());
-    assert!(matches!(one_na_i64.repeat_first(exact_i64), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
-    let one_na_str = Column::na_of(DType::Utf8, 1).unwrap();
-    assert_eq!(one_na_str.repeat_first(2).unwrap(), Column::na_of(DType::Utf8, 2).unwrap());
+    let one_na_i64 = Column::na_of_in_budget(DType::I64, 1, &mut budget).unwrap();
+    assert_eq!(repeat_first(&one_na_i64, 3).unwrap(), Column::na_of_in_budget(DType::I64, 3, &mut budget).unwrap());
+    assert!(matches!(repeat_first(&one_na_i64, exact_i64), Err(VolasError::Memory(f)) if f.message.contains("physical memory")));
+    let one_na_str = Column::na_of_in_budget(DType::Utf8, 1, &mut budget).unwrap();
+    assert_eq!(repeat_first(&one_na_str, 2).unwrap(), Column::na_of_in_budget(DType::Utf8, 2, &mut budget).unwrap());
     // Valid-scalar broadcast still retains dtype and value across numeric arms.
-    assert_eq!(Column::i64(vec![9]).repeat_first(2).unwrap(), Column::i64(vec![9, 9]));
-    assert_eq!(Column::f64(vec![1.5]).repeat_first(2).unwrap(), Column::f64(vec![1.5, 1.5]));
+    assert_eq!(repeat_first(&Column::i64(vec![9]), 2).unwrap(), Column::i64(vec![9, 9]));
+    assert_eq!(repeat_first(&Column::f64(vec![1.5]), 2).unwrap(), Column::f64(vec![1.5, 1.5]));
 }
 
 #[test]
@@ -663,7 +686,7 @@ fn empty_string_scatter_preserves_destination_storage() {
     let values = Column::str(vec!["replacement".to_owned()]);
     let storage = column.storage_identity();
 
-    column.scatter(&[], &values).unwrap();
+    column.scatter_in_budget(&[], &values, &mut crate::MemoryBudget::tracked()).unwrap();
 
     assert_eq!(column.storage_identity(), storage);
     assert!(column.equals(&Column::str(vec!["original".to_owned()])));
@@ -671,12 +694,12 @@ fn empty_string_scatter_preserves_destination_storage() {
 
 #[test]
 fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
+    let mut budget = MemoryBudget::tracked();
     let i32_col = Column::i32(vec![1, 2, 3]);
-    let na_i32 = Column::na_of(DType::I32, 1).unwrap();
-    let na_f64 = Column::na_of(DType::F64, 1).unwrap();
+    let na_i32 = Column::na_of_in_budget(DType::I32, 1, &mut budget).unwrap();
+    let na_f64 = Column::na_of_in_budget(DType::F64, 1, &mut budget).unwrap();
 
     // True division of int32 by missing scalar yields float64, not int32.
-    let mut budget = MemoryBudget::tracked();
     let div_out = i32_col
         .arith_in_budget(Operand::Cell { cell: &na_i32, reflected: false }, ArithOp::Div, &mut budget)
         .unwrap();
@@ -718,13 +741,13 @@ fn cumulative_raise_waits_until_a_nan_participates_in_an_emitted_prefix() {
         let below = nullable_f64([Some(7.0), Some(f64::NAN), None]);
         let out = below.cumulatively_reduce(operation, options, &mut budget).unwrap();
         assert_eq!(out.null_count(), 3);
-        let before = budget.shared_handle().unwrap().committed();
+        let before = budget.ledger().committed();
         let qualifies = nullable_f64([Some(7.0), Some(f64::NAN), Some(8.0)]);
         assert!(matches!(
             qualifies.cumulatively_reduce(operation, options, &mut budget),
             Err(crate::VolasError::Value(message)) if message == "reduction input contains NaN",
         ));
-        assert_eq!(budget.shared_handle().unwrap().committed(), before);
+        assert_eq!(budget.ledger().committed(), before);
         let blocked = nullable_f64([None, Some(f64::NAN), Some(8.0), Some(9.0)]);
         let strict = crate::ReductionOptions { skipna: false, ..options };
         assert_eq!(blocked.cumulatively_reduce(operation, strict, &mut budget).unwrap().null_count(), 4);
@@ -733,20 +756,21 @@ fn cumulative_raise_waits_until_a_nan_participates_in_an_emitted_prefix() {
 
 #[test]
 fn all_numeric_and_endpoint_folds_defer_nan_until_their_count_qualifies() {
+    let mut budget = crate::MemoryBudget::tracked();
     let values = nullable_f64([Some(5.0), Some(f64::NAN), None, Some(7.0)]);
     for op in [CombineOp::Sum, CombineOp::Min, CombineOp::Max, CombineOp::Keep, CombineOp::Replace] {
         let below = crate::ReductionOptions {
             skipna: true, min_count: 3, nan_policy: crate::NanPolicy::Raise,
         };
-        assert!(!values.reduce_selection(op, &[0, 1], below).unwrap().is_valid(0));
-        assert!(matches!(values.reduce_selection(op, &[0, 1, 3], below),
+        assert!(!values.reduce_selection_in_budget(op, &[0, 1], below, &mut budget).unwrap().is_valid(0));
+        assert!(matches!(values.reduce_selection_in_budget(op, &[0, 1, 3], below, &mut budget),
             Err(crate::VolasError::Value(message)) if message == "reduction input contains NaN"));
         let strict = crate::ReductionOptions { skipna: false, min_count: 1, ..below };
         for rows in [[1, 2], [2, 1]] {
-            assert!(!values.reduce_selection(op, &rows, strict).unwrap().is_valid(0));
+            assert!(!values.reduce_selection_in_budget(op, &rows, strict, &mut budget).unwrap().is_valid(0));
         }
         let omit = crate::ReductionOptions { nan_policy: crate::NanPolicy::Omit, min_count: 2, ..below };
-        let out = values.reduce_selection(op, &[0, 1, 3], omit).unwrap();
+        let out = values.reduce_selection_in_budget(op, &[0, 1, 3], omit, &mut budget).unwrap();
         assert!(out.is_valid(0));
         let expected = match op {
             CombineOp::Sum => 12.0,

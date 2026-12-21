@@ -12,7 +12,7 @@ use crate::array_like::{Materializes, NumpyKind};
 use crate::errors::pyerr;
 use crate::frame_input::{check_planned, Inspected, Planned};
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
-use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, CellLayout, SequenceSnapshot, LIST_SLOT};
+use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, CellLayout, SequenceSnapshot, LIST_SLOT};
 
 /// Genuine NumPy time scalars, separate from any container with a time dtype.
 pub(crate) fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<bool> {
@@ -328,10 +328,6 @@ pub(crate) fn masked_array_column(
 }
 
 /// Inspect, admit and materialize a single column using the shared source plans.
-pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>, mode: Option<FloatNaNMode>) -> PyResult<Column> {
-    pyany_to_column_named_in(v, mode, None, &mut volas_core::MemoryBudget::tracked())
-}
-
 pub(crate) fn pyany_to_column_named_in(
     v: &Bound<'_, PyAny>,
     mode: Option<FloatNaNMode>,
@@ -345,11 +341,15 @@ pub(crate) fn pyany_to_column_named_in(
 
 /// A `range`'s integers, read directly (an empty one is an empty float64 column:
 /// [`Materializes::range`]).
-pub(crate) fn range_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
+pub(crate) fn range_column(v: &Bound<'_, PyAny>, budget: &volas_core::MemoryBudget) -> PyResult<Column> {
     // A real range's length can overflow independently of its values.
     // Read the length outside numeric probing so that error propagates.
     let len = v.len()?;
-    let values = sequence_items::<i64>(v, "int64 values").map_err(|error| {
+    let values = crate::sequence::sequence_with_in(v, "int64 values", budget, |item| {
+        Ok(std::ops::ControlFlow::Continue(Some(item.extract::<i64>()?)))
+    })
+    .map(Option::unwrap_or_default)
+    .map_err(|error| {
         if error.is_instance_of::<PyOverflowError>(v.py()) { int64_overflow() } else { error }
     })?;
     Ok(match Materializes::range(len) {
@@ -467,10 +467,14 @@ pub(crate) fn plain_ndarray_to_column(
 ) -> PyResult<Column> {
     let v = array.as_any();
     let (kind, itemsize) = (NumpyKind::of_dtype(&array.dtype()), array.dtype().itemsize());
+    let budget = planned.map_or_else(
+        volas_core::MemoryBudget::tracked,
+        crate::frame_input::PlannedSource::open_budget,
+    );
     match Materializes::numpy(kind, itemsize) {
         Materializes::Refused(no) => Err(no.error()),
         Materializes::To(DType::Datetime) => datetime_array_column(array),
-        Materializes::To(DType::Utf8) => crate::sequence::numpy_str_column(array, planned),
+        Materializes::To(DType::Utf8) => crate::sequence::numpy_str_column(array, planned, &budget),
         Materializes::To(DType::Bool) => numpy_bools(v)?.map(Column::bool).ok_or_else(column_value_error),
         Materializes::To(DType::I64) if kind == NumpyKind::Unsigned => unsigned_ndarray_column(array),
         Materializes::To(DType::I64) if itemsize == 1 => narrow_signed_column::<i8>(array),
@@ -482,14 +486,13 @@ pub(crate) fn plain_ndarray_to_column(
             None => items_column(v, dtype, planned),
         },
         Materializes::Undecided => {
-            let budget = planned.map_or_else(volas_core::MemoryBudget::tracked, crate::frame_input::PlannedSource::open_budget);
             let _admitted = admit_cells(Some(array.len()), LIST_SLOT, "NumPy values", &budget)?;
             if array.len() > 1 && array.strides()[0] == 0 {
                 let idx = 0usize.into_pyobject(v.py())?.into_any();
                 let first = ndarray_method(v, "item", &[idx], None)?;
                 let cell = normalize_list_cell(&first)?.unwrap_or(first);
                 if let Ok(s) = cell.cast::<pyo3::types::PyString>() {
-                    return crate::sequence::repeated_str_column(s, array.len(), planned);
+                    return crate::sequence::repeated_str_column_in(s, array.len(), planned, &budget);
                 }
             }
             let raw = ndarray_method(v, "tolist", &[], None)?;
@@ -510,9 +513,17 @@ fn items_column(v: &Bound<'_, PyAny>, dtype: DType, planned: Planned) -> PyResul
     if !is_sequence(v)? {
         return Err(column_value_error());
     }
+    let budget = planned.map_or_else(
+        volas_core::MemoryBudget::tracked,
+        crate::frame_input::PlannedSource::open_budget,
+    );
     let listed = listed(v, planned)?;
     check_planned(planned, listed.len())?;
-    let snap = SequenceSnapshot::from_list(&listed, planned.map_or("sequence", |source| source.source()))?;
+    let snap = SequenceSnapshot::from_list_in(
+        &listed,
+        planned.map_or("sequence", |source| source.source()),
+        &budget,
+    )?;
     let col = crate::sequence::declared_column(snap.as_slice(), dtype, planned)?;
     snap.check_source_unchanged()?;
     Ok(col)
@@ -522,7 +533,11 @@ fn items_column(v: &Bound<'_, PyAny>, dtype: DType, planned: Planned) -> PyResul
 /// callback runs, classified once and built from that snapshot.
 pub(crate) fn list_to_column(list: &Bound<'_, PyList>, planned: Planned) -> PyResult<Column> {
     let source = planned.map_or("list", |source| source.source());
-    let snap = SequenceSnapshot::from_list(list, source)?;
+    let budget = planned.map_or_else(
+        volas_core::MemoryBudget::tracked,
+        crate::frame_input::PlannedSource::open_budget,
+    );
+    let snap = SequenceSnapshot::from_list_in(list, source, &budget)?;
     let mode = planned.map_or(FloatNaNMode::Preserve, |source| source.mode());
     CellLayout::read_snapshot(&snap, mode)?.build_snapshot(&snap, planned)
 }

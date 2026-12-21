@@ -53,7 +53,7 @@ impl DataFrame {
         let mut frame = Self::assemble_schema(names, columns, index, height, &mut scope)?;
         frame.columns_charge = StorageCharge::owned(columns_owner);
         frame.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+        frame.serving_leases = scope.commit_leased()?;
         Ok(frame)
     }
 }
@@ -108,11 +108,15 @@ fn read_index(reader: &mut RecordReader<'_>, scope: &mut BudgetScope<'_>) -> Res
         }
         _ => return Err(invalid_record("unknown index kind")),
     };
-    let _reservation = {
-        let mut sink = scope.sink("record index name");
-        sink.reserve(1, name.map_or(0, |name| name.len() as u128))?
+    let name = match name {
+        Some(text) => {
+            let mut sink = scope.sink("record index name");
+            let mut s = sink.string(text.len())?;
+            s.try_push_str(text, &mut sink)?;
+            Some(s.into_parts().0)
+        }
+        None => None,
     };
-    let name = name.map(DataFrame::copy_name).transpose()?;
     Index::new_in_budget(name, kind, scope.budget_mut())
 }
 
@@ -167,7 +171,7 @@ mod tests {
         let zone = Tz::from_tzif("Test/Record", bytes, "fixture".into(), Some("2026b".into())).unwrap();
         let index = Index::new(Some("time".into()), IndexKind::Datetime(vec![0, 1].into(), zone.clone())).unwrap();
         let frame = DataFrame::new(vec!["flag".into()], vec![Column::bool(vec![true, false])], Some(index)).unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let record = {
             let mut sink = scope.sink("timezone record");
@@ -175,7 +179,7 @@ mod tests {
             frame.encode_record(&mut record, &mut sink).unwrap();
             record
         };
-        let recovered = DataFrame::decode_record(record.as_slice(), &mut MemoryBudget::unbounded()).unwrap();
+        let recovered = DataFrame::decode_record(record.as_slice(), &mut MemoryBudget::tracked()).unwrap();
 
         assert!(recovered.equals(&frame));
         assert_eq!(recovered.index().name(), Some("time"));

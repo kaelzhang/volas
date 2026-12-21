@@ -3,13 +3,47 @@
 use super::*;
 use crate::datetime::NAT;
 
+fn idx_to_column(idx: &Index) -> Result<Column> {
+    idx.to_column_in_budget(&mut crate::MemoryBudget::tracked())
+}
+
+fn idx_i64_labels(idx: &Index) -> Result<Vec<i64>> {
+    let mut b = crate::MemoryBudget::tracked();
+    let mut scope = b.scope();
+    let out = {
+        let mut sink = scope.sink("labels");
+        idx.to_i64_labels_in(&mut sink)
+    };
+    if out.is_ok() { scope.commit(); }
+    out.map(|v| v.as_slice().to_vec())
+}
+
+fn idx_slice(idx: &Index, start: usize, end: usize) -> Result<Index> {
+    idx.try_slice_in_budget(start, end, &mut crate::MemoryBudget::tracked())
+}
+
+fn idx_take(idx: &Index, pos: &[usize]) -> Result<Index> {
+    idx.take_in_budget(pos, &mut crate::MemoryBudget::tracked())
+}
+
+fn idx_argsort(idx: &Index, asc: bool) -> Result<Vec<usize>> {
+    let mut b = crate::MemoryBudget::tracked();
+    let mut scope = b.scope();
+    let out = {
+        let mut sink = scope.sink("argsort");
+        idx.argsort_in(asc, &mut sink)
+    };
+    if out.is_ok() { scope.commit(); }
+    out.map(|v| v.as_slice().to_vec())
+}
+
 #[test]
 fn resetting_a_stored_numeric_index_shares_its_label_storage() {
     let values: crate::buffer::Buffer<i64> = vec![5, 8, 13].into();
     for (kind, datetime) in [(IndexKind::Int64(values.clone()), false),
                             (IndexKind::Datetime(values.clone(), Tz::Utc), true)] {
         let index = Index::new(None, kind).unwrap();
-        let labels = index.to_column().unwrap();
+        let labels = idx_to_column(&index).unwrap();
         let cells = if datetime { labels.as_datetime() } else { labels.as_i64() }.unwrap();
         assert_eq!(cells, values.as_slice());
         assert!(std::ptr::eq(cells, values.as_slice()),
@@ -41,10 +75,10 @@ fn is_empty_labels_and_position_of() {
     assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 0 }).unwrap().is_empty());
     assert!(!Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().is_empty());
 
-    assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().to_i64_labels().unwrap(), vec![0, 1, 2]);
-    assert_eq!(Index::new(None, crate::IndexKind::Int64(vec![5, 6].into())).unwrap().to_i64_labels().unwrap(), vec![5, 6]);
+    assert_eq!(idx_i64_labels(&Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap()).unwrap(), vec![0, 1, 2]);
+    assert_eq!(idx_i64_labels(&Index::new(None, crate::IndexKind::Int64(vec![5, 6].into())).unwrap()).unwrap(), vec![5, 6]);
     assert_eq!(
-        Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap().to_i64_labels().unwrap(),
+        idx_i64_labels(&Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap()).unwrap(),
         vec![10, 20]
     );
 
@@ -64,7 +98,7 @@ fn is_empty_labels_and_position_of() {
 
     // take() on an Int64 index gathers the labels at those positions
     assert_eq!(
-        Index::new(None, crate::IndexKind::Int64(vec![10, 20, 30].into())).unwrap().take(&[2, 0]).unwrap(),
+        idx_take(&Index::new(None, crate::IndexKind::Int64(vec![10, 20, 30].into())).unwrap(), &[2, 0]).unwrap(),
         Index::new(None, crate::IndexKind::Int64(vec![30, 10].into())).unwrap()
     );
 }
@@ -83,8 +117,8 @@ fn string_index_construction_and_ops() {
     assert_eq!(ix.len(), 4);
     assert!(!ix.is_empty());
     assert_eq!(ix.label_at(2), Label::Str("c".into()));
-    assert_eq!(ix.try_slice(1, 3).unwrap(), str_index(&["b", "c"]));
-    assert_eq!(ix.take(&[3, 0]).unwrap(), str_index(&["d", "a"]));
+    assert_eq!(idx_slice(&ix, 1, 3).unwrap(), str_index(&["b", "c"]));
+    assert_eq!(idx_take(&ix, &[3, 0]).unwrap(), str_index(&["d", "a"]));
 }
 
 #[test]
@@ -163,10 +197,10 @@ fn unlabelled_rows_continue_unique_checked_integer_labels() {
     assert_eq!(ix.continuation_clash(1, 0..ix.len()), Some(9)); // 9 again
     ix.extend(&Index::new(None, crate::IndexKind::Int64(vec![20].into())).unwrap()).unwrap();
     ix.extend(&Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap()).unwrap(); // 21: past the largest, no scan needed
-    assert_eq!(ix.to_i64_labels().unwrap().last(), Some(&21));
+    assert_eq!(idx_i64_labels(&ix).unwrap().last(), Some(&21));
     // derived indexes keep their own largest label
-    assert_eq!(ix.try_slice(0, 4).unwrap().continuation_clash(4, 0..4), Some(9));
-    assert_eq!(ix.take(&[0, 1]).unwrap().continuation_clash(1, 0..2), None);
+    assert_eq!(idx_slice(&ix, 0, 4).unwrap().continuation_clash(4, 0..4), Some(9));
+    assert_eq!(idx_take(&ix, &[0, 1]).unwrap().continuation_clash(1, 0..2), None);
     // other kinds, no rows, and an overflowing continuation find no clash here
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().continuation_clash(1, 0..3), None);
     assert_eq!(Index::new(None, crate::IndexKind::Int64(vec![1, 0].into())).unwrap().continuation_clash(0, 0..2), None);
@@ -241,8 +275,8 @@ fn name_set_and_propagates_through_ops() {
     // an unnamed index reports None
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().name(), None);
     // the name rides through identity-preserving ops
-    assert_eq!(ix.try_slice(0, 2).unwrap().name(), Some("date"));
-    assert_eq!(ix.take(&[0, 2]).unwrap().name(), Some("date"));
+    assert_eq!(idx_slice(&ix, 0, 2).unwrap().name(), Some("date"));
+    assert_eq!(idx_take(&ix, &[0, 2]).unwrap().name(), Some("date"));
     assert_eq!(ix.clone().with_tz(Tz::Offset(28800)).name(), Some("date"));
     // extend keeps the growing index's name
     let mut g = ix.clone();
@@ -280,15 +314,15 @@ fn positional_index_ignores_datetime_timezone_metadata() {
 #[test]
 fn slices_keep_the_selected_integer_datetime_and_text_labels() {
     assert_eq!(
-        Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap().try_slice(0, 2).unwrap(),
+        idx_slice(&Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap(), 0, 2).unwrap(),
         Index::new(None, crate::IndexKind::Int64(vec![1, 2].into())).unwrap()
     );
     assert!(matches!(
-        Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap().try_slice(0, 1).unwrap().kind,
+        idx_slice(&Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap(), 0, 1).unwrap().kind,
         IndexKind::Datetime(_, _)
     ));
     assert_eq!(
-        Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap().try_slice(1, 2).unwrap(),
+        idx_slice(&Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap(), 1, 2).unwrap(),
         Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap()
     );
 }
@@ -296,16 +330,16 @@ fn slices_keep_the_selected_integer_datetime_and_text_labels() {
 #[test]
 fn string_index_argsort_is_lexicographic() {
     assert_eq!(
-        Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap().argsort(true).unwrap(),
+        idx_argsort(&Index::new(None, crate::IndexKind::Str(["b", "a"].into_iter().collect())).unwrap(), true).unwrap(),
         vec![1, 0]
     );
 }
 
 #[test]
 fn exporting_index_cells_keeps_their_row_count() {
-    assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().to_column().unwrap().len(), 2);
-    assert_eq!(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap().to_column().unwrap().len(), 1);
-    assert_eq!(Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap().to_column().unwrap().len(), 1);
+    assert_eq!(idx_to_column(&Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap()).unwrap().len(), 2);
+    assert_eq!(idx_to_column(&Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap()).unwrap().len(), 1);
+    assert_eq!(idx_to_column(&Index::new(None, crate::IndexKind::Str(["x"].into_iter().collect())).unwrap()).unwrap().len(), 1);
 }
 
 #[test]
@@ -326,12 +360,12 @@ fn label_eq_value_semantics() {
 #[test]
 fn a_sliced_range_keeps_its_start_and_its_labels() {
     // a slice of positions stays positional, from its start (pandas RangeIndex)
-    let tail = Index::new(None, crate::IndexKind::Range { start: 0, len: 10 }).unwrap().try_slice(7, 10).unwrap();
+    let tail = idx_slice(&Index::new(None, crate::IndexKind::Range { start: 0, len: 10 }).unwrap(), 7, 10).unwrap();
     assert!(matches!(tail.kind(), IndexKind::Range { start: 7, len: 3 }));
     assert_eq!(tail.label_at(0), Label::I64(7));
     assert_eq!(tail.position_of(&Label::I64(9)), Some(2));
     assert_eq!(tail.position_of(&Label::I64(6)), None);
-    assert_eq!(tail.to_i64_labels().unwrap(), vec![7, 8, 9]);
+    assert_eq!(idx_i64_labels(&tail).unwrap(), vec![7, 8, 9]);
     // as a frame it continues with fresh (unlabelled) rows
     let mut grown = tail.clone();
     grown.extend(&Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap()).unwrap();

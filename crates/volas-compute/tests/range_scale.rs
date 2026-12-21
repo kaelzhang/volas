@@ -54,7 +54,7 @@ fn the_window_statistics_follow_their_inputs_scale() {
         .unwrap()
     };
     let options = ReductionOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let base = walk(40, 10);
     let other = walk(40, 11);
     for e in EXPONENTS {

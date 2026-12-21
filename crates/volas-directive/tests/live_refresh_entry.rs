@@ -20,15 +20,15 @@ fn refresh_cached_updates_stale_column_to_expected_value() {
         "ma:2@close",
         ast,
         IndicatorOptions::default(),
-        &mut MemoryBudget::unbounded(),
+        &mut MemoryBudget::tracked(),
     )
     .unwrap();
     assert!(!live.has_stale_computed());
 
-    live.append_rows(&close_frame(&[40.0]), &mut volas_core::MemoryBudget::unbounded()).unwrap();
+    live.append_rows(&close_frame(&[40.0]), &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert!(live.has_stale_computed());
 
-    live.refresh_cached(None, &mut MemoryBudget::unbounded())
+    live.refresh_cached(None, &mut MemoryBudget::tracked())
         .unwrap();
     assert!(!live.has_stale_computed());
 
@@ -48,11 +48,11 @@ fn refresh_cached_under_tiny_budget_errors_and_leaves_column_unchanged() {
         "ma:2@close",
         ast,
         IndicatorOptions::default(),
-        &mut MemoryBudget::unbounded(),
+        &mut MemoryBudget::tracked(),
     )
     .unwrap();
 
-    live.append_rows(&close_frame(&[40.0]), &mut volas_core::MemoryBudget::unbounded()).unwrap();
+    live.append_rows(&close_frame(&[40.0]), &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert!(live.has_stale_computed());
 
     let before = live.frame().column("ma:2@close").unwrap().clone();

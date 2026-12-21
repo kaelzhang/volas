@@ -120,7 +120,7 @@ pub(crate) mod test_support {
     }
 
     pub fn budget() -> volas_core::MemoryBudget {
-        volas_core::MemoryBudget::unbounded()
+        volas_core::MemoryBudget::tracked()
     }
 }
 

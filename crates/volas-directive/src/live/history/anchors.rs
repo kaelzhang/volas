@@ -1,8 +1,6 @@
 //! Sorted periodic checkpoint anchors owned by a cached computed column.
 
-use std::sync::Arc;
-
-use volas_core::materialization::{AdmittedVec, AllocSink, AllocationOwner, BudgetScope};
+use volas_core::materialization::{AdmittedArc, AdmittedVec, AllocSink, AllocationOwner, BudgetScope};
 use volas_core::Result;
 
 use super::{Checkpoint, CheckpointRef};
@@ -37,7 +35,7 @@ impl<'a> AnchorView<'a> {
     /// Nearest anchor with `point.at <= at`.
     pub(crate) fn nearest(&self, at: usize) -> Option<CheckpointRef> {
         let idx = self.points.partition_point(|p| p.at <= at);
-        idx.checked_sub(1).map(|i| Arc::clone(&self.points[i]))
+        idx.checked_sub(1).map(|i| AdmittedArc::clone(&self.points[i]))
     }
 }
 
@@ -73,7 +71,7 @@ impl Anchors {
         }
         let mut vec: AdmittedVec<CheckpointRef> = sink.vec(self.points.len())?;
         for point in &self.points {
-            vec.try_push(Arc::clone(point), sink)?;
+            vec.try_push(AdmittedArc::clone(point), sink)?;
         }
         let (points, owner) = vec.into_parts();
         Ok(Self {
@@ -87,6 +85,7 @@ impl Anchors {
             owner.admit_in(scope)?;
         }
         for point in &self.points {
+            point.owner().admit_in(scope)?;
             point.admit_storage_in(scope)?;
         }
         Ok(())
@@ -104,7 +103,8 @@ impl Anchors {
         sorted.dedup_by_key(|p| p.at);
         let mut vec: AdmittedVec<CheckpointRef> = sink.vec(sorted.len())?;
         for point in sorted {
-            vec.try_push(Arc::new(point), sink)?;
+            let arc = sink.arc(point)?;
+            vec.try_push(arc, sink)?;
         }
         let (points, owner) = vec.into_parts();
         Ok(Self {
@@ -124,10 +124,11 @@ impl Anchors {
         let mut combined: AdmittedVec<CheckpointRef> =
             sink.vec(self.points.len() + incoming.len())?;
         for point in &self.points {
-            combined.try_push(Arc::clone(point), sink)?;
+            combined.try_push(AdmittedArc::clone(point), sink)?;
         }
         for point in incoming {
-            combined.try_push(Arc::new(point), sink)?;
+            let arc = sink.arc(point)?;
+            combined.try_push(arc, sink)?;
         }
         combined.as_mut_slice().sort_by_key(|p| p.at);
         let (combined_vec, _combined_owner) = combined.into_parts();

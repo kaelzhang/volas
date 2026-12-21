@@ -29,7 +29,7 @@ fn bar_frame(stamps: &[&str], open: &[f64], high: &[f64], low: &[f64], close: &[
 
 #[test]
 fn forming_bar_fold_bar_updates_revises_and_rolls_over() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let seed = bar_frame(&["2024-01-01 00:00:00"], &[10.0], &[15.0], &[9.0], &[12.0], &[100.0]);
     let mut fb = FormingBar::from_bars(seed, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
 
@@ -79,7 +79,7 @@ fn forming_bar_fold_bar_updates_revises_and_rolls_over() {
 
 #[test]
 fn forming_bar_rollover_refold_and_select_columns() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let bars = bar_frame(
         &["2024-01-01 00:00:00", "2024-01-01 00:02:00"],
         &[10.0, 11.0],
@@ -103,7 +103,7 @@ fn forming_bar_rollover_refold_and_select_columns() {
     assert_eq!(rolled.column("open").unwrap().as_f64().unwrap()[0], 20.0);
 
     // Column projection preserves open bars and filters spec.
-    let kept = rolled.select(&["close".into(), "volume".into()]).unwrap();
+    let kept = rolled.project_in_budget(&["close".into(), "volume".into()], 0, rolled.height(), &mut budget).unwrap();
     let projected = fb.projected(&kept, &mut budget).unwrap();
     assert_eq!(projected.bars().unwrap().names(), &["close", "volume"]);
     assert_eq!(projected.time_frame(), TimeFrame::Min5);
@@ -120,7 +120,7 @@ fn cumulator_into_parts_hands_off_forming_bar() {
         &[11.0, 12.0, 21.0],
         &[100.0, 50.0, 10.0],
     );
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let cum = Cumulator::from_frame(&fine, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
     let (frame, forming) = cum.into_parts(&mut budget).unwrap();
     assert_eq!(frame.height(), 2);
@@ -141,7 +141,7 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         &[11.0, 21.0],
         &[100.0, 50.0],
     );
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut forming = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &bars, &mut budget).unwrap();
     assert_eq!(forming.last_ts(), Some(datetime::parse_ns("2024-01-01 00:05:00").unwrap()));
 
@@ -169,7 +169,7 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         &[22.0, 31.0],
         &[25.0, 40.0],
     );
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let (rows, replaces_forming) = capture_batch(&mut forming, &fine, &Tz::Utc, None, &mut budget)
         .unwrap();
     assert!(replaces_forming);
@@ -246,7 +246,7 @@ fn readonly_numeric_slab_is_admitted_once_by_forming_bar() {
             Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let slab = frame.slice_rows_in_budget(0, rows, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+    let slab = frame.slice_rows_in_budget(0, rows, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap();
     let (handle, mut budget) = capped_budget(500_000);
     let mut forming = FormingBar::from_bars(
         slab, TimeFrame::Day1, AggSpec::new(CombineOp::Sum, []), &mut budget,

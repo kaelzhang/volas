@@ -77,7 +77,10 @@ fn a_discarded_fraction_takes_priority_over_near_and_far_epoch_overflow() {
 fn explicit_format_tokens_must_fit_beside_the_output() {
     let fmt = format!("%F{}", "%%".repeat(16_384));
     let source = Column::str(vec![format!("1970-01-01{}", "%".repeat(16_384))]);
-    let cap = (volas_core::materialization::buffer_bytes::<i64>(1) + 256) as u64;
+    let cap = ({
+        use volas_core::materialization::{AllocLayout, BufferLayout};
+        BufferLayout::<i64>::new(1).exact_bytes().unwrap()
+    } + 256) as u64;
     assert!(cap < 1024, "tight baseline cap should stay below 1024, got {cap}");
     let small_h = BudgetLedgerHandle::with_cap(cap);
     let mut small = small_h.open_budget();
@@ -119,7 +122,7 @@ fn an_empty_or_missing_text_column_does_not_compile_its_format() {
     ];
     for format in &formats {
         let cast = target(Some(format), DatetimeParseErrors::Raise);
-        for source in [Column::str(vec![]), Column::str_from_options([None, None])] {
+        for source in [Column::str(vec![]), Column::str_from_options_in_budget([None, None], &mut MemoryBudget::tracked()).unwrap()] {
             let cap = 768u64;
             let budget_h = BudgetLedgerHandle::with_cap(cap);
             let mut budget = budget_h.open_budget();
@@ -174,9 +177,11 @@ fn explicit_datetime_coercion_skips_diagnostics_and_strict_errors_preview_text()
     let coerced = coerced.unwrap();
     assert_eq!((coerced.len(), coerced.null_count()), (1, 1));
     assert_eq!(coerced.dtype(), volas_core::DType::Datetime);
+    let (ledger_calls, ledger_bytes) = allocation::measure_ledger();
     let (short, short_calls, short_bytes) = allocation::measure(|| control.astype(cast));
     assert_eq!(short.unwrap().null_count(), 1);
-    assert_eq!((calls, bytes), (short_calls, short_bytes));
+    // M15/M19: unbudgeted `control.astype` allocates 1 tracked ledger beyond external-budget `astype_in_budget`.
+    assert_eq!((calls + ledger_calls, bytes + ledger_bytes), (short_calls, short_bytes));
     assert!(bytes < 1024, "{calls} allocations requesting {bytes} bytes");
 
     let strict_h = BudgetLedgerHandle::with_cap(1024);

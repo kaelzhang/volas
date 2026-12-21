@@ -14,7 +14,7 @@ fn historical_volatility_omit_consecutive_pos_inf_does_not_count_as_return() {
     };
     let kernel = IndicatorKernel::HistoricalVolatility { period: 2, annualization: 1.0 };
     let codec = IndicatorCodec::new(kernel.clone(), options).unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     // Row 0 -> Row 1 is (+inf, +inf) whose log-return is inf - inf = NaN (gap under Omit).
     // Row 1 -> Row 2 is (+inf, 10.0) -> 1st participating return (-inf).
@@ -59,7 +59,7 @@ fn diff_positions_clock_ignores_isolated_nan_like_change() {
         window_clock: Clock::Positions,
         ..IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let expected = change(&col, 2, options, &mut budget).unwrap();
     let got = kernels::diff(&col, options, &mut budget).unwrap();
     assert_eq!(got.len(), expected.len());
@@ -80,7 +80,7 @@ fn bollinger_resume_refuses_tight_recovery_budget() {
         line: volas_compute::metadata::BollLine::Upper,
     };
     let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
-    let mut ample = MemoryBudget::unbounded();
+    let mut ample = MemoryBudget::tracked();
     let mut ample_scope = ample.scope();
     let mut ws_ample = ample_scope.sink("boll ample");
 
@@ -119,7 +119,7 @@ fn linreg_resume_matches_batch_across_wide_promotion() {
             IndicatorKernel::LinearRegression { period: 4, line },
             IndicatorOptions::default(),
         ).unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let batch = codec.column(&[&col], volas_core::PhysicalRow(0), &mut budget).unwrap();
         if matches!(line, LinregLine::Slope) {
             assert!(batch.get_f64(4).is_finite(), "Slope row 4 must be finite (~7.5e306), got {}", batch.get_f64(4));
@@ -155,7 +155,7 @@ fn linreg_resume_matches_batch_across_wide_promotion() {
 
 #[test]
 fn swma_propagates_signed_infinities() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let col = Column::f64(vec![1.0, 2.0, 3.0, f64::INFINITY, f64::NEG_INFINITY]);
     let out = volas_compute::indicators::swma(&col, 0, IndicatorOptions::default(), &mut budget).unwrap();
     assert_eq!(out.get_f64(3), f64::INFINITY);
@@ -166,7 +166,7 @@ fn swma_propagates_signed_infinities() {
 fn sliding_reduction_mean_recovers_when_csum_sum_plus_comp_overflows() {
     use volas_core::ReductionOptions;
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let big = 2.0_f64.powi(969);
     let dense = Column::f64(vec![f64::MAX, big, big]);
     let with_na = Column::f64_with(
@@ -181,7 +181,7 @@ fn sliding_reduction_mean_recovers_when_csum_sum_plus_comp_overflows() {
 
 #[test]
 fn linearreg_period_one_is_rejected_even_with_infinities() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let col = Column::f64(vec![1.0, f64::INFINITY, f64::NEG_INFINITY, 2.0]);
     let opts = IndicatorOptions::default();
     assert!(matches!(
@@ -196,7 +196,7 @@ fn linearreg_period_one_is_rejected_even_with_infinities() {
 
 #[test]
 fn asi_propagates_infinite_open_without_poisoning_to_nan() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let open = Column::f64(vec![1.0, f64::INFINITY, 1.0]);
     let high = Column::f64(vec![2.0, 2.0, 2.0]);
     let low = Column::f64(vec![1.0, 1.0, 1.0]);
@@ -210,7 +210,7 @@ fn asi_propagates_infinite_open_without_poisoning_to_nan() {
 
 #[test]
 fn ttm_squeeze_momentum_refuses_period_one_before_reading_the_prices() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let high = Column::f64(vec![f64::INFINITY]);
     let low = Column::f64(vec![1.0]);
     let close = Column::f64(vec![1.0]);
@@ -220,7 +220,7 @@ fn ttm_squeeze_momentum_refuses_period_one_before_reading_the_prices() {
 
 #[test]
 fn gain_loss_period_one_recovers_after_nan_in_batch_and_resume() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let vals = vec![1.0, f64::NAN, 2.0, 3.0];
     let col = Column::f64(vals.clone());
     let opts = IndicatorOptions::default();
@@ -280,7 +280,7 @@ fn positional_support_validates_before_admission_and_reports_earliest_row() {
     );
 
     // 2. Earliest participating error row for coppock.
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let col = Column::f64(vec![f64::NAN, 1.0, 2.0, 3.0, 4.0, f64::NAN, 6.0]);
     let err2 = volas_compute::indicators::coppock(&col, 2, 5, 2, 0, opts, &mut budget).unwrap_err();
     assert!(
@@ -293,7 +293,7 @@ fn positional_support_validates_before_admission_and_reports_earliest_row() {
 fn ichimoku_and_mike_require_numeric_on_all_operand_columns() {
     use volas_compute::indicators::{IchimokuLine, MikeLine};
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let h = Column::f64(vec![10.0; 10]);
     let l = Column::f64(vec![8.0; 10]);
     let s = Column::str(vec!["x".to_string(); 10]);
@@ -316,7 +316,7 @@ fn sma_in_band_recovers_exact_sum_without_panicking() {
         })
         .collect();
     let col = Column::f64(vals);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let got = kernels::sma(&col, 20, 0, IndicatorOptions::default(), &mut budget).unwrap();
     assert_eq!(got.len(), col.len());
     assert!(got.is_valid(19) && got.get_f64(19).is_finite());
@@ -343,7 +343,7 @@ fn increase_batch_equals_resume_under_both_clocks() {
         Some(i64_base + 3),
         Some(i64_base + 4),
     ]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     for clock in [Clock::Observations, Clock::Positions] {
         for direction in [1, -1] {
@@ -424,7 +424,7 @@ fn scalar_resume_admits_every_integer_before_participation_or_publication() {
     let mut workspace = scope.sink("scalar precision");
     let bad_col = Column::i64(vec![(1_i64 << 53) + 1]);
     let exact_col = Column::i64(vec![1_i64 << 53]);
-    let gap_col = Column::na_of(DType::F64, 1).unwrap();
+    let gap_col = Column::na_of_in_budget(DType::F64, 1, &mut MemoryBudget::tracked()).unwrap();
     let is_precision_error = |error| matches!(error,
         VolasError::PrecisionLoss(message) if message.ends_with("at row 81"));
     let codec = IndicatorCodec::new(IndicatorKernel::MedianPrice, Default::default()).unwrap();
@@ -502,7 +502,7 @@ fn price_projections_validate_declared_inputs_even_when_the_formula_does_not_rea
     let bad = Column::i64(vec![4, 4, (1_i64 << 53) + 1, 4]);
     let nan = Column::f64(vec![f64::NAN; 4]);
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let refused = |result: volas_core::Result<Column>| {
         assert!(matches!(result, Err(VolasError::PrecisionLoss(message)) if message.ends_with("at row 102")));
     };

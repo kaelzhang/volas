@@ -5,7 +5,7 @@
 
 use pyo3::{prelude::*, types::PyString};
 use volas_core::column::CastPlan;
-use volas_core::materialization::vec_bytes;
+use volas_core::materialization::{AllocLayout, AllocPlan, ExternalLayout, VecLayout};
 use volas_core::{CastTarget, Column, DType, FloatNaNMode, MemoryBudget, MemoryReservation};
 
 use crate::frame_input::{
@@ -51,10 +51,7 @@ pub(crate) fn with_shared_sink<R>(
     role: &'static str,
     f: impl FnOnce(&mut volas_core::AllocSink<'_, '_>) -> PyResult<R>,
 ) -> PyResult<R> {
-    let mut sub = match budget.shared_handle() {
-        Some(handle) => handle.open_budget(),
-        None => MemoryBudget::unbounded(),
-    };
+    let mut sub = budget.ledger().open_budget();
     let mut scope = sub.scope();
     let out = {
         let mut sink = scope.sink(role);
@@ -137,7 +134,9 @@ impl<'a> FrameBudget<'a> {
             return Ok(persistent);
         }
         let count = self.columns.len() + usize::from(self.index.is_some());
-        let directory = vec_bytes::<(Column, MemoryReservation)>(count);
+        let directory = VecLayout::<(Column, MemoryReservation)>::new(count)
+            .exact_bytes()
+            .map_err(pyerr)?;
         Ok(persistent.saturating_add(cast_bytes).saturating_add(directory))
     }
 
@@ -177,32 +176,31 @@ impl<'a> FrameBudget<'a> {
     ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
         preflight(values, index, cast, names)?;
         let mut inspected = Vec::with_capacity(values.len());
-        let mut retained = 0u128;
-        let mut held = 0u128;
+        let mut plan_holds: Vec<MemoryReservation> = Vec::with_capacity(values.len());
         for value in values {
-            let reserved = reserve_in_budget(budget, 0, retained.saturating_add(held), STORAGE)?;
             let input = Inspected::inspect(value, mode, budget)?;
-            drop(reserved);
             let price = match &input {
                 Inspected::Planned(plan) => admit_single_in(plan.as_ref(), budget, STORAGE)?,
-                Inspected::Pending(..) => input.budget(),
+                Inspected::Pending(..) => {
+                    let price = input.budget();
+                    let _peak = reserve_in_budget(budget, price.rows, price.peak, STORAGE)?;
+                    price
+                }
             };
-            let _peak = reserve_in_budget(
-                budget,
-                price.rows,
-                retained.saturating_add(held).saturating_add(price.peak),
-                STORAGE,
-            )?;
-            retained = retained.saturating_add(price.retained);
-            if matches!(input, Inspected::Planned(_)) {
-                held = held.saturating_add(price.held);
+            let delta = price
+                .retained
+                .saturating_add(if matches!(input, Inspected::Planned(_)) {
+                    price.held
+                } else {
+                    0
+                });
+            if delta > 0 {
+                plan_holds.push(reserve_in_budget(budget, price.rows, delta, STORAGE)?);
             }
             inspected.push(input);
         }
-        let index = index.map(|value| {
-            let _reserved = reserve_in_budget(budget, 0, retained.saturating_add(held), STORAGE)?;
-            Inspected::inspect(value, None, budget)
-        }).transpose()?;
+        let index = index.map(|value| Inspected::inspect(value, None, budget)).transpose()?;
+        drop(plan_holds);
         let mut frame = Self::new(
             inspected.iter().map(Inspected::budget).collect(),
             index.as_ref().map(Inspected::budget),
@@ -221,7 +219,15 @@ impl<'a> FrameBudget<'a> {
             }
         }
         if matches!(cast, Some(CastTarget::Ingest { .. })) {
-            let _peak = reserve_in_budget(budget, frame.rows(), frame.peak()?, STORAGE)?;
+            let mut plan = AllocPlan::empty();
+            let peak_tok = plan
+                .output(ExternalLayout::new(frame.rows(), frame.peak()?))
+                .map_err(pyerr)?;
+            let mut scope = budget.scope();
+            let funded = plan.fund(&mut scope, STORAGE, frame.rows()).map_err(pyerr)?;
+            let _guard = funded.alloc(peak_tok).map_err(pyerr)?;
+            drop(funded);
+            scope.commit();
         }
         Ok((columns, index))
     }
@@ -342,22 +348,44 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     }
     let frame = FrameBudget::admit(&plans, index.as_ref(), cast, budget)?;
     let count = plans.len() + usize::from(index.is_some());
-    let _directory = reserve_in_budget(
-        budget,
-        count,
-        vec_bytes::<(Column, MemoryReservation)>(count),
-        STORAGE,
-    )?;
+    let dir_bytes = VecLayout::<(Column, MemoryReservation)>::new(count)
+        .exact_bytes()
+        .map_err(pyerr)?;
+    let _directory = {
+        let mut plan = AllocPlan::empty();
+        let dir_tok = plan.output(ExternalLayout::new(count, dir_bytes)).map_err(pyerr)?;
+        let mut scope = budget.scope();
+        let funded = plan.fund(&mut scope, STORAGE, count).map_err(pyerr)?;
+        let guard = funded.alloc(dir_tok).map_err(pyerr)?;
+        drop(funded);
+        scope.commit();
+        guard
+    };
     let mut cols = Vec::new();
     crate::errors::reserve_exact_vec(&mut cols, plans.len(), STORAGE)?;
-    let mut later = frame.columns.iter().chain(&frame.index).fold(0u128, |bytes, price| {
-        bytes.saturating_add(price.held).saturating_add(price.retained)
-    });
+    let mut later_held = frame
+        .columns
+        .iter()
+        .chain(&frame.index)
+        .fold(0u128, |bytes, price| bytes.saturating_add(price.held));
+    let mut later_retained = frame
+        .columns
+        .iter()
+        .chain(&frame.index)
+        .fold(0u128, |bytes, price| bytes.saturating_add(price.retained));
     for (at, plan) in plans.into_iter().enumerate() {
         let name = names.get(at).map(String::as_str);
-        cols.push(build_source(plan, name, &mut later, budget)?);
+        cols.push(build_source(
+            plan,
+            name,
+            &mut later_held,
+            &mut later_retained,
+            budget,
+        )?);
     }
-    let labels = index.map(|plan| build_source(plan, None, &mut later, budget)).transpose()?;
+    let labels = index
+        .map(|plan| build_source(plan, None, &mut later_held, &mut later_retained, budget))
+        .transpose()?;
     Ok((cols, labels, Vec::new()))
 }
 
@@ -365,12 +393,20 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
 fn build_source(
     plan: impl ColumnPlan,
     name: Option<&str>,
-    later: &mut u128,
+    later_held: &mut u128,
+    later_retained: &mut u128,
     budget: &mut MemoryBudget,
 ) -> PyResult<Column> {
     let price = plan.budget();
-    *later = later.saturating_sub(price.held.saturating_add(price.retained));
-    let pending = reserve_in_budget(budget, price.rows, *later, STORAGE)?;
+    let unpriced = plan.unpriced();
+    *later_held = later_held.saturating_sub(price.held);
+    *later_retained = later_retained.saturating_sub(price.retained);
+    let hold = if unpriced {
+        later_held.saturating_add(*later_retained)
+    } else {
+        *later_held
+    };
+    let pending = reserve_in_budget(budget, price.rows, hold, STORAGE)?;
     let column = plan.build(budget, name)?;
     drop(pending);
     if !price.borrowed {

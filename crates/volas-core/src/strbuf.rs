@@ -75,15 +75,6 @@ impl StrBuffer {
         Ok(Self { offsets, data })
     }
 
-    pub(crate) fn repeat(cell: &str, count: usize) -> Result<Self> {
-        let data_bytes = (cell.len() as u128).saturating_mul(count as u128);
-        let mut builder = StrBufferBuilder::try_with_total(count, data_bytes)?;
-        for _ in 0..count {
-            builder.push(cell);
-        }
-        Ok(builder.finish())
-    }
-
     /// Build from borrowed slices after admitting total offset + UTF-8 bytes
     /// against the host's physical memory and reserving storage fallibly.
     #[doc(hidden)]
@@ -384,7 +375,7 @@ impl StrBuffer {
 
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
-        let mut budget = crate::MemoryBudget::unbounded();
+        let mut budget = crate::MemoryBudget::tracked();
         let mut scope = budget.scope();
         self.prepare_growth_funded(rows, bytes, replaces, &mut scope)?;
         scope.commit();
@@ -851,7 +842,7 @@ mod tests {
     #[test]
     fn empty_cells_past_host_memory_and_usize_max_are_refused() {
         let empty_cells = |count: usize| -> Result<StrBuffer> {
-            let mut budget = crate::MemoryBudget::unbounded();
+            let mut budget = crate::MemoryBudget::tracked();
             let mut scope = budget.scope();
             let mut sink = scope.sink("string offsets");
             let out = StrBuffer::empty_cells_in(count, &mut sink)?;

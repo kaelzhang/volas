@@ -1,9 +1,11 @@
 //! Boundary contract tests for budget-admitted containers, `AdmittedArc`,
 //! `reserve().into_owner`, `MemoryReport`, and `Buffer::into_admitted_vec`.
 
+mod support;
+
 use volas_core::materialization::{
-    arc_bytes, buffer_bytes, hashmap_table_bytes, validity_bytes, vec_bytes, AdmittedArc,
-    MemoryReport,
+    AdmittedArc, AllocLayout, AllocPlan, ArcLayout, BufferLayout, HashMapLayout, MemoryReport,
+    ValidityLayout, VecLayout,
 };
 use volas_core::{AdmittedValidityBuilder, Buffer, SeededHashBuilder, VolasError};
 
@@ -168,7 +170,7 @@ fn admitted_arc_enforces_cap_on_creation_and_cow_and_zeros_on_drop() {
     assert_eq!(zero_h.report().committed_bytes, 0);
     assert_eq!(zero_h.report().refusal_count, 1);
 
-    let one_arc_bytes = arc_bytes::<u64>();
+    let one_arc_bytes = ArcLayout::<u64>::new().exact_bytes().unwrap();
     assert!(one_arc_bytes > 0);
 
     let tight_h = volas_core::BudgetLedgerHandle::with_cap(one_arc_bytes as u64);
@@ -287,7 +289,9 @@ fn buffer_into_admitted_vec_keeps_live_memory_charged_until_drop() {
 
 #[test]
 fn admitted_hash_map_tombstone_rehash_and_growth_are_governed_by_budget_allocator() {
-    let initial_bytes = hashmap_table_bytes::<u64, u64>(7);
+    let initial_bytes = HashMapLayout::<u64, u64, SeededHashBuilder>::new(7)
+        .exact_bytes()
+        .unwrap();
     let h = volas_core::BudgetLedgerHandle::with_cap(initial_bytes as u64);
     let mut budget = h.open_budget();
     {
@@ -371,43 +375,67 @@ fn admitted_validity_builder_and_pre_reserved_sink_respect_exact_cost_functions(
     }
     assert_eq!(zero_h.report().committed_bytes, 0);
 
-    // Non-prefix hole materializes exact `validity_bytes(len)`.
+    // Non-prefix hole through the public lazy `sink.validity` path materializes
+    // exact `ValidityLayout::new(len).exact_bytes()` and refuses at `exact_val - 1`.
     let len = 130;
-    let exact_val = validity_bytes(len);
-    let short_h = volas_core::BudgetLedgerHandle::with_cap(exact_val as u64 - 1);
-    let mut short = short_h.open_budget();
+    let exact_val = ValidityLayout::new(len).exact_bytes().unwrap();
+    let (short_h, mut short_budget) = support::capped_budget((exact_val - 1) as u64);
     {
-        let mut scope = short.scope();
-        let mut sink = scope.pre_reserve("validity", 1, exact_val - 1).unwrap();
-        let res = (|| -> volas_core::Result<_> {
+        let mut scope = short_budget.scope();
+        let err = (|| -> volas_core::Result<volas_core::Validity> {
+            let mut sink = scope.sink("validity");
             let mut vb = sink.validity(len)?;
             vb.push(true)?;
             vb.push(false)?;
             vb.extend(std::iter::repeat_n(true, len - 2))?;
             vb.finish()
-        })();
-        assert!(matches!(res, Err(VolasError::Memory(_))));
-        drop(sink);
+        })()
+        .unwrap_err();
+        assert!(short_h.is_explicit_cap_refusal(&err), "got {err:?}");
+        assert_eq!(short_h.committed(), 0);
+        scope.commit();
     }
-    assert_eq!(short_h.report().committed_bytes, 0);
+    assert_eq!(short_h.committed(), 0);
+    let (lazy_h, mut lazy_budget) = support::capped_budget(exact_val as u64);
+    {
+        let mut scope = lazy_budget.scope();
+        let validity = {
+            let mut sink = scope.sink("validity");
+            let mut vb = sink.validity(len).unwrap();
+            vb.push(true).unwrap();
+            vb.push(false).unwrap();
+            vb.extend(std::iter::repeat_n(true, len - 2)).unwrap();
+            vb.finish().unwrap()
+        };
+        scope.commit();
+        assert_eq!(lazy_h.committed(), exact_val);
+        drop(validity);
+    }
+    assert_eq!(lazy_h.committed(), 0);
 
-    let peak = buffer_bytes::<f64>(len) + exact_val;
+    let mut plan = AllocPlan::empty();
+    let buf_tok = plan.output(BufferLayout::<f64>::new(len)).unwrap();
+    let val_tok = plan.output(ValidityLayout::new(len)).unwrap();
+    let peak = plan.peak_bytes();
+    assert_eq!(
+        peak,
+        BufferLayout::<f64>::new(len).exact_bytes().unwrap() + exact_val
+    );
+
     let exact_h = volas_core::BudgetLedgerHandle::with_cap(peak as u64);
     let mut exact = exact_h.open_budget();
     let (buf, validity) = {
         let mut scope = exact.scope();
         let (buf, validity) = {
-            let mut sink = scope.pre_reserve("batch", len, peak).unwrap();
-            let mut vals = sink.with_role("vals").vec::<f64>(len).unwrap();
-            vals.try_extend_from_slice(&vec![1.0; len], &mut sink)
-                .unwrap();
-            let buf = sink.buffer(vals).unwrap();
-            let mut vb = sink.validity(len).unwrap();
-            vb.push(true).unwrap();
-            vb.push(false).unwrap();
-            vb.extend(std::iter::repeat_n(true, len - 2)).unwrap();
+            let funded = plan.fund(&mut scope, "batch", len).unwrap();
+            let mut vals = funded.with_role("vals").alloc(buf_tok).unwrap();
+            vals.resize(len, 1.0);
+            let buf = vals.finish().unwrap();
+            let mut vb = funded.with_role("validity").alloc(val_tok).unwrap();
+            vb.push(true);
+            vb.push(false);
+            vb.extend(std::iter::repeat_n(true, len - 2));
             let validity = vb.finish().unwrap();
-            assert_eq!(sink.remaining_credit(), Some(0));
             (buf, validity)
         };
         scope.commit();
@@ -418,10 +446,13 @@ fn admitted_validity_builder_and_pre_reserved_sink_respect_exact_cost_functions(
     assert!(!validity.is_valid(1));
     assert!(validity.is_valid(2));
     drop(validity);
-    assert_eq!(exact_h.report().committed_bytes, buffer_bytes::<f64>(len));
+    assert_eq!(
+        exact_h.report().committed_bytes,
+        BufferLayout::<f64>::new(len).exact_bytes().unwrap()
+    );
     drop(buf);
     assert_eq!(exact_h.report().committed_bytes, 0);
 
-    // Sanity check vec_bytes helper.
-    assert_eq!(vec_bytes::<u64>(4), 32);
+    // Sanity check VecLayout exact_bytes.
+    assert_eq!(VecLayout::<u64>::new(4).exact_bytes().unwrap(), 32);
 }

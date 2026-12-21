@@ -246,7 +246,7 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
         for &(scen_name, inf_rows) in scenarios {
             let cols = build_inputs(&kernel, len, inf_rows);
             let refs: Vec<&Column> = cols.iter().collect();
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let batch = codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap();
 
             let mut scope = budget.scope();
@@ -311,7 +311,7 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
 
 #[test]
 fn non_kernel_indicator_entries_propagate_signed_infinities() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let opts = IndicatorOptions::default();
     let pos = Column::f64(vec![1.0, 2.0, 3.0, f64::INFINITY, 5.0, 6.0]);
     let neg = Column::f64(vec![1.0, 2.0, 3.0, f64::NEG_INFINITY, 5.0, 6.0]);
@@ -353,7 +353,7 @@ fn non_kernel_indicator_entries_propagate_signed_infinities() {
 
 #[test]
 fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut ws = scope.sink("malformed state");
 

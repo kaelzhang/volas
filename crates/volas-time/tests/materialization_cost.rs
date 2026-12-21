@@ -30,10 +30,11 @@ fn first_append_after_materialization_retains_live_capacity() {
         let fine = DataFrame::new(vec!["v".into()], vec![col], Some(Index::new(None, volas_core::IndexKind::Datetime(
             (0..n).map(|i| i as i64 * 60_000_000_000).collect(), Tz::Utc,
         )).unwrap())).unwrap();
-        let bar = DataFrame::new(vec!["v".into()], vec![fine.columns()[0].slice(0, 1).unwrap()],
+        let mut budget = MemoryBudget::tracked();
+        let bar = DataFrame::new(vec!["v".into()], vec![fine.columns()[0].slice_in_budget(0, 1, &mut budget).unwrap()],
             Some(Index::new(None, volas_core::IndexKind::Datetime(vec![n as i64 * 60_000_000_000].into(), Tz::Utc)).unwrap())).unwrap();
         let mut out = cumulate(&fine, TimeFrame::Min1, &AggSpec::ohlcv()).unwrap();
-        let (_, calls, bytes) = measure(|| out.append(&bar).unwrap());
+        let (_, calls, bytes) = measure(|| out.append_in_window(&bar, 0, 0, &mut budget).unwrap());
         assert_eq!(out.height(), n + 1);
         assert_eq!(out.columns()[0].dtype(), dtype);
         assert_eq!(calls, 0, "{dtype}: {calls} allocations / {bytes} bytes on first append");
@@ -47,7 +48,7 @@ fn incremental_snapshot_keeps_its_original_allocation_budget() {
     let fine = DataFrame::new(names.clone(), names.iter().map(|_| Column::f64(vec![1.; n])).collect(),
         Some(Index::new(None, volas_core::IndexKind::Datetime((0..n).map(|i| i as i64 * 60_000_000_000).collect(), Tz::Utc)).unwrap())).unwrap();
     let (out, calls, bytes) = measure(|| {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
         cum.append(&fine, &mut budget).unwrap();
         cum.frame(&mut budget).unwrap()

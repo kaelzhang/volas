@@ -1,9 +1,13 @@
 use volas_core::index::SharedIndex;
 use volas_core::column::selection::{Keep, Replacement, Selection};
-use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, vec_bytes};
+use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout, VecLayout};
 use volas_core::{
-    BudgetLedgerHandle, Column, Index, IndexKind, MemoryBudget, Series, StrBuffer, VolasError,
+    BudgetLedgerHandle, Column, Element, Index, IndexKind, MemoryBudget, Series, StrBuffer, VolasError,
 };
+
+fn buffer_bytes<T: Element>(n: usize) -> u128 { BufferLayout::<T>::new(n).exact_bytes().unwrap() }
+fn utf8_buffer_bytes(rows: usize, payload: usize) -> u128 { Utf8BufferLayout::new(rows, payload).exact_bytes().unwrap() }
+fn vec_bytes<T>(n: usize) -> u128 { VecLayout::<T>::new(n).exact_bytes().unwrap() }
 
 #[test]
 fn scalar_fill_admits_exact_bytes_and_preserves_wide_integers() {

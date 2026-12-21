@@ -28,7 +28,7 @@ mod tests_validation;
 
 pub use transition::{FormingEdit, FormingTransition};
 
-pub(crate) use aggregate::{RunningAggregate, RunningAggregatePlan};
+pub(crate) use aggregate::{RunningAggregate, RunningAggregateLayout, RunningAggregateParts, RunningAggregatePlan};
 use validate::{check_labels, validate_empty_raw_seed_input, validate_open_bars_input};
 
 #[allow(clippy::large_enum_variant)]
@@ -211,10 +211,13 @@ impl FormingBar {
 
     /// Set the result types of an empty display from its raw input schema.
     #[doc(hidden)]
-    pub fn type_empty_display(&self, frame: &mut DataFrame) -> Result<()> {
+    pub fn type_empty_display(
+        &self,
+        frame: &mut DataFrame,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
         if let Some(seed) = self.empty_raw_seed() {
-            let mut budget = MemoryBudget::unbounded();
-            *frame = self.spec.retype_empty_frame(seed, frame, &mut budget)?;
+            *frame = self.spec.retype_empty_frame(seed, frame, budget)?;
         }
         Ok(())
     }

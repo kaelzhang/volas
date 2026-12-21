@@ -377,7 +377,14 @@ impl<'py> CellLayout<'py> {
             return Err(row_count_changed(self.rows, cells.len()));
         }
         let admitted = planned
-            .map(|planned| planned.admit_cells(self.rows, self.column_bytes(), self.held_bytes()))
+            .map(|planned| {
+                planned.admit_cells(
+                    self.rows,
+                    self.column_bytes(),
+                    self.held_bytes(),
+                    self.dtype == DType::Utf8,
+                )
+            })
             .transpose()?;
         if let Some(col) = self.build_planned(cells, planned)? {
             drop(admitted);
@@ -388,7 +395,12 @@ impl<'py> CellLayout<'py> {
         let _admitted = planned
             .map(|planned| {
                 let held = planned.budget().held.saturating_add(changed.held_bytes());
-                planned.admit_cells(changed.rows, changed.column_bytes(), held)
+                planned.admit_cells(
+                    changed.rows,
+                    changed.column_bytes(),
+                    held,
+                    changed.dtype == DType::Utf8,
+                )
             })
             .transpose()?;
         changed

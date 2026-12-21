@@ -43,14 +43,6 @@ pub(crate) fn column_into_numpy<'py>(
     Ok(out)
 }
 
-pub(crate) fn column_to_numpy<'py>(
-    py: Python<'py>,
-    col: &Column,
-    fill: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    column_to_numpy_in(py, col, fill, &volas_core::MemoryBudget::tracked())
-}
-
 pub(crate) fn column_to_numpy_in<'py>(
     py: Python<'py>,
     col: &Column,
@@ -603,17 +595,13 @@ impl<'py> NumpyExport<'py, '_> {
         nan: T,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
-        self.1.values(
-            self.0,
-            || {
-                let mut values = crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
-                    Ok(v.into_admitted_vec(sink).map_err(pyerr)?.into_parts().0)
-                })?;
-                valid.fill_missing(&mut values, nan);
-                Ok(values)
-            },
-            n,
-        )
+        let mut admitted =
+            crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
+                v.into_admitted_vec(sink).map_err(pyerr)
+            })?;
+        valid.fill_missing(admitted.as_mut_slice(), nan);
+        let (values, _owner) = admitted.into_parts();
+        self.1.values(self.0, || Ok(values), n)
     }
 
     fn values<T: numpy::Element + volas_core::Element + Send + Sync>(
@@ -621,15 +609,12 @@ impl<'py> NumpyExport<'py, '_> {
         v: ColumnBuffer<T>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
-        self.1.values(
-            self.0,
-            || {
-                crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
-                    Ok(v.into_admitted_vec(sink).map_err(pyerr)?.into_parts().0)
-                })
-            },
-            n,
-        )
+        let admitted =
+            crate::frame_budget::with_shared_sink(self.2, "NumPy array cells", |sink| {
+                v.into_admitted_vec(sink).map_err(pyerr)
+            })?;
+        let (values, _owner) = admitted.into_parts();
+        self.1.values(self.0, || Ok(values), n)
     }
 }
 

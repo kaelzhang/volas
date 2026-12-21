@@ -141,7 +141,7 @@ impl FormingBar {
             scope.commit();
         }
         let mut scope = budget.scope();
-        let bars = after.same_schema_admitted(columns, held.index().clone())?;
+        let bars = after.same_schema_admitted(columns, held.index().clone(), &mut scope)?;
         bars.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(Some(FormingState::open(bars, open_key, None)))
@@ -163,12 +163,12 @@ impl FormingBar {
             let column = if dtype == display.dtype() {
                 display.clone()
             } else {
-                Column::na_of(dtype, 0)?
+                crate::agg::empty_column(dtype, &mut sink)?
             };
             columns.try_push(column, &mut sink)?;
         }
         drop(sink);
-        let seed = frame.same_schema_admitted(columns, frame.index().clone())?;
+        let seed = frame.same_schema_admitted(columns, frame.index().clone(), &mut scope)?;
         seed.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(seed)

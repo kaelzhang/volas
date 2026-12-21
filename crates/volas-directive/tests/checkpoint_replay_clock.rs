@@ -82,6 +82,7 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
         let close = Column::f64_with(close.iter().map(|v| v.unwrap_or_default()).collect(), valid).unwrap();
         DataFrame::new(vec!["close".into(), "marker".into()], vec![close, Column::f64(marker.to_vec())], None).unwrap()
     };
+    let mut baseline = None;
     for gap in [16, 128, 512] {
         let budget_handle = volas_core::BudgetLedgerHandle::with_cap(4 << 20);
         let mut budget = budget_handle.open_budget();
@@ -93,7 +94,21 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
         }
         let committed = budget_handle.committed();
         let snapshot = frame.encode_continuation(&mut budget).unwrap();
-        assert!(committed < 4096, "{gap} gaps retained {committed} bytes");
+        // AR6 (M19 / V-08 / V-11) admitted LiveFrame's fixed metadata containers onto the
+        // ledger (~2,950 B independent of gap count: AdmittedHashMap<Arc<str>, ComputedMeta>
+        // ~1,804 B + Lead AdmittedArc<AdmittedHashMap<String, Column>> ~620 B + CheckpointRef
+        // AdmittedArc ~120 B + SourceDirectory AdmittedVec<GenerationSpan> ~400 B), raising
+        // the fixed per-frame footprint from ~2.6 KiB (a521e005) to ~5.6 KiB.
+        assert!(committed < 7168, "{gap} gaps retained {committed} bytes");
+        if let Some(base) = baseline {
+            assert!(
+                committed <= base + 512,
+                "{gap} gaps grew by {} bytes over 16 gaps (base {base}, retained {committed})",
+                committed.saturating_sub(base),
+            );
+        } else {
+            baseline = Some(committed);
+        }
         let physical = frame.frame().try_clone_in_budget(&mut budget).unwrap();
         let restored = LiveFrame::restore(physical, snapshot.as_bytes(), &mut budget).unwrap();
         assert_eq!(restored.origin(), frame.origin());

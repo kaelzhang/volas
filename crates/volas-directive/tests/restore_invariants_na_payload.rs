@@ -70,11 +70,10 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let handle = budget
-        .shared_handle()
-        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let cloned = data.clone();
+    let handle = budget.ledger();
     let committed = handle.committed();
-    let err = match LiveFrame::restore(data.clone(), record, budget) {
+    let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("case {label}: expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
@@ -556,7 +555,7 @@ fn endpoint_only_continuation_promotes_to_checkpoint_when_rewindowed() {
     let spec = BoundedOptions::new(3, BoundedLookback::Count(2), IndicatorOptions::default())
         .expect("bounded options");
     let bounded = endpoint_only
-        .into_bounded(spec, None, &mut budget)
+        .into_bounded_in_budget(spec, &mut budget)
         .expect("re-windowing endpoint-only frame must succeed");
 
     // Verify the endpoint was promoted to a checkpoint with the original bound options.

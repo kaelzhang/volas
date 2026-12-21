@@ -220,9 +220,10 @@ fn bound_data_syntax_roundtrips_every_operator_unary_and_series_nesting() {
         "odd label",
     ];
     for label in labels {
-        df.set_column(
+        df.set_column_in_budget(
             label,
             Column::f64((0..80).map(|i| 1.0 + i as f64).collect()),
+            &mut volas_core::MemoryBudget::tracked(),
         )
         .unwrap();
     }

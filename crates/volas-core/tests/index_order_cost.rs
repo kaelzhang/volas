@@ -9,10 +9,16 @@ const ROWS: usize = 2000;
 
 fn assert_no_auxiliary_allocations(kind: IndexKind) {
     // The caller prepared all owned labels before the measured constructor.
+    // M15/M19: unbudgeted `Index::new` allocates only 1 tracked ledger, never a uniqueness set.
+    let (ledger_calls, ledger_bytes) = allocation::measure_ledger();
     let (result, calls, bytes) = measure(|| Index::new(None, kind));
     let index = result.unwrap();
     assert_eq!(index.len(), ROWS);
-    assert_eq!((calls, bytes), (0, 0), "ordered labels already prove uniqueness");
+    assert_eq!(
+        (calls, bytes),
+        (ledger_calls, ledger_bytes),
+        "ordered labels already prove uniqueness"
+    );
 }
 
 #[test]

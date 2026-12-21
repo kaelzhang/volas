@@ -33,7 +33,7 @@ fn volume_index_recovers_after_projected_range_excursions() {
         .unwrap();
         let close_col = Column::f64(close.to_vec());
         let volume_col = Column::f64(volume.to_vec());
-        let full = codec.column(&[&close_col, &volume_col], volas_core::PhysicalRow(0), &mut MemoryBudget::unbounded()).unwrap();
+        let full = codec.column(&[&close_col, &volume_col], volas_core::PhysicalRow(0), &mut MemoryBudget::tracked()).unwrap();
         let got_full: Vec<f64> = (0..full.len()).map(|i| full.get_f64(i)).collect();
         assert_bits(&got_full, &expected);
 

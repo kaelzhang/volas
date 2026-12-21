@@ -8,7 +8,8 @@ use std::path::Path;
 
 use volas_core::datetime::{self, FractionalSeconds};
 use volas_core::materialization::{
-    capacity_overflow, vec_bytes, AdmittedString, AdmittedVec, AllocSink, AllocationOwner,
+    capacity_overflow, AdmittedString, AdmittedVec, AllocPlan, AllocSink, AllocationOwner,
+    StringLayout, VecLayout,
 };
 use volas_core::{
     Column, ColumnView, DataFrame, Index, IndexKind, InstantNs, MemoryBudget, Result, VolasError,
@@ -82,23 +83,19 @@ impl FloatFormat {
         Ok(Self { precision, kind })
     }
 
-    /// Apply this float format specification to `x`.
+    /// Apply this float format specification to `val` on the caller's allocation sink.
     ///
     /// # Errors
     ///
-    /// Returns [`VolasError::Memory`] if scratch allocation fails under an unbounded
-    /// (host-memory-capped) budget or if the allocator refuses the request.
-    pub fn try_format(self, x: f64) -> Result<String> {
+    /// Returns [`VolasError::Memory`] if scratch or output allocation exceeds the
+    /// caller's budget or if the allocator refuses the request.
+    pub fn try_format_in(&self, val: f64, sink: &mut AllocSink<'_, '_>) -> Result<AdmittedString> {
         let [field_cap, rounded_cap] = self.scratch_caps();
-        let mut budget = MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("CSV float format");
-        let mut field = sink.string(field_cap)?;
-        let mut rounded = sink.string(rounded_cap)?;
-        self.write_admitted(x, &mut field, &mut rounded, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        Ok(field.into_parts().0)
+        let mut fmt_sink = sink.with_role("CSV float format");
+        let mut field = fmt_sink.string(field_cap)?;
+        let mut rounded = fmt_sink.string(rounded_cap)?;
+        self.write_admitted(val, &mut field, &mut rounded, &mut fmt_sink)?;
+        Ok(field)
     }
 
     fn scratch_caps(self) -> [usize; 2] {
@@ -221,34 +218,14 @@ impl Default for WriteCsvOptions<'static> {
 
 const INDEX_DATETIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f%:z";
 
-fn index_format_scratch_bytes() -> u128 {
-    static BYTES: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let handle = volas_core::BudgetLedgerHandle::tracked();
-        let mut budget = handle.open_budget();
-        let fmt = datetime::Strftime::new_in_budget(INDEX_DATETIME_FORMAT, &mut budget)
-            .expect("constant CSV index strftime format is valid");
-        let bytes = handle.committed();
-        drop(fmt);
-        bytes
-    })
-}
-
 impl WriteCsvOptions<'_> {
     /// Exact scratch buffer bytes (column precisions, field formatter, float
     /// rounding workspace, and datetime-index `Strftime` tokens) allocated when
     /// serializing `frame` with these options.
     pub fn scratch_bytes(&self, frame: &DataFrame) -> u128 {
-        let plan = CsvScratchPlan::for_frame(frame, self);
-        let format_bytes = if plan.datetime_index {
-            index_format_scratch_bytes()
-        } else {
-            0
-        };
-        vec_bytes::<FractionalSeconds>(plan.selected)
-            .saturating_add(vec_bytes::<u8>(plan.field_cap))
-            .saturating_add(vec_bytes::<u8>(plan.rounded_cap))
-            .saturating_add(format_bytes)
+        CsvScratchPlan::for_frame(frame, self)
+            .alloc_plan()
+            .map_or(u128::MAX, |plan| plan.peak_bytes())
     }
 }
 
@@ -265,7 +242,7 @@ pub fn write_csv(
     writer: impl std::io::Write,
     opts: &WriteCsvOptions<'_>,
 ) -> std::result::Result<(), IoError> {
-    write_csv_in(frame, writer, opts, &mut MemoryBudget::unbounded())
+    write_csv_in(frame, writer, opts, &mut MemoryBudget::tracked())
 }
 
 pub fn write_csv_in(
@@ -296,7 +273,7 @@ pub fn write_csv_path(
     path: &std::path::Path,
     opts: &WriteCsvOptions<'_>,
 ) -> std::result::Result<(), IoError> {
-    write_csv_path_in(frame, path, opts, &mut MemoryBudget::unbounded())
+    write_csv_path_in(frame, path, opts, &mut MemoryBudget::tracked())
 }
 
 pub fn write_csv_path_in(
@@ -342,15 +319,23 @@ pub fn frame_to_csv_string(
     opts: &WriteCsvOptions<'_>,
     budget: &mut MemoryBudget,
 ) -> Result<AdmittedString> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("CSV workspace");
-    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut sink, true)?;
-    let fields = workspace.precisions.len() + usize::from(opts.index);
+    validate_write_options(frame, opts)?;
+    if !opts.sep.is_ascii() {
+        return Err(VolasError::Value(
+            "CSV string delimiter must be an ASCII byte".into(),
+        ));
+    }
+    let selected = opts.columns.map_or(frame.width(), |cols| cols.len());
+    let fields = selected + usize::from(opts.index);
     let minimum = frame
         .height()
         .checked_mul(fields)
         .ok_or_else(|| capacity_overflow("CSV bytes"))?;
+    let mut scope = budget.scope();
+    let mut sink = scope.sink("CSV workspace");
+    // Reserve the metadata floor before scanning datetime columns in `CsvWorkspace::prepare` (`V-15`).
     let mut output = sink.with_role("CSV bytes").string(minimum)?;
+    let mut workspace = CsvWorkspace::prepare(frame, opts, &mut sink, true)?;
     let result = {
         let mut writer = StringOutput { bytes: &mut output };
         write_csv_rows(frame, &mut writer, opts, &mut workspace, &mut sink)
@@ -444,6 +429,18 @@ impl CsvScratchPlan {
             datetime_index,
         }
     }
+
+    fn alloc_plan(&self) -> Result<AllocPlan> {
+        let mut alloc = AllocPlan::empty();
+        alloc.scratch(VecLayout::<FractionalSeconds>::new(self.selected))?;
+        alloc.scratch(StringLayout::new(self.field_cap))?;
+        alloc.scratch(StringLayout::new(self.rounded_cap))?;
+        if self.datetime_index {
+            let tokens = datetime::Strftime::token_layout(INDEX_DATETIME_FORMAT)?;
+            alloc.scratch(tokens)?;
+        }
+        Ok(alloc)
+    }
 }
 
 struct CsvWorkspace {
@@ -469,20 +466,9 @@ impl CsvWorkspace {
 
         let plan = CsvScratchPlan::for_frame(frame, opts);
         let pos_at = |k: usize| opts.columns.map_or(k, |cols| cols[k]);
-        let mut prec_sink = sink.with_role("CSV column precisions");
-        let mut precisions = prec_sink.vec(plan.selected)?;
-        for k in 0..plan.selected {
-            let precision = match frame.columns()[pos_at(k)].view() {
-                ColumnView::Datetime(values, valid) => datetime_precision(
-                    (0..values.len())
-                        .filter(|&row| valid.is_valid(row))
-                        .map(|row| values[row]),
-                ),
-                _ => FractionalSeconds::Seconds,
-            };
-            precisions.try_push(precision, &mut prec_sink)?;
-        }
-        drop(prec_sink);
+        let mut precisions = sink
+            .with_role("CSV column precisions")
+            .vec::<FractionalSeconds>(plan.selected)?;
         let field = sink
             .with_role("CSV field formatting")
             .string(plan.field_cap)?;
@@ -497,6 +483,17 @@ impl CsvWorkspace {
         } else {
             None
         };
+        for k in 0..plan.selected {
+            let precision = match frame.columns()[pos_at(k)].view() {
+                ColumnView::Datetime(values, valid) => datetime_precision(
+                    (0..values.len())
+                        .filter(|&row| valid.is_valid(row))
+                        .map(|row| values[row]),
+                ),
+                _ => FractionalSeconds::Seconds,
+            };
+            precisions.push_reserved(precision);
+        }
         Ok(Self {
             precisions,
             field,
@@ -872,7 +869,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
 
         let repeated = frame_to_csv_string(
             &df,

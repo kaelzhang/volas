@@ -164,14 +164,14 @@ fn convert_lossless_and_assignable_enforce_caller_budget() {
         .convert_lossless(DType::F64, &mut tiny)
         .expect_err("convert_lossless must refuse output past caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
-    assert_eq!(tiny.shared_handle().unwrap().committed(), 0, "refused conversion must not charge budget");
+    assert_eq!(tiny.ledger().committed(), 0, "refused conversion must not charge budget");
 
     let mut tiny = MemoryBudget::with_cap(128);
     let err = target
         .assignable(&source, &mut tiny)
         .expect_err("assignable must refuse conversion past caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
-    assert_eq!(tiny.shared_handle().unwrap().committed(), 0, "refused assignable conversion must not charge budget");
+    assert_eq!(tiny.ledger().committed(), 0, "refused assignable conversion must not charge budget");
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn convert_lossless_and_plan_append_roll_back_budget_on_error() {
         .convert_lossless(DType::I64, &mut budget)
         .unwrap_err();
     assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err}");
-    assert_eq!(budget.shared_handle().unwrap().committed(), 0, "failed convert_lossless must roll back budget");
+    assert_eq!(budget.ledger().committed(), 0, "failed convert_lossless must roll back budget");
 
     let target_i64 = crate::DataFrame::new(
         vec!["x".into()],
@@ -198,7 +198,7 @@ fn convert_lossless_and_plan_append_roll_back_budget_on_error() {
     ).unwrap();
     let err = target_i64.plan_append_in_window(&bad_cast, 0, 0, &mut budget).err().expect("cast must fail");
     assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err}");
-    assert_eq!(budget.shared_handle().unwrap().committed(), 0, "failed admit_rows cast must roll back budget");
+    assert_eq!(budget.ledger().committed(), 0, "failed admit_rows cast must roll back budget");
 
     let target_f64 = crate::DataFrame::new(
         vec!["x".into()],
@@ -215,5 +215,5 @@ fn convert_lossless_and_plan_append_roll_back_budget_on_error() {
     ).unwrap();
     let err = target_f64.plan_append_in_window(&out_of_order, 0, 0, &mut budget).err().expect("row_plan must fail");
     assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err}");
-    assert_eq!(budget.shared_handle().unwrap().committed(), 0, "failed row_plan must roll back admit_rows budget");
+    assert_eq!(budget.ledger().committed(), 0, "failed row_plan must roll back admit_rows budget");
 }

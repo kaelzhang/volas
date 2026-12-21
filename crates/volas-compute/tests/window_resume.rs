@@ -42,7 +42,7 @@ fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Co
 
     let head_cols: Vec<Column> = inputs
         .iter()
-        .map(|col| col.slice(0, split).expect("head slice"))
+        .map(|col| col.slice_in_budget(0, split, &mut MemoryBudget::tracked()).expect("head slice"))
         .collect();
     let head_refs: Vec<&Column> = head_cols.iter().collect();
     let captured = codec
@@ -228,7 +228,7 @@ fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], o
     for split in [1usize, 15, 48, inputs[0].len() - 1] {
         let head_cols: Vec<Column> = inputs
             .iter()
-            .map(|col| col.slice(0, split).unwrap())
+            .map(|col| col.slice_in_budget(0, split, &mut MemoryBudget::tracked()).unwrap())
             .collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
         let captured = codec
@@ -674,7 +674,7 @@ fn a_malformed_state_or_argument_declines() {
 
     // A flat window's standard deviation is zero on resume.
     let flat = Column::f64(vec![5.0; 8]);
-    let flat_head = flat.slice(0, 7).unwrap();
+    let flat_head = flat.slice_in_budget(0, 7, &mut MemoryBudget::tracked()).unwrap();
     let sd = IndicatorCodec::new(
         IndicatorKernel::StandardDeviation {
             period: 3,
@@ -703,7 +703,7 @@ fn a_state_reading_rows_before_the_frame_declines() {
     use volas_compute::metadata::MaStage;
 
     let b = bars(false);
-    let head = b.close.slice(0, 40).unwrap();
+    let head = b.close.slice_in_budget(0, 40, &mut MemoryBudget::tracked()).unwrap();
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
@@ -777,7 +777,7 @@ fn an_extreme_before_the_frame_is_rebuilt() {
         )
         .unwrap();
         let full = codec.column(&[col], volas_core::PhysicalRow(0), &mut budget).unwrap();
-        let head = col.slice(0, 5).unwrap();
+        let head = col.slice_in_budget(0, 5, &mut budget).unwrap();
         let mut scope = budget.scope();
         let mut sink = scope.sink("extreme rebuild");
         let cap = codec.capture(&[&head], 0, 0..5, &mut sink).unwrap();

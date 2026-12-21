@@ -16,7 +16,7 @@ pub(crate) use params::WindowError;
 pub use params::{
     resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window,
 };
-use volas_core::materialization::{AdmittedDeque, AdmittedVec, AllocSink};
+use volas_core::materialization::{AdmittedDeque, AllocSink};
 use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions};
 use volas_numeric::QuantileMethod;
 use crate::{Clock, ObsCount, RowSpan, WindowSpan};
@@ -264,7 +264,7 @@ fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
 
 // --- order statistics ----------------------------------------------------------
 
-fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool, pct: bool) -> f64 {
+fn rank_value(s: &order::Order<'_, '_>, x: f64, method: RankMethod, ascending: bool, pct: bool) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
@@ -289,27 +289,21 @@ fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool,
 
 /// Fixed-size open-addressed frequency table with backward-shift deletion
 /// (zero tombstones, zero rehashing, deterministic memory footprint).
-struct DistinctCounts {
-    slots: AdmittedVec<(u64, usize)>,
+struct DistinctCounts<'a> {
+    slots: &'a mut [(u64, usize)],
     mask: usize,
     len: usize,
 }
 
-impl DistinctCounts {
-    fn new(buckets: usize, sink: &mut AllocSink<'_, '_>) -> volas_core::Result<Self> {
-        let mut slots = sink.vec::<(u64, usize)>(buckets)?;
-        for _ in 0..buckets {
-            slots.try_push((0, 0), sink)?;
-        }
-        Ok(Self {
+impl<'a> DistinctCounts<'a> {
+    fn from_slots(slots: &'a mut [(u64, usize)]) -> Self {
+        slots.fill((0, 0));
+        let buckets = slots.len();
+        Self {
             slots,
             mask: buckets.saturating_sub(1),
             len: 0,
-        })
-    }
-
-    fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> volas_core::Result<()> {
-        sink.reclaim_scratch(self.slots)
+        }
     }
 
     #[inline]
@@ -323,7 +317,7 @@ impl DistinctCounts {
 
     #[inline]
     fn increment(&mut self, key: u64) {
-        let slots = self.slots.as_mut_slice();
+        let slots = &mut *self.slots;
         let mut idx = Self::hash(key, self.mask);
         loop {
             let slot = &mut slots[idx];
@@ -342,7 +336,7 @@ impl DistinctCounts {
 
     #[inline]
     fn decrement(&mut self, key: u64) {
-        let slots = self.slots.as_mut_slice();
+        let slots = &mut *self.slots;
         let mut idx = Self::hash(key, self.mask);
         loop {
             let slot = &mut slots[idx];
@@ -377,10 +371,9 @@ fn nunique_into(
     window: usize,
     forward: usize,
     get: impl Fn(usize) -> Option<f64>,
-    out: &mut AdmittedVec<i64>,
-    counts: &mut DistinctCounts,
-    sink: &mut AllocSink<'_, '_>,
-) -> volas_core::Result<()> {
+    out: &mut [i64],
+    counts: &mut DistinctCounts<'_>,
+) {
     for i in 0..rows {
         if let Some(leaving) = i.checked_sub(window).and_then(&get) {
             counts.decrement(volas_core::missing::float_key(leaving));
@@ -389,10 +382,9 @@ fn nunique_into(
             counts.increment(volas_core::missing::float_key(value));
         }
         if i >= forward {
-            out.try_push(counts.len as i64, sink)?;
+            out[i - forward] = counts.len as i64;
         }
     }
-    Ok(())
 }
 
 macro_rules! trailing {

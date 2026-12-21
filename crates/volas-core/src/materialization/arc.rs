@@ -4,8 +4,40 @@ use std::ops::Deref;
 
 use crate::Result;
 
-use super::state::RefHandle;
+use super::state::{RefHandle, RefSlot};
 use super::{AllocSink, AllocationOwner};
+
+/// Pre-allocated, budget-admitted slot for an [`AdmittedArc<T>`].
+///
+/// Returned by [`super::ArcLayout`] allocation; call [`Self::init`] to
+/// initialize the value infallibly. Dropping before `init` frees the block
+/// and refunds its ledger debit.
+#[must_use = "initialize an ArcSlot via init()"]
+pub struct ArcSlot<T> {
+    slot: RefSlot<T, AllocationOwner>,
+}
+
+impl<T> std::fmt::Debug for ArcSlot<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ArcSlot(..)")
+    }
+}
+
+impl<T> ArcSlot<T> {
+    pub(super) fn try_alloc(owner: AllocationOwner, role: &'static str) -> Result<Self> {
+        Ok(Self {
+            slot: RefSlot::try_alloc(owner, role)?,
+        })
+    }
+
+    /// Initialize the pre-allocated slot with `value`, returning an [`AdmittedArc<T>`].
+    #[inline]
+    pub fn init(self, value: T) -> AdmittedArc<T> {
+        AdmittedArc {
+            inner: self.slot.init(value),
+        }
+    }
+}
 
 /// Budget-admitted shared pointer backed by a single fallible heap allocation.
 pub struct AdmittedArc<T> {
@@ -48,21 +80,20 @@ impl<T: Eq> Eq for AdmittedArc<T> {}
 impl<T> AdmittedArc<T> {
     /// Exact byte footprint of one `AdmittedArc<T>` control block + payload.
     #[inline]
-    pub const fn allocation_bytes() -> u128 {
+    pub(crate) const fn allocation_bytes() -> u128 {
         RefHandle::<T, AllocationOwner>::allocation_bytes()
     }
 
     /// Admit and fallibly heap-allocate a shared `value` on `sink`.
     pub fn try_new(value: T, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
-        let bytes = Self::allocation_bytes();
-        let owner = sink.carve_owner(1, bytes)?;
-        Self::from_parts(value, owner, sink.role())
+        let slot = Self::try_alloc_slot(sink)?;
+        Ok(slot.init(value))
     }
 
-    pub(super) fn from_parts(value: T, owner: AllocationOwner, role: &'static str) -> Result<Self> {
-        Ok(Self {
-            inner: RefHandle::try_new(value, owner, role)?,
-        })
+    pub(super) fn try_alloc_slot(sink: &mut AllocSink<'_, '_>) -> Result<ArcSlot<T>> {
+        let bytes = Self::allocation_bytes();
+        let owner = sink.carve_owner(1, bytes)?;
+        ArcSlot::try_alloc(owner, sink.role())
     }
 
     /// Construct an unbudgeted shared allocation for convenience constructors

@@ -13,7 +13,7 @@ fn volasct1_roundtrip_and_corruption_rejection() {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let ast = bind_live_frame(&live, &parse("ema:3").unwrap()).unwrap();
     live.install_computed("ema:3", ast, IndicatorOptions::default(), &mut budget)
         .unwrap();
@@ -100,7 +100,7 @@ fn streaming_column_digest_matches_encode_record_for_all_dtypes_and_stays_within
         Column::str(vec!["alpha".into(), "".into(), "utf8-π".into(), "x".into()]),
     ];
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     {
         let mut sink = scope.sink("digest parity");
@@ -145,7 +145,7 @@ fn encode_continuation_preflights_shared_lead_columns_before_allocation() {
     }
     let df = DataFrame::new(names, cols, None).unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     let ast = bind_live_frame(&live, &parse("ma:7").unwrap()).unwrap();
     live.install_computed("ma:7", ast, IndicatorOptions::default(), &mut setup)
         .unwrap();
@@ -163,10 +163,9 @@ fn encode_continuation_preflights_shared_lead_columns_before_allocation() {
 
 #[test]
 fn decode_empty_lead_with_large_lead_rows_does_not_charge_phantom_f64_bytes() {
-    use std::collections::HashSet;
-
     let df = DataFrame::new(vec![], vec![], None).unwrap();
-    let computed = HashSet::new();
+    let mut setup = MemoryBudget::tracked();
+    let computed: volas_core::materialization::AdmittedHashSet<String> = setup.scope().sink("test computed").hash_set(0).unwrap();
     // Payload encodes count = 0 lead columns while lead_rows = 1_000_000.
     let payload = 0u64.to_le_bytes();
     let (handle, mut tight) = volas_core::materialization::test_support::capped_budget(1024);

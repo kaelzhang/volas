@@ -60,7 +60,7 @@ fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     assert_eq!((target.height(), target.index().len()), (1, 1));
     assert_eq!(target.series("a").unwrap().data().null_count(), 0);
     // A retry uses the prepared capacity safely, including the restored mask.
-    target.append(&rows).unwrap();
+    target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(target.height(), 8193);
     assert_eq!(target.column("a").unwrap().null_count(), 8192);
 }
@@ -85,7 +85,7 @@ fn warmed_shared_computed_append_does_not_allocate_again() {
     let mut target = DataFrame::new(vec!["x".into(), "cached".into()], vec![Column::f64(vec![1.; 128]), Column::f64(vec![7.; 128])], None).unwrap();
     let snapshot = target.series("cached").unwrap();
     let row = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], None).unwrap();
-    target.append(&row).unwrap();
+    target.append_in_window(&row, 0, 0, &mut MemoryBudget::tracked()).unwrap();
     let warm_h = BudgetLedgerHandle::with_cap(0);
     let mut warm_only = warm_h.open_budget();
     target.append_in_window(&row, 0, 0, &mut warm_only).unwrap();
@@ -115,7 +115,7 @@ fn warm_range_materialization_keeps_the_next_labels_spare() {
     let row = |label| DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.])], Some(Index::new(None, IndexKind::Int64(vec![label].into())).unwrap())).unwrap();
     let warm = row(128);
     let next = row(129);
-    target.append(&warm).unwrap();
+    target.append_in_window(&warm, 0, 0, &mut MemoryBudget::tracked()).unwrap();
     target.append_in_window(&next, 0, 0, &mut MemoryBudget::with_cap(0)).unwrap();
     assert_eq!(snapshot.index().len(), 128);
     assert_eq!(target.index().len(), 130);
@@ -130,14 +130,14 @@ fn a_failed_range_label_reservation_keeps_the_frame_ready_for_retry() {
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
 
     REFUSE_LARGE.with(|refuse| refuse.set(true));
-    let result = target.append(&rows);
+    let result = target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked());
     REFUSE_LARGE.with(|refuse| refuse.set(false));
     assert!(matches!(result, Err(VolasError::Memory(message)) if message.message.contains("integer index labels")));
     assert!(target.equals(&before));
     assert_eq!(target.index(), before.index());
     assert_eq!(target.height(), 1);
 
-    target.append(&rows).unwrap();
+    target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(target.height(), 8193);
     let IndexKind::Int64(labels) = target.index().kind() else {
         panic!("expected materialized integer labels");
@@ -282,7 +282,7 @@ fn index_growth_refusal_preserves_append_and_replace_for_each_label_domain() {
             assert!(matches!(target.append_in_window(&rows, 0, 0, &mut tight), Err(VolasError::Memory(_))));
             assert!(target.equals(&old));
             assert_eq!(tight_h.committed(), 0);
-            target.append(&rows).unwrap();
+            target.append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked()).unwrap();
             assert_eq!(target.height(), 129);
             assert_eq!(target.columns()[0].as_i64().unwrap()[0], if replaces { 2 } else { 1 });
             assert_eq!(target.columns()[0].as_i64().unwrap()[128], 2);

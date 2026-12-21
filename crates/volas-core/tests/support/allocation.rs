@@ -100,6 +100,17 @@ pub fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     (out, calls, bytes)
 }
 
+#[allow(dead_code, reason = "only used by M15/M19 unbudgeted allocation tests")]
+pub fn measure_ledger() -> (usize, usize) {
+    let (_budget, calls, bytes) = measure(volas_core::MemoryBudget::tracked);
+    assert_eq!(
+        calls, 1,
+        "tracked ledger must make exactly one StateShare<Capacity> allocation"
+    );
+    assert!(bytes > 0);
+    (calls, bytes)
+}
+
 /// Snapshot the totals at a boundary inside a measured operation.
 #[allow(dead_code, reason = "only tests with an internal measurement boundary use this helper")]
 pub fn measured_allocations() -> Option<(usize, usize)> {

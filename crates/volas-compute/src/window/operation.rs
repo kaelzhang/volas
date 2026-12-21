@@ -2,7 +2,7 @@
 
 use crate::missing::{classify_row, validate_inputs_at, KernelClock, KernelRow};
 use crate::{Clock, ObsCount, WindowSpan};
-use volas_core::materialization::{vec_bytes, wide_spill_bytes, BudgetScope, MemoryBudget};
+use volas_core::materialization::{AllocPlan, BudgetScope, MemoryBudget, VecLayout};
 use volas_core::{
     Column, DType, DataFrame, NanPolicy, RankMethod, Reduction, ReductionOptions, Result,
     VolasError,
@@ -95,13 +95,11 @@ pub(super) fn span_rows(span: WindowSpan) -> usize {
 impl WindowRequest {
     /// Exact structural working-set peak in bytes planned for this window request.
     pub fn planned_bytes(&self, source: &Column, other: Option<&Column>) -> u128 {
-        WindowPlan::plan_unchecked(*self, source, other).planned_bytes()
+        WindowPlan::plan_unchecked(*self, source, other).map_or(0, |plan| plan.planned_bytes())
     }
 
     /// Exact sequential structural working-set peak in bytes planned for running this
     /// single-column window request across every column of `frame`.
-    ///
-    /// Computes `max_i(vec_bytes::<Column>(width) + retained_prefix[..i] + col_plan[i].planned_bytes())`.
     pub fn planned_frame_bytes(&self, frame: &DataFrame) -> Result<u128> {
         self.validate_parameters()?;
         let paired = match self {
@@ -115,18 +113,13 @@ impl WindowRequest {
         if width == 0 {
             return Ok(0);
         }
-        let dir_bytes = vec_bytes::<Column>(width);
-        let mut retained_prefix = 0u128;
-        let mut peak = dir_bytes;
+        let mut frame_plan = AllocPlan::empty();
+        frame_plan.output(VecLayout::<Column>::new(width))?;
         for col in frame.columns() {
             let plan = WindowPlan::build(self, col, None)?;
-            let col_peak = dir_bytes
-                .saturating_add(retained_prefix)
-                .saturating_add(plan.planned_bytes());
-            peak = peak.max(col_peak);
-            retained_prefix = retained_prefix.saturating_add(plan.retained_bytes());
+            frame_plan.include(plan.alloc_plan())?;
         }
-        Ok(peak)
+        Ok(frame_plan.peak_bytes())
     }
 
     /// Execute this window request against `source` (and optional paired column `other`) within `budget`.
@@ -173,33 +166,41 @@ impl WindowRequest {
         self.validate_parameters()?;
         self.validate_operand_shapes(source, other)?;
         let role = "windowed column bytes";
-        let floor_bytes = WindowPlan::admission_floor(self, source, other);
-        let floor_sink = scope.pre_reserve(role, source.len(), floor_bytes)?;
+        let ledger = scope.ledger();
+        let floor_plan = WindowPlan::admission_floor_plan(self, source, other)?;
+        let floor_peak = floor_plan.peak_bytes();
+        let floor_funded = floor_plan.fund(scope, role, source.len())?;
         self.validate_operands(source, other, origin)?;
-        let plan = WindowPlan::plan_unchecked(self, source, other);
-        let (spill, mut sink) = if plan.includes_spill_header() {
-            drop(floor_sink);
-            let spill = scope.sink(role).admit_wide_spill()?;
-            let reserve_bytes = plan.planned_bytes().saturating_sub(wide_spill_bytes());
-            let sink = scope.pre_reserve(role, source.len(), reserve_bytes)?;
-            (Some(spill), sink)
+        let plan = WindowPlan::plan_unchecked(self, source, other)?;
+        let mut aux_budget = ledger.open_budget();
+        let mut aux_scope = aux_budget.scope();
+        let mut aux_sink = aux_scope.sink(role);
+        if plan.planned_bytes() <= floor_peak {
+            let route = plan.into_route();
+            let mut shared_spill = None;
+            WindowPlan::execute_route(
+                self,
+                source,
+                other,
+                &route,
+                &floor_funded,
+                &mut aux_sink,
+                &mut shared_spill,
+            )
         } else {
-            let mut sink = floor_sink;
-            let extra = plan.planned_bytes().saturating_sub(floor_bytes);
-            if extra > 0 {
-                sink.extend_credit(source.len(), extra)?;
-            }
-            (None, sink)
-        };
-        match plan.execute_with_spill(&mut sink, spill.as_ref()) {
-            Ok(output) => Ok(output),
-            Err(VolasError::Memory(_)) if plan.is_borrowed_moment() => {
-                drop(sink);
-                let mut direct = scope.sink(role);
-                let spill = direct.admit_wide_spill()?;
-                plan.execute_with_spill(&mut direct, Some(&spill))
-            }
-            Err(err) => Err(err),
+            drop(floor_funded);
+            let funded = plan.alloc_plan().fund(scope, role, source.len())?;
+            let route = plan.into_route();
+            let mut shared_spill = None;
+            WindowPlan::execute_route(
+                self,
+                source,
+                other,
+                &route,
+                &funded,
+                &mut aux_sink,
+                &mut shared_spill,
+            )
         }
     }
 
@@ -222,7 +223,7 @@ impl WindowRequest {
         if width == 0 {
             let mut scope = budget.scope();
             let columns = scope.sink("windowed frame bytes").vec(0)?;
-            let output = frame.same_schema_admitted(columns, frame.index().clone())?;
+            let output = frame.same_schema_admitted(columns, frame.index().clone(), &mut scope)?;
             scope.commit();
             return Ok(output);
         }
@@ -230,65 +231,77 @@ impl WindowRequest {
             self.validate_operand_shapes(source, None)?;
         }
         let role = "windowed frame bytes";
-        let dir_bytes = vec_bytes::<Column>(width);
-        let mut frame_floor = dir_bytes;
-        let mut retained_floor = 0u128;
+        let mut floor_plan = AllocPlan::empty();
+        let floor_dir_token = floor_plan.output(VecLayout::<Column>::new(width))?;
         for col in frame.columns() {
-            let col_floor = WindowPlan::admission_floor(self, col, None);
-            frame_floor = frame_floor.max(
-                dir_bytes
-                    .saturating_add(retained_floor)
-                    .saturating_add(col_floor),
-            );
-            retained_floor = retained_floor.saturating_add(col_floor);
+            let col_floor = WindowPlan::admission_floor_plan(self, col, None)?;
+            floor_plan.include(&col_floor)?;
         }
+        let ledger = budget.ledger();
         let mut scope = budget.scope();
-        let floor_sink = scope.pre_reserve(role, frame.height(), frame_floor)?;
+        let floor_peak = floor_plan.peak_bytes();
+        let floor_funded = floor_plan.fund(&mut scope, role, frame.height())?;
         for source in frame.columns() {
             self.validate_operands(source, None, 0)?;
         }
-        drop(floor_sink);
-        let mut retained_prefix = 0u128;
-        let mut frame_peak = dir_bytes;
-        let mut any_spill = false;
+        let mut routes = Vec::with_capacity(width);
+        let mut frame_plan = AllocPlan::empty();
+        let dir_token = frame_plan.output(VecLayout::<Column>::new(width))?;
         for col in frame.columns() {
-            let plan = WindowPlan::plan_unchecked(self, col, None);
-            let col_peak = dir_bytes
-                .saturating_add(retained_prefix)
-                .saturating_add(plan.planned_bytes());
-            frame_peak = frame_peak.max(col_peak);
-            retained_prefix = retained_prefix.saturating_add(plan.retained_bytes());
-            any_spill |= plan.includes_spill_header();
+            let plan = WindowPlan::plan_unchecked(self, col, None)?;
+            frame_plan.include(plan.alloc_plan())?;
+            routes.push(plan.into_route());
         }
-        let spill = if any_spill {
-            Some(scope.sink(role).admit_wide_spill()?)
-        } else {
-            None
-        };
-        let spill_header = if spill.is_some() { wide_spill_bytes() } else { 0 };
-        let reserve_bytes = frame_peak.saturating_sub(spill_header);
         let columns = {
-            let mut sink = scope.pre_reserve(role, frame.height(), reserve_bytes)?;
-            let mut columns = sink.vec(width)?;
-            for col in frame.columns() {
-                let plan = WindowPlan::plan_unchecked(self, col, None);
-                let col_spill_header = if plan.includes_spill_header() {
-                    wide_spill_bytes()
-                } else {
-                    0
-                };
-                let needed = plan.planned_bytes().saturating_sub(col_spill_header);
-                if let Some(rem) = sink.remaining_credit() {
-                    if needed > rem {
-                        sink.extend_credit(frame.height(), needed - rem)?;
-                    }
+            let mut aux_budget = ledger.open_budget();
+            let mut aux_scope = aux_budget.scope();
+            let mut aux_sink = aux_scope.sink(role);
+            if frame_plan.peak_bytes() <= floor_peak {
+                let mut columns = floor_funded.alloc(floor_dir_token)?;
+                let mut shared_spill = None;
+                for (col, route) in frame.columns().iter().zip(&routes) {
+                    columns.try_push(
+                        WindowPlan::execute_route(
+                            self,
+                            col,
+                            None,
+                            route,
+                            &floor_funded,
+                            &mut aux_sink,
+                            &mut shared_spill,
+                        )?,
+                        &mut aux_sink,
+                    )?;
                 }
-                columns.try_push(plan.execute_with_spill(&mut sink, spill.as_ref())?, &mut sink)?;
+                drop(shared_spill);
+                drop(floor_funded);
+                columns
+            } else {
+                drop(floor_funded);
+                let funded = frame_plan.fund(&mut scope, role, frame.height())?;
+                let mut columns = funded.alloc(dir_token)?;
+                let mut shared_spill = None;
+                for (col, route) in frame.columns().iter().zip(&routes) {
+                    columns.try_push(
+                        WindowPlan::execute_route(
+                            self,
+                            col,
+                            None,
+                            route,
+                            &funded,
+                            &mut aux_sink,
+                            &mut shared_spill,
+                        )?,
+                        &mut aux_sink,
+                    )?;
+                }
+                drop(shared_spill);
+                drop(funded);
+                columns
             }
-            columns
         };
-        drop(spill);
-        let output = frame.same_schema_admitted(columns, frame.index().clone())?;
+        drop(routes);
+        let output = frame.same_schema_admitted(columns, frame.index().clone(), &mut scope)?;
         scope.commit();
         Ok(output)
     }

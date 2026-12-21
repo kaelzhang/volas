@@ -12,7 +12,7 @@ use allocator_api2::alloc::{AllocError, Allocator};
 use crate::{Result, SeededHashBuilder, VolasError};
 
 use super::alloc::AllocSink;
-use super::budget::{BudgetLedger, CapSource};
+use super::state::{Capacity, StateShare};
 use super::{
     capacity_overflow, growth_target, reservation_error, AllocationOwner, StateLock,
 };
@@ -188,23 +188,28 @@ impl<T> AdmittedDeque<T> {
     }
 }
 
+struct LiveTableAlloc {
+    addr: usize,
+    /// `None` when the allocation is owned by a `FundedPlan` scratch debit
+    /// (so `ScratchGuard::drop` returns it to `FundedPlan` instead of refunding `Capacity`).
+    refund_ledger: Option<StateShare<Capacity>>,
+}
+
 struct BudgetAllocatorState {
-    /// Up to two simultaneously live table allocations `(addr, bytes, ledger)`
-    /// (old + new during rehash).
-    live: [Option<(usize, usize, BudgetLedger)>; 2],
+    /// Up to two simultaneously live table allocations (old + new during rehash).
+    live: [Option<LiveTableAlloc>; 2],
     /// Target ledger for the next allocation.
-    next_ledger: BudgetLedger,
-    next_cap_source: CapSource,
+    next_ledger: StateShare<Capacity>,
     next_role: &'static str,
-    /// Active only during a `PreReserved` `try_reserve` call; bytes carved here
+    /// Active only during a `FundedPlan` `try_reserve` call; bytes carved here
     /// are deducted from the caller's `ReservedCredit` immediately on return.
-    pre_reserved_remaining: Option<u128>,
+    pre_reserved_remaining: Option<(u128, bool)>,
     last_error: Option<VolasError>,
 }
 
 /// Custom `allocator-api2` allocator backing [`AdmittedHashMap`] and
 /// [`AdmittedHashSet`]. Reserves `layout.size()` on `Capacity` (or carves from
-/// an active pre-reserved credit) *before* calling `std::alloc::alloc`, refunds
+/// an active pre-funded credit) *before* calling `std::alloc::alloc`, refunds
 /// on allocation failure, and frees before refunding on `deallocate`.
 pub(super) struct BudgetAllocator {
     state: StateLock<BudgetAllocatorState>,
@@ -217,44 +222,47 @@ impl std::fmt::Debug for BudgetAllocator {
 }
 
 impl BudgetAllocator {
-    fn from_sink(sink: &mut AllocSink<'_, '_>) -> Self {
+    fn from_sink(sink: &AllocSink<'_, '_>) -> (Self, Option<(u128, bool)>) {
         let role = sink.role();
-        let pre_reserved_remaining = sink.remaining_credit();
-        let next_ledger = sink.scope_mut().ledger().clone();
-        let next_cap_source = sink.scope_mut().cap_source();
-        Self {
-            state: StateLock::new(BudgetAllocatorState {
-                live: [None, None],
-                next_ledger,
-                next_cap_source,
-                next_role: role,
-                pre_reserved_remaining,
-                last_error: None,
-            }),
-        }
+        let initial = sink
+            .funded_credit()
+            .map(|(credit, scratch)| (credit.remaining(), scratch));
+        let next_ledger = sink.capacity_share().clone();
+        (
+            Self {
+                state: StateLock::new(BudgetAllocatorState {
+                    live: [None, None],
+                    next_ledger,
+                    next_role: role,
+                    pre_reserved_remaining: initial,
+                    last_error: None,
+                }),
+            },
+            initial,
+        )
     }
 
-    fn prepare_sink(&self, sink: &mut AllocSink<'_, '_>) -> Option<u128> {
+    fn prepare_sink(&self, sink: &AllocSink<'_, '_>) -> Option<(u128, bool)> {
         let role = sink.role();
-        let initial_credit = sink.remaining_credit();
-        let next_ledger = sink.scope_mut().ledger().clone();
-        let next_cap_source = sink.scope_mut().cap_source();
+        let initial = sink
+            .funded_credit()
+            .map(|(credit, scratch)| (credit.remaining(), scratch));
+        let next_ledger = sink.capacity_share().clone();
         let mut state = self.state.lock();
         state.next_ledger = next_ledger;
-        state.next_cap_source = next_cap_source;
         state.next_role = role;
-        state.pre_reserved_remaining = initial_credit;
+        state.pre_reserved_remaining = initial;
         state.last_error = None;
-        initial_credit
+        initial
     }
 
-    fn settle_sink(&self, sink: &mut AllocSink<'_, '_>, initial_credit: Option<u128>) {
-        let final_credit = self.state.lock().pre_reserved_remaining.take();
-        if let (Some(before), Some(after)) = (initial_credit, final_credit) {
+    fn settle_sink(&self, sink: &AllocSink<'_, '_>, initial: Option<(u128, bool)>) {
+        let final_state = self.state.lock().pre_reserved_remaining.take();
+        if let (Some((before, scratch)), Some((after, _))) = (initial, final_state) {
             let consumed = before.saturating_sub(after);
             if consumed > 0 {
-                if let Some(credit) = sink.credit_mut() {
-                    credit.deduct_pre_reserved(consumed);
+                if let Some((credit, _)) = sink.funded_credit() {
+                    credit.deduct_pre_reserved(consumed, scratch);
                 }
             }
         }
@@ -284,48 +292,40 @@ unsafe impl Allocator for BudgetAllocator {
             return Ok(NonNull::slice_from_raw_parts(NonNull::dangling(), 0));
         }
         let bytes = layout.size() as u128;
-        let (target_ledger, cap_source, role, from_pre_reserved) = {
+        let (target_ledger, role, from_pre_reserved, scratch) = {
             let mut state = self.state.lock();
             let ledger = state.next_ledger.clone();
-            let cap_source = state.next_cap_source;
             let role = state.next_role;
-            if let Some(rem) = &mut state.pre_reserved_remaining {
+            if let Some((rem, scratch)) = &mut state.pre_reserved_remaining {
+                let scratch = *scratch;
                 if bytes > *rem {
-                    if let BudgetLedger::Shared(capacity) = &ledger {
-                        capacity.get().record_refusal();
-                    }
-                    state.last_error = Some(cap_source.workspace_exhausted(1, role, bytes));
+                    ledger.get().record_refusal();
+                    state.last_error = Some(VolasError::PlanExhausted {
+                        role,
+                        count: 1,
+                        requested_bytes: bytes,
+                    });
                     return Err(AllocError);
                 }
                 *rem -= bytes;
-                (ledger, cap_source, role, true)
+                (ledger, role, true, scratch)
             } else {
-                (ledger, cap_source, role, false)
+                (ledger, role, false, false)
             }
         };
 
         if !from_pre_reserved {
-            match &target_ledger {
-                BudgetLedger::Shared(capacity) => {
-                    let ledger = capacity.get();
-                    let Ok(bytes_u64) = u64::try_from(bytes) else {
-                        ledger.record_refusal();
-                        self.state.lock().last_error =
-                            Some(ledger.over_budget_error(1, role, ledger.used(), bytes));
-                        return Err(AllocError);
-                    };
-                    if let Err(used) = ledger.reserve(bytes_u64, bytes_u64) {
-                        self.state.lock().last_error =
-                            Some(ledger.over_budget_error(1, role, used, bytes));
-                        return Err(AllocError);
-                    }
-                }
-                BudgetLedger::Unbounded { limit } => {
-                    if bytes > *limit {
-                        self.state.lock().last_error = Some(cap_source.over_limit(1, role, bytes));
-                        return Err(AllocError);
-                    }
-                }
+            let ledger = target_ledger.get();
+            let Ok(bytes_u64) = u64::try_from(bytes) else {
+                ledger.record_refusal();
+                self.state.lock().last_error =
+                    Some(ledger.over_budget_error(1, role, ledger.used(), bytes));
+                return Err(AllocError);
+            };
+            if let Err(used) = ledger.reserve(bytes_u64, bytes_u64) {
+                self.state.lock().last_error =
+                    Some(ledger.over_budget_error(1, role, used, bytes));
+                return Err(AllocError);
             }
         }
 
@@ -334,14 +334,12 @@ unsafe impl Allocator for BudgetAllocator {
         let Some(ptr) = NonNull::new(raw) else {
             if from_pre_reserved {
                 let mut state = self.state.lock();
-                if let Some(rem) = &mut state.pre_reserved_remaining {
+                if let Some((rem, _)) = &mut state.pre_reserved_remaining {
                     *rem = rem.saturating_add(bytes);
                 }
                 state.last_error = Some(reservation_error(1, role));
             } else {
-                if let BudgetLedger::Shared(capacity) = &target_ledger {
-                    capacity.get().refund(layout.size() as u64);
-                }
+                target_ledger.get().refund(layout.size() as u64);
                 self.state.lock().last_error = Some(reservation_error(1, role));
             }
             return Err(AllocError);
@@ -353,7 +351,10 @@ unsafe impl Allocator for BudgetAllocator {
             .iter_mut()
             .find(|slot| slot.is_none())
             .expect("hash table holds at most two live allocations during rehash");
-        *slot = Some((ptr.as_ptr() as usize, layout.size(), target_ledger));
+        *slot = Some(LiveTableAlloc {
+            addr: ptr.as_ptr() as usize,
+            refund_ledger: if scratch { None } else { Some(target_ledger) },
+        });
 
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
@@ -371,10 +372,14 @@ unsafe impl Allocator for BudgetAllocator {
             state
                 .live
                 .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|(a, _, _)| *a == addr))
+                .find(|slot| slot.as_ref().is_some_and(|entry| entry.addr == addr))
                 .and_then(Option::take)
         };
-        if let Some((_, _, BudgetLedger::Shared(capacity))) = removed {
+        if let Some(LiveTableAlloc {
+            refund_ledger: Some(capacity),
+            ..
+        }) = removed
+        {
             capacity.get().refund(layout.size() as u64);
         }
     }
@@ -398,8 +403,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> AdmittedHashMap<K, V, S> {
         if capacity > isize::MAX as usize {
             return Err(capacity_overflow(role));
         }
-        let initial_credit = sink.remaining_credit();
-        let alloc = BudgetAllocator::from_sink(sink);
+        let (alloc, initial) = BudgetAllocator::from_sink(sink);
         let mut inner = hashbrown::HashMap::with_hasher_in(S::default(), alloc);
         let res = if capacity > 0 {
             inner
@@ -408,7 +412,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> AdmittedHashMap<K, V, S> {
         } else {
             Ok(())
         };
-        inner.allocator().settle_sink(sink, initial_credit);
+        inner.allocator().settle_sink(sink, initial);
         res?;
         Ok(Self { inner })
     }
@@ -467,12 +471,12 @@ impl<K: Eq + Hash, V, S: BuildHasher> AdmittedHashMap<K, V, S> {
             .len()
             .checked_add(1)
             .ok_or_else(|| capacity_overflow(role))?;
-        let initial_credit = self.inner.allocator().prepare_sink(sink);
+        let initial = self.inner.allocator().prepare_sink(sink);
         let res = self
             .inner
             .try_reserve(1)
             .map_err(|err| self.inner.allocator().take_error(err, needed, role));
-        self.inner.allocator().settle_sink(sink, initial_credit);
+        self.inner.allocator().settle_sink(sink, initial);
         res?;
         Ok(self.inner.insert(k, v))
     }
@@ -528,8 +532,7 @@ impl<T: Eq + Hash, S: BuildHasher> AdmittedHashSet<T, S> {
         if capacity > isize::MAX as usize {
             return Err(capacity_overflow(role));
         }
-        let initial_credit = sink.remaining_credit();
-        let alloc = BudgetAllocator::from_sink(sink);
+        let (alloc, initial) = BudgetAllocator::from_sink(sink);
         let mut inner = hashbrown::HashSet::with_hasher_in(S::default(), alloc);
         let res = if capacity > 0 {
             inner
@@ -538,7 +541,7 @@ impl<T: Eq + Hash, S: BuildHasher> AdmittedHashSet<T, S> {
         } else {
             Ok(())
         };
-        inner.allocator().settle_sink(sink, initial_credit);
+        inner.allocator().settle_sink(sink, initial);
         res?;
         Ok(Self { inner })
     }
@@ -567,6 +570,19 @@ impl<T: Eq + Hash, S: BuildHasher> AdmittedHashSet<T, S> {
     }
 
     #[inline]
+    pub fn get<Q: ?Sized + Hash + Eq>(&self, value: &Q) -> Option<&T>
+    where
+        T: Borrow<Q>,
+    {
+        self.inner.get(value)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> hashbrown::hash_set::Iter<'_, T> {
+        self.inner.iter()
+    }
+
+    #[inline]
     pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, value: &Q) -> bool
     where
         T: Borrow<Q>,
@@ -584,12 +600,12 @@ impl<T: Eq + Hash, S: BuildHasher> AdmittedHashSet<T, S> {
             .len()
             .checked_add(1)
             .ok_or_else(|| capacity_overflow(role))?;
-        let initial_credit = self.inner.allocator().prepare_sink(sink);
+        let initial = self.inner.allocator().prepare_sink(sink);
         let res = self
             .inner
             .try_reserve(1)
             .map_err(|err| self.inner.allocator().take_error(err, needed, role));
-        self.inner.allocator().settle_sink(sink, initial_credit);
+        self.inner.allocator().settle_sink(sink, initial);
         res?;
         Ok(self.inner.insert(value))
     }

@@ -10,7 +10,7 @@ fn packed_scalar_capture_matches_owned_history_across_wrap_and_missing_values() 
         Validity::from_valid_iter(rows, (0..rows).map(|row| !matches!(row, 10 | 81))).unwrap();
     let input = Column::f64_with(values, validity).unwrap();
     let inputs = [&input];
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("packed scalar checkpoint");
     let origin = 200;
@@ -70,7 +70,7 @@ fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
     let inputs = [&input];
     let options = IndicatorOptions::default();
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("pipeline causal decode");
 

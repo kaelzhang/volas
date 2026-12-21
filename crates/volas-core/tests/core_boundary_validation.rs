@@ -162,13 +162,13 @@ fn dataframe_mode_in_budget_and_zero_column_drop_duplicates() {
         .drop_duplicates_in_budget(None, DuplicateKeep::First, &mut budget)
         .unwrap();
     assert_eq!(first.height(), 1);
-    assert_eq!(first.index().to_i64_labels().unwrap(), vec![10]);
+    assert_eq!(first.index().to_i64_labels_in(&mut budget.scope().sink("test")).unwrap().as_slice(), &[10]);
 
     let last = empty_cols
         .drop_duplicates_in_budget(None, DuplicateKeep::Last, &mut budget)
         .unwrap();
     assert_eq!(last.height(), 1);
-    assert_eq!(last.index().to_i64_labels().unwrap(), vec![30]);
+    assert_eq!(last.index().to_i64_labels_in(&mut budget.scope().sink("test")).unwrap().as_slice(), &[30]);
 
     let none = empty_cols
         .drop_duplicates_in_budget(None, DuplicateKeep::None, &mut budget)
@@ -211,7 +211,7 @@ fn explicit_cap_refusal_uses_structured_boolean_not_message_parsing() {
 
 #[test]
 fn slice_validators_canonical_tz_and_enum_parsers() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut sink = scope.sink("index slice validation");
 

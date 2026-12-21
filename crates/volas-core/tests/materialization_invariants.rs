@@ -3,7 +3,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use volas_core::materialization::{arc_bytes, buffer_bytes, vec_bytes, MemoryBudget};
+use volas_core::materialization::{
+    AllocLayout, ArcLayout, BufferLayout, MemoryBudget, VecLayout,
+};
 use volas_core::{
     Buffer, CastTarget, CellWrite, Column, DType, DataFrame, Index, IndexKind, Label, Scalar,
     Validity, VolasError,
@@ -156,7 +158,8 @@ fn funded_reservation_and_scope_settlement_do_not_allocate_on_the_hot_path() {
 fn cold_and_promoted_state_charges_release_with_the_last_view() {
     let h = volas_core::BudgetLedgerHandle::tracked();
     let mut budget = h.open_budget();
-    let expected = arc_bytes::<u64>();
+    let expected = ArcLayout::<u64>::new().exact_bytes().unwrap();
+    let scratch_bytes = VecLayout::<u64>::new(3).exact_bytes().unwrap();
     {
         let mut scope = budget.scope();
         {
@@ -167,13 +170,13 @@ fn cold_and_promoted_state_charges_release_with_the_last_view() {
             assert_eq!(h.committed(), expected);
             let old_view = cold.clone();
             let scratch = sink.vec::<u64>(3).unwrap();
-            assert_eq!(h.committed(), expected + vec_bytes::<u64>(3));
+            assert_eq!(h.committed(), expected + scratch_bytes);
             drop(cold);
             assert_eq!(*old_view, 17);
-            assert_eq!(h.committed(), expected + vec_bytes::<u64>(3));
+            assert_eq!(h.committed(), expected + scratch_bytes);
             let ((), released, _) = measure(|| drop(old_view));
             assert_eq!(released, -cold_bytes);
-            assert_eq!(h.committed(), vec_bytes::<u64>(3));
+            assert_eq!(h.committed(), scratch_bytes);
             drop(scratch);
             assert_eq!(h.committed(), 0);
         }
@@ -197,6 +200,7 @@ fn cold_and_promoted_state_charges_release_with_the_last_view() {
 fn eager_capacity_has_no_64_budget_slab_cliff() {
     // AR3-05 regression: creating >64 live MemoryBudgets must show identical
     // allocation counts for every budget (no 64-slot static slab cliff).
+    let expected_arc = ArcLayout::<u64>::new().exact_bytes().unwrap();
     let mut budgets = Vec::with_capacity(80);
     let mut first_calls = None;
     for _ in 0..80 {
@@ -213,13 +217,13 @@ fn eager_capacity_has_no_64_budget_slab_cliff() {
     }
     // Every budget's first AdmittedArc allocation does exactly 1 heap allocation.
     for budget in &mut budgets {
-        let handle = budget.shared_handle().unwrap();
+        let handle = budget.ledger();
         let mut scope = budget.scope();
         {
             let mut sink = scope.sink("arc");
             let (arc, delta, calls) = measure(|| sink.arc(7u64).unwrap());
             assert_eq!(calls, 1);
-            assert_eq!(delta as u128, arc_bytes::<u64>());
+            assert_eq!(delta as u128, expected_arc);
             drop(arc);
         }
         scope.commit();
@@ -231,7 +235,8 @@ fn eager_capacity_has_no_64_budget_slab_cliff() {
 fn releasing_a_shared_vector_refunds_its_spare_and_retains_values_on_unwrap() {
     let h = volas_core::BudgetLedgerHandle::tracked();
     let mut budget = h.open_budget();
-    let payload = vec_bytes::<u64>(7);
+    let payload = VecLayout::<u64>::new(7).exact_bytes().unwrap();
+    let total_buf = BufferLayout::<u64>::new(7).exact_bytes().unwrap();
     {
         let mut scope = budget.scope();
         {
@@ -241,8 +246,8 @@ fn releasing_a_shared_vector_refunds_its_spare_and_retains_values_on_unwrap() {
                 .try_extend_from_slice(&[23u64, 29], &mut sink)
                 .unwrap();
             let (buf, header, _) = measure(|| Buffer::from_admitted(values, &mut sink).unwrap());
-            assert_eq!(h.committed(), buffer_bytes::<u64>(7));
-            assert_eq!(header as u128, Buffer::<u64>::VEC_OWNER_BYTES as u128);
+            assert_eq!(h.committed(), total_buf);
+            assert_eq!(header as u128, total_buf - payload);
             let view = buf.clone();
             assert_eq!(view.as_slice(), [23, 29]);
             drop(view);
@@ -271,10 +276,11 @@ fn nullable_columns_preserve_invalid_cells_through_slices_and_copy_on_write() {
     }
     let validity = Validity::from_valid_iter(130, (0..130).map(|row| row >= 65)).unwrap();
     let mut column = Column::f64_with(vec![7.0; 130], validity).unwrap();
-    let slice = column.slice(63, 67).unwrap();
+    let mut budget = volas_core::MemoryBudget::tracked();
+    let slice = column.slice_in_budget(63, 67, &mut budget).unwrap();
     let snapshot = column.clone();
     column
-        .scatter(&[0, 129], &Column::f64(vec![9.0, f64::NAN]))
+        .scatter_in_budget(&[0, 129], &Column::f64(vec![9.0, f64::NAN]), &mut budget)
         .unwrap();
     assert_eq!(slice.numeric_scalar_at(1).unwrap(), Scalar::NA(DType::F64));
     assert_eq!(slice.numeric_scalar_at(2).unwrap(), Scalar::F64(7.0));
@@ -286,7 +292,7 @@ fn nullable_columns_preserve_invalid_cells_through_slices_and_copy_on_write() {
         Scalar::NA(DType::F64)
     );
     assert_eq!(snapshot.numeric_scalar_at(129).unwrap(), Scalar::F64(7.0));
-    column.append(&Column::f64(vec![12.0])).unwrap();
+    column.append_in_budget(&Column::f64(vec![12.0]), &mut budget).unwrap();
     assert_eq!(column.numeric_scalar_at(130).unwrap(), Scalar::F64(12.0));
     assert_eq!(column.null_count(), 64);
 }
@@ -302,7 +308,7 @@ fn exact_column_sums_survive_output_refusal_and_retry() {
             volas_core::Reduction::Sum,
             None,
             Default::default(),
-            &mut MemoryBudget::unbounded(),
+            &mut MemoryBudget::tracked(),
         );
         assert_eq!(sum.unwrap(), Scalar::F64(expected));
         let (result, fired) = refuse_large(values.len() * size_of::<f64>(), || col.cumsum());
@@ -338,7 +344,7 @@ fn a_text_cast_refuses_a_cap_below_its_formatted_payload_then_retries() {
     assert_eq!(short_h.committed(), 0);
     assert_eq!(original.as_f64().unwrap(), vec![1e308; 1024]);
     let result = original
-        .astype_in_budget(target, &mut MemoryBudget::unbounded())
+        .astype_in_budget(target, &mut MemoryBudget::tracked())
         .unwrap();
     let formatted = 1e308_f64.to_string();
     assert_eq!(result.str_at(0), Some(formatted.as_str()));
@@ -362,7 +368,7 @@ fn a_text_cast_refuses_a_cap_below_its_formatted_payload_then_retries() {
         .iter()
         .all(|column| column.dtype() == DType::F64));
     let result = frame
-        .cast_columns(&casts, &mut MemoryBudget::unbounded())
+        .cast_columns(&casts, &mut MemoryBudget::tracked())
         .unwrap();
     assert!(result
         .columns()
@@ -398,7 +404,7 @@ fn interpolation_recovery_refusal_preserves_na_and_valid_floats() {
     ));
     assert_eq!(budget_h.committed(), 0);
     assert_eq!(column.numeric_scalar_at(1).unwrap(), Scalar::NA(DType::F64));
-    let out = column.interpolate(&mut MemoryBudget::unbounded()).unwrap();
+    let out = column.interpolate(&mut MemoryBudget::tracked()).unwrap();
     assert_eq!(out.get_f64(0).to_bits(), f64::MAX.to_bits());
     assert_eq!(out.get_f64(2).to_bits(), 1);
     assert!(out.is_valid(1));
@@ -448,7 +454,7 @@ fn a_refused_frame_append_preserves_columns_labels_and_views() {
         assert_eq!(short_h.committed(), 0);
         assert!(target.equals(&view));
         target
-            .append_in_window(&incoming, 0, 1, &mut MemoryBudget::unbounded())
+            .append_in_window(&incoming, 0, 1, &mut MemoryBudget::tracked())
             .unwrap();
         assert_eq!(target.height(), 8193);
         assert_eq!(target.column("a").unwrap().get_f64(8192), 3.0);
@@ -556,27 +562,72 @@ fn progressive_hash_and_order_refusal_leave_inputs_available() {
 
 #[test]
 fn counting_allocator_single_backend_only() {
-    // Critical test (V-16): `test_support` and `tests/support/allocation.rs`
-    // instrument the single `System` global allocator backend with no
-    // `with_allocator` thread-local backend swap.
-    let src = include_str!("../src/materialization/test_support.rs");
-    let support_alloc = include_str!("support/allocation.rs");
-    for (name, body) in [
-        ("src/materialization/test_support.rs", src),
-        ("tests/support/allocation.rs", support_alloc),
+    use std::fs;
+    use std::path::Path;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let test_support = fs::read_to_string(manifest_dir.join("src/materialization/test_support.rs"))
+        .expect("read test_support.rs");
+    let alloc_fixture = fs::read_to_string(manifest_dir.join("tests/support/allocation.rs"))
+        .expect("read tests/support/allocation.rs");
+
+    for (name, src) in [
+        ("src/materialization/test_support.rs", &test_support),
+        ("tests/support/allocation.rs", &alloc_fixture),
     ] {
-        assert!(
-            !body.contains("fn with_allocator"),
-            "{name} must not expose unsound with_allocator backend swapping"
-        );
-        assert!(
-            !body.contains("FIXTURE_ALLOCATOR"),
-            "{name} must delegate to the single System backend only"
+        for forbidden in ["AtomicPtr", "set_backend", "swap_backend", "dyn GlobalAlloc", "BACKEND"] {
+            assert!(
+                !src.contains(forbidden),
+                "{name} must not introduce backend swapping ({forbidden})"
+            );
+        }
+        for required in ["System.alloc(", "System.alloc_zeroed(", "System.realloc(", "System.dealloc("] {
+            assert!(
+                src.contains(required),
+                "{name} must delegate directly to System ({required})"
+            );
+        }
+        assert_eq!(
+            src.matches("impl GlobalAlloc for ").count(),
+            1,
+            "{name} must define exactly one GlobalAlloc implementation"
         );
     }
-    assert!(src.contains("pub struct CountingAllocator;"));
-    assert!(src.contains("pub fn tracked_budget()"));
-    assert!(src.contains("pub fn capped_budget("));
-    assert!(src.contains("pub fn unbounded_budget()"));
-    assert!(src.contains("pub fn assert_reclaimed("));
+    assert!(test_support.contains("pub struct CountingAllocator;"));
+    assert!(test_support.contains("unsafe impl GlobalAlloc for CountingAllocator"));
+    assert_eq!(
+        alloc_fixture.matches("#[global_allocator]").count(),
+        1,
+        "tests/support/allocation.rs must install exactly one global allocator"
+    );
+
+    // Ensure no second fixture allocator is introduced in src/ or tests/support/.
+    fn walk_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                walk_rs(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk_rs(&manifest_dir.join("src"), &mut files);
+    walk_rs(&manifest_dir.join("tests/support"), &mut files);
+    let allowed = [
+        manifest_dir.join("src/materialization/test_support.rs"),
+        manifest_dir.join("tests/support/allocation.rs"),
+    ];
+    for file in files {
+        if allowed.contains(&file) {
+            continue;
+        }
+        let src = fs::read_to_string(&file).expect("read source file");
+        assert!(
+            !src.contains("impl GlobalAlloc for "),
+            "unexpected GlobalAlloc implementation in {}",
+            file.display()
+        );
+    }
 }

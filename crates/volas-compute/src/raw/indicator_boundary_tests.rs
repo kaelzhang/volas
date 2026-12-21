@@ -43,7 +43,7 @@ fn ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 fn rolling_max_min_van_herk_fast_path_matches_separate_kernels() {
     let (_, high, low, _) = ohlc(64);
     let opt = prop_options();
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, &mut ws, 0).unwrap();
@@ -278,7 +278,7 @@ fn scalar_continuations_admit_only_complete_compatible_activity() {
         IndicatorOptions::default(),
     )
     .unwrap();
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     let hc = volas_core::Column::f64(h.clone());

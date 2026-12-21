@@ -6,7 +6,7 @@ mod support;
 
 use support::{capped_budget, tracked_budget};
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
-use volas_core::materialization::vec_bytes;
+use volas_core::materialization::{AllocLayout, VecLayout};
 use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
 use volas_numeric::wide::{Wide, WideExpansion};
 
@@ -39,7 +39,7 @@ fn freed(bytes: usize) {
 
 unsafe impl GlobalAlloc for MeasureLive {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let first_spill = vec_bytes::<Wide>(2 * WideExpansion::INLINE_WORDS) as usize;
+        let first_spill = 2 * WideExpansion::INLINE_WORDS * size_of::<Wide>();
         if layout.size() == first_spill
             && layout.align() == align_of::<Wide>()
             && REFUSE_WIDE_SPILL
@@ -178,7 +178,7 @@ fn spill_refusal_returns_without_unwinding() {
 
 extern "C" fn check_spill_refusal_in_child() {
     let inline = WideExpansion::INLINE_WORDS;
-    let bytes = vec_bytes::<Wide>(2 * inline);
+    let bytes = VecLayout::<Wide>::new(2 * inline).exact_bytes().unwrap();
 
     let tiny = volas_numeric::SpillBudget::new(bytes - 1);
     let ample = volas_numeric::SpillBudget::new(bytes);
@@ -239,7 +239,7 @@ extern "C" fn check_spill_refusal_in_child() {
         scope.commit();
         held
     };
-    let expected_resident = volas_core::materialization::vec_bytes::<u8>(8);
+    let expected_resident = VecLayout::<u8>::new(8).exact_bytes().unwrap();
     assert_eq!(cap_h.committed(), expected_resident);
     REFUSE_WIDE_SPILL.with(|refuse| refuse.set(true));
     let failure = request.run_frame(&frame, &mut cap);
@@ -323,7 +323,7 @@ fn full_span_growth_fits_its_admitted_layout() {
                 window,
                 minimum,
                 window_options(),
-                &mut MemoryBudget::unbounded(),
+                &mut MemoryBudget::tracked(),
             ),
         ),
         (
@@ -334,7 +334,7 @@ fn full_span_growth_fits_its_admitted_layout() {
                 window,
                 minimum,
                 window_options(),
-                &mut MemoryBudget::unbounded(),
+                &mut MemoryBudget::tracked(),
             ),
         ),
         (
@@ -345,7 +345,7 @@ fn full_span_growth_fits_its_admitted_layout() {
                 window,
                 minimum,
                 window_options(),
-                &mut MemoryBudget::unbounded(),
+                &mut MemoryBudget::tracked(),
             ),
         ),
         (
@@ -358,7 +358,7 @@ fn full_span_growth_fits_its_admitted_layout() {
                 minimum,
                 1,
                 window_options(),
-                &mut MemoryBudget::unbounded(),
+                &mut MemoryBudget::tracked(),
             ),
         ),
         (
@@ -370,7 +370,7 @@ fn full_span_growth_fits_its_admitted_layout() {
                 minimum,
                 1,
                 window_options(),
-                &mut MemoryBudget::unbounded(),
+                &mut MemoryBudget::tracked(),
             ),
         ),
     ] {
@@ -438,7 +438,7 @@ fn absolute_deviation_checks_quotient_midpoint() {
             3,
             3,
             window_options(),
-            &mut MemoryBudget::unbounded(),
+            &mut MemoryBudget::tracked(),
         )
         .unwrap();
         assert_eq!(ordinary.get_f64(2).to_bits(), reference.to_bits());
@@ -448,7 +448,7 @@ fn absolute_deviation_checks_quotient_midpoint() {
         4,
         4,
         window_options(),
-        &mut MemoryBudget::unbounded(),
+        &mut MemoryBudget::tracked(),
     )
     .unwrap();
     assert_eq!(control.get_f64(3).to_bits(), 1.0_f64.to_bits());
@@ -457,7 +457,7 @@ fn absolute_deviation_checks_quotient_midpoint() {
         3,
         3,
         window_options(),
-        &mut MemoryBudget::unbounded(),
+        &mut MemoryBudget::tracked(),
     )
     .unwrap();
     assert_eq!(zero.get_f64(2).to_bits(), 0.0_f64.to_bits());
@@ -517,11 +517,13 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
     ));
     // 33 distinct finite values => 64-leaf tree; 5 extended ancestor nodes on the -2^1000 path
     // plus 1 replacement box live simultaneously during Total::join.
-    let recovery_spill = vec_bytes::<volas_numeric::wide::WideExpansion<'_>>(6);
+    let recovery_spill = VecLayout::<volas_numeric::wide::WideExpansion<'_>>::new(6)
+        .exact_bytes()
+        .unwrap();
     assert_eq!(peak, (quote + resident + recovery_spill) as u64);
     assert!(matches!(attempt(peak - 1), Err(VolasError::Memory(_))));
     let expected = request
-        .run(&input, None, &mut MemoryBudget::unbounded())
+        .run(&input, None, &mut MemoryBudget::tracked())
         .unwrap();
     let (result, measured) = measure(|| attempt(peak));
     let result = result.unwrap();
@@ -555,7 +557,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
         let mut right = others;
         left.resize(rows + forward, f64::NAN);
         right.resize(rows + forward, f64::NAN);
-        let padded = vec_bytes::<f64>(rows + forward);
+        let padded = VecLayout::<f64>::new(rows + forward).exact_bytes().unwrap();
         for metric in [WindowMetric::Corr, WindowMetric::Cov(1)] {
             let request = WindowRequest::Trailing {
                 span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
@@ -572,7 +574,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
                         window,
                         2,
                         window_options(),
-                        &mut MemoryBudget::unbounded(),
+                        &mut MemoryBudget::tracked(),
                     ),
                     WindowMetric::Cov(ddof) => w::cov(
                         &Column::f64(left.clone()),
@@ -581,7 +583,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
                         2,
                         ddof,
                         window_options(),
-                        &mut MemoryBudget::unbounded(),
+                        &mut MemoryBudget::tracked(),
                     ),
                     _ => unreachable!(),
                 }
@@ -593,7 +595,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
                 "measured {measured}, planned {plan}"
             );
             assert!(
-                measured >= 2 * padded + vec_bytes::<f64>(rows),
+                measured >= 2 * padded + VecLayout::<f64>::new(rows).exact_bytes().unwrap(),
                 "measured {measured}, padded {padded}, rows {rows}"
             );
             check_values(&both, &payload(&expected(&right))[forward..]);
@@ -632,7 +634,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
             };
             let (_, narrow_plan, narrow_measured) = check_exact_cap(uncentered, &x, Some(&y));
             let (_, wide_plan, wide_measured) = check_exact_cap(uncentered, &widened, Some(&y));
-            let widening = vec_bytes::<f64>(rows);
+            let widening = VecLayout::<f64>::new(rows).exact_bytes().unwrap();
             assert_eq!(narrow_plan - wide_plan, widening);
             assert!(
                 narrow_measured.abs_diff(wide_measured + widening) <= 512,
@@ -672,7 +674,7 @@ mod least_squares_parameters {
     use volas_compute::IndicatorOptions;
 
     fn budget() -> MemoryBudget {
-        MemoryBudget::unbounded()
+        MemoryBudget::tracked()
     }
 
     fn to_opt_f64(col: &Column) -> Vec<Option<f64>> {
@@ -737,7 +739,7 @@ mod extent_and_operand_admission {
     use volas_compute::{Clock, IndicatorOptions};
 
     fn budget() -> MemoryBudget {
-        MemoryBudget::unbounded()
+        MemoryBudget::tracked()
     }
 
     #[test]

@@ -12,7 +12,7 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
     let mut ws_budget = budget_with(1 << 22);
     let mut ws_scope = ws_budget.scope();
     let mut workspace = ws_scope.sink("indicator test workspace");
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let options = IndicatorOptions::default();
 
     let small_scale = 2.0_f64.powi(-600);
@@ -142,7 +142,7 @@ mod technical_indicator_participation {
     use volas_compute::{Clock, IndicatorOptions};
 
     fn budget() -> MemoryBudget {
-        MemoryBudget::unbounded()
+        MemoryBudget::tracked()
     }
 
     fn col_opt_f64(vals: &[Option<f64>]) -> Column {

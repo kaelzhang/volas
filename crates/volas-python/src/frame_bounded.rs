@@ -108,7 +108,7 @@ impl PyDataFrame {
         let inner = match bounds {
             Some(b) => self
                 .inner
-                .into_bounded(b, None, budget)
+                .into_bounded_in_budget(b, budget)
                 .map_err(format_bounded_error)?,
             None => self.inner,
         };

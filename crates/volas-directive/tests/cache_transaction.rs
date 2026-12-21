@@ -17,7 +17,7 @@ fn close(range: std::ops::Range<usize>) -> DataFrame {
 fn incremental_single_row_and_batch_refresh_match_full_batch_bit_for_bit() {
     let full = close(0..40);
     for expr in ["ema:5", "ma:5", "rsi:6", "ema:4@(ma:3)", "sum:5"] {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let node = parse(expr).unwrap();
         let expected = execute(&full, &node, IndicatorOptions::default()).unwrap();
 

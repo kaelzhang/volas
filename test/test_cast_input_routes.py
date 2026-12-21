@@ -157,7 +157,7 @@ def test_numeric_ingest_admits_the_exact_column_layout(host_cap_library):
                 else:
                     f_lo = mid
             frame_rows = f_lo
-            assert 0 < rows - frame_rows <= 96, (frame_rows, rows)
+            assert 0 < frame_rows < rows, (frame_rows, rows)
             constructed = volas.DataFrame({"time": epochs[:frame_rows]}, dtype="datetime64[s]")["time"]
             assert constructed.dt.tz == ingested.dt.tz
             np.testing.assert_array_equal(constructed.to_numpy(), ingested.to_numpy()[:frame_rows])

@@ -3,9 +3,9 @@
 //! text a cast to `str` writes is priced by the formatter that writes it.
 mod support;
 
-use support::{assert_reclaimed, capped_budget, tracked_budget, unbounded_budget};
+use support::{assert_reclaimed, capped_budget, tracked_budget};
 use volas_core::column::CastPlan;
-use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes};
+use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout};
 use volas_core::{
     datetime::NAT, Buffer, ColumnView, Validity, CastTarget, Column,
     DType, MemoryBudget, Tz, VolasError,
@@ -26,7 +26,7 @@ fn columns(new_york: bool) -> Vec<Column> {
         Column::i64_from_options([Some(3), None]),
         nullable_i32([Some(4), None]),
         Column::bool_from_options([Some(true), None]),
-        Column::str_from_options([Some(text.to_owned()), None]),
+        Column::str_from_options_in_budget([Some(text.to_owned()), None], &mut MemoryBudget::tracked()).unwrap(),
         { let values = vec![1_704_187_800_000_000_000, NAT]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
     ]
 }
@@ -67,17 +67,18 @@ fn ingest_layout_has_one_fallible_owner() {
                         let mut scope = admitted.scope();
                         col.admit_storage_in(&mut scope).unwrap();
                         scope.commit();
+                        admitted_h.reset_peak();
                         let before = admitted_h.report().committed_bytes;
                         let reused = col.astype_in_budget(target, &mut admitted).unwrap();
                         assert_eq!(reused.storage_identity(), col.storage_identity(), "{at}");
                         assert_eq!(admitted_h.report().committed_bytes, before, "{at}");
                         assert_eq!(admitted_h.report().peak_committed_bytes, before, "{at}");
                     } else {
-                        let base_peak = buffer_bytes::<i64>(col.len()) as u64;
+                        let base_peak = BufferLayout::<i64>::new(col.len()).exact_bytes().unwrap() as u64;
                         let (exact_h, mut exact) = capped_budget(base_peak + 1024);
                         let budgeted = col.astype_in_budget(target, &mut exact).unwrap();
                         assert!(budgeted.equals(&out), "{at}");
-                        assert_eq!(exact_h.report().committed_bytes, buffer_bytes::<i64>(col.len()), "{at}");
+                        assert_eq!(exact_h.report().committed_bytes, u128::from(base_peak), "{at}");
                         let (short_h, mut short) = capped_budget(base_peak - 1);
                         assert!(matches!(col.astype_in_budget(target, &mut short), Err(VolasError::Memory(_))), "{at}");
                         assert_eq!(short_h.report().committed_bytes, 0, "{at}");
@@ -138,7 +139,7 @@ fn readable_text_matches_built_plan() {
         let target = CastTarget::DType(DType::Utf8);
         let out = col.astype(target).unwrap();
         let ColumnView::Str(buf, _) = out.view() else { panic!("{at}: expected utf8") };
-        let retained = utf8_buffer_bytes(col.len(), buf.buffers().1.len());
+        let retained = Utf8BufferLayout::new(col.len(), buf.buffers().1.len()).exact_bytes().unwrap();
         let peak = CastPlan::for_column_target(&col, target).unwrap().peak_bytes() as u64;
         assert_eq!(u128::from(peak), retained, "{at}");
         assert_eq!(col.has_missing(), out.has_missing(), "{at}");
@@ -174,10 +175,9 @@ fn cast_plan_preserves_epoch_and_ingest_options() {
     let (h, mut budget) = capped_budget(plan.peak_bytes() as u64);
     let out = {
         let mut scope = budget.scope();
-        let out = {
-            let mut sink = scope.pre_reserve("epoch cast", epochs.len(), plan.peak_bytes()).unwrap();
-            plan.execute_in(&mut sink).unwrap()
-        };
+        let mut funded = plan.alloc_plan().fund(&mut scope, "epoch cast", epochs.len()).unwrap();
+        let out = plan.execute_funded(&mut funded).unwrap();
+        drop(funded);
         scope.commit();
         out
     };
@@ -187,7 +187,7 @@ fn cast_plan_preserves_epoch_and_ingest_options() {
         &[1_704_187_800_000_000_000, 1_704_187_860_000_000_000]
     );
     drop(out);
-    assert_reclaimed(&h, buffer_bytes::<i64>(2));
+    assert_reclaimed(&h, BufferLayout::<i64>::new(2).exact_bytes().unwrap());
 
     // 2. UTF-8 ingest with custom format, timezone, and Coerce errors produces exact timestamps.
     let ny = Tz::parse("America/New_York").unwrap();
@@ -200,13 +200,12 @@ fn cast_plan_preserves_epoch_and_ingest_options() {
         nan_to_na: FloatNaNMode::Preserve,
     };
     let plan = CastPlan::for_column_target(&text, ingest_target).unwrap();
-    let mut ub = unbounded_budget();
+    let (_th, mut tb) = tracked_budget();
     let parsed = {
-        let mut scope = ub.scope();
-        let out = {
-            let mut sink = scope.pre_reserve("ingest", text.len(), plan.peak_bytes()).unwrap();
-            plan.execute_in(&mut sink).unwrap()
-        };
+        let mut scope = tb.scope();
+        let mut funded = plan.alloc_plan().fund(&mut scope, "ingest", text.len()).unwrap();
+        let out = plan.execute_funded(&mut funded).unwrap();
+        drop(funded);
         scope.commit();
         out
     };
@@ -232,7 +231,11 @@ fn signed_integer_casts_report_invalid_tails_before_range_overflow() {
             let error = source.astype(target).unwrap_err();
             assert!(matches!(error, VolasError::Overflow(_)), "{dtype}: {error}");
         }
-        let source = Column::str_from_options([None, Some(" ".into()), Some(" +42 ".into()), Some("-12".into())]);
+        let source = Column::str_from_options_in_budget(
+            [None, Some(" ".into()), Some(" +42 ".into()), Some("-12".into())],
+            &mut MemoryBudget::tracked(),
+        )
+        .unwrap();
         let out = source.astype(target).unwrap();
         assert_eq!(out.dtype(), dtype);
         assert_eq!(out.validity_mask(true).unwrap(), [false, false, true, true]);

@@ -280,24 +280,43 @@ fn plan_float_mode(values: impl Iterator<Item = f64>, ff: Option<FloatFormat>) -
     FloatColMode::Fixed(d.min(6))
 }
 
-fn write_float_cell(buf: &mut String, x: f64, mode: FloatColMode, leading_space: bool) {
+fn write_float_cell(
+    buf: &mut String,
+    x: f64,
+    mode: FloatColMode,
+    leading_space: bool,
+    budget: &MemoryBudget,
+) -> PyResult<()> {
     if x.is_nan() {
         buf.push_str("NaN");
-        return;
+        return Ok(());
     }
     if leading_space && !x.is_sign_negative() {
         buf.push(' ');
     }
     match mode {
-        FloatColMode::Explicit(ff) => buf.push_str(&ff.try_format(x).expect("valid float format")),
+        FloatColMode::Explicit(ff) => {
+            let formatted = crate::frame_budget::with_shared_sink(
+                budget,
+                "formatted float",
+                |sink| ff.try_format_in(x, sink).map_err(crate::pyerr),
+            )?;
+            buf.push_str(formatted.as_str());
+        }
         FloatColMode::Fixed(d) => {
             let _ = write!(buf, "{x:.d$}");
         }
         FloatColMode::Scientific => {
             let ff = FloatFormat::new(Some(6), 'e').expect("valid scientific format");
-            buf.push_str(&ff.try_format(x).expect("valid scientific format"));
+            let formatted = crate::frame_budget::with_shared_sink(
+                budget,
+                "formatted float",
+                |sink| ff.try_format_in(x, sink).map_err(crate::pyerr),
+            )?;
+            buf.push_str(formatted.as_str());
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -334,20 +353,28 @@ impl ColFmt {
         }
     }
 
-    fn write_cell(self, col: &Column, i: usize, na_rep: &str, leading_space: bool, buf: &mut String) {
+    fn write_cell(
+        self,
+        col: &Column,
+        i: usize,
+        na_rep: &str,
+        leading_space: bool,
+        buf: &mut String,
+        budget: &MemoryBudget,
+    ) -> PyResult<()> {
         buf.clear();
         if !col.is_valid(i) {
             buf.push_str(na_rep);
-            return;
+            return Ok(());
         }
         match col.view() {
             ColumnView::F64(v, _) => {
                 let Self::Float(mode) = self else { unreachable!() };
-                write_float_cell(buf, v[i], mode, leading_space);
+                write_float_cell(buf, v[i], mode, leading_space, budget)?;
             }
             ColumnView::F32(v, _) => {
                 let Self::Float(mode) = self else { unreachable!() };
-                write_float_cell(buf, f64::from(v[i]), mode, leading_space);
+                write_float_cell(buf, f64::from(v[i]), mode, leading_space, budget)?;
             }
             ColumnView::I64(v, _) => {
                 if leading_space && v[i] >= 0 {
@@ -382,23 +409,30 @@ impl ColFmt {
                 }
             }
         }
+        Ok(())
     }
 
     fn measure_cell(
-        self, col: &Column, i: usize, na_rep: &str, na_width: &mut Option<usize>, scratch: &mut String,
-    ) -> (usize, u128) {
+        self,
+        col: &Column,
+        i: usize,
+        na_rep: &str,
+        na_width: &mut Option<usize>,
+        scratch: &mut String,
+        budget: &MemoryBudget,
+    ) -> PyResult<(usize, u128)> {
         if !col.is_valid(i) {
             let width = *na_width.get_or_insert_with(|| na_rep.chars().count());
-            return (width, (na_rep.len() - width) as u128);
+            return Ok((width, (na_rep.len() - width) as u128));
         }
         if let ColumnView::Str(values, _) = col.view() {
             let text = values.get(i);
             let width = text.chars().count();
-            return (width + 1, (text.len() - width) as u128);
+            return Ok((width + 1, (text.len() - width) as u128));
         }
-        self.write_cell(col, i, na_rep, true, scratch);
+        self.write_cell(col, i, na_rep, true, scratch, budget)?;
         let width = scratch.chars().count();
-        (width, (scratch.len() - width) as u128)
+        Ok((width, (scratch.len() - width) as u128))
     }
 }
 
@@ -410,11 +444,6 @@ fn frame_label<'a>(fmt: IndexFmt, index: &'a Index, row: usize, scratch: &'a mut
 
 /// Render a frame as a pandas-style aligned text table. `col_pos` selects which
 /// columns to show (in order).
-#[cfg(test)]
-pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts) -> PyResult<String> {
-    render_frame_in(df, col_pos, opts, &MemoryBudget::tracked())
-}
-
 pub(crate) fn render_frame_in(
     df: &DataFrame,
     col_pos: &[usize],
@@ -426,9 +455,21 @@ pub(crate) fn render_frame_in(
         return crate::frame_repr::empty_frame(df, col_pos, opts, budget);
     }
     let rows = RowSlice::new(n, opts.truncate);
+    let body_rows = rows.body_rows();
+    // M16(b): refuse obviously insufficient caps before scanning any cell values.
+    let floor_bytes = (body_rows as u128).saturating_mul(col_pos.len() as u128);
+    let metadata_bytes = col_pos.len() as u128 * size_of::<(ColFmt, usize, usize)>() as u128;
+    let mut scratch = admit_rendered_string(1, 64, budget)?;
+    let _prep_guard = crate::frame_budget::reserve_shared(
+        budget,
+        body_rows,
+        floor_bytes
+            .saturating_add(metadata_bytes)
+            .saturating_add(scratch.capacity() as u128),
+        "text render preparation",
+    )?;
     let idx_fmt = IndexFmt::plan(df.index(), &rows);
 
-    let mut scratch = admit_rendered_string(1, 64, budget)?;
     let mut idx_w = 0usize;
     let mut idx_utf8_extra = 0u128;
     if opts.index {
@@ -444,13 +485,6 @@ pub(crate) fn render_frame_in(
         idx_w = idx_w.max(ell_idx.len());
     }
 
-    let metadata_bytes = col_pos.len() as u128 * size_of::<(ColFmt, usize, usize)>() as u128;
-    let _prep_guard = crate::frame_budget::reserve_shared(
-        budget,
-        col_pos.len(),
-        metadata_bytes + scratch.capacity() as u128,
-        "text render preparation",
-    )?;
     let mut columns = Vec::new();
     crate::errors::reserve_exact_vec(&mut columns, col_pos.len(), "text render preparation")?;
     let mut body_utf8_extra = 0u128;
@@ -461,7 +495,7 @@ pub(crate) fn render_frame_in(
         let fmt = ColFmt::plan(col, &rows, opts.float_format);
         let mut vw = 0usize;
         for i in rows.iter() {
-            let (chars, extra) = fmt.measure_cell(col, i, opts.na_rep, &mut na_width, &mut scratch);
+            let (chars, extra) = fmt.measure_cell(col, i, opts.na_rep, &mut na_width, &mut scratch, budget)?;
             vw = vw.max(chars);
             body_utf8_extra = body_utf8_extra.saturating_add(extra);
         }
@@ -484,7 +518,6 @@ pub(crate) fn render_frame_in(
     let row_chars = (if opts.index { idx_w as u128 } else { 0 })
         .saturating_add(columns.iter().map(|&(_, _, width)| width as u128).sum::<u128>())
         .saturating_add(sep_count as u128);
-    let body_rows = rows.body_rows();
     let show_iname = opts.header && opts.index && !iname.is_empty();
     let header_lines = usize::from(opts.header) + usize::from(show_iname);
     let total_lines = header_lines + body_rows;
@@ -551,14 +584,15 @@ pub(crate) fn render_frame_in(
                 out.push(' ');
                 push_rjust(out, values.get(row_idx), width - 1);
             } else {
-                fmt.write_cell(col, row_idx, opts.na_rep, true, scratch);
+                fmt.write_cell(col, row_idx, opts.na_rep, true, scratch, budget)?;
                 push_rjust(out, scratch, width);
             }
         }
+        Ok::<_, pyo3::PyErr>(())
     };
 
     for row_idx in rows.head.clone() {
-        write_data_row(&mut out, &mut wrote_line, row_idx, &mut scratch);
+        write_data_row(&mut out, &mut wrote_line, row_idx, &mut scratch)?;
     }
     if rows.truncated {
         if wrote_line {
@@ -576,7 +610,7 @@ pub(crate) fn render_frame_in(
         }
     }
     for row_idx in rows.tail.clone() {
-        write_data_row(&mut out, &mut wrote_line, row_idx, &mut scratch);
+        write_data_row(&mut out, &mut wrote_line, row_idx, &mut scratch)?;
     }
     out.push_str(&footer);
     debug_assert_eq!(out.len() as u128, total_bytes);
@@ -602,16 +636,6 @@ pub(crate) fn dimensions_footer(dimensions: Dimensions, truncated: bool, rows: u
 /// Render a `Series` as pandas does: a vertical `label   value` table, with a
 /// `Name: <name>, [Length: <n>,] dtype: <dtype>` footer when `footer` is set
 /// (repr / str) and omitted for `to_string`.
-pub(crate) fn render_series(
-    s: &Series,
-    na_rep: &str,
-    ff: Option<FloatFormat>,
-    truncate: Option<(usize, usize)>,
-    footer: bool,
-) -> PyResult<String> {
-    render_series_in(s, na_rep, ff, truncate, footer, &MemoryBudget::tracked())
-}
-
 pub(crate) fn render_series_in(
     s: &Series,
     na_rep: &str,
@@ -642,7 +666,7 @@ pub(crate) fn render_series_in(
         let lc = scratch.chars().count();
         lw = lw.max(lc);
         l_extra = l_extra.saturating_add((scratch.len() - lc) as u128);
-        let (vc, extra) = col_fmt.measure_cell(s.data(), i, na_rep, &mut na_width, &mut scratch);
+        let (vc, extra) = col_fmt.measure_cell(s.data(), i, na_rep, &mut na_width, &mut scratch, budget)?;
         vw = vw.max(vc);
         v_extra = v_extra.saturating_add(extra);
     }
@@ -687,11 +711,12 @@ pub(crate) fn render_series_in(
         idx_fmt.write_cell(s.index(), row_idx, scratch);
         push_ljust(out, scratch, lw);
         out.push_str("   ");
-        col_fmt.write_cell(s.data(), row_idx, na_rep, true, scratch);
+        col_fmt.write_cell(s.data(), row_idx, na_rep, true, scratch, budget)?;
         push_rjust(out, scratch, final_vw);
+        Ok::<_, pyo3::PyErr>(())
     };
     for row_idx in rows.head.clone() {
-        write_row(&mut out, &mut first, row_idx, &mut scratch);
+        write_row(&mut out, &mut first, row_idx, &mut scratch)?;
     }
     if rows.truncated {
         if !first {
@@ -703,7 +728,7 @@ pub(crate) fn render_series_in(
         push_py_center(&mut out, ell, vw);
     }
     for row_idx in rows.tail.clone() {
-        write_row(&mut out, &mut first, row_idx, &mut scratch);
+        write_row(&mut out, &mut first, row_idx, &mut scratch)?;
     }
     out.push_str(&suffix);
     debug_assert_eq!(out.len() as u128, total_bytes);

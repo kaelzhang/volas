@@ -305,11 +305,32 @@ def test_a_raised_max_bytes_never_lifts_the_host_budget(copy):
 
 @pytest.mark.parametrize("copy", [False, True])
 def test_a_buffer_less_null_array_of_2_40_cells_is_refused(copy):
+    import re
+
     out = _guarded(_PRELUDE + f"""
 from test.test_arrow_foreign_buffers import _BufferlessNulls
 refused(lambda: volas.Series.from_arrow(_BufferlessNulls(2**40), copy={copy}))
 """)
-    assert "refused:" in out and _over_host(_NULL_BYTES) in out, out
+    host = _host_memory()
+    match = re.search(
+        rf"refused: the Arrow import would materialize (\d+) bytes, over the host's physical memory of {host} bytes",
+        out,
+    )
+    assert match is not None, out
+    reported = int(match.group(1))
+    overheads = []
+    for sample_n in (64, 128):
+        sample_payload = 8 * sample_n + 8 * ((sample_n + 63) // 64)
+        sample_reported = _assert_over_max_bytes(
+            lambda n=sample_n, cap=sample_payload: volas.Series.from_arrow(
+                pa.nulls(n), copy=copy, max_bytes=cap
+            ),
+            sample_payload,
+            preflight=True,
+        )
+        overheads.append(sample_reported - sample_payload)
+    assert overheads[0] == overheads[1] > 0, overheads
+    assert reported == _NULL_BYTES + overheads[0], (reported, _NULL_BYTES, overheads)
 
 
 # 2**20 int8 keys over one 1 MiB string: 1 TiB of text once every key copies its value,
@@ -332,15 +353,16 @@ def test_a_small_dictionary_expanding_past_the_host_is_refused(copy, call, missi
     mask = 'np.arange(2**20) == 0' if missing else 'None'
     out = _guarded(_PRELUDE + f"\nmask = {mask}\n" + _DICTIONARY + f"refused(lambda: {call.format(copy=copy)})")
     expected = _EXPANDED - (1 << 20) + (1 << 17) if missing else _EXPANDED
-    if call.startswith("volas.DataFrame"):
-        host = _host_memory()
-        match = re.search(
-            rf"refused: the Arrow import would materialize (\d+) bytes, over the host's physical memory of {host} bytes",
-            out,
-        )
-        assert match is not None, out
-        reported = int(match.group(1))
-        sample_n = 1000
+    host = _host_memory()
+    match = re.search(
+        rf"refused: the Arrow import would materialize (\d+) bytes, over the host's physical memory of {host} bytes",
+        out,
+    )
+    assert match is not None, out
+    reported = int(match.group(1))
+    is_frame = call.startswith("volas.DataFrame")
+    overheads = []
+    for sample_n in (1000, 2000):
         sample_keys = pa.array(np.zeros(sample_n, np.int8), mask=(np.arange(sample_n) == 0) if missing else None)
         sample_dict = pa.DictionaryArray.from_arrays(sample_keys, pa.array(["x" * 10]))
         sample_payload = (
@@ -349,15 +371,23 @@ def test_a_small_dictionary_expanding_past_the_host_is_refused(copy, call, missi
             else (sample_n * 10 + (sample_n + 1) * 8)
         )
         sample_reported = _assert_over_max_bytes(
-            lambda: volas.DataFrame.from_arrow(pa.table({"d": sample_dict}), copy=copy, max_bytes=sample_payload),
+            (
+                lambda d=sample_dict, cap=sample_payload: volas.DataFrame.from_arrow(
+                    pa.table({"d": d}), copy=copy, max_bytes=cap
+                )
+            )
+            if is_frame
+            else (
+                lambda d=sample_dict, cap=sample_payload: volas.Series.from_arrow(
+                    d, copy=copy, max_bytes=cap
+                )
+            ),
             sample_payload,
             preflight=True,
         )
-        overhead = sample_reported - sample_payload
-        assert overhead > 0, overhead
-        assert reported == expected + overhead, (reported, expected, overhead)
-    else:
-        assert "refused:" in out and _over_host(expected) in out, out
+        overheads.append(sample_reported - sample_payload)
+    assert overheads[0] == overheads[1] > 0, overheads
+    assert reported == expected + overheads[0], (reported, expected, overheads)
 
 
 # --- under the budget, and `max_bytes` tightening it -----------------------------------
@@ -446,10 +476,22 @@ def test_series_max_bytes_counts_offsets_text_and_mask():
     dense_overhead = _find_exact_cap(lambda cap: volas.Series.from_arrow(min_dense, max_bytes=cap), 2048) - 25
     assert null_overhead > dense_overhead > 0, (null_overhead, dense_overhead)
 
+    # Under M16(b), a budget below the metadata-only offsets floor is refused before scanning text/mask.
+    empty_2 = pa.array(["", ""], type=pa.string())
+    empty_3 = pa.array(["", "", ""], type=pa.string())
+    offsets_floor_2 = _find_exact_cap(lambda cap: volas.Series.from_arrow(empty_2, max_bytes=cap), 2048)
+    offsets_floor_3 = _find_exact_cap(lambda cap: volas.Series.from_arrow(empty_3, max_bytes=cap), 2048)
+    assert offsets_floor_3 - offsets_floor_2 == 8, (offsets_floor_2, offsets_floor_3)
+
     strings = pa.array(["ab", None, "cde"])  # 4 offsets, 5 bytes of text, one mask word + A.0 owner headers
     assert _assert_over_max_bytes(
         lambda: volas.Series.from_arrow(strings, max_bytes=44), 44, preflight=True
-    ) == 45
+    ) == offsets_floor_3
+    assert _assert_over_max_bytes(
+        lambda: volas.Series.from_arrow(strings, max_bytes=offsets_floor_3),
+        offsets_floor_3,
+        preflight=True,
+    ) == 45 + null_overhead
     peak = _find_exact_cap(lambda cap: volas.Series.from_arrow(strings, max_bytes=cap), 45 + null_overhead + 512)
     assert peak == 45 + null_overhead, (peak, null_overhead)
     assert _assert_over_max_bytes(
@@ -675,13 +717,15 @@ def test_null_membership_refunds_released_chunks_but_uint64_probes_need_their_di
         import pyarrow as pa
         import pytest
 
-        # The 49 descriptors use 9408 bytes. Their largest growth keeps old
-        # and new directories alive, which fits before probes are built.
-        chunks, rows = 49, 20
+        # The 42 descriptors (216 B each under V-08/V-11) grow 32 -> 43 at
+        # peak 75 * 216 = 16200 <= 16384, keeping old and new directories alive
+        # before probes are built, while 43 * 216 + 7000 > 16384 proves null
+        # chunks refund before result allocation.
+        chunks, rows = 42, 25
         frame = volas.DataFrame({"x": np.zeros(7000, dtype=np.bool_)})
         null = pa.chunked_array([pa.nulls(rows)] * chunks)
         uint = pa.chunked_array([pa.array([0] * rows, type=pa.uint64())] * chunks)
-        assert chunks * 192 + chunks * rows * 8 > cap
+        assert chunks * 216 + chunks * rows * 8 > cap
         for probe in (pa.nulls(chunks * rows), null):
             for result in (frame["x"].isin(probe), frame.isin(probe)["x"]):
                 assert len(result) == 7000

@@ -363,7 +363,10 @@ impl PySeries {
 
     /// Count distinct values, using one key for valid NaNs.
     pub(crate) fn nunique(&self) -> PyResult<usize> {
-        self.inner.data().nunique().map_err(pyerr)
+        self.inner
+            .data()
+            .nunique_in_budget(&mut MemoryBudget::tracked())
+            .map_err(pyerr)
     }
 }
 

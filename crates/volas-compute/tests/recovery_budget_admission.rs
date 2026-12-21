@@ -1,11 +1,11 @@
 mod support;
 
-use support::{capped_budget, tracked_budget};
+use support::{assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget};
 use volas_compute::{
     IndicatorCodec, IndicatorKernel, indicators as prod, metadata::LinregLine,
 };
 use volas_core::materialization::{
-    buffer_bytes, vec_bytes, wide_spill_bytes, AllocSink, MemoryBudget,
+    AllocLayout, AllocSink, BufferLayout, DirectWideSpillLayout, MemoryBudget, VecLayout,
 };
 use volas_core::{Column, NanPolicy, ReductionOptions, VolasError};
 use volas_compute::indicators::{IchimokuLine, MikeLine};
@@ -207,7 +207,7 @@ fn iii_batch_recovery_respects_tight_budget() {
     let ordinary_peak = measure_budget_peak(|b| {
         let _ = prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), b).unwrap();
     });
-    assert_eq!(ordinary_peak, buffer_bytes::<f64>(2) as u64);
+    assert_eq!(ordinary_peak, BufferLayout::<f64>::new(2).exact_bytes().unwrap() as u64);
     // Ordinary inputs succeed at their exact output-buffer peak and refuse below it.
     let (_, mut exact) = capped_budget(ordinary_peak);
     assert!(prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), &mut exact).is_ok());
@@ -218,23 +218,27 @@ fn iii_batch_recovery_respects_tight_budget() {
     ));
     assert_eq!(below_h.committed(), 0);
 
-    // Recovery-triggering inputs admit a lazy spill header during iii_in (vec_bytes(2) + wide_spill_bytes())
-    // and drop it before f64_column_from_admitted reserves Buffer::<f64>::VEC_OWNER_BYTES.
-    // Verify the exact independent peak, exact recovered output values, and refusal 1 byte below peak.
+    // Recovery-triggering inputs admit a lazy direct-sink spill header (`LedgerSpill`) during
+    // `iii_in` and drop it before publishing the output buffer. Derive the direct spill header
+    // from `DirectWideSpillLayout` and verify the exact peak, recovered values, and both caps.
+    let direct_spill_header = DirectWideSpillLayout::new().exact_bytes().unwrap();
     let high = 2.0_f64.powi(400);
     let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
     let (hc, lc, cc, vc) = (col(&[high; 2]), col(&[-high; 2]), col(&close), col(&[high; 2]));
+    let expected_recovery_peak = BufferLayout::<f64>::new(2)
+        .exact_bytes()
+        .unwrap()
+        .max(VecLayout::<f64>::new(2).exact_bytes().unwrap() + direct_spill_header)
+        as u64;
     let recovery_peak = measure_budget_peak(|b| {
         let _ = prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), b).unwrap();
     });
-    let expected_recovery_peak =
-        buffer_bytes::<f64>(2).max(vec_bytes::<f64>(2) + wide_spill_bytes()) as u64;
     assert_eq!(recovery_peak, expected_recovery_peak);
-    let (_, mut exact_recovery) = capped_budget(recovery_peak);
+    let (_, mut exact_recovery) = capped_budget(expected_recovery_peak);
     let recovered = prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut exact_recovery).unwrap();
     assert_eq!(recovered.get_f64(0).to_bits(), close[0].to_bits());
     assert_eq!(recovered.get_f64(1).to_bits(), close[1].to_bits());
-    let (below_rec_h, mut below_recovery) = capped_budget(recovery_peak.saturating_sub(1));
+    let (below_rec_h, mut below_recovery) = capped_budget(expected_recovery_peak.saturating_sub(1));
     assert!(matches!(
         prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut below_recovery),
         Err(VolasError::Memory(_))
@@ -351,8 +355,10 @@ fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
     let close = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
     let options = IndicatorOptions::default();
 
+    let payload_cap = u64::try_from(VecLayout::<f64>::new(n).exact_bytes().unwrap()).unwrap();
+
     for line in [MikeLine::WeakR, MikeLine::MidR, MikeLine::StrongR] {
-        let (tight_h, mut tight) = capped_budget(vec_bytes::<f64>(n) as u64);
+        let (tight_h, mut tight) = capped_budget(payload_cap);
         let err = prod::mike(&high, &low, &close, 5, line, 0, options, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "mike {line:?}: expected Memory error, got {err:?}");
         assert_eq!(tight_h.committed(), 0);
@@ -360,10 +366,12 @@ fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
         let (_, mut ok_budget) = tracked_budget();
         let col = prod::mike(&high, &low, &close, 5, line, 0, options, &mut ok_budget).expect("mike ok");
         assert_eq!(col.len(), n);
+
+        assert_exact_cap_boundary(|budget| prod::mike(&high, &low, &close, 5, line, 0, options, budget));
     }
 
     for line in [IchimokuLine::SenkouA, IchimokuLine::SenkouB] {
-        let (tight_h, mut tight) = capped_budget(vec_bytes::<f64>(n) as u64);
+        let (tight_h, mut tight) = capped_budget(payload_cap);
         let err = prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "ichimoku {line:?}: expected Memory error, got {err:?}");
         assert_eq!(tight_h.committed(), 0);
@@ -372,7 +380,108 @@ fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
         let col = prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut ok_budget)
             .expect("ichimoku ok");
         assert_eq!(col.len(), n);
+
+        assert_exact_cap_boundary(|budget| {
+            prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, budget)
+        });
     }
+}
+
+/// Regression test (V-07 retention): `IndicatorCodec::required_history` accepts and uses
+/// the caller's `MemoryBudget` instead of minting an unbounded ledger.
+#[test]
+fn required_history_uses_caller_budget_for_observation_clock() {
+    let close = col(&(0..32).map(|i| 100.0 + i as f64).collect::<Vec<_>>());
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::LinearRegression { period: 5, line: LinregLine::Value },
+        IndicatorOptions {
+            window_clock: Clock::Observations,
+            nan_policy: NanPolicy::Omit,
+            ..IndicatorOptions::default()
+        },
+    )
+    .unwrap();
+    let input = volas_compute::IndicatorInput {
+        columns: &[&close],
+        origin: volas_core::PhysicalRow(0),
+    };
+    let (handle, mut budget) = tracked_budget();
+    let need = codec
+        .required_history(input, volas_core::PhysicalRow(16), None, &mut budget)
+        .unwrap();
+    assert!(need.earliest_exact_row.is_some());
+    assert_eq!(handle.committed(), 0);
+}
+
+/// Regression test (V-07 cascade): `t3` polynomial spill is funded through the caller's
+/// `MemoryBudget` rather than a private unbudgeted `SpillBudget::new(8192)`.
+#[test]
+fn t3_polynomial_spill_uses_caller_budget() {
+    let prices = col(&(0..64).map(|i| 100.0 + (i as f64) * 1e-12).collect::<Vec<_>>());
+    assert_exact_cap_boundary(|budget| {
+        prod::t3(&prices, 5, 1e-40, prop_options(), budget)
+    });
+}
+
+/// Regression test (V-08 raw indicators): admitted indicator outputs keep their owners
+/// alive through publication and enforce exact cap boundaries without leaks.
+#[test]
+fn raw_indicator_admitted_outputs_enforce_exact_cap_boundary() {
+    let n = 64;
+    let high = col(&(0..n).map(|i| 105.0 + i as f64).collect::<Vec<_>>());
+    let low = col(&(0..n).map(|i| 95.0 + i as f64).collect::<Vec<_>>());
+    let close = col(&(0..n).map(|i| 100.0 + i as f64).collect::<Vec<_>>());
+    let options = IndicatorOptions::default();
+
+    assert_exact_cap_boundary(|budget| prod::swma(&close, 0, options, budget));
+    assert_exact_cap_boundary(|budget| prod::kst(&close, 0, options, budget));
+    assert_exact_cap_boundary(|budget| prod::trima(&close, 5, 0, options, budget));
+    assert_exact_cap_boundary(|budget| prod::chop(&high, &low, &close, 14, 0, options, budget));
+}
+
+/// Regression test (V-16 ring): `Window::stage_extent` -> `install_extent` retains its
+/// foreign-ledger resident hold until old buffers are replaced, preventing an unheld gap.
+#[test]
+fn ring_stage_extent_retains_foreign_resident_hold_until_install() {
+    let n = 64;
+    let prices: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64) * 0.5).collect();
+    let col_prices = col(&prices);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::LinearRegression { period: 16, line: LinregLine::Value },
+        prop_options(),
+    )
+    .unwrap();
+
+    // Capture an initial prefix on a foreign ledger so the ring's extent is smaller than `period`.
+    let (foreign_h, mut foreign_budget) = tracked_budget();
+    let state = {
+        let mut scope = foreign_budget.scope();
+        let mut ws = scope.sink("foreign ring capture");
+        let st = codec.capture(&[&col_prices], 0, 0..4, &mut ws).unwrap();
+        drop(ws);
+        scope.commit();
+        st
+    };
+    assert!(foreign_h.committed() > 0);
+
+    // Advancing across the extent growth boundary on a separate caller ledger must
+    // keep the foreign resident hold until install_extent and reclaim both ledgers to 0.
+    let (caller_h, mut caller_budget) = tracked_budget();
+    {
+        let mut scope = caller_budget.scope();
+        let mut ws = scope.sink("caller ring growth");
+        let mut st = state;
+        for (row, &price) in prices.iter().enumerate().take(20).skip(4) {
+            let _ = codec
+                .advance_row(&mut st, row, &[Some(price)], Clock::Positions, &mut ws)
+                .unwrap();
+        }
+        drop(ws);
+        scope.commit();
+        drop(st);
+    }
+    assert_reclaimed(&caller_h, 1);
+    assert_eq!(foreign_h.committed(), 0);
 }
 
 #[test]

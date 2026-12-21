@@ -25,7 +25,6 @@ pub(super) enum InPlaceOutcome {
 pub(super) struct FrameTransaction<'a> {
     target: &'a mut LiveFrame,
     candidate: LiveFrame,
-    staged_leases: volas_core::ServingLeases,
     changed: bool,
 }
 
@@ -34,16 +33,21 @@ impl<'a> FrameTransaction<'a> {
         target: &'a mut LiveFrame,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
+        let ledger_id = budget.ledger().ledger_id();
         let staged_leases = {
             let mut scope = budget.scope();
             target.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
-        let candidate = target.clone_for_transaction(budget)?;
+        let mut candidate = target.clone_for_transaction(budget)?;
+        candidate
+            .serving_leases
+            .merge_from(&target.serving_leases, Some(ledger_id));
+        candidate.serving_leases.set(ledger_id, staged_leases);
+        candidate.column_leases.merge_from(&target.column_leases);
         Ok(Self {
             target,
             candidate,
-            staged_leases,
             changed: false,
         })
     }
@@ -76,7 +80,6 @@ impl<'a> FrameTransaction<'a> {
         if self.candidate.forming.is_none() {
             self.candidate.forming = self.target.forming.take();
         }
-        self.candidate.serving_leases = self.staged_leases;
         *self.target = self.candidate;
         RefreshOutcome {
             changed: self.changed,

@@ -79,9 +79,9 @@ fn snapshot_kernel_bits() {
         for p in [1, 2, 3, 4, 20, 200, usize::MAX] {
             for min in [0, 1, 3, 20] {
                 if min > p {
-                    assert!(matches!(window::skew(&moment_prices, p, min, options(), &mut MemoryBudget::unbounded()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
-                    assert!(matches!(window::kurt(&moment_prices, p, min, options(), &mut MemoryBudget::unbounded()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
-                    assert!(matches!(window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::unbounded()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::skew(&moment_prices, p, min, options(), &mut MemoryBudget::tracked()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::kurt(&moment_prices, p, min, options(), &mut MemoryBudget::tracked()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::tracked()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
                     continue;
                 }
                 for (name, kernel) in [
@@ -90,12 +90,12 @@ fn snapshot_kernel_bits() {
                 ] {
                     println!(
                         "BITS,{fixture},{p},{min},{name},{:016x}",
-                        checksum(&kernel(&moment_prices, p, min, options(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())
+                        checksum(&kernel(&moment_prices, p, min, options(), &mut MemoryBudget::tracked()).unwrap().to_f64_vec().unwrap())
                     );
                 }
                 println!(
                     "BITS,{fixture},{p},{min},var,{:016x}",
-                    checksum(&window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::unbounded()).unwrap().to_f64_vec().unwrap())
+                    checksum(&window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::tracked()).unwrap().to_f64_vec().unwrap())
                 );
             }
         }

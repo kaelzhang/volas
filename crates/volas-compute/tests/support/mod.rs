@@ -13,7 +13,7 @@ use std::ops::Range;
 use volas_compute::resume::{IndicatorCodec, IndicatorState, MavpSource};
 use volas_core::materialization::AllocSink;
 pub use volas_core::test_support::{
-    assert_reclaimed, capped_budget, tracked_budget, unbounded_budget,
+    assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget,
 };
 use volas_core::{Column, Validity, VolasError};
 

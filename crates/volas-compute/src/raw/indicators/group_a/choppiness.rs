@@ -14,7 +14,7 @@ pub(crate) fn chop_in(
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let complete = fact.is_some_and(|fact| fact != InputFact::NonFinite);
     let tr = super::super::tr_in(high, low, close, complete, workspace, 0)?;
-    let mut ratios = super::super::sum_internal(&tr, n, workspace, 0)?;
+    let mut ratios = super::super::sum_internal(tr.as_slice(), n, workspace, 0)?;
     let (hh, ll) = kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, workspace, 0)?;
     let denom = (n as f64).log10();
     let first = n.min(ratios.len());
@@ -32,7 +32,7 @@ pub(crate) fn chop_in(
         *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
     }
     if volas_core::missing::any_nonfinite(ready) {
-        chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready, workspace)?;
+        chop_finish_wide([high, low, close], tr.as_slice(), [&hh, &ll], n, denom, ready, workspace)?;
     } else {
         for ratio in ready {
             *ratio = 100.0 * ratio.log10() / denom;

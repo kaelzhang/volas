@@ -266,7 +266,7 @@ fn into_admitted_vec_reuses_the_allocation_only_as_its_sole_owner() {
         drop(sink);
         scope.commit();
     }
-    assert_eq!(budget.shared_handle().unwrap().report().committed_bytes, 0);
+    assert_eq!(budget.ledger().report().committed_bytes, 0);
 }
 
 #[test]

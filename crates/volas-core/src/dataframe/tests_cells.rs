@@ -162,7 +162,7 @@ fn text_write_refusal_preserves_packed_and_prefix_missing_cells() {
         let writes = [w(0, &[0], Column::str(vec!["a".into()]))];
         let mut tight = crate::MemoryBudget::with_cap(0);
         assert!(matches!(df.stage_cell_writes(&writes, &mut tight), Err(VolasError::Memory(_))));
-        assert_eq!(tight.shared_handle().unwrap().committed(), 0);
+        assert_eq!(tight.ledger().committed(), 0);
         assert!(df.columns()[0].equals(&old));
         df.stage_cell_writes(&writes, &mut crate::MemoryBudget::tracked()).unwrap().land();
         assert_eq!(df.columns()[0].str_at(0), Some("a"));
@@ -183,7 +183,7 @@ fn text_staging_funds_the_final_values_and_leaves_the_original_visible() {
     ];
     let mut budget = crate::MemoryBudget::with_cap(64_000);
     assert!(matches!(df.stage_cell_writes(&writes, &mut budget), Err(VolasError::Memory(_))));
-    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
+    assert_eq!(budget.ledger().committed(), 0);
     let second = [w(0, &[0], Column::str(vec![big])), w(0, &[0], Column::str(vec!["B".into()]))];
     let staged = df.stage_cell_writes(&second, &mut budget).unwrap();
     assert_eq!(staged.frame().columns()[0].str_at(0), Some(""));
@@ -191,7 +191,7 @@ fn text_staging_funds_the_final_values_and_leaves_the_original_visible() {
     assert_eq!(df.columns()[0].str_at(0), Some("B"));
     assert_eq!(df.columns()[0].str_at(1), Some(""));
     drop(df);
-    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
+    assert_eq!(budget.ledger().committed(), 0);
 }
 
 #[test]
@@ -202,11 +202,11 @@ fn staged_writes_release_transient_cross_dtype_conversion_budget() {
     let mut too_small = crate::MemoryBudget::with_cap(4_000);
     let writes = |value| [w(0, &rows, Column::i64(vec![value; n]))];
     assert!(matches!(df.stage_cell_writes(&writes(1), &mut too_small), Err(VolasError::Memory(_))));
-    assert_eq!(too_small.shared_handle().unwrap().committed(), 0);
+    assert_eq!(too_small.ledger().committed(), 0);
     let mut budget = crate::MemoryBudget::with_cap(64_000);
     for value in 1..=3 {
         df.stage_cell_writes(&writes(value), &mut budget).unwrap().land();
-        assert_eq!(budget.shared_handle().unwrap().committed(), 0);
+        assert_eq!(budget.ledger().committed(), 0);
     }
     assert_eq!(df.columns()[0].get_f64(0), 3.0);
 }
@@ -214,17 +214,22 @@ fn staged_writes_release_transient_cross_dtype_conversion_budget() {
 #[test]
 fn column_and_frame_text_scatter_share_payload_and_validity_rules() {
     let rows = [0, 2, 0];
-    let values = Column::str_from_options([Some("replaced".into()), None, Some("winner".into())]);
+    let mut build_b = crate::MemoryBudget::tracked();
+    let values = Column::str_from_options_in_budget(
+        [Some("replaced".into()), None, Some("winner".into())],
+        &mut build_b,
+    )
+    .unwrap();
     let source = Column::str(vec!["a".into(), "b".into(), "c".into()]);
     let mut column = source.clone();
     let mut frame = DataFrame::new(vec!["x".into()], vec![source.clone()], None).unwrap();
     let mut tight = crate::MemoryBudget::with_cap(16);
     assert!(matches!(column.scatter_assignable(&rows, &values, &mut tight), Err(VolasError::Memory(_))));
     assert!(column.equals(&source));
-    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
+    assert_eq!(tight.ledger().committed(), 0);
     assert!(matches!(frame.stage_cell_writes(&[w(0, &rows, values.clone())], &mut tight), Err(VolasError::Memory(_))));
     assert!(frame.columns()[0].equals(&source));
-    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
+    assert_eq!(tight.ledger().committed(), 0);
 
     let mut budget = crate::MemoryBudget::tracked();
     column.scatter_assignable(&rows, &values, &mut budget).unwrap();

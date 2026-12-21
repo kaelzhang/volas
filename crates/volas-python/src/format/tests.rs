@@ -10,7 +10,7 @@ fn reserve_text_in(out: &mut String, bytes: usize, role: &'static str, budget: &
     }
     let old_cap = capacity as u128;
     let needed = (out.len() as u128).saturating_add(bytes as u128);
-    let report = budget.shared_handle().expect("tracked budget").report();
+    let report = budget.ledger().report();
     let remaining = report
         .limit_bytes
         .saturating_sub(report.committed_bytes)
@@ -82,7 +82,7 @@ fn render_frame_and_series_admit_exact_rendered_bytes_including_index() {
         dimensions: Dimensions::Never,
         truncate: None,
     };
-    let rendered = render_frame(&df, &[0], &opts).unwrap();
+    let rendered = render_frame_in(&df, &[0], &opts, &MemoryBudget::tracked()).unwrap();
     let expected = "                       x\nlong_index_label_0  1.25\nlong_index_label_1  2.50";
     assert_eq!(rendered, expected);
     let exact = (expected.len() + 64 + size_of::<(ColFmt, usize, usize)>()) as u64;
@@ -94,7 +94,7 @@ fn render_frame_and_series_admit_exact_rendered_bytes_including_index() {
     });
 
     let series = Series::new(Some("x".into()), Column::f64(vec![1.25, 2.5]), SharedIndex::try_new(idx).unwrap()).unwrap();
-    let s_rendered = render_series(&series, NA_REPR, None, None, true).unwrap();
+    let s_rendered = render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::tracked()).unwrap();
     let s_exact = s_rendered.len() as u64;
     assert!(render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::with_cap(s_exact)).is_ok());
     let s_err = render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::with_cap(s_exact - 1))
@@ -118,13 +118,13 @@ fn datetime_index_uses_consistent_fractional_precision_per_column() {
         dimensions: Dimensions::Never,
         truncate: None,
     };
-    let out = render_frame(&df_naive, &[0], &opts).unwrap();
+    let out = render_frame_in(&df_naive, &[0], &opts, &MemoryBudget::tracked()).unwrap();
     assert!(out.contains("2020-01-01 00:00:00.000"), "{out}");
     assert!(out.contains("2020-01-01 00:00:00.500"), "{out}");
 
     let aware_idx = Index::new(None, IndexKind::Datetime(vec![base, half].into(), Tz::Offset(8 * 3600))).unwrap();
     let df_aware = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0, 2.0])], Some(aware_idx)).unwrap();
-    let out_aware = render_frame(&df_aware, &[0], &opts).unwrap();
+    let out_aware = render_frame_in(&df_aware, &[0], &opts, &MemoryBudget::tracked()).unwrap();
     assert!(out_aware.contains("2020-01-01 08:00:00.000+08:00"), "{out_aware}");
     assert!(out_aware.contains("2020-01-01 08:00:00.500+08:00"), "{out_aware}");
 }
@@ -140,13 +140,13 @@ fn tiny_nonzero_and_huge_floats_use_scientific_notation() {
         dimensions: Dimensions::Never,
         truncate: None,
     };
-    let out_tiny = render_frame(&df_tiny, &[0], &opts).unwrap();
+    let out_tiny = render_frame_in(&df_tiny, &[0], &opts, &MemoryBudget::tracked()).unwrap();
     assert!(out_tiny.contains("1.000000e-08"), "{out_tiny}");
     assert!(out_tiny.contains("-1.000000e-08"), "{out_tiny}");
     assert!(!out_tiny.contains(" 0.0\n"), "{out_tiny}");
 
     let df_huge = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1e300])], None).unwrap();
-    let out_huge = render_frame(&df_huge, &[0], &opts).unwrap();
+    let out_huge = render_frame_in(&df_huge, &[0], &opts, &MemoryBudget::tracked()).unwrap();
     assert!(out_huge.contains("1.000000e+300"), "{out_huge}");
     assert!(out_huge.len() < 100, "huge float must not expand to 300+ chars: {out_huge}");
 }

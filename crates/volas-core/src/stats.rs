@@ -7,8 +7,6 @@ use volas_numeric::{exact::SliceSum, product::ScaledProduct};
 use crate::dtype::DType;
 use crate::error::Result;
 use crate::materialization::{AdmittedVec, AllocSink};
-#[cfg(test)]
-use crate::materialization::vec_bytes;
 use crate::numeric::{overflow, Numeric};
 pub use crate::ops::RankMethod;
 
@@ -131,6 +129,25 @@ pub(crate) fn sum_scratch_bytes(dtype: DType, rows: usize) -> u128 {
     if dtype.is_float() && rows != 0 { size_of::<SliceSum>() as u128 } else { 0 }
 }
 
+/// Fill a pre-allocated buffer builder with dense cumulative sum (propagating NaN).
+pub(crate) fn cumsum_into<T: Numeric + crate::buffer::Element>(
+    v: &[T],
+    out: &mut crate::materialization::AdmittedBufferBuilder<T>,
+) -> Result<()> {
+    if T::DTYPE.is_float() {
+        for item in float_running(v, SliceSum::default(), SliceSum::add, sum_value::<T>) {
+            out.push(item);
+        }
+        return Ok(());
+    }
+    let mut acc = T::ZERO;
+    for &x in v {
+        acc = acc.checked_add(x).ok_or_else(|| overflow(T::DTYPE, "cumsum"))?;
+        out.push(acc);
+    }
+    Ok(())
+}
+
 fn float_cumsum<T: Numeric>(v: &[T], sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<T>> {
     let rows = v.len();
     let mut val_sink = sink.with_role("floating cumsum rows");
@@ -139,11 +156,7 @@ fn float_cumsum<T: Numeric>(v: &[T], sink: &mut AllocSink<'_, '_>) -> Result<Adm
         drop(val_sink);
         return Ok(out);
     }
-    let _scratch = if val_sink.remaining_credit().is_none() {
-        Some(val_sink.reserve(1, sum_scratch_bytes(T::DTYPE, rows))?)
-    } else {
-        None
-    };
+    let _scratch = val_sink.reserve(1, sum_scratch_bytes(T::DTYPE, rows))?;
     let mut out = val_sink.vec::<T>(rows)?;
     for item in float_running(v, SliceSum::default(), SliceSum::add, sum_value::<T>) {
         out.try_push(item, &mut val_sink)?;
@@ -264,7 +277,7 @@ mod tests {
     #[test]
     fn dense_cumulatives_propagate_nan() {
         use crate::MemoryBudget;
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("stats test");
         assert!(eq(cumsum(&[1.0, nan(), 2.0, 3.0], &mut sink).unwrap().as_slice(), &[1.0, nan(), nan(), nan()]));
@@ -280,39 +293,53 @@ mod tests {
         drop(sink);
         scope.commit();
 
-        let abs_handle = crate::BudgetLedgerHandle::tracked();
-        let mut abs_budget = abs_handle.open_budget();
-        let run_abs_i64 = |v: &[i64], b: &mut MemoryBudget| {
+        use crate::materialization::{AllocLayout, VecLayout};
+        let run_abs_i64 = |v: &[i64]| {
+            let cap = VecLayout::<i64>::new(v.len()).exact_bytes().unwrap() as u64;
+            let handle = crate::BudgetLedgerHandle::with_cap(cap);
+            let mut b = handle.open_budget();
             let mut scope = b.scope();
             let res = {
-                let mut sink = scope.pre_reserve("abs values", v.len(), vec_bytes::<i64>(v.len())).unwrap();
+                let mut sink = scope.sink("abs values");
                 abs_in(v, &mut sink)
             };
             if res.is_ok() {
                 scope.commit();
             }
-            res
+            (res, handle)
         };
-        let run_abs_f64 = |v: &[f64], b: &mut MemoryBudget| {
+        let run_abs_f64 = |v: &[f64]| {
+            let cap = VecLayout::<f64>::new(v.len()).exact_bytes().unwrap() as u64;
+            let handle = crate::BudgetLedgerHandle::with_cap(cap);
+            let mut b = handle.open_budget();
             let mut scope = b.scope();
             let res = {
-                let mut sink = scope.pre_reserve("abs values", v.len(), vec_bytes::<f64>(v.len())).unwrap();
+                let mut sink = scope.sink("abs values");
                 abs_in(v, &mut sink)
             };
             if res.is_ok() {
                 scope.commit();
             }
-            res
+            (res, handle)
         };
-        assert!(run_abs_i64(&[i64::MIN], &mut abs_budget).is_err());
-        assert_eq!(run_abs_i64(&[-2_i64, 3], &mut abs_budget).unwrap().as_slice(), &[2, 3]);
-        assert!(eq(run_abs_f64(&[-2.0, nan()], &mut abs_budget).unwrap().as_slice(), &[2.0, nan()]));
-        assert_eq!(abs_handle.committed(), 0);
+        let (err_i64, h_err) = run_abs_i64(&[i64::MIN]);
+        assert!(err_i64.is_err());
+        assert_eq!(h_err.committed(), 0);
+        let (ok_i64, h_i64) = run_abs_i64(&[-2_i64, 3]);
+        let ok_i64 = ok_i64.unwrap();
+        assert_eq!(ok_i64.as_slice(), &[2, 3]);
+        drop(ok_i64);
+        assert_eq!(h_i64.committed(), 0);
+        let (ok_f64, h_f64) = run_abs_f64(&[-2.0, nan()]);
+        let ok_f64 = ok_f64.unwrap();
+        assert!(eq(ok_f64.as_slice(), &[2.0, nan()]));
+        drop(ok_f64);
+        assert_eq!(h_f64.committed(), 0);
     }
 
     #[test]
     fn floating_sum_and_cumsum_admit_the_co_resident_peak() {
-        use crate::materialization::buffer_bytes;
+        use crate::materialization::{AllocLayout, BufferLayout, VecLayout};
         use crate::{BudgetLedgerHandle, Column, UnaryOp, VolasError};
 
         let separated: Vec<_> = (0..17).map(|i| 2f64.powi(60 * i)).collect();
@@ -321,8 +348,8 @@ mod tests {
             let input = Column::f64(values.clone());
             let before = input.clone();
             let scratch = size_of::<SliceSum>() as u64;
-            let payload = vec_bytes::<f64>(values.len()) as u64;
-            let output = buffer_bytes::<f64>(values.len()) as u64;
+            let payload = VecLayout::<f64>::new(values.len()).exact_bytes().unwrap() as u64;
+            let output = BufferLayout::<f64>::new(values.len()).exact_bytes().unwrap() as u64;
 
             let short_handle = BudgetLedgerHandle::with_cap(scratch + payload - 1);
             let mut short_vec = short_handle.open_budget();
@@ -362,15 +389,17 @@ mod tests {
 
     #[test]
     fn rank_methods_and_pct() {
+        use crate::materialization::{AllocLayout, VecLayout};
         use crate::MemoryBudget;
         use RankMethod::*;
         let v = [3.0, 1.0, 1.0, 2.0, nan()];
+        let cap = (VecLayout::<usize>::new(v.len()).exact_bytes().unwrap()
+            + VecLayout::<f64>::new(v.len()).exact_bytes().unwrap()) as u64;
         let r = |m, asc, pct| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = MemoryBudget::with_cap(cap);
             let mut scope = budget.scope();
-            let peak = vec_bytes::<usize>(v.len()).saturating_add(vec_bytes::<f64>(v.len()));
             let out = {
-                let mut sink = scope.pre_reserve("rank values", v.len(), peak).unwrap();
+                let mut sink = scope.sink("rank values");
                 rank_by_in(v.len(), |i| !v[i].is_nan(), |a, b| v[a].partial_cmp(&v[b]).unwrap(), m, asc, pct, &mut sink)
                     .unwrap()
                     .into_parts()
@@ -391,11 +420,12 @@ mod tests {
         assert!(eq(&r(Dense, true, true), &[1.0, 1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, nan()]));
         // all-NaN: every rank is NaN, pct is a no-op
         let all_nan = [nan(), nan()];
-        let mut budget = MemoryBudget::tracked();
+        let all_nan_cap = (VecLayout::<usize>::new(all_nan.len()).exact_bytes().unwrap()
+            + VecLayout::<f64>::new(all_nan.len()).exact_bytes().unwrap()) as u64;
+        let mut budget = MemoryBudget::with_cap(all_nan_cap);
         let mut scope = budget.scope();
-        let peak = vec_bytes::<usize>(all_nan.len()).saturating_add(vec_bytes::<f64>(all_nan.len()));
         {
-            let mut sink = scope.pre_reserve("rank values", all_nan.len(), peak).unwrap();
+            let mut sink = scope.sink("rank values");
             assert!(eq(
                 rank_by_in(all_nan.len(), |i| !all_nan[i].is_nan(), |a, b| all_nan[a].partial_cmp(&all_nan[b]).unwrap(), Average, true, true, &mut sink)
                     .unwrap()

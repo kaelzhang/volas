@@ -2,9 +2,20 @@
 
 use super::{DataFrame, SeededHashMap, SharedIndex, StateShare};
 use crate::buffer::{OwnerVisit, StorageCharge};
-use crate::materialization::{reservation_error, state::share_bytes, AdmittedVec, BudgetScope};
+use crate::materialization::{
+    reservation_error, state::share_bytes, AdmittedString, AdmittedVec, AllocLayout as _,
+    AllocationOwner, BudgetScope, HashMapLayout, VecLayout,
+};
 use crate::{Column, MemoryBudget, Result, VolasError};
 use std::sync::{Arc, OnceLock};
+
+fn try_clone_str(name: &str, role: &str) -> Result<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(name.len())
+        .map_err(|_| reservation_error(name.len(), role))?;
+    out.push_str(name);
+    Ok(out)
+}
 
 struct EmptySchema {
     names: StateShare<Vec<String>>,
@@ -22,6 +33,7 @@ fn empty_schema() -> &'static EmptySchema {
         charge: Arc::new(SchemaCharges {
             names_vec: StorageCharge::default(),
             names: StorageCharge::default(),
+            name_owners: Vec::new(),
             directory: StorageCharge::default(),
         }),
     })
@@ -31,6 +43,7 @@ fn empty_schema() -> &'static EmptySchema {
 pub(super) struct SchemaCharges {
     names_vec: StorageCharge,
     names: StorageCharge,
+    name_owners: Vec<AllocationOwner>,
     directory: StorageCharge,
 }
 
@@ -38,6 +51,7 @@ pub(super) struct FrameNames {
     pub(super) values: Vec<String>,
     vec_charge: StorageCharge,
     charge: StorageCharge,
+    name_owners: Vec<AllocationOwner>,
 }
 
 impl FrameNames {
@@ -46,6 +60,7 @@ impl FrameNames {
             values,
             vec_charge: StorageCharge::default(),
             charge: StorageCharge::default(),
+            name_owners: Vec::new(),
         }
     }
 
@@ -55,24 +70,60 @@ impl FrameNames {
             values,
             vec_charge: StorageCharge::owned(owner),
             charge: StorageCharge::default(),
+            name_owners: Vec::new(),
         }
+    }
+
+    pub(super) fn from_funded(
+        names: AdmittedVec<AdmittedString>,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<Self> {
+        let len = names.len();
+        let mut sink = scope.sink("frame column names");
+        let mut values = sink.vec::<String>(len)?;
+        let mut owners = Vec::new();
+        owners
+            .try_reserve_exact(len)
+            .map_err(|_| reservation_error(len, "frame column names"))?;
+        let (admitted_vec, _input_vec_owner) = names.into_parts();
+        for name in admitted_vec {
+            let (text, owner) = name.into_parts();
+            values.push_reserved(text);
+            owners.push(owner);
+        }
+        let share_res = sink.reserve(1, share_bytes::<Vec<String>>() as u128)?;
+        let share_owner = share_res.into_owner(share_bytes::<Vec<String>>() as u128)?;
+        drop(sink);
+        let (values, vec_owner) = values.into_parts();
+        Ok(Self {
+            values,
+            vec_charge: StorageCharge::owned(vec_owner),
+            charge: StorageCharge::owned(share_owner),
+            name_owners: owners,
+        })
     }
 
     fn vec_bytes(values: &Vec<String>) -> u128 {
         values.capacity() as u128 * size_of::<String>() as u128
     }
 
-    fn payload_bytes(values: &[String]) -> u128 {
-        values.iter().map(|name| name.capacity() as u128).sum::<u128>()
-            + share_bytes::<Vec<String>>() as u128
+    fn payload_bytes(values: &[String], transferred: bool) -> u128 {
+        if transferred {
+            share_bytes::<Vec<String>>() as u128
+        } else {
+            values.iter().map(|name| name.capacity() as u128).sum::<u128>()
+                + share_bytes::<Vec<String>>() as u128
+        }
     }
 }
 
 fn directory_bytes(capacity: usize, keys: u128) -> u128 {
-    crate::materialization::hashmap_table_bytes::<String, usize>(capacity)
-        + keys
-        + share_bytes::<SeededHashMap<String, usize>>() as u128
-        + (size_of::<SchemaCharges>() + 2 * size_of::<usize>()) as u128
+    HashMapLayout::<String, usize>::new(capacity)
+        .exact_bytes()
+        .unwrap_or(u128::MAX)
+        .saturating_add(keys)
+        .saturating_add(share_bytes::<SeededHashMap<String, usize>>() as u128)
+        .saturating_add((size_of::<SchemaCharges>() + 2 * size_of::<usize>()) as u128)
 }
 
 impl DataFrame {
@@ -83,7 +134,9 @@ impl DataFrame {
         if width == 0 {
             return 0;
         }
-        crate::materialization::vec_bytes::<String>(width)
+        VecLayout::<String>::new(width)
+            .exact_bytes()
+            .unwrap_or(u128::MAX)
             .saturating_add(name_text_bytes)
             .saturating_add(share_bytes::<Vec<String>>() as u128)
             .saturating_add(directory_bytes(width, name_text_bytes))
@@ -104,12 +157,21 @@ impl DataFrame {
             bytes: FrameNames::vec_bytes(self.names.get()),
             role: "frame column names",
         });
+        let transferred = !self.schema_charge.name_owners.is_empty();
         f(OwnerVisit::StorageCharge {
             charge: &self.schema_charge.names,
             count: self.width(),
-            bytes: FrameNames::payload_bytes(self.names.get()),
+            bytes: FrameNames::payload_bytes(self.names.get(), transferred),
             role: "frame column names",
         });
+        for owner in &self.schema_charge.name_owners {
+            f(OwnerVisit::Owner {
+                owner,
+                count: 1,
+                fallback_bytes: 0,
+                role: "frame column names",
+            });
+        }
         f(OwnerVisit::StorageCharge {
             charge: &self.schema_charge.directory,
             count: self.width(),
@@ -139,28 +201,16 @@ impl DataFrame {
             + share_bytes::<Vec<String>>() as u128;
         let reservation = sink.reserve(width, bytes)?;
         for name in names {
-            copied.try_push(Self::copy_name(name)?, &mut sink)?;
+            copied.try_push(try_clone_str(name, "frame column names")?, &mut sink)?;
         }
         let (values, vec_owner) = copied.into_parts();
-        let owner = reservation.into_owner(FrameNames::payload_bytes(&values))?;
+        let owner = reservation.into_owner(FrameNames::payload_bytes(&values, false))?;
         Ok(FrameNames {
             values,
             vec_charge: StorageCharge::owned(vec_owner),
             charge: StorageCharge::owned(owner),
+            name_owners: Vec::new(),
         })
-    }
-
-    pub(super) fn copy_name(name: &str) -> Result<String> {
-        let mut budget = MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let key = {
-            let mut sink = scope.sink("frame schema key bytes");
-            let mut key = sink.string(name.len())?;
-            key.try_push_str(name, &mut sink)?;
-            key
-        };
-        scope.commit();
-        Ok(key.into_parts().0)
     }
 
     pub(super) fn validate_schema_names<'a>(
@@ -196,6 +246,7 @@ impl DataFrame {
             values: names,
             vec_charge,
             charge,
+            name_owners,
         } = names;
         if names.is_empty() && columns.is_empty() {
             let empty = empty_schema();
@@ -212,6 +263,7 @@ impl DataFrame {
             result.admit_storage_in(scope)?;
             return Ok(result);
         }
+        let transferred = !name_owners.is_empty();
         vec_charge.admit(
             scope,
             names.len(),
@@ -221,9 +273,12 @@ impl DataFrame {
         charge.admit(
             scope,
             names.len(),
-            FrameNames::payload_bytes(&names),
+            FrameNames::payload_bytes(&names, transferred),
             "frame column names",
         )?;
+        for owner in &name_owners {
+            owner.admit_in(scope)?;
+        }
         let keys = names.iter().map(|name| name.len() as u128).sum();
         let reservation = {
             let mut sink = scope.sink("frame schema directory");
@@ -234,7 +289,7 @@ impl DataFrame {
             .try_reserve(names.len())
             .map_err(|_| reservation_error(names.len(), "frame schema directory"))?;
         for (i, name) in names.iter().enumerate() {
-            directory.insert(Self::copy_name(name)?, i);
+            directory.insert(try_clone_str(name, "frame schema key bytes")?, i);
         }
         let keys = directory.keys().map(|key| key.capacity() as u128).sum();
         let owner = reservation.into_owner(directory_bytes(directory.capacity(), keys))?;
@@ -250,6 +305,7 @@ impl DataFrame {
             schema_charge: Arc::new(SchemaCharges {
                 names_vec: vec_charge,
                 names: charge,
+                name_owners,
                 directory: StorageCharge::owned(owner),
             }),
             serving_leases: crate::ServingLeases::default(),

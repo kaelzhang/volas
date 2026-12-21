@@ -38,11 +38,10 @@ fn assert_restore_refused_budget_neutral(
     budget: &mut MemoryBudget,
     check: impl FnOnce(&ServiceError),
 ) {
-    let handle = budget
-        .shared_handle()
-        .expect("assert_restore_refused_budget_neutral requires a tracked budget");
+    let cloned = data.clone();
+    let handle = budget.ledger();
     let committed = handle.committed();
-    let err = match LiveFrame::restore(data.clone(), record, budget) {
+    let err = match LiveFrame::restore(cloned, record, budget) {
         Ok(_) => panic!("expected LiveFrame::restore to refuse invalid record"),
         Err(err) => err,
     };
@@ -416,7 +415,7 @@ fn unheld_huge_lead_rows_under_tight_budget_is_refused() {
     // From test_pickle_lead_budget.py: unheld lead_rows = (1 << 53) - 10 with empty lead
     // on a 1-row frame under a tight 1 MiB budget cap must be refused (memory or malformed)
     // rather than accepted with an unbounded virtual lead.
-    let mut setup_budget = MemoryBudget::unbounded();
+    let mut setup_budget = MemoryBudget::tracked();
     let mut live = LiveFrame::new_in_budget(close_frame(0, &[1.0]), &mut setup_budget).unwrap();
     live.install_computed(
         "ema:5",

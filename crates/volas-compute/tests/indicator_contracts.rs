@@ -26,7 +26,7 @@ fn money_flow_preserves_extreme_price_direction() {
     let low = Column::f64(vec![higher, higher, base]);
     let close = Column::f64(vec![base, higher, base]);
     let volume = Column::f64(vec![1.0, 1e6, 1.0]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let result = indicators::mfi(
         &high, &low, &close, &volume, 2, 30, IndicatorOptions::default(), &mut budget,
     ).unwrap();
@@ -42,7 +42,7 @@ fn money_flow_preserves_extreme_price_direction() {
 fn money_flow_retains_negative_zero_from_an_infinite_negative_subtotal() {
     let prices = Column::f64(vec![1.0, 2.0, 1.0]);
     let volume = Column::f64(vec![0.0, -1.0, f64::INFINITY]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let result = indicators::mfi(
         &prices, &prices, &prices, &volume, 2, 0, IndicatorOptions::default(), &mut budget,
     ).unwrap();
@@ -98,7 +98,7 @@ fn mavp_clips_fractional_and_extreme_selectors_across_a_checkpoint() {
         matype: MaKind::from_matype(1).unwrap(),
     }, IndicatorOptions::default()).unwrap();
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let expected = codec.column(&[&prices, &clipped], volas_core::PhysicalRow(20), &mut budget).unwrap();
     let actual = codec.column(&[&prices, &selectors], volas_core::PhysicalRow(20), &mut budget).unwrap();
     for row in 0..prices.len() {
@@ -141,7 +141,7 @@ fn ttm_squeeze_capture_history_and_replay_required_preserve_state_and_budget() {
     let batch = codec.column(&[&high, &low, &close], volas_core::PhysicalRow(10), &mut budget).unwrap();
 
     let input = IndicatorInput { columns: &[&high, &low, &close], origin: volas_core::PhysicalRow(10) };
-    let need = codec.required_history(input, volas_core::PhysicalRow(16), None).unwrap();
+    let need = codec.required_history(input, volas_core::PhysicalRow(16), None, &mut budget).unwrap();
     assert_eq!(need.earliest_exact_row, Some(13));
     assert_eq!(need.retain_from, 13);
     assert_eq!(need.first_mark, Some(11));
@@ -258,8 +258,9 @@ fn mixed_ordinary_and_spill_allocation_rolls_back_atomically_on_budget_cap() {
     prices.push(2.0_f64.powi(-1000));
     let input = Column::f64(prices.clone());
 
-    use volas_core::materialization::{vec_bytes, wide_spill_bytes};
-    let tight_cap = vec_bytes::<f64>(prices.len()) + wide_spill_bytes();
+    use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
+    let tight_cap = VecLayout::<f64>::new(prices.len()).exact_bytes().unwrap()
+        + WideSpillLayout::new().exact_bytes().unwrap();
     let (tight_h, mut tight) = volas_core::test_support::capped_budget(tight_cap as u64);
     let err = codec.column(&[&input], volas_core::PhysicalRow(0), &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
@@ -303,7 +304,7 @@ fn mavp_required_history_and_step_track_dormant_periods() {
 
     // At row 104, periods 3 and 4 are still dormant in Body::MavpCovered, so
     // prefix history from row 100 is required to replay them on first selection.
-    let need = codec.required_history(input, volas_core::PhysicalRow(104), Some(&capture.end)).unwrap();
+    let need = codec.required_history(input, volas_core::PhysicalRow(104), Some(&capture.end), &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(need.retain_from, 100);
     assert_eq!(need.earliest_exact_row, Some(104));
 

@@ -179,11 +179,11 @@ mod tests {
         assert_eq!(dropped.width(), 15);
         assert!(!dropped.has_column(&names[1]));
 
-        let cast = df.cast_columns(&[(0, crate::CastTarget::DType(DType::F32))], &mut crate::MemoryBudget::unbounded()).unwrap();
+        let cast = df.cast_columns(&[(0, crate::CastTarget::DType(DType::F32))], &mut crate::MemoryBudget::tracked()).unwrap();
         assert_eq!(cast.column(&names[0]).unwrap().dtype(), DType::F32);
 
-        let reset = df.reset_index_in_budget(Some("idx"), &mut crate::MemoryBudget::unbounded()).unwrap();
+        let reset = df.reset_index_in_budget(Some("idx"), &mut crate::MemoryBudget::tracked()).unwrap();
         assert!(reset.has_column("idx"));
-        assert!(df.reset_index_in_budget(Some(&names[0]), &mut crate::MemoryBudget::unbounded()).is_err());
+        assert!(df.reset_index_in_budget(Some(&names[0]), &mut crate::MemoryBudget::tracked()).is_err());
     }
 }

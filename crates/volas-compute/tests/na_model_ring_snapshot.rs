@@ -19,11 +19,11 @@ fn position_clock_capture_and_step_preserve_na_nan_and_negative_zero() {
         Validity::from_valid_iter(6, [true, false, true, true, true, true]).unwrap(),
     )
     .unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut ws = scope.sink("position clock snapshot");
 
-    let full = codec.column(&[&prices6], volas_core::PhysicalRow(0), &mut MemoryBudget::unbounded()).unwrap();
+    let full = codec.column(&[&prices6], volas_core::PhysicalRow(0), &mut MemoryBudget::tracked()).unwrap();
     let prefix = codec
         .prepare_capture(CaptureRequest {
             input: IndicatorInput { columns: &[&prices6], origin: volas_core::PhysicalRow(0) },

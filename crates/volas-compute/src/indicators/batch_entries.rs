@@ -1,5 +1,5 @@
 use super::*;
-use crate::column_kernel::batch::evaluate;
+use crate::column_kernel::batch::{evaluate, evaluate_admitted, evaluate_with_support_admitted};
 
 fn finite_composition(
     composition: Option<raw::FiniteComposition>, inputs: &[&Column], origin: usize,
@@ -265,7 +265,7 @@ pub fn imi(
 pub fn kst(
     close: &Column, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    evaluate([close], 44, origin, options, budget, |[close], workspace| {
+    evaluate_admitted([close], 44, origin, options, budget, |[close], workspace| {
         raw::kst_pass(close, workspace)
     })
 }
@@ -337,8 +337,6 @@ pub fn mike(
     high: &Column, low: &Column, close: &Column, n: usize, line: MikeLine, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    use crate::column_kernel::batch::evaluate_with_support;
-
     validate_period(n)?;
     if high.len() != close.len() || low.len() != close.len() {
         return Err(VolasError::Shape("MIKE operand lengths differ".into()));
@@ -351,14 +349,14 @@ pub fn mike(
     match line {
         MikeLine::StrongR | MikeLine::StrongS => {
             crate::validate_f64_inputs_in_range(&[close], 0..close.len(), origin)?;
-            evaluate([high, low], warmup(n), origin, options, budget, |[high, low], workspace| {
+            evaluate_admitted([high, low], warmup(n), origin, options, budget, |[high, low], workspace| {
                 raw::mike_in(high, low, high, n, line, false, workspace)
             })
         }
         _ => {
             let high_lags = if matches!(line, MikeLine::WeakR) { &current } else { &span };
             let low_lags = if matches!(line, MikeLine::WeakS) { &current } else { &span };
-            evaluate_with_support([high, low, close], warmup(n), [high_lags, low_lags, &current], origin, options,
+            evaluate_with_support_admitted([high, low, close], warmup(n), [high_lags, low_lags, &current], origin, options,
                 budget, |[high, low, close], workspace| {
                     raw::mike_in(high, low, close, n, line, false, workspace)
                 })
@@ -453,7 +451,7 @@ pub fn swma(
     close: &Column, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    evaluate([close], 3, origin, options, budget, |[close], workspace| {
+    evaluate_admitted([close], 3, origin, options, budget, |[close], workspace| {
         raw::swma_in(close, false, workspace)
     })
 }

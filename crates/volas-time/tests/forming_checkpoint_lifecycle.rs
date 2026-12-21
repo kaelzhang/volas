@@ -16,7 +16,7 @@ fn restore_checks_grid_schema_period_and_complete_record() {
     let spec = AggSpec::new(CombineOp::Replace, [("label".into(), CombineOp::Keep)]);
     let source = text(&[1, 2], vec!["first".into(), "last".into()]);
     let display = aggregate_period(&source, &spec, interval, &Tz::Utc).unwrap();
-    let mut owner = MemoryBudget::unbounded();
+    let mut owner = MemoryBudget::tracked();
     let forming = FormingBar::from_bars(source, interval, spec, &mut owner).unwrap();
     let (handle, mut budget) = tracked_budget();
     let record = {
@@ -75,10 +75,10 @@ fn empty_seed_round_trip_keeps_raw_count_dtype_and_validates_overrides() {
     let raw = text(&[], Vec::new());
     let interval = TimeFrame::Sec1;
     let spec = AggSpec::new(CombineOp::Replace, [("label".into(), CombineOp::Count)]);
-    let mut source = MemoryBudget::unbounded();
+    let mut source = MemoryBudget::tracked();
     let holder = FormingBar::seeded(interval, spec, &raw, &mut source).unwrap();
     let mut display = raw.try_clone_in_budget(&mut source).unwrap();
-    holder.type_empty_display(&mut display).unwrap();
+    holder.type_empty_display(&mut display, &mut source).unwrap();
     let record = {
         let mut scope = source.scope();
         let record = {
@@ -91,7 +91,7 @@ fn empty_seed_round_trip_keeps_raw_count_dtype_and_validates_overrides() {
         record
     };
 
-    let mut serving = MemoryBudget::unbounded();
+    let mut serving = MemoryBudget::tracked();
     let mut holder = FormingBar::restore(&display, record.as_slice(), &mut serving).unwrap();
     let fine = text(&[1, 2], vec!["".into(), "data".into()]);
     let next = holder.prepare(
@@ -149,7 +149,7 @@ fn override_insertion_order_produces_one_canonical_record() {
         Some(Index::new(None, IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap()),
     ).unwrap();
     let entries = [("a".to_owned(), CombineOp::Keep), ("b".to_owned(), CombineOp::Sum)];
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let forward = FormingBar::from_bars(
         raw.try_clone().unwrap(), interval, AggSpec::new(CombineOp::Replace, entries.clone()), &mut budget,
     ).unwrap();
@@ -172,7 +172,7 @@ fn override_insertion_order_produces_one_canonical_record() {
     assert_eq!(left.as_slice(), right.as_slice());
     let display = aggregate_period(&raw, forward.spec(), interval, &Tz::Utc).unwrap();
     let restored = FormingBar::restore(&display, left.as_slice(), &mut budget).unwrap();
-    let projected = restored.projected(&display.select(&["b".into()]).unwrap(), &mut budget).unwrap();
+    let projected = restored.projected(&display.project_in_budget(&["b".into()], 0, display.height(), &mut budget).unwrap(), &mut budget).unwrap();
     assert_eq!(projected.spec().op_for("b"), CombineOp::Sum);
     assert_eq!(projected.spec().override_names().collect::<Vec<_>>(), ["b"]);
 }

@@ -4,8 +4,8 @@
 use volas_core::column::fold::ColumnFold;
 use volas_core::column::join::ColumnSegment;
 use volas_core::materialization::{
-    buffer_bytes, capacity_overflow, hashset_table_bytes, utf8_buffer_bytes, validity_bytes,
-    vec_bytes, AdmittedVec, AllocSink, BudgetScope,
+    capacity_overflow, AdmittedVec, AllocLayout, AllocPlan, AllocSink, BudgetScope, BufferLayout,
+    HashSetLayout, Utf8BufferLayout, ValidityLayout, VecLayout,
 };
 use volas_core::{
     Column, DType, DataFrame, FoldPlan, Index, IndexKind, MemoryBudget, Result, RowGroups, Tz,
@@ -16,6 +16,9 @@ use crate::AggSpec;
 
 pub(crate) const ROLE: &str = "cumulated frame bytes";
 
+pub(crate) type FoldPartsOutcome =
+    std::result::Result<(AdmittedVec<String>, AdmittedVec<Column>), FrameFoldError>;
+
 pub(crate) struct FrameFold<'g, 's> {
     source: &'s DataFrame,
     folds: AdmittedVec<std::result::Result<FoldColumn<'g, 's>, (usize, VolasError)>>,
@@ -23,10 +26,7 @@ pub(crate) struct FrameFold<'g, 's> {
 
 enum FoldColumn<'g, 's> {
     Share,
-    Reduce {
-        plan: FoldPlan<'g, 's>,
-        overhead_bytes: u128,
-    },
+    Reduce { plan: FoldPlan<'g, 's>, acc_bytes: u128 },
 }
 
 /// Closed output headroom and the open-period row range during cumulation.
@@ -49,84 +49,94 @@ impl OpenSpare {
     }
 }
 
-pub(crate) fn slice_copy_bytes(source: &DataFrame, range: std::ops::Range<usize>) -> u128 {
-    source.columns().iter().fold(0u128, |acc, col| {
-        let segs = [ColumnSegment::Slice(col, range.clone())];
-        let col_bytes = match Column::plan_join_segments(&segs, col.dtype()) {
-            Ok(plan) => {
-                let payload = match plan.dtype {
-                    DType::Utf8 => {
-                        let data_len = usize::try_from(plan.str_payload).unwrap_or(usize::MAX);
-                        utf8_buffer_bytes(plan.total_len, data_len)
-                    }
-                    DType::F64 => buffer_bytes::<f64>(plan.total_len),
-                    DType::F32 => buffer_bytes::<f32>(plan.total_len),
-                    DType::I64 | DType::Datetime => buffer_bytes::<i64>(plan.total_len),
-                    DType::I32 => buffer_bytes::<i32>(plan.total_len),
-                    DType::Bool => buffer_bytes::<bool>(plan.total_len),
-                };
-                let validity = if plan.has_nulls {
-                    validity_bytes(plan.total_len)
-                } else {
-                    0
-                };
-                payload.saturating_add(validity)
-            }
-            Err(_) => col.slice_bytes(range.start, range.end),
+pub(crate) fn checked_add_bytes(a: u128, b: u128, role: &'static str) -> Result<u128> {
+    a.checked_add(b).ok_or_else(|| capacity_overflow(role))
+}
+
+/// Composable layout for owning a row slice of `source` with datetime `timestamps`.
+pub(crate) struct OwnSliceLayout<'s> {
+    source: &'s DataFrame,
+    range: std::ops::Range<usize>,
+    timestamps: &'s [i64],
+    name: Option<&'s str>,
+    tz: &'s Tz,
+}
+
+impl<'s> OwnSliceLayout<'s> {
+    pub(crate) fn new(
+        source: &'s DataFrame,
+        range: std::ops::Range<usize>,
+        timestamps: &'s [i64],
+        name: Option<&'s str>,
+        tz: &'s Tz,
+    ) -> Self {
+        Self { source, range, timestamps, name, tz }
+    }
+}
+
+impl AllocLayout for OwnSliceLayout<'_> {
+    type Output = (AdmittedVec<String>, AdmittedVec<Column>, Index);
+
+    fn exact_bytes(&self) -> Result<u128> {
+        let width = self.source.width();
+        let strictly_increasing = self.timestamps.windows(2).all(|w| w[0] < w[1]);
+        let index_check = if strictly_increasing {
+            0
+        } else {
+            HashSetLayout::<i64>::new(self.timestamps.len()).exact_bytes()?
         };
-        acc.saturating_add(col_bytes)
-    })
-}
-
-pub(crate) fn own_slice_bytes(
-    source: &DataFrame,
-    range: std::ops::Range<usize>,
-    timestamps: &[i64],
-) -> u128 {
-    let width = source.width();
-    let copy_bytes = slice_copy_bytes(source, range);
-    let monotonic = timestamps.windows(2).all(|w| w[0] < w[1])
-        || timestamps.windows(2).all(|w| w[0] > w[1]);
-    let index_check = if monotonic {
-        0
-    } else {
-        hashset_table_bytes::<i64>(timestamps.len())
-    };
-    buffer_bytes::<i64>(timestamps.len())
-        .saturating_add(vec_bytes::<Column>(width))
-        .saturating_add(vec_bytes::<String>(width))
-        .saturating_add(index_check)
-        .saturating_add(copy_bytes)
-}
-
-pub(crate) fn own_slice_parts_in(
-    source: &DataFrame,
-    range: std::ops::Range<usize>,
-    timestamps: &[i64],
-    name: Option<&str>,
-    tz: &Tz,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<(AdmittedVec<String>, AdmittedVec<Column>, Index)> {
-    let width = source.width();
-    let mut ts = sink.vec::<i64>(timestamps.len())?;
-    ts.try_extend_from_slice(timestamps, sink)?;
-    let ts_buf = sink.buffer(ts)?;
-    let mut columns = sink.vec::<Column>(width)?;
-    let mut names = sink.vec::<String>(width)?;
-    let index = Index::new_in(
-        name.map(str::to_owned),
-        IndexKind::Datetime(ts_buf, tz.clone()),
-        sink,
-    )?;
-    for col in source.columns() {
-        let segs = [ColumnSegment::Slice(col, range.clone())];
-        let joined = volas_core::column::join::join_segments_in(&segs, sink)?;
-        columns.try_push(joined, sink)?;
+        let mut total = BufferLayout::<i64>::new(self.timestamps.len()).exact_bytes()?;
+        total = checked_add_bytes(total, VecLayout::<Column>::new(width).exact_bytes()?, ROLE)?;
+        total = checked_add_bytes(total, VecLayout::<String>::new(width).exact_bytes()?, ROLE)?;
+        total = checked_add_bytes(total, index_check, ROLE)?;
+        for col in self.source.columns() {
+            let segs = [ColumnSegment::Slice(col, self.range.clone())];
+            let plan = Column::plan_join_segments(&segs, col.dtype())?;
+            let payload = match plan.dtype {
+                DType::Utf8 => {
+                    let data_len = usize::try_from(plan.str_payload)
+                        .map_err(|_| capacity_overflow(ROLE))?;
+                    Utf8BufferLayout::new(plan.total_len, data_len).exact_bytes()?
+                }
+                DType::F64 => BufferLayout::<f64>::new(plan.total_len).exact_bytes()?,
+                DType::F32 => BufferLayout::<f32>::new(plan.total_len).exact_bytes()?,
+                DType::I64 | DType::Datetime => {
+                    BufferLayout::<i64>::new(plan.total_len).exact_bytes()?
+                }
+                DType::I32 => BufferLayout::<i32>::new(plan.total_len).exact_bytes()?,
+                DType::Bool => BufferLayout::<bool>::new(plan.total_len).exact_bytes()?,
+            };
+            total = checked_add_bytes(total, payload, ROLE)?;
+            if plan.has_nulls {
+                let validity = ValidityLayout::new(plan.total_len).exact_bytes()?;
+                total = checked_add_bytes(total, validity, ROLE)?;
+            }
+        }
+        Ok(total)
     }
-    for col_name in source.names() {
-        names.try_push(col_name.clone(), sink)?;
+
+    fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+        let width = self.source.width();
+        let mut ts = BufferLayout::<i64>::new(self.timestamps.len()).allocate(sink)?;
+        ts.extend_from_slice(self.timestamps);
+        let ts_buf = ts.finish()?;
+        let mut columns = VecLayout::<Column>::new(width).allocate(sink)?;
+        let mut names = VecLayout::<String>::new(width).allocate(sink)?;
+        let index = Index::new_in(
+            self.name.map(str::to_owned),
+            IndexKind::Datetime(ts_buf, self.tz.clone()),
+            sink,
+        )?;
+        for col in self.source.columns() {
+            let segs = [ColumnSegment::Slice(col, self.range.clone())];
+            let joined = volas_core::column::join::join_segments_in(&segs, sink)?;
+            columns.push_reserved(joined);
+        }
+        for col_name in self.source.names() {
+            names.push_reserved(col_name.clone());
+        }
+        Ok((names, columns, index))
     }
-    Ok((names, columns, index))
 }
 
 pub(crate) fn own_slice(
@@ -138,11 +148,12 @@ pub(crate) fn own_slice(
     budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
     let width = source.width();
-    let total_bytes = own_slice_bytes(source, range.clone(), timestamps);
     let mut scope = budget.scope();
     let (names, columns, index) = {
-        let mut sink = scope.pre_reserve(ROLE, width, total_bytes)?;
-        own_slice_parts_in(source, range, timestamps, name, tz, &mut sink)?
+        let mut plan = AllocPlan::empty();
+        let slice_tok = plan.output(OwnSliceLayout::new(source, range, timestamps, name, tz))?;
+        let funded = plan.fund(&mut scope, ROLE, width)?;
+        funded.alloc(slice_tok)?
     };
     let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
     scope.commit();
@@ -218,20 +229,15 @@ impl<'g, 's> FrameFold<'g, 's> {
                 }
                 _ => 0,
             };
+            let acc_bytes = if groups.is_empty() {
+                0
+            } else {
+                ColumnFold::<()>::heap_bytes(col.dtype(), op)
+            };
             match groups.plan_fold(col, op, spec.reduction_options(), spare_rows, bytes) {
                 Err((_, error @ VolasError::Memory(_))) => return Err(error),
                 fold => {
-                    let entry = fold.map(|plan| {
-                        let acc = if !groups.is_empty() {
-                            ColumnFold::<()>::heap_bytes(col.dtype(), op)
-                        } else {
-                            0
-                        };
-                        FoldColumn::Reduce {
-                            plan,
-                            overhead_bytes: acc,
-                        }
-                    });
+                    let entry = fold.map(|plan| FoldColumn::Reduce { plan, acc_bytes });
                     folds.try_push(entry, &mut sink)?;
                 }
             }
@@ -239,21 +245,6 @@ impl<'g, 's> FrameFold<'g, 's> {
         drop(sink);
         scope.commit();
         Ok(Self { source, folds })
-    }
-
-    pub(crate) fn output_bytes(&self) -> u128 {
-        self.folds.as_slice().iter().fold(0u128, |acc, fold| match fold {
-            Ok(FoldColumn::Reduce { plan, overhead_bytes }) => {
-                acc.saturating_add(plan.output_bytes()).saturating_add(*overhead_bytes)
-            }
-            _ => acc,
-        })
-    }
-
-    pub(crate) fn execute_bytes(&self) -> u128 {
-        vec_bytes::<Column>(self.folds.len())
-            .saturating_add(vec_bytes::<String>(self.source.width()))
-            .saturating_add(self.output_bytes())
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -264,6 +255,22 @@ impl<'g, 's> FrameFold<'g, 's> {
             return Err(error.clone());
         }
         Ok(())
+    }
+
+    pub(crate) fn layout_bytes(&self) -> Result<u128> {
+        let mut total = VecLayout::<Column>::new(self.folds.len()).exact_bytes()?;
+        total = checked_add_bytes(
+            total,
+            VecLayout::<String>::new(self.source.width()).exact_bytes()?,
+            ROLE,
+        )?;
+        for fold in self.folds.as_slice() {
+            if let Ok(FoldColumn::Reduce { plan, acc_bytes }) = fold {
+                total = checked_add_bytes(total, plan.output_bytes(), ROLE)?;
+                total = checked_add_bytes(total, *acc_bytes, ROLE)?;
+            }
+        }
+        Ok(total)
     }
 
     pub(crate) fn admit_shared(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
@@ -280,9 +287,9 @@ impl<'g, 's> FrameFold<'g, 's> {
         sink: &mut AllocSink<'_, '_>,
         mut check_i64: Option<&mut CheckI64<'_>>,
         share_from: Option<&[Column]>,
-    ) -> std::result::Result<(AdmittedVec<String>, AdmittedVec<Column>), FrameFoldError> {
-        let mut columns = sink.vec::<Column>(self.folds.len())?;
-        let mut names = sink.vec::<String>(self.source.width())?;
+    ) -> Result<FoldPartsOutcome> {
+        let mut columns = VecLayout::<Column>::new(self.folds.len()).allocate(sink)?;
+        let mut names = VecLayout::<String>::new(self.source.width()).allocate(sink)?;
         let (folds, _folds_owner) = self.folds.into_parts();
         let mut first_error = None;
         let source_cols = share_from.unwrap_or_else(|| self.source.columns());
@@ -294,12 +301,16 @@ impl<'g, 's> FrameFold<'g, 's> {
             }) {
                 Ok(column) => {
                     if let Some(check) = check_i64.as_deref_mut() {
-                        check_column_i64(name, &column, check)?;
+                        if let Err(err) = check_column_i64(name, &column, check) {
+                            return Ok(Err(err.into()));
+                        }
                     }
-                    columns.try_push(column, sink)?;
+                    columns.push_reserved(column);
                 }
-                Err((_, error @ VolasError::Memory(_))) => return Err(error.into()),
-                Err((0, error)) => return Err(FrameFoldError::Reduction(error)),
+                Err((_, error @ (VolasError::Memory(_) | VolasError::PlanExhausted { .. }))) => {
+                    return Err(error);
+                }
+                Err((0, error)) => return Ok(Err(FrameFoldError::Reduction(error))),
                 Err((period, error)) => {
                     if first_error.as_ref().is_none_or(|(earliest, _)| period < *earliest) {
                         first_error = Some((period, error));
@@ -308,12 +319,19 @@ impl<'g, 's> FrameFold<'g, 's> {
             }
         }
         if let Some((_, error)) = first_error {
-            return Err(FrameFoldError::Reduction(error));
+            return Ok(Err(FrameFoldError::Reduction(error)));
         }
         for name in self.source.names() {
-            names.try_push(name.clone(), sink)?;
+            names.push_reserved(name.clone());
         }
-        Ok((names, columns))
+        Ok(Ok((names, columns)))
+    }
+
+    pub(crate) fn into_layout<'c, 'd>(
+        self,
+        check_i64: Option<&'c mut CheckI64<'d>>,
+    ) -> FrameFoldLayout<'g, 's, 'c, 'd> {
+        FrameFoldLayout { fold: self, check_i64 }
     }
 
     pub(crate) fn execute(
@@ -322,17 +340,36 @@ impl<'g, 's> FrameFold<'g, 's> {
         if check_i64.is_none() {
             self.check()?;
         }
+        let width = self.source.width();
         let mut scope = budget.scope();
         self.admit_shared(&mut scope)?;
-        let total_bytes = self.execute_bytes();
-        let width = self.source.width();
         let (names, columns) = {
-            let mut sink = scope.pre_reserve(ROLE, width, total_bytes)?;
-            self.execute_parts_in(&mut sink, check_i64, None)?
+            let mut plan = AllocPlan::empty();
+            let fold_tok = plan.output(self.into_layout(check_i64))?;
+            let funded = plan.fund(&mut scope, ROLE, width)?;
+            funded.alloc(fold_tok)??
         };
         let frame = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
         scope.commit();
         Ok(frame)
+    }
+}
+
+/// Composable layout for executing a [`FrameFold`] into admitted names and columns.
+pub(crate) struct FrameFoldLayout<'g, 's, 'c, 'd> {
+    fold: FrameFold<'g, 's>,
+    check_i64: Option<&'c mut CheckI64<'d>>,
+}
+
+impl AllocLayout for FrameFoldLayout<'_, '_, '_, '_> {
+    type Output = std::result::Result<(AdmittedVec<String>, AdmittedVec<Column>), FrameFoldError>;
+
+    fn exact_bytes(&self) -> Result<u128> {
+        self.fold.layout_bytes()
+    }
+
+    fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+        self.fold.execute_parts_in(sink, self.check_i64, None)
     }
 }
 
@@ -346,31 +383,48 @@ impl<'a> GridLabels<'a> {
         Self { keys, capacity }
     }
 
-    pub(crate) fn bytes(&self) -> u128 {
-        buffer_bytes::<i64>(self.capacity)
-    }
-
-    pub(crate) fn execute_in(
-        self,
-        name: Option<&str>,
-        tz: &Tz,
-        sink: &mut AllocSink<'_, '_>,
-    ) -> Result<Index> {
-        let mut keys = sink.vec::<i64>(self.capacity)?;
-        keys.try_extend_from_slice(self.keys, sink)?;
-        let buf = sink.buffer(keys)?;
-        Index::new_in(name.map(str::to_owned), IndexKind::Datetime(buf, tz.clone()), sink)
+    pub(crate) fn into_layout<'b>(self, name: Option<&'b str>, tz: &'b Tz) -> GridLabelsLayout<'a, 'b> {
+        GridLabelsLayout { labels: self, name, tz }
     }
 
     pub(crate) fn execute(self, name: Option<&str>, tz: &Tz, budget: &mut MemoryBudget) -> Result<Index> {
-        let total = self.bytes();
+        let cap = self.capacity;
         let mut scope = budget.scope();
         let index = {
-            let mut sink = scope.pre_reserve(ROLE, self.capacity, total)?;
-            self.execute_in(name, tz, &mut sink)?
+            let mut plan = AllocPlan::empty();
+            let keys_tok = plan.output(self.into_layout(name, tz))?;
+            let funded = plan.fund(&mut scope, ROLE, cap)?;
+            funded.alloc(keys_tok)?
         };
         scope.commit();
         Ok(index)
+    }
+}
+
+/// Composable layout for materializing [`GridLabels`] as a datetime [`Index`].
+pub(crate) struct GridLabelsLayout<'a, 'b> {
+    labels: GridLabels<'a>,
+    name: Option<&'b str>,
+    tz: &'b Tz,
+}
+
+impl AllocLayout for GridLabelsLayout<'_, '_> {
+    type Output = Index;
+
+    fn exact_bytes(&self) -> Result<u128> {
+        let mut total = BufferLayout::<i64>::new(self.labels.capacity).exact_bytes()?;
+        if !self.labels.keys.windows(2).all(|w| w[0] < w[1]) {
+            let check = HashSetLayout::<i64>::new(self.labels.keys.len()).exact_bytes()?;
+            total = checked_add_bytes(total, check, ROLE)?;
+        }
+        Ok(total)
+    }
+
+    fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+        let mut keys = BufferLayout::<i64>::new(self.labels.capacity).allocate(sink)?;
+        keys.extend_from_slice(self.labels.keys);
+        let buf = keys.finish()?;
+        Index::new_in(self.name.map(str::to_owned), IndexKind::Datetime(buf, self.tz.clone()), sink)
     }
 }
 

@@ -124,3 +124,128 @@ pub(crate) fn managed_tensor(data: *mut c_void, dtype: DLDataType, len: usize,
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dlpack_metadata_budget_excludes_input_preparation_and_explicit_copies() {
+        for (versioned, copied) in [(false, true), (true, false), (true, true)] {
+            for len in [0, 3, 100_000] {
+                let source = Arc::new(vec![7.0_f64; len]);
+                let prepared = if copied {
+                    Arc::new(source.as_ref().clone())
+                } else {
+                    Arc::clone(&source)
+                };
+                let weak = Arc::downgrade(&prepared);
+                let data = if len == 0 {
+                    std::ptr::null_mut()
+                } else {
+                    prepared.as_ptr() as *mut c_void
+                };
+                let keepalive: Arc<dyn Any + Send + Sync> = prepared;
+                let dtype = DLDataType {
+                    code: 2,
+                    bits: 64,
+                    lanes: 1,
+                };
+                let (pointer, calls, _) = crate::entry_budget::measure(|| {
+                    managed_tensor(data, dtype, len, keepalive, versioned, copied)
+                });
+                assert_eq!(
+                    calls, 1,
+                    "versioned={versioned}, copied={copied}, len={len}"
+                );
+                drop(source);
+                assert!(weak.upgrade().is_some());
+                unsafe {
+                    let tensor = if versioned {
+                        let t = &*pointer.cast::<DLManagedTensorVersioned>();
+                        assert_eq!(t.flags, if copied { 2 } else { 1 });
+                        &t.dl_tensor
+                    } else {
+                        &(*pointer.cast::<DLManagedTensor>()).dl_tensor
+                    };
+                    assert_eq!(tensor.data, data);
+                    assert_eq!(*tensor.shape, len as i64);
+                    if len > 0 {
+                        assert_eq!(*tensor.data.cast::<f64>(), 7.0);
+                    }
+                    if versioned {
+                        deleter_versioned(pointer.cast());
+                    } else {
+                        deleter(pointer.cast());
+                    }
+                }
+                assert!(
+                    weak.upgrade().is_none(),
+                    "the consumer deleter releases the prepared buffer"
+                );
+            }
+        }
+        unsafe {
+            deleter(std::ptr::null_mut());
+            deleter_versioned(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn the_shape_points_into_the_handed_over_allocation() {
+        let dtype = DLDataType {
+            code: 2,
+            bits: 64,
+            lanes: 1,
+        };
+        for versioned in [false, true] {
+            let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(());
+            let weak = Arc::downgrade(&keepalive);
+            let pointer =
+                managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false);
+            unsafe {
+                let shape = if versioned {
+                    (*pointer.cast::<DLManagedTensorVersioned>())
+                        .dl_tensor
+                        .shape
+                } else {
+                    (*pointer.cast::<DLManagedTensor>()).dl_tensor.shape
+                };
+                assert_eq!(*shape, 7);
+                *shape = 7;
+                if versioned {
+                    deleter_versioned(pointer.cast());
+                } else {
+                    deleter(pointer.cast());
+                }
+            }
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn the_deleter_frees_through_the_producer_handle() {
+        let dtype = DLDataType {
+            code: 2,
+            bits: 64,
+            lanes: 1,
+        };
+        for versioned in [false, true] {
+            let keepalive: Arc<dyn Any + Send + Sync> = Arc::new(());
+            let weak = Arc::downgrade(&keepalive);
+            let pointer =
+                managed_tensor(std::ptr::null_mut(), dtype, 7, keepalive, versioned, false);
+            unsafe {
+                if versioned {
+                    let tensor = &mut *pointer.cast::<DLManagedTensorVersioned>();
+                    assert_eq!((tensor.version.major, tensor.version.minor), (1, 0));
+                    (tensor.deleter.unwrap())(tensor);
+                } else {
+                    let tensor = &mut *pointer.cast::<DLManagedTensor>();
+                    (tensor.deleter.unwrap())(tensor);
+                }
+            }
+            assert!(weak.upgrade().is_none());
+        }
+    }
+}
+

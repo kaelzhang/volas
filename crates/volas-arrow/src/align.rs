@@ -13,7 +13,7 @@ use arrow_schema::DataType;
 use std::panic::RefUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use volas_core::materialization::{AllocationOwner, BudgetScope};
+use volas_core::materialization::{AdmittedVec, AllocationOwner, BudgetScope};
 use volas_core::{Result, VolasError};
 
 /// Malformed Arrow array error local to the alignment layer (keeps `align` a leaf module).
@@ -85,20 +85,38 @@ fn role(dtype: &DataType) -> &'static str {
     }
 }
 
+/// Realigned `ArrayData` paired with the allocation owners of any newly allocated
+/// child/buffer directory vectors so their debits stay live until drop (`V-08`).
+pub(crate) struct AlignedArrayData {
+    pub(crate) data: ArrayData,
+    pub(crate) owners: AdmittedVec<AllocationOwner>,
+}
+
 /// `data` (its children with it) with the live slice of every buffer
 /// [`unborrowable`] found copied into admitted aligned memory, every array
 /// holding one recentred on its window. Validity keeps its window; a string view's data buffers
 /// stay where they lie (its views name them by position, not by the array's window).
 /// Nothing reads the result until the caller has validated it in full.
-pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result<ArrayData> {
+pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result<AlignedArrayData> {
+    let mut owners = scope.sink("Arrow alignment owners").vec::<AllocationOwner>(0)?;
+    let data = realigned_into(data, &mut owners, scope)?;
+    Ok(AlignedArrayData { data, owners })
+}
+
+fn realigned_into(
+    data: &ArrayData,
+    owners: &mut AdmittedVec<AllocationOwner>,
+    scope: &mut BudgetScope<'_>,
+) -> Result<ArrayData> {
     let mut children = scope
         .sink("Arrow alignment children")
         .vec(data.child_data().len())?;
     for child in data.child_data() {
-        let aligned = realigned(child, scope)?;
+        let aligned = realigned_into(child, owners, scope)?;
         children.try_push(aligned, &mut scope.sink("Arrow alignment children"))?;
     }
-    let (children, _children_owner) = children.into_parts();
+    let (children, children_owner) = children.into_parts();
+    owners.try_push(children_owner, &mut scope.sink("Arrow alignment owners"))?;
     let specs = layout(data.data_type()).buffers;
     let mut builder = data.clone().into_builder().child_data(children);
     if data.buffers().iter().zip(&specs).any(|(buffer, spec)| !borrowable(buffer, spec)) {
@@ -126,7 +144,8 @@ pub(crate) fn realigned(data: &ArrayData, scope: &mut BudgetScope<'_>) -> Result
             };
             buffers.try_push(next, &mut scope.sink("Arrow alignment buffers"))?;
         }
-        let (buffers, _buffers_owner) = buffers.into_parts();
+        let (buffers, buffers_owner) = buffers.into_parts();
+        owners.try_push(buffers_owner, &mut scope.sink("Arrow alignment owners"))?;
         builder = builder.offset(0).buffers(buffers);
     }
     // SAFETY: the array is only moved here; the caller validates it in full before

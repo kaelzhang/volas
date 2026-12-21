@@ -31,10 +31,7 @@ impl SharedIndex {
     }
 
     pub(crate) fn try_new_in(index: Index, sink: &mut AllocSink<'_, '_>) -> Result<Self> {
-        let name_bytes = index
-            .name
-            .as_ref()
-            .map_or(0, |name| name.capacity() as u128);
+        let name_bytes = index.plain_name_capacity();
         let mut idx_sink = sink.with_role("frame shared index");
         let name_charge = if name_bytes > 0 {
             let owner = idx_sink.carve_owner(1, name_bytes)?;
@@ -44,6 +41,32 @@ impl SharedIndex {
         };
         let cell = IndexCell { index, name_charge };
         Ok(Self(idx_sink.arc(cell)?))
+    }
+
+    /// Replace the inner [`Index`] while updating its `name_charge` on `sink`
+    /// (`V-02`). Reuses the `AdmittedArc` in place when exclusively owned, or
+    /// allocates a fresh shared cell when other readers hold a clone.
+    #[doc(hidden)]
+    pub fn replace_in(&mut self, new_index: Index, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        let name_bytes = new_index.plain_name_capacity();
+        let mut idx_sink = sink.with_role("frame shared index");
+        let name_charge = if name_bytes > 0 {
+            let owner = idx_sink.carve_owner(1, name_bytes)?;
+            StorageCharge::owned(owner)
+        } else {
+            StorageCharge::default()
+        };
+        if let Some(cell) = AdmittedArc::get_mut(&mut self.0) {
+            cell.index = new_index;
+            cell.name_charge = name_charge;
+        } else {
+            let cell = IndexCell {
+                index: new_index,
+                name_charge,
+            };
+            self.0 = idx_sink.arc(cell)?;
+        }
+        Ok(())
     }
 
     pub fn try_new_in_budget(index: Index, budget: &mut MemoryBudget) -> Result<Self> {
@@ -63,12 +86,7 @@ impl SharedIndex {
             fallback_bytes: 0,
             role: "frame shared index",
         });
-        let name_bytes = self
-            .0
-            .index
-            .name
-            .as_ref()
-            .map_or(0, |name| name.capacity() as u128);
+        let name_bytes = self.0.index.plain_name_capacity();
         f(OwnerVisit::StorageCharge {
             charge: &self.0.name_charge,
             count: 1,

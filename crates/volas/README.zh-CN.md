@@ -71,7 +71,7 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 use volas::{Column, DataFrame, IndicatorOptions, LiveFrame, MemoryBudget};
 use volas::directive::parse;
 
-let mut budget = MemoryBudget::unbounded();
+let mut budget = MemoryBudget::tracked();
 let initial = DataFrame::new(
     vec!["close".into()],
     vec![Column::f64(vec![1.0, 2.0, 3.0])],
@@ -222,7 +222,7 @@ use volas::compute::window::{self, ObsCount, RowSpan, WindowMetric, WindowReques
 use volas::{Column, MemoryBudget, ReductionOptions, VolasError};
 
 let values = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
-let mut budget = MemoryBudget::unbounded();
+let mut budget = MemoryBudget::tracked();
 
 // 便捷函数：2 行向后滚动均值。
 let avg = window::mean(&values, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
@@ -250,10 +250,9 @@ assert!(matches!(err, VolasError::Value(_)));
 
 接受 `&mut volas::MemoryBudget` 的接口（如 `volas::compute::window` 函数、`volas::LiveFrame`、`volas::time::FormingBar` 与 `volas::time::Cumulator` 流式入口）会检查预算覆盖的分配，超出上限前返回 `VolasError::Memory`。
 
-- `MemoryBudget::unbounded()`——零分配的宿主机物理内存上限（不创建账本）；
 - `MemoryBudget::tracked()`——以宿主机物理内存为上限并启用实时记账（通过对应的 `BudgetLedgerHandle` 查看已提交与峰值字节）；
 - `MemoryBudget::with_cap(max_bytes: u64)`——将上限设为 `min(max_bytes, host_memory)`（不会超过宿主机物理内存）；
-- `BudgetLedgerHandle`——`MemoryBudget` 不实现 `Clone`；可通过 `BudgetLedgerHandle::with_cap(max_bytes)`、`BudgetLedgerHandle::tracked()` 或 `budget.shared_handle()` 构造并在跨线程或并发事务间共享账本，再调用 `handle.open_budget()`；
+- `BudgetLedgerHandle`——`MemoryBudget` 不实现 `Clone`；可通过 `BudgetLedgerHandle::with_cap(max_bytes)`、`BudgetLedgerHandle::tracked()` 或 `budget.ledger()` 构造并在跨线程或并发事务间共享账本，再调用 `handle.open_budget()`；
 - `handle.limit()`、`handle.committed()`、`handle.report()` 与 `handle.reset_peak()`——通过 `BudgetLedgerHandle` 查看生效上限、当前已提交字节数与峰值/拒绝统计（`MemoryReport`），或重置记录的峰值。
 
 在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，驻留字节按数据和状态缓冲区的已分配容量计量，包括列、索引和续算缓冲区的备用容量。`handle.committed()` 记录绑定到该账本的存活对象所持有的缓冲区容量。每个对象有自己的预留额度，包括由 `try_clone`、`slice_rows`、`bounded` 和 `Cumulator::into_parts` 派生的对象。写时复制共享缓冲区按每个持有者的完整容量保守计费。头部压缩或周期切换释放的容量会降低 `handle.committed()` 并重新在上限内可用，对象析构时会退回其全部预留额度。

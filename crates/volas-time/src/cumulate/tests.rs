@@ -4,10 +4,16 @@ use volas_core::{datetime, Column, Index};
 #[test]
 fn closing_and_both_open_checkpoints_share_one_budget() {
     let sec = 1_000_000_000;
-    let make = |stamps: &[i64], labels: Vec<Option<String>>| DataFrame::new(
-        vec!["label".into()], vec![Column::str_from_options(labels)],
-        Some(Index::new(None, IndexKind::Datetime(stamps.to_vec().into(), Tz::Utc)).unwrap()),
-    ).unwrap();
+    let make = |stamps: &[i64], labels: Vec<Option<String>>| {
+        let valid = volas_core::Validity::from_valid_iter(labels.len(), labels.iter().map(Option::is_some)).unwrap();
+        let strings: Vec<String> = labels.into_iter().map(Option::unwrap_or_default).collect();
+        DataFrame::new(
+            vec!["label".into()],
+            vec![Column::str_with(strings, valid).unwrap()],
+            Some(Index::new(None, IndexKind::Datetime(stamps.to_vec().into(), Tz::Utc)).unwrap()),
+        )
+        .unwrap()
+    };
     let input = make(&[0, sec, sec + 1], vec![
         Some("closed".repeat(1_500)), Some("previous".repeat(1_500)), Some("open".repeat(1_500)),
     ]);
@@ -68,7 +74,7 @@ fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
         Some(Index::new(None, IndexKind::Datetime(vec![180_000_000_000].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    changed.append(&next).unwrap();
+    changed.append_in_window(&next, 0, 0, &mut budget).unwrap();
     assert!(snapshot.equals(&fine));
     assert_eq!(changed.height(), 4);
 

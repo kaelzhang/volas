@@ -15,7 +15,7 @@ fn prices(start: usize, end: usize) -> DataFrame {
 
 #[test]
 fn bounded_window_compaction_matches_full_batch_across_appends() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let exprs = ["ema:5", "ma:4", "rsi:4"];
     let mut live = LiveFrame::bounded(
         prices(0, 8),
@@ -54,7 +54,7 @@ fn bounded_window_compaction_matches_full_batch_across_appends() {
 
 #[test]
 fn bounded_compaction_refusal_leaves_origin_rows_and_budget_unchanged() {
-    let mut owner = MemoryBudget::unbounded();
+    let mut owner = MemoryBudget::tracked();
     let mut live = LiveFrame::bounded(
         prices(0, 6),
         4,

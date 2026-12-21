@@ -20,13 +20,13 @@ use crate::series::PySeries;
 
 /// Value bytes plus the word-aligned validity bound for a nullable fixed-width output.
 pub(crate) fn fixed_bytes(dtype: DType, rows: usize, nullable: bool) -> u128 {
-    use volas_core::materialization::buffer_bytes;
+    use volas_core::materialization::{AllocLayout, BufferLayout};
     let values = match dtype {
-        DType::F64 => buffer_bytes::<f64>(rows),
-        DType::I64 | DType::Datetime => buffer_bytes::<i64>(rows),
-        DType::F32 => buffer_bytes::<f32>(rows),
-        DType::I32 => buffer_bytes::<i32>(rows),
-        DType::Bool => buffer_bytes::<bool>(rows),
+        DType::F64 => BufferLayout::<f64>::new(rows).exact_bytes().unwrap_or(u128::MAX),
+        DType::I64 | DType::Datetime => BufferLayout::<i64>::new(rows).exact_bytes().unwrap_or(u128::MAX),
+        DType::F32 => BufferLayout::<f32>::new(rows).exact_bytes().unwrap_or(u128::MAX),
+        DType::I32 => BufferLayout::<i32>::new(rows).exact_bytes().unwrap_or(u128::MAX),
+        DType::Bool => BufferLayout::<bool>::new(rows).exact_bytes().unwrap_or(u128::MAX),
         DType::Utf8 => 0,
     };
     let validity = if nullable { mask_bytes(rows) } else { 0 };
@@ -305,11 +305,33 @@ impl<'py> PlannedSource<'py> {
         }
     }
 
-    pub(crate) fn admit_cells(&self, rows: usize, bytes: u128, held: u128) -> PyResult<volas_core::MemoryReservation> {
-        drop(self.admit_text(rows, bytes)?);
+    pub(crate) fn admit_cells(
+        &self,
+        rows: usize,
+        bytes: u128,
+        held: u128,
+        is_text: bool,
+    ) -> PyResult<volas_core::MemoryReservation> {
+        self.check_text_price(rows, bytes)?;
         let total = bytes.saturating_add(held.max(self.budget.held));
         let mut budget = self.open_budget();
-        crate::frame_budget::reserve_in_budget(&mut budget, rows, total, self.source)
+        let role = if is_text && self.text.is_none() {
+            "str values"
+        } else {
+            self.source
+        };
+        crate::frame_budget::reserve_in_budget(&mut budget, rows, total, role)
+    }
+
+    /// Whether this source's output bytes were not known at planning time (unpriced
+    /// variable-width text or undecided object cells whose actual bytes are discovered
+    /// when built).
+    pub(crate) fn is_unpriced(&self) -> bool {
+        self.text.is_none()
+            && matches!(
+                self.budget.materializes,
+                Materializes::To(DType::Utf8) | Materializes::Undecided
+            )
     }
 
     /// This contract, its source `v` read in place: of the type `v` is now.
@@ -338,7 +360,7 @@ impl<'py> PlannedSource<'py> {
     /// Use the serving ledger for this source’s interpreter allocations.
     pub(crate) fn within(self, budget: &volas_core::MemoryBudget) -> Self {
         Self {
-            ledger: budget.shared_handle(),
+            ledger: Some(budget.ledger()),
             ..self
         }
     }
@@ -520,6 +542,12 @@ pub(crate) trait ColumnPlan: Sized {
         column_name: Option<&str>,
     ) -> PyResult<Column>;
 
+    /// Whether this plan's output bytes were not known at planning time and must be
+    /// checked against remaining columns' retained bytes as it builds.
+    fn unpriced(&self) -> bool {
+        false
+    }
+
     /// Build using the headroom left by the enclosing operation.
     fn build_in_budget(
         self,
@@ -529,8 +557,9 @@ pub(crate) trait ColumnPlan: Sized {
     ) -> PyResult<Column> {
         let price = self.budget();
         self.check_source()?;
-        let _guard = crate::frame_budget::reserve_in_budget(budget, price.rows, price.peak, role)?;
-        drop(_guard);
+        let pre_admitted =
+            crate::frame_budget::reserve_in_budget(budget, price.rows, price.peak, role)?;
+        drop(pre_admitted);
         let column = self.materialize(budget, column_name)?;
         if !price.borrowed {
             let mut scope = budget.scope();
@@ -554,7 +583,8 @@ pub(crate) trait ColumnPlan: Sized {
 
 /// Word-aligned byte footprint of a validity bitmap covering `rows` cells.
 pub(crate) fn mask_bytes(rows: usize) -> u128 {
-    volas_core::materialization::validity_bytes(rows)
+    use volas_core::materialization::{AllocLayout, ValidityLayout};
+    ValidityLayout::new(rows).exact_bytes().unwrap_or(u128::MAX)
 }
 
 /// Guaranteed lower-bound retained bytes for a sequence of `len` Python objects given its

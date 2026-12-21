@@ -322,3 +322,313 @@ fn first_and_last_propagate_valid_nans_without_widening_float32() {
         assert_eq!(budget_h.committed(), before);
     }
 }
+
+fn naive_window_validity(
+    metric: WindowMetric,
+    xs: &[Option<f64>],
+    ys: Option<&[Option<f64>]>,
+    window: usize,
+    min_periods: usize,
+    center: bool,
+    options: ReductionOptions,
+) -> Vec<bool> {
+    let n = xs.len();
+    let forward = if center { (window - window / 2 - 1).min(n) } else { 0 };
+    let eff_min = min_periods.max(options.min_count);
+    let mathematical = match metric {
+        WindowMetric::Var(d) | WindowMetric::Std(d) | WindowMetric::Sem(d) | WindowMetric::Cov(d) => d + 1,
+        WindowMetric::Corr => 2,
+        WindowMetric::Skew => 3,
+        WindowMetric::Kurt => 4,
+        _ => 1,
+    };
+    (0..n)
+        .map(|row| {
+            let right = row + forward + 1;
+            let left = right.saturating_sub(window);
+            let end = right.min(n);
+            let covered = end - left;
+            match metric {
+                WindowMetric::Count => {
+                    let count = (left..end).filter(|&i| xs[i].is_some()).count();
+                    covered >= min_periods && count >= options.min_count
+                }
+                WindowMetric::Nunique => {
+                    let actual = (left..end).filter(|&i| xs[i].is_some()).count();
+                    let selected = (left..end)
+                        .filter(|&i| match xs[i] {
+                            None => false,
+                            Some(v) => !(options.nan_policy == NanPolicy::Omit && v.is_nan()),
+                        })
+                        .count();
+                    let empty = selected == 0 && min_periods == 0 && options.min_count <= 1;
+                    (empty || selected >= eff_min) && (options.skipna || actual == covered)
+                }
+                WindowMetric::First | WindowMetric::Last => {
+                    let actual = (left..end).filter(|&i| xs[i].is_some()).count();
+                    let selected = (left..end)
+                        .filter(|&i| match xs[i] {
+                            None => false,
+                            Some(v) => !(options.nan_policy == NanPolicy::Omit && v.is_nan()),
+                        })
+                        .count();
+                    let has_nan = (left..end).any(|i| xs[i].is_some_and(f64::is_nan));
+                    if (!options.skipna && actual < covered) || selected < eff_min {
+                        false
+                    } else if options.nan_policy == NanPolicy::Propagate && has_nan {
+                        true
+                    } else {
+                        selected >= 1
+                    }
+                }
+                WindowMetric::Rank { .. } => {
+                    let last = end - 1;
+                    let last_gap = match xs[last] {
+                        None => true,
+                        Some(v) => options.nan_policy == NanPolicy::Omit && v.is_nan(),
+                    };
+                    if last_gap {
+                        return false;
+                    }
+                    let actual = (left..end).filter(|&i| xs[i].is_some()).count();
+                    let selected = (left..end)
+                        .filter(|&i| match xs[i] {
+                            None => false,
+                            Some(v) => !(options.nan_policy == NanPolicy::Omit && v.is_nan()),
+                        })
+                        .count();
+                    if !options.skipna && actual < covered {
+                        false
+                    } else {
+                        selected >= eff_min.max(1)
+                    }
+                }
+                _ => {
+                    let mut has_gap = false;
+                    let mut present = 0usize;
+                    let mut has_nan = false;
+                    for i in left..end {
+                        let is_na = xs[i].is_none() || ys.is_some_and(|y| y[i].is_none());
+                        if is_na {
+                            has_gap = true;
+                            continue;
+                        }
+                        let is_nan = xs[i].unwrap().is_nan()
+                            || ys.is_some_and(|y| y[i].unwrap().is_nan());
+                        if options.nan_policy == NanPolicy::Omit && is_nan {
+                            continue;
+                        }
+                        present += 1;
+                        if is_nan {
+                            has_nan = true;
+                        }
+                    }
+                    if (!options.skipna && has_gap) || present < eff_min {
+                        false
+                    } else if options.nan_policy == NanPolicy::Propagate && has_nan {
+                        true
+                    } else {
+                        present >= mathematical
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+fn column_from_opts(xs: &[Option<f64>]) -> Column {
+    let values = xs.iter().map(|v| v.unwrap_or(0.0)).collect::<Vec<_>>();
+    if xs.iter().all(Option::is_some) {
+        Column::f64(values)
+    } else {
+        let valid = Validity::from_valid_iter(xs.len(), xs.iter().map(Option::is_some)).unwrap();
+        Column::f64_with(values, valid).unwrap()
+    }
+}
+
+#[test]
+fn lazy_validity_matches_naive_reference_across_null_producing_conditions() {
+    use volas_compute::{ObsCount, RowSpan, WindowSpan};
+    use volas_core::RankMethod;
+    use volas_numeric::QuantileMethod;
+
+    let propagate = ReductionOptions::default();
+    let omit = ReductionOptions { nan_policy: NanPolicy::Omit, ..propagate };
+    let no_skipna = ReductionOptions { skipna: false, ..propagate };
+
+    let unpaired_metrics = [
+        WindowMetric::Sum,
+        WindowMetric::Mean,
+        WindowMetric::Min,
+        WindowMetric::Max,
+        WindowMetric::Var(1),
+        WindowMetric::Std(1),
+        WindowMetric::Sem(1),
+        WindowMetric::Skew,
+        WindowMetric::Kurt,
+        WindowMetric::Median,
+        WindowMetric::Mode,
+        WindowMetric::Dev,
+        WindowMetric::Quantile { q: 0.5, interpolation: QuantileMethod::Linear },
+        WindowMetric::Rank { method: RankMethod::Average, ascending: true, pct: false },
+        WindowMetric::First,
+        WindowMetric::Last,
+        WindowMetric::Count,
+        WindowMetric::Nunique,
+    ];
+    let paired_metrics = [WindowMetric::Cov(1), WindowMetric::Corr];
+
+    // 1. NaN Propagate with short windows (dense f64 -> null_count == 0 -> growth_sink path).
+    let short_nan: Vec<Option<f64>> = vec![
+        Some(1.0), Some(2.0), Some(f64::NAN), Some(3.0), Some(4.0), Some(5.0), Some(6.0),
+    ];
+    let short_nan_y: Vec<Option<f64>> = vec![
+        Some(2.0), Some(3.0), Some(4.0), Some(5.0), Some(6.0), Some(7.0), Some(8.0),
+    ];
+    // 2. All-NaN input (both Propagate and Omit).
+    let all_nan: Vec<Option<f64>> = vec![Some(f64::NAN); 6];
+    // 3. Mixed absent prefix + valid run + interior null + valid tail.
+    let mixed_prefix: Vec<Option<f64>> = vec![
+        None, None, Some(1.0), Some(2.0), Some(3.0), None, None, Some(4.0), Some(5.0),
+    ];
+    let mixed_prefix_y: Vec<Option<f64>> = vec![
+        Some(10.0), Some(20.0), Some(30.0), Some(40.0), Some(50.0),
+        Some(60.0), Some(70.0), Some(80.0), Some(90.0),
+    ];
+    // 4. Dense f64 with interior NaN run under Omit (triggers growth_sink lazy bitmap).
+    let omit_nan_run: Vec<Option<f64>> = vec![
+        Some(1.0), Some(2.0), Some(3.0), Some(f64::NAN), Some(f64::NAN), Some(4.0), Some(5.0),
+    ];
+
+    type Scenario<'a> = (
+        &'static str,
+        &'a [Option<f64>],
+        Option<&'a [Option<f64>]>,
+        usize,
+        usize,
+        bool,
+        ReductionOptions,
+    );
+    let scenarios: &[Scenario<'_>] = &[
+        // NaN Propagate with short windows (window < mathematical for Kurt/Skew/Var/Cov/Corr)
+        ("propagate_short_w1", &short_nan, Some(&short_nan_y), 1, 1, false, propagate),
+        ("propagate_short_w2", &short_nan, Some(&short_nan_y), 2, 1, false, propagate),
+        ("propagate_short_w3_min3", &short_nan, Some(&short_nan_y), 3, 3, false, propagate),
+        ("propagate_short_centered", &short_nan, Some(&short_nan_y), 3, 1, true, propagate),
+        // min_periods with Omit on dense NaN input (growth_sink path)
+        ("omit_nan_min2_trailing", &omit_nan_run, Some(&short_nan_y), 3, 2, false, omit),
+        ("omit_nan_min3_centered", &omit_nan_run, Some(&short_nan_y), 3, 3, true, omit),
+        // Centered forward windows with trailing nulls
+        ("centered_w5_min4", &short_nan, Some(&short_nan_y), 5, 4, true, propagate),
+        // All-NaN under Propagate and Omit, trailing and centered
+        ("all_nan_propagate_trailing", &all_nan, Some(&all_nan), 3, 2, false, propagate),
+        ("all_nan_propagate_centered", &all_nan, Some(&all_nan), 3, 3, true, propagate),
+        ("all_nan_omit_trailing", &all_nan, Some(&all_nan), 3, 1, false, omit),
+        ("all_nan_omit_centered", &all_nan, Some(&all_nan), 3, 2, true, omit),
+        // Mixed absent prefix + interior nulls (back-fill prefix false + middle true + null false)
+        ("mixed_prefix_skipna_trailing", &mixed_prefix, Some(&mixed_prefix_y), 3, 2, false, propagate),
+        ("mixed_prefix_skipna_centered", &mixed_prefix, Some(&mixed_prefix_y), 3, 2, true, propagate),
+        ("mixed_prefix_noskipna", &mixed_prefix, Some(&mixed_prefix_y), 3, 1, false, no_skipna),
+    ];
+
+    let (budget_h, mut budget) = tracked_budget();
+    for &(name, xs, ys, window, min_periods, center, options) in scenarios {
+        let src = column_from_opts(xs);
+        let other = ys.map(column_from_opts);
+        for &metric in &unpaired_metrics {
+            let req = WindowRequest::Trailing {
+                span: WindowSpan::Fixed(RowSpan(window)),
+                min_periods: ObsCount(min_periods),
+                center,
+                metric,
+                options,
+            };
+            let out = req.run(&src, None, &mut budget).unwrap();
+            let expected = naive_window_validity(metric, xs, None, window, min_periods, center, options);
+            let actual = out.validity_mask(true).unwrap();
+            assert_eq!(actual, expected, "{name} {metric:?}");
+        }
+        if let (Some(ys_slice), Some(rhs)) = (ys, other.as_ref()) {
+            for &metric in &paired_metrics {
+                let req = WindowRequest::Trailing {
+                    span: WindowSpan::Fixed(RowSpan(window)),
+                    min_periods: ObsCount(min_periods),
+                    center,
+                    metric,
+                    options,
+                };
+                let out = req.run(&src, Some(rhs), &mut budget).unwrap();
+                let expected = naive_window_validity(metric, xs, Some(ys_slice), window, min_periods, center, options);
+                let actual = out.validity_mask(true).unwrap();
+                assert_eq!(actual, expected, "{name} {metric:?}");
+            }
+        }
+    }
+    assert_eq!(budget_h.committed(), 0, "all lazy validity allocations must reclaim on drop");
+}
+
+#[test]
+fn lazy_validity_growth_sink_enforces_exact_budget_and_reclaims_on_refusal() {
+    use volas_compute::{ObsCount, RowSpan, WindowSpan};
+    use volas_core::materialization::{
+        AllocLayout, BufferLayout, DequeLayout, ValidityLayout, VecLayout, WideSpillLayout,
+    };
+    use volas_core::missing::JointCellFact;
+    use volas_core::Scalar;
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    enum SlidingObservationLayout {
+        Single(Scalar),
+        Pair(Scalar, Scalar),
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    struct SlidingEntryLayout {
+        row: usize,
+        original: SlidingObservationLayout,
+        class: JointCellFact,
+        x: f64,
+        y: f64,
+    }
+
+    // Dense f64 (null_count == 0, forward == 0): plan does not pre-fund ValidityLayout,
+    // so the interior null after NaN exits the 3-row Kurt window allocates lazily via
+    // FundedPlan::growth_sink().
+    let mut values = vec![1.0; 128];
+    values[10] = f64::NAN;
+    let source = Column::f64(values);
+    let req = WindowRequest::Trailing {
+        span: WindowSpan::Fixed(RowSpan(3)),
+        min_periods: ObsCount(3),
+        center: false,
+        metric: WindowMetric::Kurt,
+        options: ReductionOptions::default(),
+    };
+    let output_bytes = BufferLayout::<f64>::new(source.len()).exact_bytes().unwrap();
+    let sliding_scratch = WideSpillLayout::new().exact_bytes().unwrap()
+        + DequeLayout::<SlidingEntryLayout>::new(3).exact_bytes().unwrap()
+        + 2 * VecLayout::<f64>::new(3).exact_bytes().unwrap();
+    let expected_base = output_bytes + sliding_scratch;
+    assert_eq!(req.planned_bytes(&source, None), expected_base);
+
+    let validity_bytes = ValidityLayout::new(source.len()).exact_bytes().unwrap();
+    let total_cap = u64::try_from(expected_base + validity_bytes).unwrap();
+
+    // One byte below base + lazy validity must refuse and leave 0 committed.
+    let (short_h, mut short) = capped_budget(total_cap - 1);
+    assert!(matches!(req.run(&source, None, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short_h.committed(), 0);
+
+    // Exact cap succeeds and preserves the exact validity mask (only rows 10..=12 valid NaN).
+    let (exact_h, mut exact) = capped_budget(total_cap);
+    let out = req.run(&source, None, &mut exact).unwrap();
+    let expected: Vec<bool> = (0..128).map(|row| (10..=12).contains(&row)).collect();
+    assert_eq!(out.validity_mask(true).unwrap(), expected);
+    for row in 10..=12 {
+        assert!(out.get_f64(row).is_nan());
+    }
+    drop(out);
+    assert_eq!(exact_h.committed(), 0);
+}

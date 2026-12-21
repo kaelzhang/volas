@@ -163,13 +163,23 @@ fn cursors_agree_with_scalar_queries_in_both_directions() {
     }
     values.reverse();
     values.push(datetime::NAT);
-    let got = tz.localize_values(&values, &Tz::Naive).unwrap();
-    for (&ns, result) in values.iter().zip(got) {
+    let localize = |z: &Tz, vals: &[i64], from: &Tz| {
+        let mut budget = crate::MemoryBudget::tracked();
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.sink("tz localize test");
+            z.localize_values_in(vals, from, &mut sink)?
+        };
+        scope.commit();
+        Ok::<_, VolasError>(out)
+    };
+    let got = localize(&tz, &values, &Tz::Naive).unwrap();
+    for (&ns, &result) in values.iter().zip(got.as_slice()) {
         if ns == datetime::NAT { assert_eq!(result, ns); }
         else { assert_eq!(result, tz.localize_from(ns, &Tz::Naive).unwrap()); }
     }
     assert!(tz.floor_local_grid(0, 0).is_err());
-    assert_eq!(Tz::Offset(3600).localize_values(&[0], &Tz::Utc).unwrap(), [-3_600_000_000_000]);
+    assert_eq!(localize(&Tz::Offset(3600), &[0], &Tz::Utc).unwrap().as_slice(), [-3_600_000_000_000]);
     assert!(Tz::fixed(i32::MIN).is_err());
 }
 
@@ -260,9 +270,19 @@ fn localize_values_reserves_exact_capacity_and_refuses_alloc_failure() {
     use crate::materialization::fail_next_alloc_vec;
     let tz = Tz::Offset(3600);
     let values: Vec<i64> = (0..100).map(|i| i * 1_000_000_000).collect();
-    let got = tz.localize_values(&values, &Tz::Naive).unwrap();
+    let localize = || {
+        let mut budget = crate::MemoryBudget::tracked();
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.sink("tz localize test");
+            tz.localize_values_in(&values, &Tz::Naive, &mut sink)?
+        };
+        scope.commit();
+        Ok::<_, VolasError>(out)
+    };
+    let got = localize().unwrap();
     assert_eq!(got.len(), values.len());
-    assert_eq!(got.capacity(), values.len(), "localize_values must reserve exact 1x capacity");
+    assert_eq!(got.into_parts().0.capacity(), values.len(), "localize_values must reserve exact 1x capacity");
     let _g = fail_next_alloc_vec(0);
-    assert!(matches!(tz.localize_values(&values, &Tz::Naive), Err(VolasError::Memory(_))));
+    assert!(matches!(localize(), Err(VolasError::Memory(_))));
 }

@@ -69,7 +69,7 @@ fn restored_caches_continue_after_append_and_final_row_replacement_at_multiple_c
     let prices = (1..=48).map(f64::from).collect::<Vec<_>>();
     for expression in ["ema:5", "ma:5", "median:5", "ema:4@(ma:3)"] {
         for cut in [2, 8, 20, 38] {
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let ast = parse(expression).unwrap();
             let mut live = LiveFrame::new_in_budget(labelled(0, &prices[..cut]), &mut budget).unwrap();
             live.install_computed(expression, (*ast).clone(), Default::default(), &mut budget).unwrap();

@@ -28,10 +28,11 @@ impl LiveFrame {
         spec: AggSpec,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<(), ServiceError> {
+        let ledger_id = budget.ledger().ledger_id();
         let leases = {
             let mut scope = budget.scope();
             self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let data = self.data_frame_in_budget(budget)?;
         let forming = FormingBar::seeded(interval, spec, &data, budget)?;
@@ -69,7 +70,7 @@ impl LiveFrame {
             self.frame = frame;
         }
         self.forming = Some(Box::new(forming));
-        self.serving_leases = leases;
+        self.serving_leases.set(ledger_id, leases);
         Ok(())
     }
 

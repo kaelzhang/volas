@@ -206,7 +206,7 @@ fn dcperiod_single_row_matches_the_batch_resume_state() {
     use crate::IndicatorOptions;
     let kernel = IndicatorKernel::Hilbert { line: HilbertLine::DcPeriod, second: false };
     let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     for scale in [1.0, 2f64.powi(-800), 2f64.powi(1001)] {

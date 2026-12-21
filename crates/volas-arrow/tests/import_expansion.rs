@@ -66,19 +66,46 @@ fn a_null_column_the_host_refuses_is_an_import_error() {
 /// count that stopped at `usize::MAX` there would sit under a larger budget.
 #[test]
 fn an_expansion_past_a_32_bit_address_space_is_counted_exactly() {
+    use volas_core::materialization::{AllocLayout, Utf8BufferLayout};
+
     let long = "x".repeat(1 << 20);
     let keys = || arrow_array::Int16Array::from(vec![0; 4097]);
     let columns: [ArrayRef; 2] = [
         Arc::new(DictionaryArray::try_new(keys(), Arc::new(LargeStringArray::from(vec![long.as_str()]))).unwrap()),
         Arc::new(DictionaryArray::try_new(keys(), Arc::new(StringViewArray::from(vec![long.as_str()]))).unwrap()),
     ];
+    let offsets_floor = Utf8BufferLayout::new(4097, 0).exact_bytes().unwrap() as u64;
     for column in columns {
-        let error = ffi_helpers::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(16 * 1024) }).unwrap_err().to_string();
-        let minimum = 4097 * (1u64 << 20) + (4097 + 1) * 8;
-        let peak = error.split_once("would materialize ")
+        // Under M16(b), a cap below the metadata-only offsets floor refuses immediately at the floor.
+        let floor_err = ffi_helpers::column_from_arrow_with(
+            &column,
+            ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(16 * 1024) },
+        )
+        .unwrap_err()
+        .to_string();
+        let floor_peak = floor_err
+            .split_once("would materialize ")
             .and_then(|(_, text)| text.split_once(" bytes"))
-            .and_then(|(bytes, _)| bytes.parse::<u64>().ok()).unwrap();
+            .and_then(|(bytes, _)| bytes.parse::<u64>().ok())
+            .unwrap();
+        assert_eq!(floor_peak, offsets_floor, "metadata floor mismatch: {floor_err}");
+        assert!(floor_err.contains("max_bytes=16384"), "{floor_err}");
+
+        // Above the metadata offsets floor, dictionary expansion is counted exactly past 4 GiB.
+        let cap = 64 * 1024;
+        let error = ffi_helpers::column_from_arrow_with(
+            &column,
+            ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(cap) },
+        )
+        .unwrap_err()
+        .to_string();
+        let minimum = 4097 * (1u64 << 20) + (4097 + 1) * 8;
+        let peak = error
+            .split_once("would materialize ")
+            .and_then(|(_, text)| text.split_once(" bytes"))
+            .and_then(|(bytes, _)| bytes.parse::<u64>().ok())
+            .unwrap();
         assert!(peak >= minimum, "expanded size was undercounted: {error}");
-        assert!(error.contains("max_bytes=16384"), "{error}");
+        assert!(error.contains(&format!("max_bytes={cap}")), "{error}");
     }
 }

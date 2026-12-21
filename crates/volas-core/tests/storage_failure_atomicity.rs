@@ -26,7 +26,7 @@ fn dropping_prepared_rows_preserves_labels_and_refunds_growth() {
     assert!(target.equals(&snapshot));
     target.append_in_window(&incoming, 0, 0, &mut budget).unwrap();
     assert_eq!(target.columns()[0].as_i64().unwrap(), [15, 25]);
-    assert_eq!(target.index().to_i64_labels().unwrap(), [10, 20]);
+    assert_eq!(target.index().to_i64_labels_in(&mut MemoryBudget::tracked().scope().sink("test")).unwrap().as_slice(), &[10, 20]);
     assert_eq!(snapshot.columns()[0].as_i64().unwrap(), [15]);
 }
 
@@ -81,7 +81,7 @@ fn last_row_replacement_preserves_the_shared_old_validity() {
             assert!(matches!(target.append_in_window(&incoming, 0, 0, &mut tight), Err(VolasError::Memory(_))));
             assert!(target.equals(&old));
             assert_eq!(tight_h.committed(), 0);
-            target.append(&incoming).unwrap();
+            target.append_in_window(&incoming, 0, 0, &mut MemoryBudget::tracked()).unwrap();
             assert_eq!(target.index().as_ref(), old.index().as_ref());
             for (prior, current) in old.columns().iter().zip(target.columns()) {
                 assert!(prior.is_valid(ROWS - 1));
@@ -103,9 +103,9 @@ fn empty_text_growth_preserves_values_and_releases_unused_payload() {
         Some(Index::new(None, IndexKind::Str(volas_core::StrBuffer::from_vec(vec![label.into()]))).unwrap()),
     ).unwrap();
     let mut target = frame("a", &"x".repeat(5000));
-    target.append(&frame("a", "")).unwrap();
+    target.append_in_window(&frame("a", ""), 0, 0, &mut MemoryBudget::tracked()).unwrap();
     let prior = target.try_clone().unwrap();
-    target.append(&frame("", "")).unwrap();
+    target.append_in_window(&frame("", ""), 0, 0, &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(target.index().label_at(1), Label::Str(String::new()));
     assert_eq!(target.columns()[0].str_at(0), Some(""));
     assert_eq!(target.columns()[0].str_at(1), Some(""));
@@ -134,7 +134,7 @@ fn refused_and_successful_gathers_keep_the_source_and_charge_the_returned_frame(
                 let budget_h = BudgetLedgerHandle::tracked();
                 let mut budget = budget_h.open_budget();
                 let gathered = gather(&mut budget).unwrap();
-                assert_eq!(gathered.index().to_i64_labels().unwrap(), [if explicit { 9 } else { 1 }]);
+                assert_eq!(gathered.index().to_i64_labels_in(&mut MemoryBudget::tracked().scope().sink("test")).unwrap().as_slice(), &[if explicit { 9 } else { 1 }]);
                 assert_eq!(gathered.columns()[0].as_i64().unwrap(), [0]);
                 assert!(gathered.columns()[0].is_valid(0));
                 assert!(!source.columns()[0].is_valid(0));
@@ -155,8 +155,8 @@ fn strided_axis_funds_explicit_labels_when_its_step_exceeds_i64() {
     let mut low = low_h.open_budget();
     assert!(matches!(source.take_data_stride_in_budget(stride, &mut low), Err(VolasError::Memory(_))));
     assert_eq!(low_h.committed(), 0);
-    let actual = source.take_data_stride_in_budget(stride, &mut MemoryBudget::unbounded()).unwrap();
-    assert_eq!(actual.index().to_i64_labels().unwrap(), [i64::MIN, 0]);
+    let actual = source.take_data_stride_in_budget(stride, &mut MemoryBudget::tracked()).unwrap();
+    assert_eq!(actual.index().to_i64_labels_in(&mut MemoryBudget::tracked().scope().sink("test")).unwrap().as_slice(), &[i64::MIN, 0]);
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn construction_projection_slice_and_schema_growth_refuse_atomically() {
     for end in [1, 2] {
         assert!(matches!(source.slice_rows_in_budget(0, end, SliceMode::ReadOnly, &mut tight), Err(VolasError::Memory(_))));
         assert!(matches!(source.project_in_budget(&[], 0, end, &mut tight), Err(VolasError::Memory(_))));
-        let projected = source.project_in_budget(&[], 0, end, &mut MemoryBudget::unbounded()).unwrap();
+        let projected = source.project_in_budget(&[], 0, end, &mut MemoryBudget::tracked()).unwrap();
         assert_eq!(projected.height(), end);
         assert_eq!(projected.width(), 0);
     }
@@ -194,9 +194,9 @@ fn cached_tail_refusal_keeps_fixed_and_text_cells_unchanged() {
         assert!(matches!(frame.write_column_rows(0, 1, &tail, &mut tight), Err(VolasError::Memory(_))));
         assert_eq!(tight_h.committed(), 0);
         assert_eq!(frame.columns()[0], before);
-        frame.write_column_rows(0, 1, &tail, &mut MemoryBudget::unbounded()).unwrap();
+        frame.write_column_rows(0, 1, &tail, &mut MemoryBudget::tracked()).unwrap();
         assert_eq!(frame.columns()[0], expected);
-        assert_eq!(frame.index().to_i64_labels().unwrap(), [0, 1, 2]);
+        assert_eq!(frame.index().to_i64_labels_in(&mut MemoryBudget::tracked().scope().sink("test")).unwrap().as_slice(), &[0, 1, 2]);
     }
 }
 

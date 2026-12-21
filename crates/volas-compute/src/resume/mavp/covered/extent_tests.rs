@@ -63,7 +63,7 @@ fn with_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
 
 #[test]
 fn mavp_covered_decode_state_admits_retained_prefix_memory() {
-    let mut b = MemoryBudget::unbounded();
+    let mut b = MemoryBudget::tracked();
     let mut b_scope = b.scope();
     let mut b_sink = b_scope.sink("indicator checkpoint");
     let codec = IndicatorCodec::new(
@@ -182,8 +182,13 @@ fn visible_observations_displace_evicted_prices_before_a_finite_period_is_select
             assert_eq!(codec.restore_mavp(words, &source, room).unwrap().cursor().next_row, end);
         }
         let mut state = codec.restore_mavp(&evicted.after, &source, room).unwrap();
-        let tail_prices = prices.slice(5, 9).unwrap();
-        let tail_selectors = selectors.slice(5, 9).unwrap();
+        let mut slice_budget = MemoryBudget::tracked();
+        let mut slice_scope = slice_budget.scope();
+        let mut slice_sink = slice_scope.sink("mavp test slice");
+        let tail_prices = prices.slice_in(5, 9, &mut slice_sink).unwrap();
+        let tail_selectors = selectors.slice_in(5, 9, &mut slice_sink).unwrap();
+        drop(slice_sink);
+        slice_scope.commit();
         let tail = MavpSource::new(&tail_prices, &tail_selectors, 5..9, 5).unwrap();
         assert_eq!(
             codec.advance_mavp(&mut state, &tail, room).unwrap(),

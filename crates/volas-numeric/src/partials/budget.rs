@@ -1,8 +1,124 @@
 //! Byte allowance for live heap-backed expansion words.
 
-use std::cell::UnsafeCell;
+use std::ops::DerefMut;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A small inline lock for state owners whose cold path has a zero-allocation
+/// bound.
+///
+/// On Apple targets (`target_vendor = "apple"`), `std::sync::Mutex` on older
+/// macOS / libSystem toolchains lazily heap-allocates a 64-byte boxed
+/// `pthread_mutex_t` on first lock, before an exhausted ledger can refuse.
+/// Wrapping `os_unfair_lock` inline avoids any hidden heap allocation while
+/// providing kernel-mediated priority-inheriting sleep under contention. On
+/// non-Apple targets `std::sync::Mutex` is already an inline futex-backed lock.
+#[cfg(target_vendor = "apple")]
+mod platform {
+    use std::cell::UnsafeCell;
+    use std::marker::PhantomData;
+    use std::ops::{Deref, DerefMut};
+
+    #[repr(C)]
+    struct OsUnfairLock {
+        opaque: u32,
+    }
+
+    const OS_UNFAIR_LOCK_INIT: OsUnfairLock = OsUnfairLock { opaque: 0 };
+
+    // `os_unfair_lock_lock` and `os_unfair_lock_unlock` are standard
+    // libSystem entry points always linked by Rust's `std` on Apple targets.
+    extern "C" {
+        fn os_unfair_lock_lock(lock: *mut OsUnfairLock);
+        fn os_unfair_lock_unlock(lock: *mut OsUnfairLock);
+    }
+
+    pub struct StateLock<T> {
+        lock: UnsafeCell<OsUnfairLock>,
+        value: UnsafeCell<T>,
+    }
+
+    // SAFETY: Shared access to the value requires holding the native lock.
+    unsafe impl<T: Send> Sync for StateLock<T> {}
+
+    impl<T> StateLock<T> {
+        pub const fn new(value: T) -> Self {
+            Self {
+                lock: UnsafeCell::new(OS_UNFAIR_LOCK_INIT),
+                value: UnsafeCell::new(value),
+            }
+        }
+
+        pub fn lock(&self) -> impl DerefMut<Target = T> + '_ {
+            // SAFETY: The lock is initialized and the borrow pins its address
+            // for as long as the non-Send guard can hold it.
+            unsafe { os_unfair_lock_lock(self.lock.get()) };
+            Guard {
+                owner: self,
+                _thread: PhantomData,
+            }
+        }
+    }
+
+    struct Guard<'a, T> {
+        owner: &'a StateLock<T>,
+        _thread: PhantomData<*mut ()>,
+    }
+
+    impl<T> Deref for Guard<'_, T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            // SAFETY: The guard holds the lock.
+            unsafe { &*self.owner.value.get() }
+        }
+    }
+
+    impl<T> DerefMut for Guard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: The guard has exclusive access while holding the lock.
+            unsafe { &mut *self.owner.value.get() }
+        }
+    }
+
+    impl<T> Drop for Guard<'_, T> {
+        fn drop(&mut self) {
+            // SAFETY: This thread locked the owner and has not unlocked it.
+            unsafe { os_unfair_lock_unlock(self.owner.lock.get()) };
+        }
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+mod platform {
+    use std::ops::DerefMut;
+    use std::sync::{Mutex, PoisonError};
+
+    pub struct StateLock<T>(Mutex<T>);
+
+    impl<T> StateLock<T> {
+        pub const fn new(value: T) -> Self {
+            Self(Mutex::new(value))
+        }
+
+        pub fn lock(&self) -> impl DerefMut<Target = T> + '_ {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+}
+
+pub use platform::StateLock;
+
+impl<T: Default> Default for StateLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for StateLock<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.lock().deref_mut().fmt(f)
+    }
+}
 
 /// Parent ledger for the live allocations of a numeric operation.
 pub trait SpillAccount: Send + Sync {
@@ -13,12 +129,8 @@ pub trait SpillAccount: Send + Sync {
 /// The allowance shared by expansions within one request.
 pub struct SpillBudget {
     account: Option<Arc<dyn SpillAccount>>,
-    locked: AtomicBool,
-    usage: UnsafeCell<Usage>,
+    usage: StateLock<Usage>,
 }
-
-// SAFETY: every read and write of Usage is serialized by with_usage.
-unsafe impl Sync for SpillBudget {}
 
 #[derive(Clone, Copy, Debug)]
 struct Usage {
@@ -38,7 +150,7 @@ pub struct SpillReport {
 
 impl std::fmt::Debug for SpillBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let usage = self.with_usage(|usage| *usage);
+        let usage = *self.usage.lock();
         f.debug_struct("SpillBudget").field("usage", &usage).finish()
     }
 }
@@ -56,7 +168,9 @@ impl Charge<'_> {
         std::mem::forget(extra);
     }
 
-    pub(crate) fn bytes(&self) -> u128 { self.bytes }
+    pub(crate) fn bytes(&self) -> u128 {
+        self.bytes
+    }
 }
 
 impl Drop for Charge<'_> {
@@ -76,77 +190,70 @@ impl SpillBudget {
     pub const fn new(bytes: u128) -> Self {
         Self {
             account: None,
-            locked: AtomicBool::new(false),
-            usage: UnsafeCell::new(Usage { limit: bytes, live: 0, peak: 0, refusals: 0 }),
+            usage: StateLock::new(Usage {
+                limit: bytes,
+                live: 0,
+                peak: 0,
+                refusals: 0,
+            }),
         }
     }
 
     pub fn with_account(account: std::sync::Arc<dyn SpillAccount>) -> Self {
-        Self { account: Some(account), ..Self::new(u128::MAX) }
-    }
-
-    // These sections only update the three counters. On macOS, std::sync::Mutex
-    // allocates a platform lock on first use, before an exhausted ledger can refuse.
-    fn with_usage<T>(&self, update: impl FnOnce(&mut Usage) -> T) -> T {
-        struct Unlock<'a>(&'a AtomicBool);
-        impl Drop for Unlock<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
+        Self {
+            account: Some(account),
+            ..Self::new(u128::MAX)
         }
-        const SPIN_LIMIT: u32 = 64;
-        let mut spins = 0u32;
-        while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            while self.locked.load(Ordering::Relaxed) {
-                if spins < SPIN_LIMIT {
-                    spins += 1;
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
-                }
-            }
-        }
-        let _unlock = Unlock(&self.locked);
-        // SAFETY: this thread owns the lock until _unlock is dropped.
-        update(unsafe { &mut *self.usage.get() })
     }
 
     pub fn report(&self) -> SpillReport {
-        self.with_usage(|usage| SpillReport {
+        let usage = *self.usage.lock();
+        SpillReport {
             live_bytes: usage.live,
             peak_bytes: usage.peak,
             refusal_count: usage.refusals,
-        })
+        }
     }
 
     pub fn reset_peak(&self) {
-        self.with_usage(|usage| usage.peak = usage.live);
+        let mut usage = self.usage.lock();
+        usage.peak = usage.live;
     }
 
     pub(crate) fn hold(&self, bytes: u128) -> Result<Charge<'_>, SpillExhausted> {
         self.charge(bytes)?;
-        Ok(Charge { budget: self, bytes })
+        Ok(Charge {
+            budget: self,
+            bytes,
+        })
     }
 
     pub(crate) fn charge(&self, bytes: u128) -> Result<(), SpillExhausted> {
-        if bytes == 0 { return Ok(()); }
+        if bytes == 0 {
+            return Ok(());
+        }
         if let Some(account) = &self.account {
             if let Err(err) = account.try_acquire(bytes) {
-                self.with_usage(|usage| {
-                    usage.refusals = usage.refusals.saturating_add(1);
-                });
+                let mut usage = self.usage.lock();
+                usage.refusals = usage.refusals.saturating_add(1);
                 return Err(err);
             }
         }
-        let result = self.with_usage(|usage| {
-            let Some(live) = usage.live.checked_add(bytes).filter(|&live| live <= usage.limit) else {
+        let result = {
+            let mut usage = self.usage.lock();
+            if let Some(live) = usage
+                .live
+                .checked_add(bytes)
+                .filter(|&live| live <= usage.limit)
+            {
+                usage.live = live;
+                usage.peak = usage.peak.max(live);
+                Ok(())
+            } else {
                 usage.refusals = usage.refusals.saturating_add(1);
-                return Err(SpillExhausted);
-            };
-            usage.live = live;
-            usage.peak = usage.peak.max(live);
-            Ok(())
-        });
+                Err(SpillExhausted)
+            }
+        };
         if let (Err(_), Some(account)) = (result, &self.account) {
             account.release(bytes);
         }
@@ -154,11 +261,19 @@ impl SpillBudget {
     }
 
     pub(crate) fn release(&self, bytes: u128) {
-        if bytes == 0 { return; }
-        self.with_usage(|usage| {
-            debug_assert!(usage.live >= bytes, "SpillBudget underflow: live={} < release={}", usage.live, bytes);
+        if bytes == 0 {
+            return;
+        }
+        {
+            let mut usage = self.usage.lock();
+            debug_assert!(
+                usage.live >= bytes,
+                "SpillBudget underflow: live={} < release={}",
+                usage.live,
+                bytes
+            );
             usage.live -= bytes;
-        });
+        }
         if let Some(account) = &self.account {
             account.release(bytes);
         }
@@ -176,7 +291,10 @@ pub(crate) fn try_box<T>(value: T) -> Result<Box<T>, SpillExhausted> {
     let mut storage = Vec::new();
     storage.try_reserve_exact(1).map_err(|_| SpillExhausted)?;
     storage.push(value);
-    let boxed: Box<[T; 1]> = storage.into_boxed_slice().try_into().map_err(|_| SpillExhausted)?;
+    let boxed: Box<[T; 1]> = storage
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| SpillExhausted)?;
     // SAFETY: a one-element array has the same layout as its element.
     Ok(unsafe { Box::from_raw(Box::into_raw(boxed).cast::<T>()) })
 }

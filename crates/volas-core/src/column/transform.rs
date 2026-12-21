@@ -3,9 +3,39 @@
 
 use super::*;
 use crate::materialization::{
-    buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes, AdmittedVec, AllocSink,
-    BudgetScope,
+    AdmittedVec, AllocLayout, AllocPlan, AllocSink, BudgetScope, BufferLayout, Utf8BufferLayout,
+    ValidityLayout, VecLayout,
 };
+
+mod interpolate;
+
+struct PlannedColumn<F> {
+    peak: u128,
+    run: F,
+}
+
+impl<F: FnOnce(&mut AllocSink<'_, '_>) -> Result<Column>> AllocLayout for PlannedColumn<F> {
+    type Output = Column;
+    fn exact_bytes(&self) -> Result<u128> {
+        Ok(self.peak)
+    }
+    fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+        (self.run)(sink)
+    }
+}
+
+fn run_planned(
+    scope: &mut BudgetScope<'_>,
+    role: &'static str,
+    rows: usize,
+    peak: u128,
+    run: impl FnOnce(&mut AllocSink<'_, '_>) -> Result<Column>,
+) -> Result<Column> {
+    let mut plan = AllocPlan::empty();
+    let tok = plan.output(PlannedColumn { peak, run })?;
+    let funded = plan.fund(scope, role, rows)?;
+    funded.alloc(tok)
+}
 use volas_numeric::decimal;
 
 /// Negate a scalar without allocating a column. Floats and integers keep their
@@ -318,8 +348,7 @@ impl Column {
         if bytes == 0 {
             return Ok(self.clone());
         }
-        let mut sink = scope.pre_reserve("column values", self.len(), bytes)?;
-        self.abs_kernel_in(&mut sink)
+        run_planned(scope, "column values", self.len(), bytes, |sink| self.abs_kernel_in(sink))
     }
 
     pub(super) fn neg_kernel_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
@@ -364,8 +393,7 @@ impl Column {
 
     pub(super) fn neg_kernel(&self, scope: &mut BudgetScope<'_>) -> Result<Column> {
         let bytes = self.unary_peak_bytes(UnaryOp::Neg)?;
-        let mut sink = scope.pre_reserve("column values", self.len(), bytes)?;
-        self.neg_kernel_in(&mut sink)
+        run_planned(scope, "column values", self.len(), bytes, |sink| self.neg_kernel_in(sink))
     }
 
     pub(super) fn round_kernel_in(&self, decimals: i32, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
@@ -407,8 +435,7 @@ impl Column {
         if bytes == 0 {
             return Ok(self.clone());
         }
-        let mut sink = scope.pre_reserve("column values", self.len(), bytes)?;
-        self.round_kernel_in(decimals, &mut sink)
+        run_planned(scope, "column values", self.len(), bytes, |sink| self.round_kernel_in(decimals, sink))
     }
 
     pub(super) fn clip_kernel_in(
@@ -486,8 +513,9 @@ impl Column {
         scope: &mut BudgetScope<'_>,
     ) -> Result<Column> {
         let out_bytes = self.unary_peak_bytes(UnaryOp::Clip { lower, upper })?;
-        let mut sink = scope.pre_reserve("column values", self.len(), out_bytes)?;
-        self.clip_kernel_in(lower, upper, &mut sink)
+        run_planned(scope, "column values", self.len(), out_bytes, |sink| {
+            self.clip_kernel_in(lower, upper, sink)
+        })
     }
 
     pub(super) fn shift_layout(&self, n: isize) -> Result<(bool, usize)> {
@@ -516,23 +544,35 @@ impl Column {
 
     pub(super) fn shift_peak_bytes_for(&self, has_missing: bool, data_len: usize) -> u128 {
         let len = self.len();
-        let val_bytes = if has_missing { validity_bytes(len) } else { 0 };
+        let val_bytes = if has_missing {
+            ValidityLayout::new(len).exact_bytes().unwrap_or(u128::MAX)
+        } else {
+            0
+        };
         let out_bytes = match &self.data {
-            ColumnValues::F64(_) => buffer_bytes::<f64>(len),
-            ColumnValues::F32(_) => buffer_bytes::<f32>(len),
-            ColumnValues::I64(_) | ColumnValues::Datetime(_) => buffer_bytes::<i64>(len),
-            ColumnValues::I32(_) => buffer_bytes::<i32>(len),
-            ColumnValues::Bool(_) => buffer_bytes::<bool>(len),
-            ColumnValues::Str(_) => utf8_buffer_bytes(len, data_len),
+            ColumnValues::F64(_) => BufferLayout::<f64>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::F32(_) => BufferLayout::<f32>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::I64(_) | ColumnValues::Datetime(_) => BufferLayout::<i64>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::I32(_) => BufferLayout::<i32>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::Bool(_) => BufferLayout::<bool>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::Str(_) => Utf8BufferLayout::new(len, data_len).exact_bytes().unwrap_or(u128::MAX),
         };
         out_bytes.saturating_add(val_bytes)
     }
 
     pub(super) fn shift_kernel(&self, n: isize, scope: &mut BudgetScope<'_>) -> Result<Column> {
+        // M16(b) / V-15: check Utf8 offsets+header floor before scanning string lengths.
+        if matches!(self.data, ColumnValues::Str(_)) {
+            let mut floor_plan = AllocPlan::empty();
+            floor_plan.output(Utf8BufferLayout::new(self.len(), 0))?;
+            let floor = floor_plan.fund(scope, "shifted values", self.len())?;
+            drop(floor);
+        }
         let (has_missing, data_len) = self.shift_layout(n)?;
         let peak = self.shift_peak_bytes_for(has_missing, data_len);
-        let mut sink = scope.pre_reserve("shifted values", self.len(), peak)?;
-        self.shift_kernel_in(n, has_missing, data_len, &mut sink)
+        run_planned(scope, "shifted values", self.len(), peak, |sink| {
+            self.shift_kernel_in(n, has_missing, data_len, sink)
+        })
     }
 
     fn shift_kernel_in(
@@ -663,8 +703,7 @@ impl Column {
 
     pub(super) fn diff_kernel(&self, n: isize, scope: &mut BudgetScope<'_>) -> Result<Column> {
         let peak = self.unary_peak_bytes(UnaryOp::Diff { n })?;
-        let mut sink = scope.pre_reserve("column values", self.len(), peak)?;
-        self.diff_kernel_in(n, &mut sink)
+        run_planned(scope, "column values", self.len(), peak, |sink| self.diff_kernel_in(n, sink))
     }
 
     pub(super) fn fill_dir_layout(&self, forward: bool) -> Result<(bool, usize)> {
@@ -705,15 +744,21 @@ impl Column {
     pub(super) fn fill_dir_peak_bytes_for(&self, has_missing: bool, data_len: usize) -> u128 {
         let len = self.len();
         let out_bytes = match &self.data {
-            ColumnValues::F64(_) => buffer_bytes::<f64>(len),
-            ColumnValues::F32(_) => buffer_bytes::<f32>(len),
-            ColumnValues::I64(_) | ColumnValues::Datetime(_) => buffer_bytes::<i64>(len),
-            ColumnValues::I32(_) => buffer_bytes::<i32>(len),
-            ColumnValues::Bool(_) => buffer_bytes::<bool>(len),
-            ColumnValues::Str(_) => utf8_buffer_bytes(len, data_len),
+            ColumnValues::F64(_) => BufferLayout::<f64>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::F32(_) => BufferLayout::<f32>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::I64(_) | ColumnValues::Datetime(_) => BufferLayout::<i64>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::I32(_) => BufferLayout::<i32>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::Bool(_) => BufferLayout::<bool>::new(len).exact_bytes().unwrap_or(u128::MAX),
+            ColumnValues::Str(_) => Utf8BufferLayout::new(len, data_len).exact_bytes().unwrap_or(u128::MAX),
         };
-        let val_bytes = if has_missing { validity_bytes(len) } else { 0 };
-        vec_bytes::<Option<usize>>(len)
+        let val_bytes = if has_missing {
+            ValidityLayout::new(len).exact_bytes().unwrap_or(u128::MAX)
+        } else {
+            0
+        };
+        VecLayout::<Option<usize>>::new(len)
+            .exact_bytes()
+            .unwrap_or(u128::MAX)
             .saturating_add(out_bytes)
             .saturating_add(val_bytes)
     }
@@ -722,10 +767,27 @@ impl Column {
         if !self.has_missing() {
             return Ok(self.clone());
         }
+        // M16(a)/(b) / V-15: check fixed metadata floor (scratch + value buffer)
+        // before scanning values in `fill_dir_layout`.
+        {
+            let mut floor_plan = AllocPlan::empty();
+            floor_plan.scratch(VecLayout::<Option<usize>>::new(self.len()))?;
+            match &self.data {
+                ColumnValues::F64(_) => { floor_plan.output(BufferLayout::<f64>::new(self.len()))?; }
+                ColumnValues::F32(_) => { floor_plan.output(BufferLayout::<f32>::new(self.len()))?; }
+                ColumnValues::I64(_) | ColumnValues::Datetime(_) => { floor_plan.output(BufferLayout::<i64>::new(self.len()))?; }
+                ColumnValues::I32(_) => { floor_plan.output(BufferLayout::<i32>::new(self.len()))?; }
+                ColumnValues::Bool(_) => { floor_plan.output(BufferLayout::<bool>::new(self.len()))?; }
+                ColumnValues::Str(_) => { floor_plan.output(Utf8BufferLayout::new(self.len(), 0))?; }
+            }
+            let floor = floor_plan.fund(scope, "column values", self.len())?;
+            drop(floor);
+        }
         let (has_missing, data_len) = self.fill_dir_layout(forward)?;
         let peak = self.fill_dir_peak_bytes_for(has_missing, data_len);
-        let mut sink = scope.pre_reserve("column values", self.len(), peak)?;
-        self.fill_dir_inner(forward, has_missing, data_len, &mut sink)
+        run_planned(scope, "column values", self.len(), peak, |sink| {
+            self.fill_dir_inner(forward, has_missing, data_len, sink)
+        })
     }
 
     fn fill_dir_inner(
@@ -825,102 +887,4 @@ impl Column {
         scope.commit();
         Ok(result)
     }
-
-    /// Interpolate between present neighbors in one funded float buffer.
-    #[doc(hidden)]
-    pub fn interpolate(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
-        self.require_numeric()?;
-        let peak = buffer_bytes::<f64>(self.len())
-            .saturating_add(if self.has_missing() { validity_bytes(self.len()) } else { 0 });
-        let mut scope = budget.scope();
-        let col = {
-            let mut sink = scope.pre_reserve("interpolated column bytes", self.len(), peak)?;
-            self.check_f64_domain("interpolate")?;
-            self.interpolate_in(&mut sink)?
-        };
-        scope.commit();
-        Ok(col)
-    }
-
-    /// Interpolate between present neighbors, carving the value buffer and
-    /// optional validity bitmap from `sink`.
-    pub(crate) fn interpolate_in(
-        &self,
-        sink: &mut AllocSink<'_, '_>,
-    ) -> Result<Column> {
-        self.require_numeric()?;
-        let mut out = sink.vec::<f64>(self.len())?;
-        self.check_f64_domain("interpolate")?;
-        for i in 0..self.len() {
-            let val = if self.is_valid_in_bounds(i) { self.get_f64(i) } else { 0.0 };
-            out.push_reserved(val);
-        }
-        let spill = {
-            let mut spill_sink = sink.scope_mut().sink("linear interpolation recovery");
-            spill_sink.admit_wide_spill()?
-        };
-        let mut previous = None;
-        let slice = out.as_mut_slice();
-        for i in 0..slice.len() {
-            if self.is_valid_in_bounds(i) {
-                if let Some(left) = previous {
-                    if i > left + 1 {
-                        let (a, b) = (slice[left], slice[i]);
-                        volas_numeric::quotient::interpolate_linear_gap(
-                            a, b, &mut slice[left + 1..i], &spill,
-                        )
-                        .map_err(|_| sink.over_budget_for_spill("linear interpolation recovery"))?;
-                    }
-                }
-                previous = Some(i);
-            }
-        }
-        let first = (0..slice.len()).find(|&i| self.is_valid_in_bounds(i));
-        let validity = if self.has_missing() {
-            Validity::from_flags_in(
-                (0..self.len()).map(|i| {
-                    first.zip(previous).is_some_and(|(first, last)| (first..=last).contains(&i))
-                }),
-                false,
-                sink,
-            )?
-        } else {
-            Validity::dense()
-        };
-        Ok(Column { data: ColumnValues::F64(sink.buffer(out)?), validity })
-    }
-
-    /// Evaluate a float-domain transform directly in its admitted result buffer.
-    #[doc(hidden)]
-    pub fn math_transform(&self, map: impl Fn(f64) -> f64, budget: &mut crate::MemoryBudget) -> Result<Column> {
-        self.require_numeric()?;
-        let mut scope = budget.scope();
-        let col = {
-            let mut sink = scope.sink("math transform bytes");
-            let mut out = sink.vec::<f64>(self.len())?;
-            self.check_f64_domain("a math transform")?;
-            for i in 0..self.len() {
-                let v = if self.is_valid_in_bounds(i) { map(self.get_f64(i)) } else { 0.0 };
-                out.push_reserved(v);
-            }
-            let validity = self.validity().clone();
-            validity.admit_storage_in(sink.scope_mut())?;
-            Column { data: ColumnValues::F64(sink.buffer(out)?), validity }
-        };
-        scope.commit();
-        Ok(col)
-    }
-
-    /// Share the value buffer and intersect the existing validity with a row predicate.
-    pub(super) fn missing_unless(&self, keep: impl Fn(usize) -> bool) -> Result<Column> {
-        let n = self.len();
-        let valid = |i| keep(i) && self.is_valid_in_bounds(i);
-        if (0..n).all(|i| !self.is_valid_in_bounds(i) || keep(i)) {
-            return Ok(self.clone());
-        }
-        let validity = Validity::from_valid_iter(n, (0..n).map(valid))?;
-        Ok(self.clone().with_validity(validity))
-    }
-
-
 }

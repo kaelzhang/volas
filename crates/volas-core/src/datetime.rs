@@ -635,7 +635,7 @@ pub fn month_name_ns(epoch_ns: i64, tz: &Tz) -> &'static str {
 /// name — both empty for a naive `tz`, like pandas. An invalid or unformattable
 /// format is a `Value` error, never a panic.
 pub fn strftime(ns: i64, tz: &Tz, fmt: &str) -> Result<String> {
-    let mut budget = crate::MemoryBudget::unbounded();
+    let mut budget = crate::MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut sink = scope.sink("strftime");
     let formatter = Strftime::new_in(fmt, &mut sink)?;
@@ -713,6 +713,7 @@ pub mod civil;
 mod format;
 pub use format::Strftime;
 pub use parse::{DatetimeParseErrors, Strptime};
+pub(crate) use parse::StrptimeLayout;
 mod parse;
 pub use civil::Civil;
 

@@ -75,7 +75,7 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
 
     /// [`run_in_budget`](Self::run_in_budget) against the host's physical memory.
     pub fn run(self) -> Result<Column> {
-        self.run_in_budget(&mut MemoryBudget::unbounded())
+        self.run_in_budget(&mut MemoryBudget::tracked())
     }
 
     pub(crate) fn prepare(mut self, budget: &mut MemoryBudget) -> Result<Self> {
@@ -134,22 +134,51 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
         }
     }
 
+    pub(crate) fn matched_fixed(&self) -> usize {
+        if self.value.is_none() || matches!(self.column.data, ColumnValues::Str(_)) {
+            0
+        } else {
+            self.matched
+        }
+    }
+
     /// The write, funded on `budget`: the matched rows in one exactly sized
     /// buffer, then one copy-on-write scatter of the cell.
     pub(crate) fn execute(self, budget: &mut MemoryBudget) -> Result<Column> {
+        use crate::materialization::{AllocLayout, AllocPlan};
         if self.value.is_none() {
             return Ok(self.column.clone());
         }
-        let mut scope = budget.scope();
         let (persistent, scratch) = self.output_and_scratch_bytes();
-        let out = {
-            let mut sink = scope.pre_reserve(
-                "replacement values",
-                self.column.len(),
-                persistent.saturating_add(scratch),
-            )?;
-            self.execute_in(&mut sink)?
-        };
+        let peak = persistent.saturating_add(scratch);
+        let max_matched = self.matched_fixed();
+        let rows = self.column.len();
+        struct ReplaceLayout<'a, F> {
+            rep: CellReplacement<'a, F>,
+            peak: u128,
+            max_matched: usize,
+        }
+        impl<F: Fn(usize) -> bool> AllocLayout for ReplaceLayout<'_, F> {
+            type Output = Column;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.peak)
+            }
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+                let mut positions = {
+                    let mut pos_sink = sink.with_role("replacement positions");
+                    pos_sink.vec::<usize>(self.max_matched)?
+                };
+                let out = self.rep.execute_in(sink, &mut positions)?;
+                drop(positions);
+                Ok(out)
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(ReplaceLayout { rep: self, peak, max_matched })?;
+        let mut scope = budget.scope();
+        let funded = plan.fund(&mut scope, "replacement values", rows)?;
+        let out = funded.alloc(tok)?;
+        drop(funded);
         scope.commit();
         Ok(out)
     }
@@ -157,6 +186,7 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
     pub(crate) fn execute_in(
         self,
         sink: &mut crate::AllocSink<'_, '_>,
+        positions: &mut crate::materialization::AdmittedVec<usize>,
     ) -> Result<Column> {
         let Some(cell) = self.value else { return Ok(self.column.clone()) };
         if let ColumnValues::Str(src) = &self.column.data {
@@ -220,16 +250,12 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
             )?;
             return Column::from_str_buffer(strings, validity);
         }
-        let positions = {
-            let mut pos_sink = sink.with_role("replacement positions");
-            let mut v = pos_sink.vec::<usize>(self.matched)?;
-            for i in 0..self.column.len() {
-                if (self.hit)(i) {
-                    v.push_reserved(i);
-                }
+        positions.clear();
+        for i in 0..self.column.len() {
+            if (self.hit)(i) {
+                positions.push_reserved(i);
             }
-            v
-        };
+        }
         let mut out = self.column.clone();
         if let Some(from) = positions.as_slice().iter().copied().min() {
             let staged = out.stage_cell_scatter_in(from, cell.has_missing(), sink)?;
@@ -237,7 +263,7 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
             out.scatter_fixed(positions.as_slice(), &cell);
             out.finish_growth();
         }
-        sink.reclaim_scratch(positions)?;
+        positions.clear();
         Ok(out)
     }
 }

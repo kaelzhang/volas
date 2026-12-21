@@ -554,7 +554,7 @@ mod wvad_admission_tests {
             matches!(err, Err(VolasError::Memory(_))),
             "expected Memory error for wvad_wide under zero workspace, got {err:?}"
         );
-        let mut _ample_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ample_budget = volas_core::MemoryBudget::tracked();
         let mut _ample_scope = _ample_budget.scope();
         let mut ample = _ample_scope.sink("indicator codec test");
         let ok = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1.0], &mut ample, 0).unwrap();

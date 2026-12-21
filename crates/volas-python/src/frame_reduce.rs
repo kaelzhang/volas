@@ -103,7 +103,7 @@ impl PyDataFrame {
         let inner = py
             .detach(|| view.pairwise(operation, options, &mut budget))
             .map_err(pyerr)?;
-        PyDataFrame::plain(inner)
+        PyDataFrame::plain_in(inner, &mut budget)
     }
 }
 
@@ -391,7 +391,7 @@ impl PyDataFrame {
         let inner = py
             .detach(|| view.describe(options, &mut budget))
             .map_err(pyerr)?;
-        PyDataFrame::plain(inner)
+        PyDataFrame::plain_in(inner, &mut budget)
     }
 
 

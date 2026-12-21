@@ -13,15 +13,32 @@ from volas import DataFrame
 _SELECTION = """
 import numpy as np
 import pyarrow as pa
+from test.test_arrow_import_budget import _find_exact_cap
 
 n = cap // 8 + 1024
 data = np.ones(n, dtype=np.float64)
 data[1] = np.nan
 missing = np.zeros(n, dtype=bool)
 missing[1] = True
-# Materialized Validity holds its u64 words plus Validity::OWNER_BYTES (152 + 144 = 296).
-bitmap_bytes = ((n + 63) // 64) * 8 + 296
-s = volas.Series.from_arrow(pa.array(data, mask=missing), copy=False, max_bytes=bitmap_bytes)
+# Probe the O(1) borrowed-keepalive + Validity owner overhead across two sizes.
+probe_a = pa.array([1.0, None], type=pa.float64())
+probe_b = pa.array([1.0] * 127 + [None], type=pa.float64())
+overhead_a = _find_exact_cap(
+    lambda limit: volas.Series.from_arrow(probe_a, copy=False, max_bytes=limit), 2048
+) - 8
+overhead_b = _find_exact_cap(
+    lambda limit: volas.Series.from_arrow(probe_b, copy=False, max_bytes=limit), 2048
+) - 16
+assert overhead_a == overhead_b > 0, (overhead_a, overhead_b)
+bitmap_bytes = ((n + 63) // 64) * 8 + overhead_a
+arrow_data = pa.array(data, mask=missing)
+try:
+    volas.Series.from_arrow(arrow_data, copy=False, max_bytes=bitmap_bytes - 1)
+except ValueError:
+    pass
+else:
+    raise AssertionError("borrowed masked series succeeded below its exact cap")
+s = volas.Series.from_arrow(arrow_data, copy=False, max_bytes=bitmap_bytes)
 mask = np.arange(n) % 2 == 0
 cond = volas.Series.from_arrow(pa.array(mask))
 operations = {
@@ -126,13 +143,25 @@ import pyarrow as pa
 from test.test_arrow_import_budget import _find_exact_cap, _stream_directory_bytes
 
 n = cap // 16
-probe_table = pa.table({"x": np.array([0.0], dtype=np.float64)})
+probe_small = pa.table({"x": np.array([0.0], dtype=np.float64)})
+probe_wide = pa.table({"x": np.arange(1024, dtype=np.float64)})
 overhead = _find_exact_cap(
-    lambda limit: volas.DataFrame.from_arrow(probe_table, copy=False, max_bytes=limit),
+    lambda limit: volas.DataFrame.from_arrow(probe_small, copy=False, max_bytes=limit),
     _stream_directory_bytes(1) + 2048,
 )
-assert _stream_directory_bytes(1) <= overhead <= _stream_directory_bytes(1) + 512, overhead
-df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=overhead)
+overhead_wide = _find_exact_cap(
+    lambda limit: volas.DataFrame.from_arrow(probe_wide, copy=False, max_bytes=limit),
+    _stream_directory_bytes(1) + 2048,
+)
+assert overhead == overhead_wide >= _stream_directory_bytes(1), (overhead, overhead_wide)
+full_table = pa.table({"x": np.arange(n, dtype=np.float64)})
+try:
+    volas.DataFrame.from_arrow(full_table, copy=False, max_bytes=overhead - 1)
+except ValueError:
+    pass
+else:
+    raise AssertionError("borrowed frame succeeded below its exact O(1) cap")
+df = volas.DataFrame.from_arrow(full_table, copy=False, max_bytes=overhead)
 operations = {}
 for name, data in (("series", df["x"]), ("frame", df)):
     operations[name + ".median"] = data.expanding().median
@@ -151,13 +180,30 @@ for name, run in operations.items():
 _TRANSFORMS = """
 import numpy as np
 import pyarrow as pa
+from test.test_arrow_import_budget import _find_exact_cap
 
 n = cap // 8 + 1024
 values = np.full(n, 4.0)
-positive = volas.Series.from_arrow(pa.array(values), copy=False, max_bytes=0)
+probe_small = pa.array([4.0], type=pa.float64())
+probe_wide = pa.array(np.full(1024, 4.0), type=pa.float64())
+overhead = _find_exact_cap(
+    lambda limit: volas.Series.from_arrow(probe_small, copy=False, max_bytes=limit), 2048
+)
+overhead_wide = _find_exact_cap(
+    lambda limit: volas.Series.from_arrow(probe_wide, copy=False, max_bytes=limit), 2048
+)
+assert overhead == overhead_wide > 0, (overhead, overhead_wide)
+positive_arr = pa.array(values)
+try:
+    volas.Series.from_arrow(positive_arr, copy=False, max_bytes=overhead - 1)
+except ValueError:
+    pass
+else:
+    raise AssertionError("borrowed series succeeded below its exact O(1) cap")
+positive = volas.Series.from_arrow(positive_arr, copy=False, max_bytes=overhead)
 gapped_values = values.copy()
 gapped_values[n // 2] = np.nan
-gapped = volas.Series.from_arrow(pa.array(gapped_values), copy=False, max_bytes=0)
+gapped = volas.Series.from_arrow(pa.array(gapped_values), copy=False, max_bytes=overhead)
 for name, run in (("interpolate", gapped.interpolate), ("sqrt", positive.sqrt)):
     try:
         run()

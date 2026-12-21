@@ -62,8 +62,9 @@ fn str_append_is_amortised_not_quadratic() {
     let mut a = Column::str(vec!["seed".into()]);
     let mut last = data_ptr(&a);
     let mut reallocs = 0;
+    let mut budget = crate::MemoryBudget::tracked();
     for i in 0..100 {
-        a.append(&Column::str(vec![format!("row{i}")])).unwrap();
+        a.append_in_budget(&Column::str(vec![format!("row{i}")]), &mut budget).unwrap();
         let p = data_ptr(&a);
         if p != last {
             reallocs += 1;

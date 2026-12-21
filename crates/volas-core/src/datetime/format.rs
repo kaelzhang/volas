@@ -295,6 +295,29 @@ pub struct Strftime<'a> {
 }
 
 impl<'a> Strftime<'a> {
+    /// Exact byte layout of the token storage required by [`Self::new_in`],
+    /// without allocating. Returns `Err(VolasError::Value(..))` on invalid format.
+    #[doc(hidden)]
+    pub fn token_layout(fmt: &str) -> Result<crate::materialization::VecLayout<u8>> {
+        let mut count = 0usize;
+        let mut has_alternate = false;
+        let ok = tokenize(fmt, &mut |token| {
+            count += 1;
+            if let Token::Field(spec) = token {
+                if spec.alternate {
+                    has_alternate = true;
+                }
+            }
+        });
+        if ok.is_none() || has_alternate {
+            return Err(VolasError::Value(format!("invalid strftime format {fmt:?}")));
+        }
+        let bytes = count
+            .checked_mul(std::mem::size_of::<Token<'static>>())
+            .ok_or_else(|| crate::materialization::capacity_overflow("strftime format tokens"))?;
+        Ok(crate::materialization::VecLayout::new(bytes))
+    }
+
     /// Parse and validate `fmt` at construction time, funding tokens from `sink`.
     /// Invalid format strings immediately return `Err(VolasError::Value(..))` even
     /// if only `NAT` is formatted later.
@@ -369,7 +392,7 @@ impl<'a> Strftime<'a> {
 
     /// Format one value with the shared compiled vocabulary.
     pub fn format(&self, ns: i64, tz: &Tz) -> Result<String> {
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("strftime bytes");
         let out = self.format_in(ns, tz, &mut sink)?;
@@ -409,13 +432,7 @@ impl<'a> Strftime<'a> {
         Ok(())
     }
 
-    /// Write into scratch sized for the already validated format and instant.
-    pub(crate) fn write_prepared(&self, ns: i64, tz: &Tz, out: &mut String) {
-        out.clear();
-        self.write_prepared_to(ns, tz, out);
-    }
-
-    fn write_prepared_to(&self, ns: i64, tz: &Tz, out: &mut impl Write) {
+    pub(crate) fn write_prepared_to(&self, ns: i64, tz: &Tz, out: &mut impl Write) {
         if ns == NAT {
             let _ = out.write_str("NaT");
             return;

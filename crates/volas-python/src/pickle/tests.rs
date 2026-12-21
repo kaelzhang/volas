@@ -39,7 +39,7 @@ fn pickle_state_returns_memory_error_on_allocator_refusal() {
         .unwrap();
         let df = PyDataFrame::plain(DataFrame::new(vec!["a".into()], vec![col], None).unwrap()).unwrap();
         let (res, fired) = crate::entry_budget::refuse_next_layout(
-            n * size_of::<bool>(), align_of::<bool>(), || df.pickle_state(py),
+            n * size_of::<bool>(), align_of::<bool>(), || df.pickle_state_in(py, &mut MemoryBudget::tracked()),
         );
         assert!(fired && res.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
     });

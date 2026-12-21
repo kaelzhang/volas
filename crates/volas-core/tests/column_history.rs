@@ -3,7 +3,7 @@ use volas_core::{Column, DType, MemoryBudget, Validity};
 
 #[test]
 fn f64_history_promotes_nullable_narrow_columns_losslessly() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("joined column bytes");
     let float = Column::f64(vec![0.5]);
@@ -32,7 +32,7 @@ fn f64_history_promotes_nullable_narrow_columns_losslessly() {
 
 #[test]
 fn integer_history_promotes_bool_and_preserves_its_hole() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("joined column bytes");
     let flags = Column::bool_from_options([Some(true), None]);
@@ -51,7 +51,7 @@ fn integer_history_promotes_bool_and_preserves_its_hole() {
 
 #[test]
 fn a_dense_f32_join_preserves_the_known_dense_fact() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("joined column bytes");
     let left = Column::f32(vec![0.25]);
@@ -66,7 +66,7 @@ fn a_dense_f32_join_preserves_the_known_dense_fact() {
 
 #[test]
 fn i32_history_widens_to_i64_without_rounding_the_wide_value() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("joined column bytes");
     let wide = (1i64 << 54) + 1;

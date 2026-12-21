@@ -16,11 +16,13 @@ fn each_column_export_allocates_only_its_destination() {
     )
     .unwrap();
     assert_eq!((df.height(), df.width()), (30_000, 2));
+    let (ledger_calls, ledger_bytes) = allocation::measure_ledger();
     for (column, value) in df.columns().iter().zip([1.0f64, -0.0]) {
         let (out, calls, bytes) = measure(|| column.to_f64_vec().unwrap());
         assert_eq!(out.len(), 30_000);
         assert!(out.iter().all(|number| number.to_bits() == value.to_bits()));
-        assert_eq!((calls, bytes), (1, 30_000 * 8));
+        // M15/M19: unbudgeted `to_f64_vec` allocates 1 destination vector + 1 tracked ledger.
+        assert_eq!((calls, bytes), (1 + ledger_calls, 30_000 * 8 + ledger_bytes));
     }
 }
 
@@ -92,7 +94,7 @@ fn float64_column_exports_keep_missing_and_float_bits() {
         Column::i64_from_options([Some(1 << 53), None, Some(-2)]),
         Column::bool_from_options([None, Some(false), Some(true)]),
         { let values = vec![1, i64::MIN, 3]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
-        Column::str_from_options([Some("text".into()), None, Some("".into())]),
+        Column::str_from_options_in_budget([Some("text".into()), None, Some("".into())], &mut volas_core::MemoryBudget::tracked()).unwrap(),
     ];
     let names = (0..cols.len()).map(|i| format!("c{i}")).collect();
     let df = DataFrame::new(names, cols.clone(), None).unwrap();

@@ -49,23 +49,27 @@ pub(crate) enum SequenceCells<'py> {
 }
 
 impl<'py> SequenceCells<'py> {
-    fn snapshot(&self) -> PyResult<SequenceSnapshot<'py>> {
+    fn snapshot(&self, budget: &volas_core::MemoryBudget) -> PyResult<SequenceSnapshot<'py>> {
         match self {
-            Self::List(list) => SequenceSnapshot::from_list(list, "list"),
-            Self::Read(list) => SequenceSnapshot::from_list(list, "sequence"),
-            Self::Tuple(tuple) => SequenceSnapshot::from_tuple(tuple),
+            Self::List(list) => SequenceSnapshot::from_list_in(list, "list", budget),
+            Self::Read(list) => SequenceSnapshot::from_list_in(list, "sequence", budget),
+            Self::Tuple(tuple) => SequenceSnapshot::from_tuple_in(tuple, budget),
         }
     }
 
     /// The cells' classification ([`CellLayout`]): snapshotted before any item callback runs.
     fn layout(&self, mode: FloatNaNMode) -> PyResult<CellLayout<'py>> {
-        let snap = self.snapshot()?;
+        let snap = self.snapshot(&volas_core::MemoryBudget::tracked())?;
         CellLayout::read_snapshot(&snap, mode)
     }
 
     /// Build the column `layout` classified the cells to, from a fresh snapshot.
     fn build(&self, layout: &CellLayout<'py>, planned: Planned) -> PyResult<Column> {
-        let snap = self.snapshot()?;
+        let budget = planned.map_or_else(
+            volas_core::MemoryBudget::tracked,
+            PlannedSource::open_budget,
+        );
+        let snap = self.snapshot(&budget)?;
         layout.build_snapshot(&snap, planned)
     }
 }
@@ -528,6 +532,22 @@ impl ColumnPlan for PyColumnPlan<'_> {
         }
     }
 
+    fn unpriced(&self) -> bool {
+        match self {
+            Self::Masked(plan) => plan.unpriced(),
+            Self::Pandas(plan) => plan.unpriced(),
+            Self::ChunkedArrow { .. } => true,
+            Self::PlainNdarray { contract, .. } | Self::ArrayLike { contract, .. } => {
+                contract.is_unpriced()
+            }
+            Self::Borrowed(_)
+            | Self::RemaskSeries(_)
+            | Self::Arrow { .. }
+            | Self::Range { .. }
+            | Self::Sequence { .. } => false,
+        }
+    }
+
     fn admit_single(&self) -> PyResult<()> {
         let mut host = volas_core::MemoryBudget::tracked();
         match self {
@@ -683,7 +703,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 &layout,
                 Some(&contract.within(budget).with_column_name(column_name)),
             ),
-            Self::Range { v, .. } => range_column(&v),
+            Self::Range { v, .. } => range_column(&v, budget),
         }
     }
 }

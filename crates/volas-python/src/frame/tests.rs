@@ -15,7 +15,7 @@ fn visible_slice_refusal_preserves_data_capacity_and_budget() {
             volas_compute::IndicatorOptions::default(),
         ).unwrap();
         let live = LiveFrame::new(frame).unwrap()
-            .into_bounded(options, None, &mut MemoryBudget::tracked()).unwrap();
+            .into_bounded_in_budget(options, &mut MemoryBudget::tracked()).unwrap();
         let frame = PyDataFrame::from_live(live);
         let handle = volas_core::BudgetLedgerHandle::tracked();
         let mut budget = handle.open_budget();

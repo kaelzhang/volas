@@ -128,7 +128,7 @@ fn missing_indicator_codecs_match_batch_and_restore_every_anchor() {
     let [c, h, l, o, v] = [&close, &high, &low, &open, &volume].map(|x| Column::f64(x.clone()));
     let period = 5;
     let options = IndicatorOptions::default();
-    let mut b = MemoryBudget::unbounded();
+    let mut b = MemoryBudget::tracked();
     let cases = [
         (IndicatorKernel::Kst, vec![&c], col_to_f64(indicators::kst(&c, 17, options, &mut b).unwrap())),
         (IndicatorKernel::Tsi { long: 6, short: 3 }, vec![&c], col_to_f64(indicators::tsi(&c, 6, 3, options, &mut b).unwrap())),
@@ -220,7 +220,7 @@ fn ema_oscillators_resume_decay_and_scale_changes_with_their_batch_bits() {
     let mut momentum = vec![1.0; 1200];
     momentum[..2].copy_from_slice(&[0.0, 10.0]);
     let opts = IndicatorOptions::default();
-    let mut b = MemoryBudget::unbounded();
+    let mut b = MemoryBudget::tracked();
     let imp_col = Column::f64(impulse.clone());
     let sub_col = Column::f64(subnormal.clone());
     let mom_col = Column::f64(momentum.clone());

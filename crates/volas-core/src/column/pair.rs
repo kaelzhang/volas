@@ -11,10 +11,8 @@ enum SliceOrAdmitted<'a, T> {
 }
 
 impl<T> SliceOrAdmitted<'_, T> {
-    fn reclaim(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        if let Self::Owned(vec) = self {
-            sink.reclaim_scratch(vec)?;
-        }
+    fn reclaim(self, _sink: &mut AllocSink<'_, '_>) -> Result<()> {
+        drop(self);
         Ok(())
     }
 }
@@ -133,6 +131,30 @@ impl<'a> Pair<'a> {
         self.floats_in(a, b, valid, |a, b, sink| float_output_in(a, b, &f, sink), &f, sink)
     }
 
+    /// Fast-path validity when at most one side has nulls (or one side is a scalar cell).
+    pub(super) fn simple_nulls(&self) -> Validity {
+        let (column, cell) = match self.cell {
+            None => {
+                let a = self.left.validity();
+                let b = self.right.validity();
+                if !a.has_nulls() {
+                    return b.clone();
+                }
+                if !b.has_nulls() {
+                    return a.clone();
+                }
+                unreachable!("simple_nulls called when both column sides have nulls")
+            }
+            Some(CellSide::Left) => (self.right, self.left),
+            Some(CellSide::Right) => (self.left, self.right),
+        };
+        if cell.is_valid(0) {
+            column.validity().clone()
+        } else {
+            Validity::missing_prefix(self.rows, self.rows)
+        }
+    }
+
     pub(super) fn nulls_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<Validity> {
         let (column, cell) = match self.cell {
             None => {
@@ -175,44 +197,66 @@ impl<'a> Pair<'a> {
     }
 
     pub(super) fn arithmetic(&self, op: ArithOp, dtype: DType, scope: &mut BudgetScope<'_>) -> Result<Column> {
-        use crate::materialization::{buffer_bytes, validity_bytes, vec_bytes};
-        let (l, r) = (self.left, self.right);
-        let val_bytes = if self.cell.is_none() && l.has_missing() && r.has_missing() {
-            validity_bytes(self.rows)
-        } else {
-            0
-        };
-        let (out_buf, out_vec) = match dtype {
-            DType::Bool => (buffer_bytes::<bool>(self.rows), vec_bytes::<bool>(self.rows)),
-            DType::I32 => (buffer_bytes::<i32>(self.rows), vec_bytes::<i32>(self.rows)),
-            DType::I64 => (buffer_bytes::<i64>(self.rows), vec_bytes::<i64>(self.rows)),
-            DType::F32 => (buffer_bytes::<f32>(self.rows), vec_bytes::<f32>(self.rows)),
-            _ => (buffer_bytes::<f64>(self.rows), vec_bytes::<f64>(self.rows)),
-        };
-        let conv_bytes = match (op, dtype, &l.data, &r.data) {
-            (ArithOp::Bin(_), DType::I64, _, _) | (ArithOp::FloorDiv, DType::I64 | DType::I32, _, _) => {
-                let lc = if l.as_i64().is_some() { 0 } else { vec_bytes::<i64>(l.len()) };
-                let rc = if r.as_i64().is_some() { 0 } else { vec_bytes::<i64>(r.len()) };
-                lc.saturating_add(rc)
+        use crate::materialization::{AllocLayout, AllocPlan, BufferLayout, ValidityLayout, VecLayout};
+        struct ArithLayout<'a> {
+            pair: Pair<'a>,
+            op: ArithOp,
+            dtype: DType,
+        }
+        impl AllocLayout for ArithLayout<'_> {
+            type Output = Column;
+            fn exact_bytes(&self) -> Result<u128> {
+                let (l, r) = (self.pair.left, self.pair.right);
+                let mut plan = AllocPlan::empty();
+                if self.pair.cell.is_none() && l.has_missing() && r.has_missing() {
+                    plan.output(ValidityLayout::new(self.pair.rows))?;
+                }
+                match (self.op, self.dtype, &l.data, &r.data) {
+                    (ArithOp::Bin(_), DType::I64, _, _)
+                    | (ArithOp::FloorDiv, DType::I64 | DType::I32, _, _) => {
+                        if l.as_i64().is_none() {
+                            plan.output(VecLayout::<i64>::new(l.len()))?;
+                        }
+                        if r.as_i64().is_none() {
+                            plan.output(VecLayout::<i64>::new(r.len()))?;
+                        }
+                    }
+                    (ArithOp::Bin(_), DType::I32, _, _) => {
+                        if !matches!(l.data, ColumnValues::I32(_)) {
+                            plan.output(VecLayout::<i32>::new(l.len()))?;
+                        }
+                        if !matches!(r.data, ColumnValues::I32(_)) {
+                            plan.output(VecLayout::<i32>::new(r.len()))?;
+                        }
+                    }
+                    (ArithOp::Div, DType::F64, ColumnValues::F32(_), ColumnValues::F32(_)) => {}
+                    (_, DType::F64, _, _) => {
+                        if l.as_f64().is_none() {
+                            plan.output(VecLayout::<f64>::new(l.len()))?;
+                        }
+                        if r.as_f64().is_none() {
+                            plan.output(VecLayout::<f64>::new(r.len()))?;
+                        }
+                    }
+                    _ => {}
+                }
+                match self.dtype {
+                    DType::Bool => { plan.output(BufferLayout::<bool>::new(self.pair.rows))?; }
+                    DType::I32 => { plan.output(BufferLayout::<i32>::new(self.pair.rows))?; }
+                    DType::I64 => { plan.output(BufferLayout::<i64>::new(self.pair.rows))?; }
+                    DType::F32 => { plan.output(BufferLayout::<f32>::new(self.pair.rows))?; }
+                    _ => { plan.output(BufferLayout::<f64>::new(self.pair.rows))?; }
+                }
+                Ok(plan.peak_bytes())
             }
-            (ArithOp::Bin(_), DType::I32, _, _) => {
-                let lc = if matches!(l.data, ColumnValues::I32(_)) { 0 } else { vec_bytes::<i32>(l.len()) };
-                let rc = if matches!(r.data, ColumnValues::I32(_)) { 0 } else { vec_bytes::<i32>(r.len()) };
-                lc.saturating_add(rc)
+            fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+                self.pair.arithmetic_in(self.op, self.dtype, sink)
             }
-            (ArithOp::Div, DType::F64, ColumnValues::F32(_), ColumnValues::F32(_)) => 0,
-            (_, DType::F64, _, _) => {
-                let lc = if l.as_f64().is_some() { 0 } else { vec_bytes::<f64>(l.len()) };
-                let rc = if r.as_f64().is_some() { 0 } else { vec_bytes::<f64>(r.len()) };
-                lc.saturating_add(rc)
-            }
-            _ => 0,
-        };
-        let peak = val_bytes.saturating_add(conv_bytes.saturating_add(out_vec).max(out_buf));
-        let mut sink = scope.pre_reserve("column values", self.rows, peak)?;
-        let col = self.arithmetic_in(op, dtype, &mut sink)?;
-        drop(sink);
-        Ok(col)
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(ArithLayout { pair: *self, op, dtype })?;
+        let funded = plan.fund(scope, "column values", self.rows)?;
+        funded.alloc(tok)
     }
 
     pub(super) fn arithmetic_in(
@@ -369,6 +413,48 @@ impl<'a> Pair<'a> {
 
     pub(super) fn check_comparable(&self) -> Result<()> {
         check_comparable_dtypes(self.left.dtype(), self.right.dtype())
+    }
+
+    pub(super) fn for_each_order(&self, mut emit: impl FnMut(Option<Ordering>)) {
+        let (a, b, n) = (self.left, self.right, self.rows);
+        let (xv, yv) = (&a.validity, &b.validity);
+        let numeric_like = |c: &Column| c.dtype().is_numeric() || matches!(c.data, ColumnValues::Bool(_));
+        with_rows!(self, |li, ri| match (&a.data, &b.data) {
+            (ColumnValues::F64(x), ColumnValues::F64(y)) => {
+                for i in 0..n {
+                    emit((xv.is_valid_in_bounds(li(i)) && yv.is_valid_in_bounds(ri(i))).then(|| x[li(i)].partial_cmp(&y[ri(i)])).flatten());
+                }
+            }
+            (ColumnValues::F32(x), ColumnValues::F32(y)) => {
+                for i in 0..n {
+                    emit((xv.is_valid_in_bounds(li(i)) && yv.is_valid_in_bounds(ri(i))).then(|| x[li(i)].partial_cmp(&y[ri(i)])).flatten());
+                }
+            }
+            (ColumnValues::Str(x), ColumnValues::Str(y)) => {
+                for i in 0..n {
+                    let (p, q) = (li(i), ri(i));
+                    emit((xv.is_valid(p) && yv.is_valid(q)).then(|| unsafe { x.get_unchecked(p).cmp(y.get_unchecked(q)) }));
+                }
+            }
+            (ColumnValues::Datetime(x), ColumnValues::Datetime(y)) => {
+                for i in 0..n {
+                    let (p, q) = (li(i), ri(i));
+                    emit((xv.is_valid_in_bounds(p) && yv.is_valid_in_bounds(q)).then(|| x[p].cmp(&y[q])));
+                }
+            }
+            (ColumnValues::Bool(x), ColumnValues::Bool(y)) => {
+                for i in 0..n {
+                    emit((xv.is_valid(li(i)) && yv.is_valid(ri(i))).then(|| x[li(i)].cmp(&y[ri(i)])));
+                }
+            }
+            _ if numeric_like(a) && numeric_like(b) => match (a.dtype().is_float(), b.dtype().is_float()) {
+                (true, true) => for i in 0..n { emit(a.valid_float_at(li(i)).zip(b.valid_float_at(ri(i))).and_then(|(x, y)| x.partial_cmp(&y))); },
+                (false, false) => for i in 0..n { emit((a.is_valid(li(i)) && b.is_valid(ri(i))).then(|| a.get_i64(li(i)).cmp(&b.get_i64(ri(i))))); },
+                (false, true) => for i in 0..n { emit((a.is_valid(li(i)) && b.is_valid(ri(i))).then(|| cmp_i64_f64(a.get_i64(li(i)), b.get_f64(ri(i)))).flatten()); },
+                (true, false) => for i in 0..n { emit((a.is_valid(li(i)) && b.is_valid(ri(i))).then(|| cmp_i64_f64(b.get_i64(ri(i)), a.get_f64(li(i))).map(Ordering::reverse)).flatten()); },
+            },
+            _ => unreachable!("comparable dtypes checked before for_each_order"),
+        });
     }
 
     /// The exact order of every row pair, mapped to its final representation

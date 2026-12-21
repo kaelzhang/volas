@@ -39,7 +39,7 @@ fn warm_float_resend_allocation_is_independent_of_the_retained_prefix() {
                 (0..rows as i64).map(|i| i * SEC).collect::<Vec<_>>().into(), Tz::Utc,
             )).unwrap()),
         ).unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut forming = FormingBar::from_bars(
             seed, TimeFrame::Day1, AggSpec::new(CombineOp::Sum, []), &mut budget,
         ).unwrap();
@@ -68,7 +68,7 @@ fn warm_float_resend_allocation_is_independent_of_the_retained_prefix() {
 
 #[test]
 fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let spec = AggSpec::new(CombineOp::Replace, std::iter::empty::<(String, CombineOp)>());
     let mut fb = FormingBar::from_bars(
         str_bar(0, "checkpoints"),
@@ -105,7 +105,7 @@ fn incremental_string_fold_refuses_a_checkpoint_reservation_before_publication()
 
 #[test]
 fn admitted_append_and_forming_fold_preserve_state_on_budget_refusal() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let ts: Vec<i64> = (0..128i64).map(|i| i * SEC).collect();
     let xs = vec![1.0; 128];
     let seed = DataFrame::new(

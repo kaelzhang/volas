@@ -5,8 +5,12 @@ use std::cell::Cell;
 use volas_compute::metadata::{BollLine, LinregLine};
 use volas_compute::resume::{KernelPoints, StepOutcome};
 use volas_compute::{Clock, IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::vec_bytes;
+use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
 use volas_core::{MemoryBudget, VolasError};
+
+fn vec_bytes<T>(n: usize) -> u128 {
+    VecLayout::<T>::new(n).exact_bytes().unwrap()
+}
 
 #[derive(Clone, Copy)]
 struct Buffers {
@@ -166,7 +170,7 @@ fn projection_refusal_discards_both_candidate_buffers() {
     const PERIOD: usize = 32;
     let row_bytes = (vec_bytes::<usize>(1) + vec_bytes::<Option<f64>>(1)) as usize;
     let cap = ((2 * PERIOD - 1) * row_bytes) as u64
-        + volas_core::materialization::wide_spill_bytes() as u64;
+        + WideSpillLayout::new().exact_bytes().unwrap() as u64;
     let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
     let mut scope = budget.scope();
     let mut storage = scope.sink("regression projection");

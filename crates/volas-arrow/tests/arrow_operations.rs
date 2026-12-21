@@ -38,7 +38,7 @@ fn import(input: ArrowInput, options: BudgetImportOptions, budget: &mut MemoryBu
 #[test]
 fn chunked_unsigned_membership_preserves_integer_precision_and_missingness() {
     let boundary = 1u64 << 63;
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let targets = Column::f64_with(
         vec![boundary as f64, (boundary + 2048) as f64, (u64::MAX as u128 + 1) as f64, 0.0, f64::NAN],
         Validity::from_valid_iter(5, [true, true, true, false, true]).unwrap(),
@@ -105,7 +105,7 @@ fn numeric_view_retains_the_producer_and_its_debit() {
 #[test]
 fn copied_input_can_release_its_producer_independently() {
     let releases = Arc::new(AtomicUsize::new(0));
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let column = import(producer_input(&releases), BudgetImportOptions { copy: true, ..BORROW }, &mut budget);
     assert_eq!(releases.load(Ordering::Relaxed), 1);
     let ColumnView::I64(values, _) = column.view() else { panic!("expected copied int64") };

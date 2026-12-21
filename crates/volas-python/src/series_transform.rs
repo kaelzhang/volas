@@ -100,14 +100,14 @@ fn replaced_cell(
 ) -> PyResult<Option<Column>> {
     if operand.is_missing_symbol() {
         operand.require_missing_operand_dtype(dtype)?;
-        return Column::na_of(dtype, 1).map(Some).map_err(pyerr);
+        return crate::cell_scalar::na_column(dtype, 1).map(Some);
     }
     if dtype == volas_core::DType::Datetime {
         if let Some(text) = operand.text()? {
             let s = text.to_cow()?;
             return match crate::cell_scalar::parse_datetime_text_eq(&s) {
                 Ok(crate::cell_scalar::DatetimeTextEq::Missing) => {
-                    Column::na_of(DType::Datetime, 1).map(Some).map_err(pyerr)
+                    crate::cell_scalar::na_column(DType::Datetime, 1).map(Some)
                 }
                 Ok(crate::cell_scalar::DatetimeTextEq::Exact(ns)) => {
                     CellScalar::datetime_cell(ns).map(Some)
@@ -127,7 +127,8 @@ fn replaced_cell(
         let text = operand.text()?.expect("a text operand has text");
         return crate::sequence::repeated_str_column_in(text, 1, None, budget).map(Some);
     }
-    operand.comparison(dtype).map(Some)
+    let mut sub = budget.ledger().open_budget();
+    operand.comparison_in(dtype, &mut sub).map(Some)
 }
 
 /// Integral floats and integers match exactly in replacements. Bool keeps its

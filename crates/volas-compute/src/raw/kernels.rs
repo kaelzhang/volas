@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn ema_cascade_final_declines_on_degenerate_shape() {
         let data: Vec<f64> = (0..40).map(|i| 100.0 + i as f64).collect();
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         // S == 0 -> the cascade has no stages.
@@ -606,7 +606,7 @@ mod tests {
         let opt = prop_options();
         let empty = Vec::<f64>::new();
         assert_eq!(sma_prod(&empty, 3, 0).len(), 0);
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         assert_eq!(ewma_with_init_in(&empty, 3, 0.0, &mut ws, 0).unwrap().len(), 0);
@@ -785,7 +785,7 @@ mod tests {
         assert!(values(prod::macd(&col(&[1.0, 2.0]), 2, 5, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
 
         // ema_cascade_in: zero period, and lookback exceeding the input length.
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         assert!(ema_cascade_in::<3>(&[1.0, 2.0], 0, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));

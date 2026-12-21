@@ -208,8 +208,9 @@ impl PyDt {
     fn isocalendar(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
         let series = self.column(py)?;
         let inner = &series.inner;
-        let df = py.detach(|| inner.dt_isocalendar(&mut MemoryBudget::tracked())).map_err(pyerr)?;
-        PyDataFrame::plain(df)
+        let mut budget = MemoryBudget::tracked();
+        let df = py.detach(|| inner.dt_isocalendar(&mut budget)).map_err(pyerr)?;
+        PyDataFrame::plain_in(df, &mut budget)
     }
 
     /// The column-level timezone — always ``'UTC'``: a datetime column holds UTC

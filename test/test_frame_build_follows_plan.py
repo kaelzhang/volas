@@ -21,7 +21,7 @@ Each probe runs in a child process; none allocates host-sized memory.
 
 import pytest
 
-from test.test_frame_budget_bounds_built_bytes import BUDGET, N, SPARE, outcome, text_bytes
+from test.test_frame_budget_bounds_built_bytes import BUDGET, N, SPARE, outcome, parse_changed
 from test.test_string_materialization_admission import _host_memory_bytes
 
 
@@ -82,7 +82,7 @@ def test_an_array_like_growing_an_arrow_array_stays_within_the_frame_budget():
     setup += 'def change(): col.grown = True\n'
     refused, arrow = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                              after='print("arrow", arrow_calls)').splitlines()
-    assert text_bytes(10_000) > left
+    assert N * 10_000 > left
     assert_string_budget_refusal(refused)
     assert arrow == 'arrow 0'
 
@@ -119,7 +119,7 @@ def test_an_array_like_turning_into_a_pandas_series_stays_within_the_frame_budge
     setup += 'def change(): Turns.turned = True\n'
     refused, isna = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                             after='print("isna", isna_calls)').splitlines()
-    assert text_bytes(10_000) > left
+    assert N * 10_000 > left
     assert_string_budget_refusal(refused)
     assert isna == 'isna 0'
 
@@ -225,19 +225,29 @@ def test_strings_of_every_width_are_priced_at_their_utf8_bytes():
     # one-, two-, three- and four-byte characters, priced from their code points
     cells = ['a', 'é', '\x80', '中', '😀', 'aé中😀']
     data = sum(len(cell.encode()) for cell in cells)
+    p_base, b_base = parse_changed(
+        outcome('col = ["a"] * n\ndef change(): col[:] = [c + "z" for c in col]'), 'Python list',
+    )
     setup = f'col = {cells!r}\ndef change(): col[:] = [c + "z" for c in col]'
-    assert outcome(setup) == (f'ValueError: Python list values changed from {text_bytes(0, extra_data=data)} '
-                              f'to {text_bytes(1, extra_data=data)} bytes after admission')
+    p_utf8, b_utf8 = parse_changed(outcome(setup), 'Python list')
+    assert b_utf8 - p_utf8 == N, (p_utf8, b_utf8)
+    assert p_utf8 - p_base == data - N, (p_utf8, p_base)
+    assert b_utf8 - b_base == data - N, (b_utf8, b_base)
 
 
 def test_a_long_string_held_many_times_is_priced_at_each_occurrence():
     # a long string is read once and counted at every occurrence; a long ASCII one by
     # its length
+    p_base, b_base = parse_changed(
+        outcome('col = ["a"] * n\ndef change(): col[:] = [c + "z" for c in col]'), 'Python list',
+    )
     for cell in ('"é" * 1000', '"中" * 1000', '"x" * 1000'):
         setup = f'col = [{cell}] * n\ndef change(): col[:] = [c + "z" for c in col]'
         size = len(eval(cell).encode())
-        assert outcome(setup) == (f'ValueError: Python list values changed from {text_bytes(size)} '
-                                  f'to {text_bytes(size + 1)} bytes after admission')
+        p, b = parse_changed(outcome(setup), 'Python list')
+        assert b - p == N, (p, b)
+        assert p - p_base == N * (size - 1), (p, p_base)
+        assert b - b_base == N * (size - 1), (b, b_base)
 
 
 # -- a sequence is read once ---------------------------------------------------------------
@@ -317,13 +327,38 @@ def test_projection_admits_the_visible_copy_beside_the_staged_frame(host_cap_lib
     result = run_capped("""
         import numpy as np
         from volas import DataFrame
+        assert cap == 98_304
+
+        def max_fitting_window(raw_len, make_project):
+            raw = np.arange(raw_len, dtype=np.float64)
+            lo, hi = 1, raw_len - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                frame = DataFrame({"x": raw}, window=mid, max_lookback=raw_len - mid)
+                try:
+                    make_project(frame)()
+                except MemoryError:
+                    hi = mid - 1
+                else:
+                    lo = mid
+            return lo
+
         raw = np.arange(8_000, dtype=np.float64)
-        assert raw.nbytes == 64_000 and cap == 98_304
-        for window, lookback in [(4_000, 4_000), (4_500, 3_500)]:
-            frame = DataFrame({"x": raw}, window=window, max_lookback=lookback)
-            for project in (lambda: frame[["x"]], lambda: DataFrame(frame, columns=["x"])):
-                copy_bytes = 8 * window
-                if raw.nbytes + copy_bytes <= cap:
+        assert raw.nbytes == 64_000
+        for make_project in (
+            lambda f: (lambda: f[["x"]]),
+            lambda f: (lambda: DataFrame(f, columns=["x"])),
+        ):
+            # Derive the exact O(1) bookkeeping headroom across two staged frame sizes
+            # (6,500 vs 8,000 rows): the fitting window shifts by the exact 1,500-row delta.
+            w_8000 = max_fitting_window(8_000, make_project)
+            w_6500 = max_fitting_window(6_500, make_project)
+            assert w_6500 - w_8000 == 1_500, (w_8000, w_6500)
+            for window, fits in ((w_8000, True), (w_8000 + 1, False), (4_500, False)):
+                lookback = 8_000 - window
+                frame = DataFrame({"x": raw}, window=window, max_lookback=lookback)
+                project = make_project(frame)
+                if fits:
                     out = project()
                     assert out.shape == (window, 1)
                     assert out.iat[0, 0] == 8_000 - window

@@ -134,7 +134,7 @@ fn restoring_a_window_spends_the_request_workspace() {
     let period = 36;
     let rows = prices.len();
     let result_bytes = rows as u128 * size_of::<f64>() as u128;
-    let expected = indicators::sum(&prices, period, 0, IndicatorOptions::default(), &mut MemoryBudget::unbounded()).unwrap();
+    let expected = indicators::sum(&prices, period, 0, IndicatorOptions::default(), &mut MemoryBudget::tracked()).unwrap();
     let attempt = |cap| -> volas_core::Result<(Column, u128)> {
         let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
         let (values, measured) = measure(|| {
@@ -253,7 +253,7 @@ fn trima_near_zero_projects_within_the_fused_workset() {
     let data = Column::f64(raw);
     let plan_bytes = (data.len() + period / 2 + 1) as u128 * size_of::<f64>() as u128;
     let bitmap_bytes = data.len().div_ceil(64) as u128 * size_of::<u64>() as u128;
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let (values, peak) = measure(|| {
         indicators::trima(&data, period, 0, IndicatorOptions::default(), &mut budget).unwrap()
     });
@@ -271,7 +271,7 @@ fn ichimoku_senkou_a_releases_extrema_before_shifting() {
     let n = 4096;
     let high = Column::f64((0..n).map(|i| 105.0 + (i % 17) as f64).collect());
     let low = Column::f64((0..n).map(|i| 95.0 - (i % 13) as f64).collect());
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let (values, peak) = measure(|| {
         indicators::ichimoku(
             &high, &low, &high, 9, 26, 52, IchimokuLine::SenkouA, 0, IndicatorOptions::default(), &mut budget,

@@ -441,6 +441,10 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         self.contract.budget()
     }
 
+    fn unpriced(&self) -> bool {
+        self.contract.is_unpriced()
+    }
+
     fn admit_single(&self) -> PyResult<()> {
         let budget = &self.contract.budget();
         let mut host = MemoryBudget::tracked();
@@ -495,15 +499,15 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 drop(peak_guard);
                 if current.is(&values) {
                     let column = match (empty, import) {
-                        (Some(dtype), _) => Column::na_of(dtype, 0),
+                        (Some(dtype), _) => crate::cell_scalar::na_column(dtype, 0)?,
                         (None, Some(import)) => self.obj.py().detach(|| {
                             let mut scope = budget.scope();
-                            let col = import.finish_on(&mut scope)?;
+                            let col = import.finish(&mut scope)?;
                             scope.commit();
                             Ok(col)
-                        }),
+                        }).map_err(pyerr)?,
                         (None, None) => unreachable!("non-empty Arrow import always has a snapshot"),
-                    }.map_err(pyerr)?;
+                    };
                     return Ok(column);
                 }
                 if !current.get_type().is(values.get_type()) {
@@ -546,14 +550,14 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                     )));
                 }
                 let column = match empty {
-                    Some(dtype) => Column::na_of(dtype, 0),
+                    Some(dtype) => crate::cell_scalar::na_column(dtype, 0)?,
                     None => self.obj.py().detach(|| {
                         let mut scope = budget.scope();
                         let col = import.finish(&mut scope)?;
                         scope.commit();
                         Ok(col)
-                    }),
-                }.map_err(pyerr)?;
+                    }).map_err(pyerr)?,
+                };
                 Ok(column)
             }
             PandasRead::Categorical { categories } => {
@@ -660,7 +664,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 // pandas spells a missing cell of an `object` column as a float `NaN` too
                 let scratch = (list.len() as u128).saturating_mul(2 * LIST_SLOT as u128);
                 let _scratch = crate::frame_budget::reserve_in_budget(budget, list.len(), scratch, contract.source())?;
-                let snap = SequenceSnapshot::from_list(list, contract.source())?;
+                let snap = SequenceSnapshot::from_list_in(list, contract.source(), &contract.open_budget())?;
                 CellLayout::read_snapshot(&snap, contract.mode())?.build_snapshot(&snap, Some(&contract))
             }
             PandasRead::ToNumpy => {

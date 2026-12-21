@@ -6,9 +6,9 @@ mod support;
 use support::forming_bar::{capture_batch, restore_raw_period};
 use support::{assert_reclaimed, capped_budget, tracked_budget};
 
-use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes};
+use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout};
 use volas_core::{Column, DataFrame, Index, IndexKind, Tz, VolasError};
-use volas_time::{CombineOp, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
+use volas_time::{CombineOp, AggSpec, Cumulator, FoldOutcome, FormingBar, FormingEdit, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;
 const MIN: i64 = 60 * SEC;
@@ -264,7 +264,9 @@ fn detached_last_and_frame_hold_their_capacity_until_the_last_view() {
     let full_view = full.columns()[0].clone();
     drop((last, second, full, cumulator));
     assert!(
-        handle.committed() >= utf8_buffer_bytes(1, 4096) + utf8_buffer_bytes(2, 5120 + 4096)
+        handle.committed()
+            >= Utf8BufferLayout::new(1, 4096).exact_bytes().unwrap()
+                + Utf8BufferLayout::new(2, 5120 + 4096).exact_bytes().unwrap()
     );
     assert_eq!(last_view.str_at(0).unwrap().len(), 4096);
     assert_eq!(full_view.str_at(0).unwrap().len(), 5120);
@@ -289,7 +291,7 @@ fn returned_forming_row_keeps_storage_after_its_period_rolls_over() {
     let rolled = forming.rollover(&str_bars(&[MIN], vec!["new".into()]), 0, &mut budget).unwrap();
     assert_eq!(rolled.columns()[0].str_at(0), Some("new"));
     drop((rolled, forming));
-    assert!(handle.committed() >= utf8_buffer_bytes(1, 4096));
+    assert!(handle.committed() >= Utf8BufferLayout::new(1, 4096).exact_bytes().unwrap());
     assert_eq!(view.str_at(0).unwrap().len(), 4096);
     drop(view);
     assert_reclaimed(&handle, 1);
@@ -348,7 +350,7 @@ fn foreign_budget_refusal_preserves_source_and_retry_uses_the_serving_budget() {
     let (foreign_handle, mut foreign) = tracked_budget();
     let row = forming.rollover(&str_bars(&[5 * MIN], vec!["next".into()]), 0, &mut foreign).unwrap();
     assert_eq!(row.columns()[0].str_at(0), Some("next"));
-    assert!(source_handle.committed() >= utf8_buffer_bytes(1, 12_288));
+    assert!(source_handle.committed() >= Utf8BufferLayout::new(1, 12_288).exact_bytes().unwrap());
     assert!(foreign_handle.committed() > 0);
     drop((forming, old_view, row));
     assert_reclaimed(&source_handle, 1);
@@ -366,7 +368,8 @@ fn cumulator_snapshot_enforces_exact_buffer_layout_lower_bound() {
     ).unwrap();
     drop(source);
 
-    let min_snapshot = buffer_bytes::<i64>(2) + utf8_buffer_bytes(2, 4096);
+    let min_snapshot = BufferLayout::<i64>::new(2).exact_bytes().unwrap()
+        + Utf8BufferLayout::new(2, 4096).exact_bytes().unwrap();
     let (short_handle, mut short) = capped_budget((min_snapshot - 1) as u64);
     assert!(matches!(cumulator.frame(&mut short), Err(VolasError::Memory(_))));
     assert_eq!(short_handle.committed(), 0);
@@ -397,10 +400,11 @@ fn forming_bar_try_clone_admits_checkpoint_and_multi_row_rollover_admits_seed() 
     let (foreign_handle, mut foreign) = tracked_budget();
     let cloned = fb.try_clone(&mut foreign).unwrap();
     let foreign_committed = foreign_handle.committed();
-    assert!(foreign_committed >= utf8_buffer_bytes(1, 4096) + 8192);
+    let utf8_min = Utf8BufferLayout::new(1, 4096).exact_bytes().unwrap() + 8192;
+    assert!(foreign_committed >= utf8_min);
     drop(cloned);
     // V-01 owner co-ownership: foreign keeps the shared-owner debits while `fb` is live.
-    assert!(foreign_handle.committed() >= utf8_buffer_bytes(1, 4096) + 8192);
+    assert!(foreign_handle.committed() >= utf8_min);
     assert!(foreign_handle.committed() <= foreign_committed);
     drop(fb);
     assert_reclaimed(&foreign_handle, 1);
@@ -488,4 +492,153 @@ fn held_pre_reserve_single_funds_cumulation_and_checkpoint_advance_without_leak(
     assert!(matches!(outcome, FoldOutcome::Updated { replaced_last_fine: false, .. }));
     drop((outcome, fb_exact));
     assert_reclaimed(&adv_exact_handle, 1);
+}
+
+#[test]
+fn forming_bar_type_empty_display_uses_caller_budget() {
+    let empty_raw = DataFrame::new(
+        vec!["n".into()],
+        vec![Column::i64(Vec::new())],
+        Some(Index::new(None, IndexKind::Datetime(Vec::new().into(), Tz::Utc)).unwrap()),
+    )
+    .unwrap();
+    let spec = AggSpec::new(CombineOp::Count, []);
+    let (_, mut setup) = tracked_budget();
+    let cum = Cumulator::from_frame_in_budget(&empty_raw, TimeFrame::Min5, spec, &mut setup).unwrap();
+    let forming = cum.forming_bar().unwrap();
+
+    // Under a 0-byte caller budget, retyping an empty display must fail closed instead of
+    // silently minting a private budget (V-07).
+    let mut display = empty_raw.clone();
+    let (tight_handle, mut tight) = capped_budget(0);
+    assert!(matches!(
+        forming.type_empty_display(&mut display, &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight_handle.committed(), 0);
+
+    // Under a tracked caller budget, retyping succeeds and charges the caller's ledger.
+    let (handle, mut budget) = tracked_budget();
+    forming.type_empty_display(&mut display, &mut budget).unwrap();
+    assert!(handle.report().peak_committed_bytes > 0);
+    drop(display);
+    assert_eq!(handle.committed(), 0);
+}
+
+#[test]
+fn shared_ledger_second_budget_cannot_steal_headroom_between_admission_and_execution() {
+    let payload_len = 65_536;
+    let spec = AggSpec::new(CombineOp::Replace, []);
+    let make_bar = |ts: i64, vol: i64, txt: String| {
+        DataFrame::new(
+            vec!["vol".into(), "txt".into()],
+            vec![Column::i64(vec![vol]), Column::str(vec![txt])],
+            Some(Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap()),
+        )
+        .unwrap()
+    };
+
+    let make_seed = || make_bar(0, 1, String::new());
+    let next_period = make_bar(5 * MIN, 2, "a".repeat(payload_len));
+    let same_period = make_bar(SEC, 3, "b".repeat(payload_len));
+
+    // 1. New-period stage_append (OwnSliceLayout + RunningAggregateLayout in one FundedPlan):
+    //    check_integer fires after column 0 ("vol") and before column 1 ("txt") and checkpoint seed.
+    let (probe_handle, mut probe_budget) = tracked_budget();
+    let mut probe_fb =
+        FormingBar::from_bars(make_seed(), TimeFrame::Min5, spec.clone(), &mut probe_budget)
+            .unwrap();
+    probe_handle.reset_peak();
+    probe_fb
+        .prepare(
+            FormingEdit::Append { fine: &next_period, tz: &Tz::Utc, index_name: None },
+            |_, _| Ok(()),
+            &mut probe_budget,
+        )
+        .unwrap()
+        .land();
+    let stage_peak = probe_handle.report().peak_committed_bytes;
+    drop(probe_fb);
+    assert_reclaimed(&probe_handle, 1);
+
+    let (shared_handle, mut budget_a) = capped_budget(stage_peak as u64);
+    let mut budget_b = shared_handle.open_budget();
+    let mut fb =
+        FormingBar::from_bars(make_seed(), TimeFrame::Min5, spec.clone(), &mut budget_a).unwrap();
+    let mut interleaved = false;
+    let transition = fb
+        .prepare(
+            FormingEdit::Append { fine: &next_period, tz: &Tz::Utc, index_name: None },
+            |name, _| {
+                if name == "vol" {
+                    interleaved = true;
+                    let mut scope = budget_b.scope();
+                    let stolen = scope.sink("competing budget").reserve(1, payload_len as u128);
+                    assert!(
+                        matches!(stolen, Err(VolasError::Memory(_))),
+                        "second budget on shared ledger must not steal funded headroom before execution"
+                    );
+                }
+                Ok(())
+            },
+            &mut budget_a,
+        )
+        .expect("stage_append must spend its funded plan without losing headroom");
+    assert!(interleaved, "check_integer callback must execute mid-operation");
+    transition.land();
+    assert_eq!(fb.bars().unwrap().column("txt").unwrap().str_at(0).unwrap().len(), payload_len);
+    drop(fb);
+    assert_reclaimed(&shared_handle, 1);
+
+    // 2. Same-period CheckpointFold::advance (fund_with_holds -> utf8_cells_hold -> fund_with_holds):
+    //    check_integer fires after build_branch_in and before ChangedCellsLayout allocates the UTF-8 cell.
+    let (adv_probe_handle, mut adv_probe_budget) = tracked_budget();
+    let mut adv_probe_fb =
+        FormingBar::from_bars(make_seed(), TimeFrame::Min5, spec.clone(), &mut adv_probe_budget)
+            .unwrap();
+    adv_probe_handle.reset_peak();
+    adv_probe_fb
+        .prepare(
+            FormingEdit::Append { fine: &same_period, tz: &Tz::Utc, index_name: None },
+            |_, _| Ok(()),
+            &mut adv_probe_budget,
+        )
+        .unwrap()
+        .land();
+    let advance_peak = adv_probe_handle.report().peak_committed_bytes;
+    drop(adv_probe_fb);
+    assert_reclaimed(&adv_probe_handle, 1);
+
+    let (adv_shared_handle, mut adv_budget_a) = capped_budget(advance_peak as u64);
+    let mut adv_budget_b = adv_shared_handle.open_budget();
+    let mut adv_fb =
+        FormingBar::from_bars(make_seed(), TimeFrame::Min5, spec, &mut adv_budget_a).unwrap();
+    let mut adv_interleaved = false;
+    let adv_transition = adv_fb
+        .prepare(
+            FormingEdit::Append { fine: &same_period, tz: &Tz::Utc, index_name: None },
+            |name, _| {
+                if name == "vol" {
+                    adv_interleaved = true;
+                    let mut scope = adv_budget_b.scope();
+                    let stolen = scope.sink("competing budget").reserve(1, payload_len as u128);
+                    assert!(
+                        matches!(stolen, Err(VolasError::Memory(_))),
+                        "second budget on shared ledger must not steal held UTF-8 cell headroom"
+                    );
+                }
+                Ok(())
+            },
+            &mut adv_budget_a,
+        )
+        .expect("CheckpointFold::advance must retain its held capability across phases");
+    assert!(adv_interleaved, "check_integer callback must execute mid-advance");
+    adv_transition.land();
+    assert_eq!(adv_fb.bars().unwrap().height(), 2);
+    assert_eq!(
+        adv_fb.bars().unwrap().column("txt").unwrap().str_at(1).unwrap().len(),
+        payload_len
+    );
+    drop(adv_fb);
+    assert_reclaimed(&adv_shared_handle, 1);
 }

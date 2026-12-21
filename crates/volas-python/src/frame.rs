@@ -15,7 +15,7 @@ use volas_core::{
 use volas_directive::live::{LiveFrame, VisRow, VisibleView};
 
 use crate::cell_scalar::{scalar_to_column, CellScalar};
-use crate::coerce::pyany_to_column;
+use crate::coerce::pyany_to_column_named_in;
 use crate::convert::borrowed;
 use crate::errors::{pyerr, service_pyerr};
 use crate::frame_index::Labels;
@@ -37,9 +37,14 @@ pub(crate) fn cells(df: &DataFrame, cols: Vec<Column>) -> PyResult<PyDataFrame> 
 pub(crate) fn cells_admitted(
     df: &DataFrame,
     cols: volas_core::AdmittedVec<Column>,
+    budget: &mut MemoryBudget,
 ) -> PyResult<PyDataFrame> {
-    let inner = df.same_schema_admitted(cols, df.index().clone()).map_err(pyerr)?;
-    PyDataFrame::plain(inner)
+    let mut scope = budget.scope();
+    let inner = df
+        .same_schema_admitted(cols, df.index().clone(), &mut scope)
+        .map_err(pyerr)?;
+    scope.commit();
+    PyDataFrame::plain_in(inner, budget)
 }
 
 /// A frame's values as a reader may see them: fresh (no cached directive column waits
@@ -231,6 +236,12 @@ pub struct PyDataFrame {
 }
 
 impl PyDataFrame {
+    /// Wrap a core frame as a plain (non-cumulating) DataFrame on the caller's budget.
+    pub(crate) fn plain_in(inner: DataFrame, budget: &mut MemoryBudget) -> PyResult<Self> {
+        let live = LiveFrame::new_in_budget(inner, budget).map_err(service_pyerr)?;
+        Ok(Self::from_live(live))
+    }
+
     /// Wrap a core frame as a plain (non-cumulating) DataFrame — `LiveFrame::new`
     /// enforces directive-identity uniqueness so no entry point can return a frame
     /// with conflicting column identities.
@@ -303,24 +314,46 @@ impl PyDataFrame {
                 ));
             }
             require_aligned(df.index(), odf.index())?;
-            crate::frame_transform::apply_column_op(
-                df,
-                "compared frame bytes",
-                &mut budget,
-                |_, c| volas_core::materialization::buffer_bytes::<bool>(c.len()),
-                |pos, a, _| a.compare(&odf.columns()[pos], op).map_err(pyerr),
-            )
+            let mut cols = {
+                let mut scope = budget.scope();
+                let mut sink = scope.sink("compared frame bytes");
+                let cols = sink.vec::<Column>(df.width()).map_err(pyerr)?;
+                drop(sink);
+                scope.commit();
+                cols
+            };
+            for (pos, a) in df.columns().iter().enumerate() {
+                let col = a
+                    .compare_in_budget(volas_core::Operand::from(&odf.columns()[pos]), op, &mut budget)
+                    .map_err(pyerr)?;
+                let mut scope = budget.scope();
+                let mut sink = scope.sink("compared frame bytes");
+                cols.try_push(col, &mut sink).map_err(pyerr)?;
+                drop(sink);
+                scope.commit();
+            }
+            cells_admitted(df, cols, &mut budget)
         } else {
             // a scalar is broadcast and typed per column; a column whose dtype the
             // scalar cannot match is a TypeError (no silent all-False mask).
             let scalar = CellScalar::of(other)?;
-            crate::frame_transform::apply_column_op(
-                df,
-                "compared frame bytes",
-                &mut budget,
-                |_, c| volas_core::materialization::buffer_bytes::<bool>(c.len()),
-                |_, c, _| scalar.compare_column(c, op),
-            )
+            let mut cols = {
+                let mut scope = budget.scope();
+                let mut sink = scope.sink("compared frame bytes");
+                let cols = sink.vec::<Column>(df.width()).map_err(pyerr)?;
+                drop(sink);
+                scope.commit();
+                cols
+            };
+            for c in df.columns() {
+                let col = scalar.compare_column_in(c, op, &mut budget)?;
+                let mut scope = budget.scope();
+                let mut sink = scope.sink("compared frame bytes");
+                cols.try_push(col, &mut sink).map_err(pyerr)?;
+                drop(sink);
+                scope.commit();
+            }
+            cells_admitted(df, cols, &mut budget)
         }
     }
 
@@ -384,32 +417,29 @@ impl PyDataFrame {
         }
         let conditions = cond_df.columns();
         let fill = other.map(FillScalar::of_frame).transpose()?.flatten();
-        let selections = || base.columns().iter().zip(conditions).map(|(col, condition)| {
-            let keep = volas_core::column::selection::Keep::Condition {
-                values: condition,
-                keep_on_true: is_where,
-            };
-            let replacement = fill.as_ref().filter(|_| needs_replacement(condition, is_where));
-            (col, keep, replacement)
-        });
-        let mut total_bytes = volas_core::materialization::vec_bytes::<Column>(base.width());
-        for (col, keep, fill) in selections() {
-            total_bytes = total_bytes.saturating_add(select_output_bytes(col, keep, fill)?);
-        }
-        let mut scope = budget.scope();
-        let cols = {
-            let mut sink = scope
-                .pre_reserve("masked frame bytes", base.height(), total_bytes)
-                .map_err(pyerr)?;
-            let mut cols = sink.vec::<Column>(base.width()).map_err(pyerr)?;
-            for (col, keep, fill) in selections() {
-                let selected = select_in_sink(col, keep, fill, &mut sink)?;
-                cols.try_push(selected, &mut sink).map_err(pyerr)?;
-            }
-            cols
-        };
-        scope.commit();
-        cells_admitted(base, cols)
+        crate::frame_transform::try_apply_column_op(
+            base,
+            "masked frame bytes",
+            &mut budget,
+            |pos, col| {
+                let condition = &conditions[pos];
+                let keep = volas_core::column::selection::Keep::Condition {
+                    values: condition,
+                    keep_on_true: is_where,
+                };
+                let replacement = fill.as_ref().filter(|_| needs_replacement(condition, is_where));
+                select_output_bytes(col, keep, replacement)
+            },
+            |pos, col, sink| {
+                let condition = &conditions[pos];
+                let keep = volas_core::column::selection::Keep::Condition {
+                    values: condition,
+                    keep_on_true: is_where,
+                };
+                let replacement = fill.as_ref().filter(|_| needs_replacement(condition, is_where));
+                select_in_sink(col, keep, replacement, sink)
+            },
+        )
     }
 
     /// THE cell write path — every positional, label and mask write (`iloc` / `loc` /
@@ -504,7 +534,9 @@ impl PyDataFrame {
                     "df[mask] = v: `mask` columns must match the frame's columns by name",
                 ));
             }
-            cview.select(frame.names()).map_err(pyerr)?
+            cview
+                .project_in_budget(frame.names(), 0, cview.height(), &mut budget)
+                .map_err(pyerr)?
         };
         self.meta().labels().index_in(&mut budget)?.require_aligned(cond_df.index()).map_err(pyerr)?;
         if let Some(cc) = cond_df.columns().iter().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {
@@ -563,7 +595,10 @@ impl PyDataFrame {
             df,
             "missing-mask frame bytes",
             &mut budget,
-            |_, c| volas_core::materialization::buffer_bytes::<bool>(c.len()),
+            |_, c| {
+                use volas_core::materialization::{AllocLayout, BufferLayout};
+                BufferLayout::<bool>::new(c.len()).exact_bytes().unwrap_or(u128::MAX)
+            },
             |_, c, sink| {
                 c.unary_in(volas_core::UnaryOp::NaMask { present: !want_na }, sink)
                     .map_err(pyerr)
@@ -625,7 +660,12 @@ impl PyDataFrame {
             names.push(name.clone());
         }
         for (key, v) in extras {
-            cols.push(pyany_to_column(&pyo3::types::PyList::new(dict.py(), [v])?.into_any(), None)?);
+            cols.push(pyany_to_column_named_in(
+                &pyo3::types::PyList::new(dict.py(), [v])?.into_any(),
+                None,
+                None,
+                &mut MemoryBudget::tracked(),
+            )?);
             names.push(key);
         }
         // The one-row index. A RangeIndex auto-extends (None → a fresh range of len 1).

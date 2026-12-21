@@ -5,7 +5,7 @@
 use std::ops::Div;
 
 use super::{validate_alpha, validate_pair};
-use crate::missing::{KernelRow, ObservationPlan, is_nan};
+use crate::missing::{KernelRow, is_nan};
 use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use crate::Clock;
 use volas_numeric::exact::{Center, Compensated, StepWeights};
@@ -549,12 +549,12 @@ impl EwmMetric {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate(
-    x: &[f64], y: &[f64], rows: &ObservationPlan,
+    x: &[f64], y: &[f64], row_class: impl Fn(usize) -> KernelRow,
     alpha: f64, adjust: bool, clock: Clock, minimum: usize, metric: EwmMetric,
-    out: &mut [f64], validity: &mut volas_core::AdmittedValidityBuilder<'_, '_>,
+    out: &mut [f64], mut push_valid: impl FnMut(bool),
 ) -> volas_core::Result<()> {
     let paired = metric.paired();
-    let finite = (0..x.len()).find(|&row| match rows.row(row) {
+    let finite = (0..x.len()).find(|&row| match row_class(row) {
         KernelRow::Gap => false,
         KernelRow::NaN => true,
         KernelRow::Value => matches!(
@@ -576,7 +576,7 @@ pub(super) fn evaluate(
     let mut special = f64::NAN;
     let mut poisoned = false;
     for (row, slot) in out.iter_mut().enumerate() {
-        let class = rows.row(row);
+        let class = row_class(row);
         if class != KernelRow::Gap {
             count += 1;
         }
@@ -600,7 +600,7 @@ pub(super) fn evaluate(
         }
         let result = super::classify::float_special(count, false, has_nan, options, mathematical)?;
         if let Some(Some(value)) = result { *slot = value; }
-        validity.push(result != Some(None))?;
+        push_valid(result != Some(None));
     }
     Ok(())
 }

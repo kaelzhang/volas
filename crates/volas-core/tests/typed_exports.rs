@@ -21,7 +21,7 @@ fn typed_exports_dispatch_all_types_without_allocating_or_changing_validity() {
     for col in [Column::f64(vec![1., 2.]), Column::f32(vec![1., 2.]),
         Column::i64_from_options([Some(1), None]), Column::i32(vec![1, 2]),
         Column::bool_from_options([None, Some(true)]),
-        Column::str_from_options([Some("x".into()), None]), Column::datetime_with(vec![1, 0], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap()] {
+        Column::str_from_options_in_budget([Some("x".into()), None], &mut volas_core::MemoryBudget::tracked()).unwrap(), Column::datetime_with(vec![1, 0], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap()] {
         let expected = col.clone();
         let (moved, calls, bytes) = measure(|| col.into_export(Adopt));
         assert_eq!((calls, bytes), (0, 0));
@@ -36,7 +36,7 @@ fn column_admission_keeps_values_and_builds_the_matching_positional_index() {
     let series = Series::from_column(Some("x".into()), col).unwrap();
     assert_eq!(series.name(), Some("x"));
     assert_eq!(series.data().as_f64().unwrap().as_ptr(), pointer);
-    assert_eq!(series.index().to_i64_labels().unwrap(), [0, 1]);
+    assert_eq!(series.index().to_i64_labels_in(&mut volas_core::MemoryBudget::tracked().scope().sink("test")).unwrap().as_slice(), &[0, 1]);
     assert!(Series::from_column(None, Column::i64(vec![])).unwrap().is_empty());
     assert!(Index::positional(usize::MAX).is_err());
     assert!(DataFrame::from_columns(vec!["x".into()], vec![Column::i64(vec![1])], 2).is_err());

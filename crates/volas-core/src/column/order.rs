@@ -43,12 +43,6 @@ impl Column {
         self.len() - self.null_count()
     }
 
-    /// Number of distinct present values (pandas `nunique`, `dropna=True`).
-    #[doc(hidden)]
-    pub fn nunique(&self) -> Result<usize> {
-        self.nunique_in_budget(&mut crate::MemoryBudget::unbounded())
-    }
-
     /// Number of distinct present values bounded by `budget`.
     #[doc(hidden)]
     pub fn nunique_in_budget(&self, budget: &mut MemoryBudget) -> Result<usize> {
@@ -57,14 +51,6 @@ impl Column {
             .iter()
             .filter(|(_, _, na)| !na)
             .count())
-    }
-
-    /// First-appearance index of each distinct value (pandas `unique` order),
-    /// **including one missing slot** if the column has any NA — so `take`ing these
-    /// indices yields the distinct values with a single `NA` where present.
-    #[doc(hidden)]
-    pub fn unique_indices(&self) -> Result<Vec<usize>> {
-        self.unique_indices_in_budget(&mut crate::MemoryBudget::unbounded())
     }
 
     /// First-appearance indices bounded by `budget`.
@@ -281,12 +267,6 @@ impl Column {
         }
     }
 
-    /// Stably order positions with independently placed NA and NaN groups.
-    #[doc(hidden)]
-    pub fn argsort(&self, options: SortOptions) -> Result<Vec<usize>> {
-        self.argsort_in_budget(options, &mut crate::MemoryBudget::unbounded())
-    }
-
     /// Stable sort positions admitted against `budget`.
     #[doc(hidden)]
     pub fn argsort_in_budget(
@@ -343,10 +323,13 @@ impl Column {
     #[doc(hidden)]
     pub fn top_positions(&self, n: usize, smallest: bool) -> Result<Vec<usize>> {
         self.require_numeric()?;
-        let mut positions = self.argsort(SortOptions {
-            ascending: smallest,
-            ..SortOptions::default()
-        })?;
+        let mut positions = self.argsort_in_budget(
+            SortOptions {
+                ascending: smallest,
+                ..SortOptions::default()
+            },
+            &mut MemoryBudget::tracked(),
+        )?;
         positions.retain(|&i| {
             self.is_valid_in_bounds(i) && !self.valid_float_at(i).is_some_and(f64::is_nan)
         });
@@ -417,9 +400,28 @@ impl Column {
         pct: bool,
         scope: &mut crate::BudgetScope<'_>,
     ) -> Result<Column> {
+        use crate::materialization::{AllocLayout, AllocPlan};
         let peak = self.unary_peak_bytes(UnaryOp::Rank { method, ascending, pct })?;
-        let mut sink = scope.pre_reserve("rank values", self.len(), peak)?;
-        self.rank_kernel_in(method, ascending, pct, &mut sink)
+        struct RankLayout<'a> {
+            col: &'a Column,
+            method: stats::RankMethod,
+            ascending: bool,
+            pct: bool,
+            peak: u128,
+        }
+        impl AllocLayout for RankLayout<'_> {
+            type Output = Column;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.peak)
+            }
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+                self.col.rank_kernel_in(self.method, self.ascending, self.pct, sink)
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(RankLayout { col: self, method, ascending, pct, peak })?;
+        let funded = plan.fund(scope, "rank values", self.len())?;
+        funded.alloc(tok)
     }
 
     /// Equality for change detection: present floats must have identical bits
@@ -596,7 +598,7 @@ mod tests_order_admission {
             Validity::from_valid_iter(6, [true, true, false, true, true, false]).unwrap(),
         )
         .unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let first = col
             .duplicated(DuplicateKeep::First, &mut budget)
             .unwrap();

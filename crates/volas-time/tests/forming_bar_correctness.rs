@@ -43,7 +43,7 @@ fn fold_bar_overflow_preserves_state_and_budget() {
 #[test]
 fn unseeded_forming_bar_does_not_panic_on_empty_seed_paths() {
     let empty = empty_utc_frame(vec!["close"], vec![Column::f64(vec![])]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let seed = utc_bar(0, vec!["close"], vec![Column::f64(vec![1.0])]);
     let mut fb = FormingBar::from_bars(seed, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget).unwrap();
     fb.follow(None, None, None, &mut budget).unwrap();
@@ -62,7 +62,7 @@ fn follow_rejects_non_i64_count_display_dtype() {
     let spec = AggSpec::new(CombineOp::Count, []);
     let bar1 = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let bar2 = utc_bar(60, vec!["c"], vec![Column::i64(vec![20])]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     // 2-bar open period: changing count display column to F64 must fail with DType.
     let mut fb2 = FormingBar::seeded(TimeFrame::Min5, spec.clone(), &bar1, &mut budget).unwrap();
@@ -94,7 +94,7 @@ fn empty_fold_keeps_the_target_and_empty_resampling_uses_display_dtype() {
     let spec = AggSpec::new(CombineOp::Count, []);
     let seed = utc_bar(0, vec!["c"], vec![Column::i64(vec![1])]);
     let empty = empty_utc_frame(vec!["c"], vec![Column::f32(vec![])]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut fb = FormingBar::seeded(TimeFrame::Min5, spec, &seed, &mut budget).unwrap();
     let empty_fine = empty_utc_frame(vec!["c"], vec![Column::i64(vec![])]);
     let next = fb.prepare(

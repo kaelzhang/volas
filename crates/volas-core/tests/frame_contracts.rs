@@ -10,7 +10,7 @@ use volas_core::{
 fn replacing_a_dtype_binds_the_next_write_to_the_new_column() {
     let mut frame = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0, 2.0])], None).unwrap();
     let original = frame.try_clone().unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     frame.set_column_in_budget("x", Column::i32(vec![1, 2]), &mut budget).unwrap();
     let writes = [CellWrite { col: 0, rows: vec![1], values: Column::i64(vec![9]) }];
     frame.stage_cell_writes(&writes, &mut budget).unwrap().land();
@@ -21,7 +21,7 @@ fn replacing_a_dtype_binds_the_next_write_to_the_new_column() {
 #[test]
 fn explicit_and_lossless_casts_share_exact_numeric_and_missing_facts() {
     let source = Column::f64_with(vec![0.0, f64::NAN, 1.25], volas_core::Validity::from_valid_iter(3, [false, true, true]).unwrap()).unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let explicit = source.astype_in_budget(CastTarget::DType(DType::F32), &mut budget).unwrap();
     let lossless = source.convert_lossless(DType::F32, &mut budget).unwrap();
     assert!(explicit.equals(&lossless));
@@ -64,7 +64,7 @@ fn a_failing_late_write_preserves_the_frame_its_view_and_its_budget() {
 
 #[test]
 fn membership_never_matches_a_rounded_candidate() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let source = Column::f32(vec![(1 << 24) as f32, ((1 << 24) + 2) as f32]);
     let probes = [MembershipValue::Scalar(Scalar::I64((1 << 24) + 1)),
         MembershipValue::Scalar(Scalar::I64((1 << 24) + 2))];
@@ -130,15 +130,15 @@ fn records_round_trip_float_bits_validity_text_and_label_kinds() {
     let f64_cells = Column::f64_with(vec![f64::from_bits(0x7ff8_0000_0000_0042), 0.0, -0.0], volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
     let source = DataFrame::new(
         vec!["floats".into(), "text".into()],
-        vec![f64_cells, Column::str_from_options([Some("β".into()), Some("".into()), None])],
+        vec![f64_cells, Column::str_from_options_in_budget([Some("β".into()), Some("".into()), None], &mut MemoryBudget::tracked()).unwrap()],
         Some(Index::integer_range(Some("step".into()), 9, -2, 3).unwrap()),
     ).unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("test record");
     let mut bytes = workspace.vec(0).unwrap();
     source.encode_record(&mut bytes, &mut workspace).unwrap();
-    let mut decode_budget = MemoryBudget::unbounded();
+    let mut decode_budget = MemoryBudget::tracked();
     let recovered = DataFrame::decode_record(bytes.as_slice(), &mut decode_budget).unwrap();
     assert!(source.equals(&recovered));
     assert_eq!(recovered.index().range_parameters(), Some((9, -2, 3)));
@@ -161,7 +161,7 @@ fn records_round_trip_float_bits_validity_text_and_label_kinds() {
 
 #[test]
 fn truncated_trailing_and_invalid_text_records_rollback() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut workspace = scope.sink("test record");
     let mut record = workspace.vec(0).unwrap();

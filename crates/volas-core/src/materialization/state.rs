@@ -1,6 +1,7 @@
 //! Capacity ledger and unified strong-only reference-counted storage.
 
-use std::alloc::{alloc, Layout};
+use std::alloc::{alloc, dealloc, Layout};
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
@@ -42,20 +43,35 @@ struct CapacityCounters {
 pub(super) struct Capacity {
     limit: u64,
     cap_source: CapSource,
-    budget_ledger: bool,
     counters: StateLock<CapacityCounters>,
     spill: SpillSlot,
+    live_handles: AtomicUsize,
 }
 
 impl Capacity {
-    pub(super) fn new(limit: u64, cap_source: CapSource, budget_ledger: bool) -> Self {
+    pub(super) fn new(limit: u64, cap_source: CapSource) -> Self {
         Self {
             limit,
             cap_source,
-            budget_ledger,
             counters: StateLock::new(CapacityCounters::default()),
             spill: SpillSlot::new(),
+            live_handles: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    pub(super) fn inc_live_handle(&self) {
+        self.live_handles.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn dec_live_handle(&self) {
+        self.live_handles.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn is_live(&self) -> bool {
+        self.live_handles.load(Ordering::Acquire) > 0
     }
 
     pub(super) fn try_cached_spill(
@@ -78,12 +94,8 @@ impl Capacity {
         used: u64,
         peak: u128,
     ) -> crate::VolasError {
-        if self.budget_ledger {
-            self.cap_source
-                .over_limit(count, role, u128::from(used).saturating_add(peak))
-        } else {
-            self.cap_source.workspace_exhausted(count, role, peak)
-        }
+        self.cap_source
+            .over_limit(count, role, u128::from(used).saturating_add(peak))
     }
 
     pub(super) fn used(&self) -> u64 {
@@ -177,6 +189,60 @@ pub(super) struct RefBlock<T, C> {
     refs: AtomicUsize,
     value: T,
     meta: C,
+}
+
+/// Pre-allocated, uninitialized [`RefBlock`] slot that can be initialized
+/// infallibly via [`Self::init`]. Dropping before `init` frees the physical
+/// block before dropping `meta`.
+pub(super) struct RefSlot<T, C> {
+    ptr: NonNull<RefBlock<T, C>>,
+    meta: ManuallyDrop<C>,
+}
+
+// SAFETY: `RefSlot` exclusively owns the uninitialized allocation and `meta`.
+unsafe impl<T: Send, C: Send> Send for RefSlot<T, C> {}
+
+impl<T, C> RefSlot<T, C> {
+    pub(super) fn try_alloc(meta: C, role: &'static str) -> Result<Self> {
+        let layout = Layout::new::<RefBlock<T, C>>();
+        debug_assert!(layout.size() > 0, "RefBlock always contains AtomicUsize");
+        // SAFETY: `layout` has non-zero size (`AtomicUsize`).
+        let raw = unsafe { alloc(layout) }.cast::<RefBlock<T, C>>();
+        let ptr = NonNull::new(raw).ok_or_else(|| reservation_error(1, role))?;
+        Ok(Self {
+            ptr,
+            meta: ManuallyDrop::new(meta),
+        })
+    }
+
+    pub(super) fn init(mut self, value: T) -> RefHandle<T, C> {
+        let ptr = self.ptr;
+        // SAFETY: `self` is forgotten immediately after taking `meta`, so `Drop`
+        // will not double-drop `meta` or free `ptr`.
+        let meta = unsafe { ManuallyDrop::take(&mut self.meta) };
+        std::mem::forget(self);
+        // SAFETY: `ptr` was allocated with `Layout::new::<RefBlock<T, C>>()`
+        // and is uniquely owned.
+        unsafe {
+            ptr.as_ptr().write(RefBlock {
+                refs: AtomicUsize::new(1),
+                value,
+                meta,
+            });
+        }
+        RefHandle(ptr)
+    }
+}
+
+impl<T, C> Drop for RefSlot<T, C> {
+    fn drop(&mut self) {
+        let layout = Layout::new::<RefBlock<T, C>>();
+        // Free physical storage before dropping `meta` (which refunds the debit).
+        // SAFETY: `self.ptr` was allocated with `layout` and never initialized.
+        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
+        // SAFETY: `meta` has not been taken because `init` forgets `self`.
+        unsafe { ManuallyDrop::drop(&mut self.meta) };
+    }
 }
 
 /// Sole `unsafe` strong-only reference-counted handle backing [`StateShare`]
@@ -364,7 +430,7 @@ mod capacity_tests {
 
     #[test]
     fn capacity_reserve_enforces_peak_at_least_retained() {
-        let cap = Capacity::new(100, CapSource::ExplicitCap { cap: 100, host: 100 }, true);
+        let cap = Capacity::new(100, CapSource::ExplicitCap { cap: 100, host: 100 });
         assert!(cap.reserve(50, 200).is_err());
         assert_eq!(cap.used(), 0);
         assert_eq!(cap.snapshot(), (0, 0, 1));
@@ -372,7 +438,7 @@ mod capacity_tests {
 
     #[test]
     fn capacity_reserve_saturates_when_used_exceeds_limit() {
-        let cap = Capacity::new(100, CapSource::ExplicitCap { cap: 100, host: 100 }, true);
+        let cap = Capacity::new(100, CapSource::ExplicitCap { cap: 100, host: 100 });
         cap.restore(150);
         assert_eq!(cap.used(), 150);
         assert_eq!(cap.reserve(1, 1), Err(150));

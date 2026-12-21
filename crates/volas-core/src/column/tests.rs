@@ -16,7 +16,7 @@ fn datetime_column_basics() {
     assert_eq!(c.as_datetime().unwrap(), &[10, 20, 30]);
     assert_eq!(c.get_f64(1), 20.0);
     assert_eq!(c.to_f64_vec().unwrap(), vec![10.0, 20.0, 30.0]);
-    assert_eq!(c.slice(1, 3).unwrap(), Column::datetime(vec![20, 30]).unwrap());
+    assert_eq!(c.slice_in_budget(1, 3, &mut crate::MemoryBudget::tracked()).unwrap(), Column::datetime(vec![20, 30]).unwrap());
     assert_eq!(c.take(&[2, 0]).unwrap(), Column::datetime(vec![30, 10]).unwrap());
 }
 
@@ -26,17 +26,18 @@ fn append_is_copy_on_write() {
     // grows in place.
     let mut a = Column::f64(vec![1.0, 2.0]);
     let view = a.clone(); // shares the Arc buffer
-    a.append(&Column::f64(vec![3.0])).unwrap();
+    a.append_in_budget(&Column::f64(vec![3.0]), &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(a.as_f64().unwrap(), &[1.0, 2.0, 3.0]);
     assert_eq!(view.as_f64().unwrap(), &[1.0, 2.0]); // view unchanged
 }
 
 #[test]
 fn datetime_append_same_dtype_only() {
+    let mut budget = crate::MemoryBudget::tracked();
     let mut a = Column::datetime(vec![1]).unwrap();
-    a.append(&Column::datetime(vec![2, 3]).unwrap()).unwrap();
+    a.append_in_budget(&Column::datetime(vec![2, 3]).unwrap(), &mut budget).unwrap();
     assert_eq!(a, Column::datetime(vec![1, 2, 3]).unwrap());
-    assert!(a.append(&Column::i64(vec![4])).is_err());
+    assert!(a.append_in_budget(&Column::i64(vec![4]), &mut budget).is_err());
 }
 
 #[test]
@@ -207,8 +208,9 @@ fn per_variant_get_slice_take() {
     assert!(Column::str(vec!["x".into()]).get_f64(0).is_nan());
 
     // slice / take across Bool / I64 / Str
+    let mut budget = crate::MemoryBudget::tracked();
     assert_eq!(
-        Column::bool(vec![true, false, true]).slice(1, 3).unwrap(),
+        Column::bool(vec![true, false, true]).slice_in_budget(1, 3, &mut budget).unwrap(),
         Column::bool(vec![false, true])
     );
     assert_eq!(
@@ -220,7 +222,7 @@ fn per_variant_get_slice_take() {
         Column::str(vec!["b".into(), "c".into()])
     );
     assert_eq!(
-        Column::str(vec!["a".into(), "b".into()]).slice(0, 1).unwrap(),
+        Column::str(vec!["a".into(), "b".into()]).slice_in_budget(0, 1, &mut budget).unwrap(),
         Column::str(vec!["a".into()])
     );
 
@@ -237,7 +239,7 @@ fn a_false_cell_reads_as_zero() {
 #[test]
 fn boolean_append_keeps_cells_in_input_order() {
     let mut a = Column::bool(vec![true]);
-    a.append(&Column::bool(vec![false, true])).unwrap();
+    a.append_in_budget(&Column::bool(vec![false, true]), &mut crate::MemoryBudget::tracked()).unwrap();
     assert_eq!(a.as_bool().unwrap(), &[true, false, true]);
 }
 
@@ -499,8 +501,9 @@ fn binary_and_div_dtype() {
         Err(VolasError::Overflow(_))
     ));
     // div is always float
-    assert_eq!(a.div(&b).unwrap().dtype(), F64);
-    assert_eq!(a.div(&b).unwrap(), Column::f64(vec![2.5, 7.0 / 3.0]));
+    let mut budget = crate::MemoryBudget::tracked();
+    assert_eq!(a.arith_in_budget(Operand::Column(&b), ArithOp::Div, &mut budget).unwrap().dtype(), F64);
+    assert_eq!(a.arith_in_budget(Operand::Column(&b), ArithOp::Div, &mut budget).unwrap(), Column::f64(vec![2.5, 7.0 / 3.0]));
     let _ = I64;
 }
 
@@ -535,7 +538,7 @@ fn reductions_carry_result_dtype() {
     ));
     assert_eq!(
         Column::str(vec![]).reduce_extreme(true, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(),
-        Column::str_from_options([None]),
+        Column::str_from_options_in_budget([None], &mut crate::MemoryBudget::tracked()).unwrap(),
     );
     // Empty extrema retain their dtype in the missing scalar.
     assert!(matches!(Column::i64(vec![]).reduce(crate::Reduction::Min, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), Scalar::NA(DType::I64)));
@@ -552,12 +555,13 @@ fn f32_i32_columns() {
     assert_eq!((f.dtype(), i.dtype(), f.len()), (DType::F32, DType::I32, 3));
     assert_eq!(f.to_f64_vec().unwrap(), vec![1.5, 2.5, 3.5]);
     assert_eq!(i.get_f64(0), 3.0);
-    assert_eq!(f.slice(0, 2).unwrap(), Column::f32(vec![1.5, 2.5]));
+    let mut budget = crate::MemoryBudget::tracked();
+    assert_eq!(f.slice_in_budget(0, 2, &mut budget).unwrap(), Column::f32(vec![1.5, 2.5]));
     assert_eq!(i.take(&[2, 0]).unwrap(), Column::i32(vec![4, 3]));
     assert_eq!(i.to_string_vec(), vec!["3", "1", "4"]);
     assert!(Column::f32(vec![f32::NAN]).equals(&Column::f32(vec![f32::NAN]))); // NaN == NaN
     let mut a = Column::f32(vec![1.0]);
-    a.append(&Column::f32(vec![2.0])).unwrap();
+    a.append_in_budget(&Column::f32(vec![2.0]), &mut budget).unwrap();
     assert_eq!(a, Column::f32(vec![1.0, 2.0]));
     // cast
     assert_eq!(
@@ -636,7 +640,7 @@ fn f32_i32_columns() {
     // remaining f32/i32 arms (both directions of slice/take, the other reductions,
     // sub/mul kernels through the trait, bool->i32, append/append_na)
     assert_eq!(f.get_f64(0), 1.5);
-    assert_eq!(i.slice(1, 3).unwrap(), Column::i32(vec![1, 4]));
+    assert_eq!(i.slice_in_budget(1, 3, &mut budget).unwrap(), Column::i32(vec![1, 4]));
     assert_eq!(f.take(&[2, 0]).unwrap(), Column::f32(vec![3.5, 1.5]));
     assert_eq!(f.to_string_vec(), vec!["1.5", "2.5", "3.5"]);
     assert_eq!(f.reduce(crate::Reduction::Prod, None, Default::default(), &mut crate::MemoryBudget::tracked()).unwrap(), F32(13.125));
@@ -673,13 +677,13 @@ fn f32_i32_columns() {
         Column::f32(vec![1.0, 2.5, 3.5])
     );
     let mut ii = Column::i32(vec![1]);
-    ii.append(&Column::i32(vec![2])).unwrap();
+    ii.append_in_budget(&Column::i32(vec![2]), &mut budget).unwrap();
     assert_eq!(ii, Column::i32(vec![1, 2]));
     // another dtype appends through the lossless conversion; a lossy value raises
     let mut fa = Column::f32(vec![1.0]);
-    fa.append(&Column::i32(vec![2])).unwrap();
+    fa.append_in_budget(&Column::i32(vec![2]), &mut budget).unwrap();
     assert_eq!(fa, Column::f32(vec![1.0, 2.0]));
-    assert!(fa.append(&Column::i32(vec![16_777_217])).is_err()); // not a float32
+    assert!(fa.append_in_budget(&Column::i32(vec![16_777_217]), &mut budget).is_err()); // not a float32
     assert_eq!(fa.len(), 2, "unchanged");
     let mut fm = Column::f32(vec![1.0]);
     fm.append_na(2);
@@ -713,7 +717,7 @@ fn bool_matches_pandas() {
     );
     assert!(b().binary(&c, BinOp::Sub).is_err());
     // bool / bool -> error; bool ∘ number promotes (bool acts as 0/1)
-    assert!(b().div(&c).is_err());
+    assert!(b().arith_in_budget(Operand::Column(&c), ArithOp::Div, &mut crate::MemoryBudget::tracked()).is_err());
     assert_eq!(
         b().binary(&Column::i64(vec![1, 1, 1]), BinOp::Add).unwrap(),
         Column::i64(vec![2, 1, 2])
@@ -769,14 +773,15 @@ fn get_i64_reads_every_integer_like_dtype() {
 
 #[test]
 fn floordiv_ignores_zero_divisor_when_dividend_is_missing() {
+    let mut budget = crate::MemoryBudget::tracked();
     let present = Validity::from_valid_iter(2, [false, true]).unwrap();
     // A float64 conversion cannot represent the second dividend exactly.
     let dividend = Column::i64_masked(vec![0, (1 << 53) + 1], present.clone());
-    let result = dividend.floordiv(&Column::i64(vec![0, 2])).unwrap();
+    let result = dividend.arith_in_budget(Operand::Column(&Column::i64(vec![0, 2])), ArithOp::FloorDiv, &mut budget).unwrap();
     assert_eq!(result, Column::i64_masked(vec![0, 1 << 52], present.clone()));
 
     let dividend = Column::i32_masked(vec![0, 4], present.clone());
-    let result = dividend.floordiv(&Column::bool(vec![false, true])).unwrap();
+    let result = dividend.arith_in_budget(Operand::Column(&Column::bool(vec![false, true])), ArithOp::FloorDiv, &mut budget).unwrap();
     assert_eq!(result, Column::i32_masked(vec![0, 4], present));
 }
 
@@ -784,6 +789,7 @@ fn floordiv_ignores_zero_divisor_when_dividend_is_missing() {
 fn binary_ops_reject_unequal_lengths() {
     // Every two-column operation owns one equal-length check: a mismatch is a
     // `Shape` error — never a truncated result, a panic, or an unchecked read.
+    let mut budget = crate::MemoryBudget::tracked();
     let shape = |r: Result<Column>| matches!(r, Err(VolasError::Shape(_)));
     let (i2, i1) = (Column::i64(vec![1, 2]), Column::i64(vec![10]));
     let (f2, f1) = (Column::f64(vec![1.0, 2.0]), Column::f64(vec![10.0]));
@@ -794,23 +800,23 @@ fn binary_ops_reject_unequal_lengths() {
     }
     let (b2, b1) = (Column::bool(vec![true, false]), Column::bool(vec![true]));
     assert!(shape(b2.binary(&b1, BinOp::Add)));
-    assert!(shape(i2.div(&i1)));
-    assert!(shape(i2.floordiv(&i1)));
-    assert!(shape(f2.floordiv(&f1)));
+    assert!(shape(i2.arith_in_budget(Operand::Column(&i1), ArithOp::Div, &mut budget)));
+    assert!(shape(i2.arith_in_budget(Operand::Column(&i1), ArithOp::FloorDiv, &mut budget)));
+    assert!(shape(f2.arith_in_budget(Operand::Column(&f1), ArithOp::FloorDiv, &mut budget)));
     let s3 = Column::str(vec!["a".into(), "b".into(), "c".into()]);
     let s0 = Column::str(vec![]);
     let (d2, d1) = (Column::datetime(vec![1, 2]).unwrap(), Column::datetime(vec![1]).unwrap());
     for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt] {
-        assert!(shape(s3.compare(&s0, op)));
-        assert!(shape(s0.compare(&s3, op)));
-        assert!(shape(i2.compare(&i1, op)));
-        assert!(shape(f1.compare(&f2, op)));
-        assert!(shape(d2.compare(&d1, op)));
-        assert!(shape(b2.compare(&b1, op)));
+        assert!(shape(s3.compare_in_budget(Operand::Column(&s0), op, &mut budget)));
+        assert!(shape(s0.compare_in_budget(Operand::Column(&s3), op, &mut budget)));
+        assert!(shape(i2.compare_in_budget(Operand::Column(&i1), op, &mut budget)));
+        assert!(shape(f1.compare_in_budget(Operand::Column(&f2), op, &mut budget)));
+        assert!(shape(d2.compare_in_budget(Operand::Column(&d1), op, &mut budget)));
+        assert!(shape(b2.compare_in_budget(Operand::Column(&b1), op, &mut budget)));
     }
     for op in [BoolOp::And, BoolOp::Or, BoolOp::Xor] {
-        assert!(shape(b2.logical(&b1, op)));
-        assert!(shape(b1.logical(&b2, op)));
+        assert!(shape(b2.logical_in_budget(Operand::Column(&b1), op, &mut budget)));
+        assert!(shape(b1.logical_in_budget(Operand::Column(&b2), op, &mut budget)));
     }
     // equal lengths still pass the check
     assert_eq!(i2.binary(&i2, BinOp::Add).unwrap(), Column::i64(vec![2, 4]));
@@ -833,7 +839,7 @@ fn history_join_admits_an_exact_integer_at_the_float_boundary() {
     let a = Column::i64(vec![integer]);
     let b = Column::f64(vec![0.5]);
     a.check_join_lossless(&b).unwrap();
-    let mut budget = crate::MemoryBudget::unbounded();
+    let mut budget = crate::MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut sink = scope.sink("joined column bytes");
     let joined = a.join_lossless_in(&b, &mut sink, 0).unwrap();
@@ -862,7 +868,7 @@ fn scalar_reduction_materialization_rejects_text_and_datetime_dtypes_even_when_m
             vec![(DType::I64, Scalar::I64(1)), (dtype, Scalar::NA(dtype))],
         ] {
             assert!(matches!(Column::from_scalars_in_budget(&parts, &mut budget), Err(VolasError::DType(_))));
-            assert_eq!(budget.shared_handle().unwrap().committed(), 0);
+            assert_eq!(budget.ledger().committed(), 0);
         }
     }
 }

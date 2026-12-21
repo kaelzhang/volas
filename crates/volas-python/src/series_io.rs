@@ -112,13 +112,14 @@ impl PySeries {
         #[pyo3(from_py_with = crate::convert::extract_optional_i32_pair)] dl_device: Option<(i32, i32)>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::dlpack::column_to_dlpack(
+        crate::dlpack::column_to_dlpack_in(
             py,
             self.inner.data(),
             max_version,
             dl_device,
             copy,
             stream.is_some(),
+            &volas_core::MemoryBudget::tracked(),
         )
     }
 
@@ -130,7 +131,7 @@ impl PySeries {
     /// `{label: value}` (pandas `to_dict`); a missing value is `volas.NA`.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let n = self.inner.len();
-        let mut build = self.dict_plan(py)?.admit("dict cells")?;
+        let mut build = self.dict_plan(py)?.admit_in("dict cells", &volas_core::MemoryBudget::tracked())?;
         let d = build.dict(py, n)?;
         build.boxes(&[Planned::Objects(n), Planned::Objects(n)], n, |i| {
             d.set_item(label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?)
@@ -142,7 +143,7 @@ impl PySeries {
     /// `[(label, value), ...]` (pandas `items()`, materialised).
     pub(crate) fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
-        let mut build = self.items_plan(py)?.admit("item cells")?;
+        let mut build = self.items_plan(py)?.admit_in("item cells", &volas_core::MemoryBudget::tracked())?;
         let list = build.list(py, n)?;
         build.boxes(&[Planned::Objects(n), Planned::Objects(n), Planned::Pairs(n)], n, |i| {
             list.set_item(i, (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?))
@@ -154,7 +155,7 @@ impl PySeries {
     /// Return the values in order as a Python list. Index labels are omitted.
     pub(crate) fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
-        let mut build = self.list_plan(py)?.admit("list cells")?;
+        let mut build = self.list_plan(py)?.admit_in("list cells", &volas_core::MemoryBudget::tracked())?;
         let list = build.list(py, n)?;
         build.boxes(&[Planned::Objects(n)], n, |i| list.set_item(i, scalar_to_py(py, self.inner.data(), i)?))?;
         build.finish()?;
@@ -163,7 +164,13 @@ impl PySeries {
 
     /// Export values and their independent missing-value mask.
     pub(crate) fn to_masked_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::numpy_export::to_masked(py, std::slice::from_ref(self.inner.data()), self.inner.len(), false)
+        crate::numpy_export::to_masked_in(
+            py,
+            std::slice::from_ref(self.inner.data()),
+            self.inner.len(),
+            false,
+            &volas_core::MemoryBudget::tracked(),
+        )
     }
 
     /// Same labels, dtype and values (NaN equals NaN); names and display zones

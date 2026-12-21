@@ -22,6 +22,27 @@ pub(crate) fn run<T>(
     run_with_validation(inputs, origin, clock, options, true, budget, calculate)
 }
 
+pub(crate) fn run_scoped<T>(
+    inputs: &[&Column],
+    origin: usize,
+    clock: KernelClock,
+    options: IndicatorOptions,
+    budget: &mut MemoryBudget,
+    calculate: impl FnOnce(&ObservationPlan, &mut volas_core::materialization::BudgetScope<'_>) -> Result<T>,
+) -> Result<T> {
+    let len = inputs.first().map_or(0, |input| input.len());
+    let range = 0..len;
+    validate_inputs_at(inputs, &range, origin, clock, options.nan_policy)?;
+    let mut scope = budget.scope();
+    let observations = {
+        let mut sink = scope.sink("indicator column bytes");
+        ObservationPlan::classify(range, &mut sink, |row| classify_row(inputs, row, options.nan_policy))?
+    };
+    let result = calculate(&observations, &mut scope)?;
+    scope.commit();
+    Ok(result)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_validation<T>(
     inputs: &[&Column],

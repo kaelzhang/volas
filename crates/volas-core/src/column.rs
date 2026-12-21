@@ -258,31 +258,31 @@ impl Column {
         })
     }
 
-    /// Write a single scalar into an already-admitted row (caller must have
-    /// staged growth/validity via [`Self::stage_scatter_admitted`]).
-    pub(crate) fn write_admitted_scalar(&mut self, row: usize, value: Scalar) -> Result<()> {
+    /// Write a single scalar into `row` with checked, sink-funded copy-on-write
+    /// for both values and validity (`V-01`).
+    pub(crate) fn write_admitted_scalar_in(
+        &mut self,
+        row: usize,
+        value: Scalar,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<()> {
         let len = self.len();
+        crate::bounds::check_pos(row, len, "row position")?;
+        macro_rules! put_present {
+            ($buf:ident, $v:expr) => {{
+                if !$buf.can_put_in_place(row) {
+                    $buf.try_reserve_from_in(row, 0, sink)?;
+                }
+                self.validity.set_in(row, len, true, sink)?;
+                $buf.put_in(row, $v, sink)?;
+            }};
+        }
         match (&mut self.data, value) {
-            (ColumnValues::F64(buf), Scalar::F64(v)) => {
-                buf.set(row, v);
-                self.validity.set_in_bounds(row, len, true);
-            }
-            (ColumnValues::F32(buf), Scalar::F32(v)) => {
-                buf.set(row, v);
-                self.validity.set_in_bounds(row, len, true);
-            }
-            (ColumnValues::I64(buf), Scalar::I64(v)) => {
-                buf.put(row, v);
-                self.validity.set_in_bounds(row, len, true);
-            }
-            (ColumnValues::I32(buf), Scalar::I32(v)) => {
-                buf.put(row, v);
-                self.validity.set_in_bounds(row, len, true);
-            }
-            (ColumnValues::Bool(buf), Scalar::Bool(v)) => {
-                buf.put(row, v);
-                self.validity.set_in_bounds(row, len, true);
-            }
+            (ColumnValues::F64(buf), Scalar::F64(v)) => put_present!(buf, v),
+            (ColumnValues::F32(buf), Scalar::F32(v)) => put_present!(buf, v),
+            (ColumnValues::I64(buf), Scalar::I64(v)) => put_present!(buf, v),
+            (ColumnValues::I32(buf), Scalar::I32(v)) => put_present!(buf, v),
+            (ColumnValues::Bool(buf), Scalar::Bool(v)) => put_present!(buf, v),
             (
                 ColumnValues::F64(_)
                 | ColumnValues::F32(_)
@@ -290,7 +290,9 @@ impl Column {
                 | ColumnValues::I32(_)
                 | ColumnValues::Bool(_),
                 Scalar::NA(_),
-            ) => { self.validity.set_in_bounds(row, len, false); }
+            ) => {
+                self.validity.set_in(row, len, false, sink)?;
+            }
             _ => {
                 return Err(VolasError::DType(format!(
                     "cannot write a {} scalar into a {} column",
@@ -441,7 +443,7 @@ impl Column {
     /// Returns [`VolasError::Memory`] if the mask cannot be admitted or reserved.
     pub fn validity_mask(&self, present: bool) -> Result<Vec<bool>> {
         let validity = &self.validity;
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("column validity mask");
         let mut out = sink.vec::<bool>(self.len())?;
@@ -524,7 +526,7 @@ impl Column {
     fn project_f64_vec(&self) -> Result<Vec<f64>> {
         match &self.data {
             ColumnValues::F64(v) if !self.validity.has_nulls() => {
-                let mut budget = MemoryBudget::unbounded();
+                let mut budget = MemoryBudget::tracked();
                 let mut scope = budget.scope();
                 let mut sink = scope.sink("float64 values");
                 let mut out = sink.vec::<f64>(v.len())?;
@@ -628,7 +630,7 @@ fn select_aligned(source: &Column, condition: &[bool], other: &Column) -> Result
     use selection::{Keep, Replacement, Selection};
     let values = Column::bool(condition.to_vec());
     Selection::new(source, Keep::Condition { values: &values, keep_on_true: true, }, Replacement::Aligned(other))?
-    .execute(&mut crate::MemoryBudget::unbounded())
+    .execute(&mut crate::MemoryBudget::tracked())
 }
 
 #[cfg(test)]

@@ -107,7 +107,7 @@ pub(super) struct SharedAllocation<T: Copy>(Option<AdmittedArc<Allocation<T>>>);
 
 impl<T: Element> Buffer<T> {
     /// Exact byte cost of the shared owner control block wrapping a `Buffer<T>`'s vector.
-    pub const VEC_OWNER_BYTES: usize = SharedAllocation::<T>::VEC_OWNER_BYTES;
+    pub(crate) const VEC_OWNER_BYTES: usize = SharedAllocation::<T>::VEC_OWNER_BYTES;
 
     /// Exact byte cost of the foreign owner control block wrapping a borrowed `Buffer<T>`.
     #[doc(hidden)]
@@ -501,6 +501,31 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub(crate) fn can_put_in_place(&self, i: usize) -> bool {
         !self.is_borrowed() && i < self.len && self.is_exclusive_from(i)
+    }
+
+    /// Overwrite row `i` with sink-funded copy-on-write when another view can
+    /// read it. Rejects out-of-bounds `i` without mutating storage.
+    #[inline]
+    pub(crate) fn put_in(
+        &mut self,
+        i: usize,
+        value: T,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> crate::Result<()>
+    where
+        T: Clone,
+    {
+        crate::bounds::check_pos(i, self.len, "buffer index")?;
+        if !self.can_put_in_place(i) {
+            self.try_reserve_from_in(i, 0, sink)?;
+        }
+        self.forget_valid_float_facts();
+        self.set_nan_state(UNKNOWN);
+        self.set_input_state(UNKNOWN);
+        // SAFETY: `i < self.len` was checked above and storage is exclusively
+        // writable from `i` after `try_reserve_from_in`.
+        unsafe { self.ptr.as_ptr().add(i).write(value) };
+        Ok(())
     }
 
     /// Overwrite row `i` — in place when no other view can read it, else

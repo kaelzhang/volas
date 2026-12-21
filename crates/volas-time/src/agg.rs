@@ -2,12 +2,30 @@
 
 use std::sync::Arc;
 
-use volas_core::materialization::{AdmittedArc, AllocationOwner, BudgetScope};
+use volas_core::materialization::{
+    AdmittedArc, AllocLayout, AllocSink, AllocationOwner, BudgetScope, Utf8BufferLayout,
+};
 use volas_core::{
-    Column, CombineOp, DType, DataFrame, MemoryBudget, ReductionOptions, Result, VolasError,
+    Buffer, Column, CombineOp, DType, DataFrame, MemoryBudget, ReductionOptions, Result, Validity,
+    VolasError,
 };
 
 use crate::error::TimeError;
+
+pub(crate) fn empty_column(dtype: DType, sink: &mut AllocSink<'_, '_>) -> Result<Column> {
+    match dtype {
+        DType::F64 => Column::from_f64_buffer(Buffer::empty(), Validity::dense()),
+        DType::F32 => Column::from_f32_buffer(Buffer::empty(), Validity::dense()),
+        DType::I64 => Column::from_i64_buffer(Buffer::empty(), Validity::dense()),
+        DType::I32 => Column::from_i32_buffer(Buffer::empty(), Validity::dense()),
+        DType::Bool => Column::from_bool_buffer(Buffer::empty(), Validity::dense()),
+        DType::Datetime => Column::from_datetime_buffer(Buffer::empty(), Validity::dense()),
+        DType::Utf8 => {
+            let buf = Utf8BufferLayout::new(0, 0).allocate(sink)?.finish()?;
+            Column::from_str_buffer(buf, Validity::dense())
+        }
+    }
+}
 
 /// Per-column aggregator assignment, with a default for unlisted columns.
 #[derive(Clone, Debug)]
@@ -282,12 +300,18 @@ impl AggSpec {
         for (name, column) in raw_schema.names().iter().zip(raw_schema.columns()) {
             let dtype = self.result_dtype(name, column.dtype());
             if dtype != column.dtype() {
-                output.set_column_in_budget(name, Column::na_of(dtype, 0)?, budget)?;
+                let empty = {
+                    let mut scope = budget.scope();
+                    let col = {
+                        let mut sink = scope.sink("empty retyped column");
+                        empty_column(dtype, &mut sink)?
+                    };
+                    scope.commit();
+                    col
+                };
+                output.set_column_in_budget(name, empty, budget)?;
             }
         }
-        let mut scope = budget.scope();
-        output.admit_storage_in(&mut scope)?;
-        scope.commit();
         Ok(output)
     }
 
@@ -405,28 +429,37 @@ mod tests {
         assert_eq!(spec.op_for("volume"), CombineOp::Replace);
     }
 
+    fn reduce_sel(
+        col: &Column,
+        op: CombineOp,
+        kept: &[usize],
+        options: ReductionOptions,
+    ) -> Result<Column> {
+        col.reduce_selection_in_budget(op, kept, options, &mut MemoryBudget::tracked())
+    }
+
     #[test]
     fn reduce_numeric_and_first_last() {
         let col = Column::f64(vec![3.0, 1.0, 4.0, 1.0]);
         let kept = [0, 1, 2, 3];
         assert_eq!(
-            col.reduce_selection(CombineOp::Keep, &kept, ReductionOptions::default()).unwrap(),
+            reduce_sel(&col, CombineOp::Keep, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![3.0])
         );
         assert_eq!(
-            col.reduce_selection(CombineOp::Replace, &kept, ReductionOptions::default()).unwrap(),
+            reduce_sel(&col, CombineOp::Replace, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![1.0])
         );
         assert_eq!(
-            col.reduce_selection(CombineOp::Max, &kept, ReductionOptions::default()).unwrap(),
+            reduce_sel(&col, CombineOp::Max, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![4.0])
         );
         assert_eq!(
-            col.reduce_selection(CombineOp::Min, &kept, ReductionOptions::default()).unwrap(),
+            reduce_sel(&col, CombineOp::Min, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![1.0])
         );
         assert_eq!(
-            col.reduce_selection(CombineOp::Sum, &kept, ReductionOptions::default()).unwrap(),
+            reduce_sel(&col, CombineOp::Sum, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![9.0])
         );
     }
@@ -434,18 +467,18 @@ mod tests {
     #[test]
     fn an_integer_sum_never_wraps() {
         let col = Column::i64(vec![i64::MAX, 1]);
-        let err = col.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap_err();
+        let err = reduce_sel(&col, CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap_err();
         assert!(matches!(err, VolasError::Overflow(_)), "{err}");
-        assert_eq!(col.reduce_selection(CombineOp::Sum, &[0], ReductionOptions::default()).unwrap(), Column::i64(vec![i64::MAX]));
+        assert_eq!(reduce_sel(&col, CombineOp::Sum, &[0], ReductionOptions::default()).unwrap(), Column::i64(vec![i64::MAX]));
     }
 
     #[test]
     fn sum_on_string_errors() {
         let col = Column::str(vec!["a".into(), "b".into()]);
-        assert!(col.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(reduce_sel(&col, CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
         // first/last still work on strings
         assert_eq!(
-            col.reduce_selection(CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(),
+            reduce_sel(&col, CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(),
             Column::str(vec!["a".into()])
         );
     }
@@ -465,32 +498,32 @@ mod tests {
     fn reduce_over_i64_and_datetime_columns() {
         let ints = Column::i64(vec![3, 1, 4, 1]);
         assert_eq!(
-            ints.reduce_selection(CombineOp::Max, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
+            reduce_sel(&ints, CombineOp::Max, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![4])
         );
         assert_eq!(
-            ints.reduce_selection(CombineOp::Min, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
+            reduce_sel(&ints, CombineOp::Min, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![1])
         );
         assert_eq!(
-            ints.reduce_selection(CombineOp::Sum, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
+            reduce_sel(&ints, CombineOp::Sum, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![9])
         );
 
         // Datetime max/min stay in the datetime dtype.
         let ts = Column::datetime(vec![100, 500, 200]).unwrap();
         assert_eq!(
-            ts.reduce_selection(CombineOp::Max, &[0, 1, 2], ReductionOptions::default()).unwrap(),
+            reduce_sel(&ts, CombineOp::Max, &[0, 1, 2], ReductionOptions::default()).unwrap(),
             Column::datetime(vec![500]).unwrap()
         );
         assert_eq!(
-            ts.reduce_selection(CombineOp::Min, &[0, 1, 2], ReductionOptions::default()).unwrap(),
+            reduce_sel(&ts, CombineOp::Min, &[0, 1, 2], ReductionOptions::default()).unwrap(),
             Column::datetime(vec![100]).unwrap()
         );
 
         // Sum on a bool column is a dtype error (hits the fallback arm).
         let flags = Column::bool(vec![true, false]);
-        assert!(flags.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(reduce_sel(&flags, CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
     }
 
     #[test]
@@ -500,29 +533,33 @@ mod tests {
         // Default propagation keeps the NaN valid for every aggregate.
         let f = Column::f64(vec![1.0, f64::NAN, 3.0]);
         for agg in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum] {
-            let out = f.reduce_selection(agg, &all, ReductionOptions::default()).unwrap();
+            let out = reduce_sel(&f, agg, &all, ReductionOptions::default()).unwrap();
             assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "{agg:?}");
         }
-        assert_eq!(f.reduce_selection(CombineOp::Keep, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![1.0]));
-        assert_eq!(f.reduce_selection(CombineOp::Replace, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![3.0]));
-        let s = Column::str_from_options([Some("a".into()), None]);
-        assert_eq!(s.reduce_selection(CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(), Column::str(vec!["a".into()]));
-        assert!(!s.reduce_selection(CombineOp::Keep, &[1], ReductionOptions::default()).unwrap().is_valid(0));
+        assert_eq!(reduce_sel(&f, CombineOp::Keep, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![1.0]));
+        assert_eq!(reduce_sel(&f, CombineOp::Replace, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![3.0]));
+        let s = Column::str_with(
+            vec!["a".into(), String::new()],
+            Validity::from_valid_iter(2, [true, false]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reduce_sel(&s, CombineOp::Keep, &[0, 1], ReductionOptions::default()).unwrap(), Column::str(vec!["a".into()]));
+        assert!(!reduce_sel(&s, CombineOp::Keep, &[1], ReductionOptions::default()).unwrap().is_valid(0));
         let nan = Column::f64(vec![f64::NAN]);
-        let out = nan.reduce_selection(CombineOp::Max, &[0], ReductionOptions::default()).unwrap();
+        let out = reduce_sel(&nan, CombineOp::Max, &[0], ReductionOptions::default()).unwrap();
         assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "all NaN");
         // NA payload does not participate, and the integer dtype is preserved.
         let ints = Column::i64_with(vec![-5, 999, 2], Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
         for (agg, expected) in [(CombineOp::Max, 2), (CombineOp::Min, -5), (CombineOp::Sum, -3)] {
-            let out = ints.reduce_selection(agg, &all, ReductionOptions::default()).unwrap();
+            let out = reduce_sel(&ints, agg, &all, ReductionOptions::default()).unwrap();
             assert_eq!(out, Column::i64(vec![expected]), "{agg:?}");
         }
-        assert_eq!(ints.reduce_selection(CombineOp::Max, &[0, 2], ReductionOptions::default()).unwrap(), Column::i64(vec![2]));
-        assert_eq!(Column::f32(vec![1.5, 2.0]).reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap(), Column::f32(vec![3.5]));
-        assert_eq!(Column::i32(vec![4, -2]).reduce_selection(CombineOp::Min, &[0, 1], ReductionOptions::default()).unwrap(), Column::i32(vec![-2]));
+        assert_eq!(reduce_sel(&ints, CombineOp::Max, &[0, 2], ReductionOptions::default()).unwrap(), Column::i64(vec![2]));
+        assert_eq!(reduce_sel(&Column::f32(vec![1.5, 2.0]), CombineOp::Sum, &[0, 1], ReductionOptions::default()).unwrap(), Column::f32(vec![3.5]));
+        assert_eq!(reduce_sel(&Column::i32(vec![4, -2]), CombineOp::Min, &[0, 1], ReductionOptions::default()).unwrap(), Column::i32(vec![-2]));
         // the support table: a datetime has no sum
         let ts = Column::datetime(vec![100, 500]).unwrap();
-        assert!(ts.reduce_selection(CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(reduce_sel(&ts, CombineOp::Sum, &[0, 1], ReductionOptions::default()).is_err());
     }
 
     #[test]
@@ -573,8 +610,8 @@ mod tests {
         ];
         for (source, (col, count)) in cols.iter().zip([4, 4, 4, 3, 4, 3]).enumerate() {
             for (operation, agg) in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum, CombineOp::Count].into_iter().enumerate() {
-                let batch = col.reduce_selection(agg, &[0, 1, 2, 3], ReductionOptions::default());
-                let mut budget = volas_core::MemoryBudget::unbounded();
+                let batch = reduce_sel(col, agg, &[0, 1, 2, 3], ReductionOptions::default());
+                let mut budget = volas_core::MemoryBudget::tracked();
                 let folded = (0..4).try_fold(
                     Cumulator::new(TimeFrame::Sec1, AggSpec::new(agg, [])),
                     |mut cum, r| {
@@ -630,7 +667,7 @@ mod tests {
         assert_eq!(AggSpec::default().op_for("open"), CombineOp::Keep);
         // Max / Min on a non-numeric column hit the dtype-error path (exercises name()).
         let flags = Column::bool(vec![true, false]);
-        assert!(flags.reduce_selection(CombineOp::Max, &[0, 1], ReductionOptions::default()).is_err());
-        assert!(flags.reduce_selection(CombineOp::Min, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(reduce_sel(&flags, CombineOp::Max, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(reduce_sel(&flags, CombineOp::Min, &[0, 1], ReductionOptions::default()).is_err());
     }
 }

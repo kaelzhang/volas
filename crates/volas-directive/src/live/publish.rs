@@ -136,7 +136,7 @@ impl LiveFrame {
         let val_leases = {
             let mut scope = budget.scope();
             values.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let history = {
             let mut scope = budget.scope();
@@ -150,7 +150,6 @@ impl LiveFrame {
 
         if let Some(pos) = self.frame.column_pos(name) {
             self.frame.replace_column_at(pos, values)?;
-            self.column_leases = val_leases;
         } else {
             super::append_frame_column_leased(&mut self.frame, name, values, budget)?;
         }
@@ -166,7 +165,15 @@ impl LiveFrame {
         meta.attach_endpoints(state, state_before_last);
         meta.anchors = history;
         meta.note_written(&self.frame.columns()[pos], self.origin, 0, self.frame.height());
-        self.computed.insert(Arc::from(name), meta);
+        {
+            let mut scope = budget.scope();
+            {
+                let mut sink = scope.sink("computed metadata");
+                self.computed.try_insert(Arc::from(name), meta, &mut sink)?;
+            }
+            scope.commit();
+        }
+        self.column_leases.set(name, val_leases);
         self.refresh_first_computed();
         Ok(true)
     }
@@ -232,7 +239,7 @@ impl LiveFrame {
         let tail_leases = {
             let mut scope = budget.scope();
             tail.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let mut scope = budget.scope();
         let existing = &self.frame.columns()[pos];
@@ -278,7 +285,7 @@ impl LiveFrame {
         meta.lost = None;
         meta.note_written(&self.frame.columns()[pos], self.origin, from, end_rel);
         scope.commit();
-        self.column_leases = tail_leases;
+        self.column_leases.set(name, tail_leases);
         Ok(true)
     }
 
@@ -337,7 +344,7 @@ impl LiveFrame {
         let val_leases = {
             let mut scope = budget.scope();
             values.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let mut scope = budget.scope();
         let history = {
@@ -366,7 +373,7 @@ impl LiveFrame {
         }
         meta.note_written(&self.frame.columns()[pos], self.origin, 0, height);
         scope.commit();
-        self.column_leases = val_leases;
+        self.column_leases.set(name, val_leases);
         Ok(true)
     }
 

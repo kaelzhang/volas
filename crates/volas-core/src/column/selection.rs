@@ -1,6 +1,5 @@
 //! Typed column selection without broadcasting replacements or copying conditions.
 
-use crate::buffer::Buffer;
 use crate::{Column, DType, Result};
 use crate::materialization::{BudgetScope, MemoryBudget};
 
@@ -95,14 +94,27 @@ impl<'a> Selection<'a> {
     }
 
     pub fn execute(self, budget: &mut MemoryBudget) -> Result<Column> {
+        use crate::materialization::{AllocLayout, AllocPlan};
         if self.retained == 0 {
             return Ok(self.source.clone());
         }
+        struct SelectionLayout<'a>(Selection<'a>);
+        impl AllocLayout for SelectionLayout<'_> {
+            type Output = Column;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.0.retained)
+            }
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+                self.0.execute_in(sink)
+            }
+        }
+        let rows = self.source.len();
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(SelectionLayout(self))?;
         let mut scope = budget.scope();
-        let output = {
-            let mut sink = scope.pre_reserve("selected column bytes", self.source.len(), self.retained)?;
-            self.execute_in(&mut sink)?
-        };
+        let funded = plan.fund(&mut scope, "selected column bytes", rows)?;
+        let output = funded.alloc(tok)?;
+        drop(funded);
         scope.commit();
         Ok(output)
     }
@@ -301,41 +313,30 @@ pub(crate) fn admitted_peak_bytes(
     all_missing: bool,
     payload_bytes: u128,
 ) -> u128 {
-    let validity_packed = missing && !all_missing && rows > 0;
-    let validity = if validity_packed {
-        (crate::validity::words_for(rows) as u128)
-            .saturating_mul(8)
-            .saturating_add(Buffer::<u64>::VEC_OWNER_BYTES as u128)
-            .saturating_add(crate::validity::Bitmap::SHARED_BYTES as u128)
-    } else {
-        0
-    };
-    let data = if target == DType::Utf8 {
-        let offsets = (rows as u128 + 1)
-            .saturating_mul(8)
-            .saturating_add(Buffer::<i64>::VEC_OWNER_BYTES as u128);
-        let bytes = if payload_bytes > 0 {
-            payload_bytes.saturating_add(Buffer::<u8>::VEC_OWNER_BYTES as u128)
-        } else {
-            0
-        };
-        offsets.saturating_add(bytes)
-    } else if rows == 0 {
-        0
-    } else {
-        let owner = match target {
-            DType::F64 => Buffer::<f64>::VEC_OWNER_BYTES,
-            DType::F32 => Buffer::<f32>::VEC_OWNER_BYTES,
-            DType::I64 | DType::Datetime => Buffer::<i64>::VEC_OWNER_BYTES,
-            DType::I32 => Buffer::<i32>::VEC_OWNER_BYTES,
-            DType::Bool => Buffer::<bool>::VEC_OWNER_BYTES,
-            DType::Utf8 => unreachable!(),
-        } as u128;
-        (rows as u128)
-            .saturating_mul(super::capacity::fixed_elem_bytes(target) as u128)
-            .saturating_add(owner)
-    };
-    data.saturating_add(validity)
+    use crate::materialization::{AllocPlan, BufferLayout, Utf8BufferLayout, ValidityLayout};
+    let mut plan = AllocPlan::empty();
+    let res: Result<()> = (|| {
+        match target {
+            DType::Utf8 => {
+                let payload = usize::try_from(payload_bytes)
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
+                plan.output(Utf8BufferLayout::new(rows, payload))?;
+            }
+            DType::F64 => { plan.output(BufferLayout::<f64>::new(rows))?; }
+            DType::F32 => { plan.output(BufferLayout::<f32>::new(rows))?; }
+            DType::I64 | DType::Datetime => { plan.output(BufferLayout::<i64>::new(rows))?; }
+            DType::I32 => { plan.output(BufferLayout::<i32>::new(rows))?; }
+            DType::Bool => { plan.output(BufferLayout::<bool>::new(rows))?; }
+        }
+        if missing && !all_missing && rows > 0 {
+            plan.output(ValidityLayout::new(rows))?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => plan.peak_bytes(),
+        Err(_) => u128::MAX,
+    }
 }
 
 fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
@@ -344,6 +345,7 @@ fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
     cells: impl Fn() -> I,
     scope: &mut BudgetScope<'_>,
 ) -> Result<Column> {
+    use crate::materialization::{AllocLayout, AllocPlan};
     let mut missing = false;
     let mut present = false;
     let mut payload_bytes = 0u128;
@@ -359,8 +361,25 @@ fn build_in<'a, I: Iterator<Item = Cell<'a>>>(
     }
     let all_missing = missing && !present;
     let peak = admitted_peak_bytes(target, rows, missing, all_missing, payload_bytes);
-    let mut sink = scope.pre_reserve("selected column bytes", rows, peak)?;
-    build_in_sink(target, rows, cells, &mut sink)
+    struct BuildLayout<F> {
+        target: DType,
+        rows: usize,
+        peak: u128,
+        cells: F,
+    }
+    impl<'a, I: Iterator<Item = Cell<'a>>, F: Fn() -> I> AllocLayout for BuildLayout<F> {
+        type Output = Column;
+        fn exact_bytes(&self) -> Result<u128> {
+            Ok(self.peak)
+        }
+        fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Column> {
+            build_in_sink(self.target, self.rows, self.cells, sink)
+        }
+    }
+    let mut plan = AllocPlan::empty();
+    let tok = plan.output(BuildLayout { target, rows, peak, cells })?;
+    let funded = plan.fund(scope, "selected column bytes", rows)?;
+    funded.alloc(tok)
 }
 
 fn build_in_sink<'a, I: Iterator<Item = Cell<'a>>>(

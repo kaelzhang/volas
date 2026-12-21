@@ -103,10 +103,11 @@ fn abs_diff_round_floordiv_raise_on_overflow() {
         Column::i64(vec![0, 0])
     );
     // the one overflowing integer floor division
-    assert!(overflow(Column::i64(vec![i64::MIN]).floordiv(&Column::i64(vec![-1]))));
-    assert!(overflow(Column::i32(vec![i32::MIN]).floordiv(&Column::i32(vec![-1]))));
+    let mut budget = crate::MemoryBudget::tracked();
+    assert!(overflow(Column::i64(vec![i64::MIN]).arith_in_budget(Operand::Column(&Column::i64(vec![-1])), ArithOp::FloorDiv, &mut budget)));
+    assert!(overflow(Column::i32(vec![i32::MIN]).arith_in_budget(Operand::Column(&Column::i32(vec![-1])), ArithOp::FloorDiv, &mut budget)));
     assert_eq!(
-        Column::i32(vec![-7]).floordiv(&Column::i32(vec![2])).unwrap(),
+        Column::i32(vec![-7]).arith_in_budget(Operand::Column(&Column::i32(vec![2])), ArithOp::FloorDiv, &mut budget).unwrap(),
         Column::i32(vec![-4])
     );
 }

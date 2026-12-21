@@ -155,7 +155,7 @@ mod write_admission_examples {}
 ///     vec![Column::i64(vec![1])],
 ///     Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap()),
 /// ).unwrap();
-/// let mut budget = MemoryBudget::unbounded();
+/// let mut budget = MemoryBudget::tracked();
 /// let forming = FormingBar::from_bars(bar, TimeFrame::Min1, AggSpec::ohlcv(), &mut budget).unwrap();
 /// let _ = forming.time_frame;
 /// ```

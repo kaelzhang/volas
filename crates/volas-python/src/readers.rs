@@ -200,7 +200,7 @@ pub fn read_csv(
     let selection = CsvReadSelection { dates: &dates, index };
     let frame = py.detach(|| volas_io::read_csv_path_in(&path, &opts, selection, &mut budget))
         .map_err(crate::errors::io_pyerr)?;
-    PyDataFrame::plain(frame)
+    PyDataFrame::plain_in(frame, &mut budget)
 }
 
 enum IndexColArg {

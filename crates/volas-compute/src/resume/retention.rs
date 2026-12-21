@@ -104,6 +104,7 @@ impl IndicatorCodec {
         input: IndicatorInput<'_>,
         row: PhysicalRow,
         state: Option<&IndicatorState>,
+        budget: &mut MemoryBudget,
     ) -> Result<HistoryNeed> {
         let origin = input.origin.0;
         let row = row.0;
@@ -219,8 +220,7 @@ impl IndicatorCodec {
             } else if !self.kernel.uses_observation_clock(self.options) {
                 (local_end >= lb).then(|| origin + lb)
             } else {
-                let mut budget = MemoryBudget::unbounded();
-                let rel = self.kernel.earliest_exact_row(input.columns, 0..local_end, lb, self.options, &mut budget)?;
+                let rel = self.kernel.earliest_exact_row(input.columns, 0..local_end, lb, self.options, budget)?;
                 (rel != usize::MAX).then(|| origin + rel)
             };
             let retain_from = if lb == 0 {

@@ -63,14 +63,14 @@ fn all_import_entry_points_default_to_borrowed() {
         let names = vec!["close".into()];
         let height = owned.len();
         let cols = vec![owned];
-        let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+        let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::tracked()).unwrap();
         // SAFETY: fresh stream; immutable columns stay alive through the import.
         let got = unsafe {
             take_and_import_frame(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
         }.unwrap();
         assert!(borrowed(&got.columns()[0]));
         for copy in [true, false] {
-            let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+            let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::tracked()).unwrap();
             // SAFETY: fresh stream with immutable source columns.
             let got = unsafe {
                 take_and_import_frame(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None })

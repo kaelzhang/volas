@@ -7,7 +7,7 @@ use volas_core::{Column, MemoryBudget, VolasError};
 
 #[test]
 fn smoothing_records_require_the_right_configuration_and_full_payload() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut sink = scope.sink("smoothing record");
     let options = IndicatorOptions::default();

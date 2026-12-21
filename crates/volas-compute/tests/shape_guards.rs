@@ -12,7 +12,7 @@ fn series(n: usize) -> Vec<f64> {
 #[test]
 fn unequal_inputs_are_rejected() {
     let (long, short) = (series(64), series(40));
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let options = IndicatorOptions::default();
     for (a, b) in [(&long, &short), (&short, &long)] {
         let (a, b) = (&Column::f64(a.to_vec()), &Column::f64(b.to_vec()));
@@ -35,7 +35,7 @@ fn unequal_inputs_are_rejected() {
 fn mike_rejects_unequal_operands_for_all_lines() {
     let long = Column::f64(series(16));
     let short = Column::f64(series(10));
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let options = IndicatorOptions::default();
     for (name, line) in [
         ("WeakR", ind::MikeLine::WeakR),

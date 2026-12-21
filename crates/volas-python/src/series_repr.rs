@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 
-use crate::format::{render_series, repr_row_truncation, NA_REPR};
+use crate::format::{render_series_in, repr_row_truncation, NA_REPR};
 use crate::parse_ff;
 use crate::series::PySeries;
 
@@ -15,7 +15,7 @@ impl PySeries {
     /// past 60 (`display.max_rows` / `min_rows`). `str` and `repr` are identical.
     pub(crate) fn __repr__(&self) -> PyResult<String> {
         let truncate = repr_row_truncation(self.inner.len());
-        render_series(&self.inner, NA_REPR, None, truncate, true)
+        render_series_in(&self.inner, NA_REPR, None, truncate, true, &volas_core::MemoryBudget::tracked())
     }
 
     pub(crate) fn __str__(&self) -> PyResult<String> {
@@ -34,6 +34,6 @@ impl PySeries {
         let max_rows = max_rows.map(|n| n.into_non_negative("max_rows")).transpose()?;
         let ff = parse_ff(float_format)?;
         let truncate = crate::format::row_truncation(self.inner.len(), max_rows, None);
-        render_series(&self.inner, na_rep, ff, truncate, false)
+        render_series_in(&self.inner, na_rep, ff, truncate, false, &volas_core::MemoryBudget::tracked())
     }
 }

@@ -367,7 +367,7 @@ impl Datetime64Comparison {
         use CmpOp::*;
         let floor = self.floor;
         let on_floor = op.matches(self.on_floor);
-        let mut budget = crate::MemoryBudget::unbounded();
+        let mut budget = crate::MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("datetime comparison");
         let n = counts.len();

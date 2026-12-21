@@ -340,15 +340,13 @@ fn epoch_value_to_ns_and_calendar_helpers_match_contract() {
 }
 
 fn explicit_utc(text: &str, format: &str) -> crate::Result<i64> {
-    let mut budget = crate::MemoryBudget::unbounded();
+    let mut budget = crate::MemoryBudget::tracked();
     Ok(crate::datetime::Strptime::new_in_budget(format, &mut budget)?
         .parse_in_budget(text, &crate::Tz::Utc, crate::DatetimeParseErrors::Raise, &mut budget)?
         .expect("strict explicit parse yields an instant"))
 }
 
-#[allow(dead_code)]
-#[path = "../../tests/support/allocation.rs"]
-mod allocation;
+use crate::materialization::test_support as allocation;
 
 #[test]
 fn scalar_and_column_strftime_propagate_a_refused_format_token_reservation() {
@@ -364,6 +362,6 @@ fn scalar_and_column_strftime_propagate_a_refused_format_token_reservation() {
     });
     assert!(fired);
     assert!(matches!(column, Err(VolasError::Memory(failure)) if failure.message.contains("strftime format tokens")));
-    assert_eq!(budget.shared_handle().unwrap().committed(), 0);
+    assert_eq!(budget.ledger().committed(), 0);
     assert_eq!(strftime(0, &Tz::Utc, "%Y-%m-%d %H:%M:%S %z").unwrap(), "1970-01-01 00:00:00 +0000");
 }

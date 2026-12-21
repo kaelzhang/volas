@@ -39,8 +39,9 @@ impl DataFrame {
         } else {
             None
         };
+        use crate::materialization::{AllocLayout, AllocPlan, BufferLayout, VecLayout};
         let columns_payload = if let Some(total) = slab_total {
-            crate::materialization::buffer_bytes::<f64>(total)
+            BufferLayout::<f64>::new(total).exact_bytes()?
         } else {
             let mut total = 0u128;
             for col in &self.columns {
@@ -49,49 +50,75 @@ impl DataFrame {
             total
         };
         let slice_bytes = columns_payload
-            .saturating_add(crate::materialization::vec_bytes::<Column>(self.width()))
+            .saturating_add(VecLayout::<Column>::new(self.width()).exact_bytes()?)
             .saturating_add(self.index.slice_batch_bytes(start, end))
             .saturating_add(crate::index::SharedIndex::BYTES)
             .saturating_add(self.index.name_capacity());
-        let (columns, index) = {
-            let mut sink = scope.pre_reserve("frame slice bytes", end - start, slice_bytes)?;
-            let mut columns = sink.vec::<Column>(self.width())?;
-            if let Some(total) = slab_total {
-                let mut values = sink.vec::<f64>(total)?;
-                for column in &self.columns {
-                    let slice = &column.as_f64().expect("checked floats")[start..end];
-                    let prev = values.len();
-                    values.resize_within_capacity(prev + slice.len(), 0.0);
-                    values.as_mut_slice()[prev..].copy_from_slice(slice);
-                }
-                let view = crate::Buffer::admitted_slab_in(values, &mut sink)?;
-                for (i, column) in self.columns.iter().enumerate() {
-                    let buffer = view(
-                        i * kept..(i + 1) * kept,
-                        column.known_has_nan() == Some(false),
-                        column.known_input_fact(),
-                    )
-                    .expect("complete slab range");
-                    columns.push_reserved(Column::from_f64_buffer(buffer, crate::Validity::dense())?);
-                }
-            } else {
-                for column in &self.columns {
-                    let selected = column.gather_with_spare_in(
-                        start..end,
-                        spare,
-                        0,
-                        &mut sink,
-                    )?;
-                    columns.push_reserved(selected);
-                }
+        struct SliceFrameLayout<'a> {
+            frame: &'a DataFrame,
+            start: usize,
+            end: usize,
+            kept: usize,
+            spare: usize,
+            slab_total: Option<usize>,
+            slice_bytes: u128,
+        }
+        impl AllocLayout for SliceFrameLayout<'_> {
+            type Output = (crate::AdmittedVec<Column>, crate::index::SharedIndex);
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.slice_bytes)
             }
-            let index = self.index.try_slice_in(start, end, &mut sink)?;
-            let index = crate::index::SharedIndex::try_new_in(index, &mut sink)?;
-            (columns, index)
-        };
-        let mut frame = self.same_schema_admitted(columns, index)?;
-        frame.admit_storage_in(&mut scope)?;
-        frame.serving_leases = scope.commit_leased();
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self::Output> {
+                let mut columns = sink.vec::<Column>(self.frame.width())?;
+                if let Some(total) = self.slab_total {
+                    let mut values = sink.vec::<f64>(total)?;
+                    for column in &self.frame.columns {
+                        let slice = &column.as_f64().expect("checked floats")[self.start..self.end];
+                        let prev = values.len();
+                        values.resize_within_capacity(prev + slice.len(), 0.0);
+                        values.as_mut_slice()[prev..].copy_from_slice(slice);
+                    }
+                    let view = crate::Buffer::admitted_slab_in(values, sink)?;
+                    for (i, column) in self.frame.columns.iter().enumerate() {
+                        let buffer = view(
+                            i * self.kept..(i + 1) * self.kept,
+                            column.known_has_nan() == Some(false),
+                            column.known_input_fact(),
+                        )
+                        .expect("complete slab range");
+                        columns.push_reserved(Column::from_f64_buffer(buffer, crate::Validity::dense())?);
+                    }
+                } else {
+                    for column in &self.frame.columns {
+                        let selected = column.gather_with_spare_in(
+                            self.start..self.end,
+                            self.spare,
+                            0,
+                            sink,
+                        )?;
+                        columns.push_reserved(selected);
+                    }
+                }
+                let index = self.frame.index.try_slice_in(self.start, self.end, sink)?;
+                let index = crate::index::SharedIndex::try_new_in(index, sink)?;
+                Ok((columns, index))
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(SliceFrameLayout {
+            frame: self,
+            start,
+            end,
+            kept,
+            spare,
+            slab_total,
+            slice_bytes,
+        })?;
+        let funded = plan.fund(&mut scope, "frame slice bytes", end - start)?;
+        let (columns, index) = funded.alloc(tok)?;
+        drop(funded);
+        let mut frame = self.same_schema_admitted(columns, index, &mut scope)?;
+        frame.serving_leases.merge(scope.commit_leased()?)?;
         #[cfg(debug_assertions)]
         frame.debug_check();
         Ok(frame)
@@ -131,26 +158,61 @@ impl DataFrame {
             };
             preflight_bytes = preflight_bytes.saturating_add(col_bytes);
         }
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
         if replacement_count > 4 {
             preflight_bytes = preflight_bytes
-                .saturating_add(crate::materialization::vec_bytes::<(usize, Column)>(replacement_count));
+                .saturating_add(VecLayout::<(usize, Column)>::new(replacement_count).exact_bytes()?);
         }
-        let mut sink = scope.pre_reserve("compact slice", end - start, preflight_bytes)?;
-        let index = self.index.try_slice_in(start, end, &mut sink)?;
-        let mut replacements = CompactReplacements::with_capacity_in(replacement_count, &mut sink)?;
-        for (pos, column) in self.columns.iter().enumerate() {
-            let replacement = if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
-                None
-            } else if reserve_live_bitmap(pos) {
-                Some(column.slice_live_float_in(start, end, spare, &mut sink)?)
-            } else {
-                Some(column.slice_with_spare_in(start, end, spare, &mut sink)?)
-            };
-            if let Some(replacement) = replacement {
-                replacements.push_reserved(pos, replacement);
+        struct PrepareCompactLayout<'a, F1, F2> {
+            frame: &'a DataFrame,
+            start: usize,
+            end: usize,
+            spare: usize,
+            replacement_count: usize,
+            preflight_bytes: u128,
+            can_reuse: F1,
+            reserve_live_bitmap: F2,
+        }
+        impl<F1: Fn(usize) -> bool, F2: Fn(usize) -> bool> AllocLayout
+            for PrepareCompactLayout<'_, F1, F2>
+        {
+            type Output = (crate::Index, CompactReplacements);
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.preflight_bytes)
+            }
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self::Output> {
+                let index = self.frame.index.try_slice_in(self.start, self.end, sink)?;
+                let mut replacements = CompactReplacements::with_capacity_in(self.replacement_count, sink)?;
+                for (pos, column) in self.frame.columns.iter().enumerate() {
+                    let replacement = if (self.can_reuse)(pos)
+                        && column.can_compact_in_place(self.start, self.end, self.spare)
+                    {
+                        None
+                    } else if (self.reserve_live_bitmap)(pos) {
+                        Some(column.slice_live_float_in(self.start, self.end, self.spare, sink)?)
+                    } else {
+                        Some(column.slice_with_spare_in(self.start, self.end, self.spare, sink)?)
+                    };
+                    if let Some(replacement) = replacement {
+                        replacements.push_reserved(pos, replacement);
+                    }
+                }
+                Ok((index, replacements))
             }
         }
-        Ok((index, replacements))
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(PrepareCompactLayout {
+            frame: self,
+            start,
+            end,
+            spare,
+            replacement_count,
+            preflight_bytes,
+            can_reuse,
+            reserve_live_bitmap,
+        })?;
+        let funded = plan.fund(scope, "compact slice", end - start)?;
+        funded.alloc(tok)
     }
 
     /// Atomically compact this frame to rows `[start, end)` with the validated
@@ -172,12 +234,13 @@ impl DataFrame {
                 index.len()
             )));
         }
+        use crate::materialization::{AllocLayout, AllocPlan, VecLayout};
         let mut scope = budget.scope();
         let mut replacement_count = 0usize;
         let mut preflight_bytes = if self.index.is_exclusive() {
-            0u128
+            index.plain_name_capacity()
         } else {
-            crate::index::SharedIndex::BYTES.saturating_add(index.name_capacity())
+            crate::index::SharedIndex::BYTES.saturating_add(index.plain_name_capacity())
         };
         for column in &self.columns {
             if column.can_compact_in_place(start, end, 0) {
@@ -189,33 +252,50 @@ impl DataFrame {
         }
         if replacement_count > 4 {
             preflight_bytes = preflight_bytes.saturating_add(
-                crate::materialization::vec_bytes::<(usize, Column)>(replacement_count),
+                VecLayout::<(usize, Column)>::new(replacement_count).exact_bytes()?,
             );
         }
-        let (replacements, shared_index) = {
-            let mut sink = scope.pre_reserve("compact slice", kept, preflight_bytes)?;
-            let mut replacements =
-                CompactReplacements::with_capacity_in(replacement_count, &mut sink)?;
-            for (pos, column) in self.columns.iter().enumerate() {
-                if !column.can_compact_in_place(start, end, 0) {
-                    let replacement = column.slice_with_spare_in(start, end, 0, &mut sink)?;
-                    replacements.push_reserved(pos, replacement);
-                }
-            }
-            let shared_index = if self.index.is_exclusive() {
-                None
-            } else {
-                Some(crate::index::SharedIndex::try_new_in(index.clone(), &mut sink)?)
-            };
-            (replacements, shared_index)
-        };
-        if let Some(shared) = shared_index {
-            shared.admit_storage_in(&mut scope)?;
-            self.index = shared;
-        } else {
-            index.admit_storage_in(&mut scope)?;
-            *self.index.get_mut().expect("exclusive index") = index;
+        struct CompactLayout<'a> {
+            columns: &'a [Column],
+            start: usize,
+            end: usize,
+            replacement_count: usize,
+            preflight_bytes: u128,
+            index: &'a mut crate::index::SharedIndex,
+            new_index: crate::Index,
         }
+        impl AllocLayout for CompactLayout<'_> {
+            type Output = CompactReplacements;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.preflight_bytes)
+            }
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<CompactReplacements> {
+                let mut replacements =
+                    CompactReplacements::with_capacity_in(self.replacement_count, sink)?;
+                for (pos, column) in self.columns.iter().enumerate() {
+                    if !column.can_compact_in_place(self.start, self.end, 0) {
+                        let replacement = column.slice_with_spare_in(self.start, self.end, 0, sink)?;
+                        replacements.push_reserved(pos, replacement);
+                    }
+                }
+                self.index.replace_in(self.new_index, sink)?;
+                Ok(replacements)
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(CompactLayout {
+            columns: &self.columns,
+            start,
+            end,
+            replacement_count,
+            preflight_bytes,
+            index: &mut self.index,
+            new_index: index,
+        })?;
+        let funded = plan.fund(&mut scope, "compact slice", kept)?;
+        let replacements = funded.alloc(tok)?;
+        drop(funded);
+        self.index.admit_storage_in(&mut scope)?;
         let mut next_replacement = replacements.into_iter().peekable();
         for (pos, column) in self.columns.iter_mut().enumerate() {
             if let Some((_, replacement)) = next_replacement.next_if(|&(idx, _)| idx == pos) {

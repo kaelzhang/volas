@@ -75,12 +75,12 @@ impl AnchorSchedule {
         start: usize,
         stop: usize,
         budget: &mut volas_core::MemoryBudget,
-    ) -> volas_core::Result<Vec<usize>> {
+    ) -> volas_core::Result<volas_core::materialization::AdmittedVec<usize>> {
         let Some(first) = self.next_end(since, start) else {
-            return Ok(Vec::new());
+            return Ok(volas_core::materialization::AdmittedVec::empty());
         };
         if first > stop {
-            return Ok(Vec::new());
+            return Ok(volas_core::materialization::AdmittedVec::empty());
         }
         let count = (stop - first) / self.spacing + 1;
         let mut scope = budget.scope();
@@ -97,8 +97,7 @@ impl AnchorSchedule {
             }
             admitted
         };
-        let (marks, _owner) = admitted.into_parts();
         scope.commit();
-        Ok(marks)
+        Ok(admitted)
     }
 }

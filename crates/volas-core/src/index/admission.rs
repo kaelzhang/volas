@@ -148,17 +148,18 @@ impl ValidatedSlice<'_> {
 
 impl Index {
     pub(crate) fn slice_batch_bytes(&self, start: usize, end: usize) -> u128 {
+        use crate::materialization::{AllocLayout as _, BufferLayout, Utf8BufferLayout};
         let start = start.min(self.len());
         let end = end.max(start).min(self.len());
         let len = end - start;
         match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
             IndexKind::Int64(_) | IndexKind::Datetime(_, _) => {
-                crate::materialization::buffer_bytes::<i64>(len)
+                BufferLayout::<i64>::new(len).exact_bytes().unwrap_or(u128::MAX)
             }
             IndexKind::Str(v) => {
                 let payload = v.slice_payload_bytes(start, end) as usize;
-                crate::materialization::utf8_buffer_bytes(len, payload)
+                Utf8BufferLayout::new(len, payload).exact_bytes().unwrap_or(u128::MAX)
             }
         }
     }
@@ -172,7 +173,7 @@ impl Index {
         let mut slice_sink = sink.with_role(self.growth_role());
         let res = self
             .validated_slice(start, end)
-            .to_index_in(self.name.clone(), &mut slice_sink)
+            .to_index_in(self.name.as_ref().map(|n| n.as_str().to_owned()), &mut slice_sink)
             .map_err(|error| {
                 index_reservation_error(
                     error,
@@ -198,12 +199,6 @@ impl Index {
         drop(sink);
         scope.commit();
         Ok(index)
-    }
-
-    /// Fallible `[start, end)` slice admitted against host physical memory.
-    #[doc(hidden)]
-    pub fn try_slice(&self, start: usize, end: usize) -> Result<Index> {
-        self.try_slice_in_budget(start, end, &mut crate::MemoryBudget::unbounded())
     }
 
     pub(super) fn validated_slice(&self, start: usize, end: usize) -> ValidatedSlice<'_> {
@@ -302,8 +297,7 @@ impl Index {
             }
         };
         let labels = ValidatedLabels::check_in(kind, sink)?;
-        let index = Self::from_validated(self.name.clone(), labels);
-        index.admit_storage_in(sink.scope_mut())?;
+        let index = Self::from_validated_name(self.name.clone(), labels);
         Ok(index)
     }
 
@@ -314,9 +308,11 @@ impl Index {
     ) -> Result<Index> {
         self.validate_take(idx, budget)?;
         let mut scope = budget.scope();
-        let mut sink = scope.sink("selected index labels");
-        let out = self.gather_in(idx.iter().copied(), &mut sink)?;
-        drop(sink);
+        let out = {
+            let mut sink = scope.sink("selected index labels");
+            self.gather_in(idx.iter().copied(), &mut sink)?
+        };
+        out.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(out)
     }

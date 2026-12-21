@@ -105,7 +105,8 @@ impl Series {
     /// mismatched value length, or an error if `values` cannot be converted to this series's
     /// dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
-        self.data.scatter(positions, values)
+        self.data
+            .scatter_in_budget(positions, values, &mut MemoryBudget::tracked())
     }
 
     #[doc(hidden)]
@@ -156,19 +157,35 @@ impl Series {
             .saturating_add(data_peak)
             .saturating_add(index_peak)
             .saturating_add(shared_index_bytes);
-        let (data, index) = {
-            let mut sink = scope.pre_reserve(role, count, total_peak)?;
-            let mut retained = sink.vec::<usize>(count)?;
-            for i in 0..self.len() {
-                if self.data.is_valid(i) {
-                    retained.try_push(i, &mut sink)?;
-                }
+        struct DropnaLayout<'a> {
+            series: &'a Series,
+            count: usize,
+            total_peak: u128,
+        }
+        impl crate::materialization::AllocLayout for DropnaLayout<'_> {
+            type Output = (Column, SharedIndex);
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.total_peak)
             }
-            let index = self.index.gather_in(retained.as_slice().iter().copied(), &mut sink)?;
-            let data = self.data.gather_in(retained.as_slice().iter().copied(), &mut sink)?;
-            let index = SharedIndex::try_new_in(index, &mut sink)?;
-            (data, index)
-        };
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<(Column, SharedIndex)> {
+                let mut retained = sink.vec::<usize>(self.count)?;
+                for i in 0..self.series.len() {
+                    if self.series.data.is_valid(i) {
+                        retained.try_push(i, sink)?;
+                    }
+                }
+                let index = self.series.index.gather_in(retained.as_slice().iter().copied(), sink)?;
+                let data = self.series.data.gather_in(retained.as_slice().iter().copied(), sink)?;
+                let index = SharedIndex::try_new_in(index, sink)?;
+                Ok((data, index))
+            }
+        }
+        let mut plan = crate::materialization::AllocPlan::empty();
+        let tok = plan.output(DropnaLayout { series: self, count, total_peak })?;
+        let funded = plan.fund(&mut scope, role, count)?;
+        let (data, index) = funded.alloc(tok)?;
+        drop(funded);
+        index.admit_storage_in(&mut scope)?;
         let result = Self::new(self.name.clone(), data, index)?;
         scope.commit();
         Ok(result)
@@ -178,8 +195,12 @@ impl Series {
     /// timezone when `tz` is `None`), returning a new Series.
     #[doc(hidden)]
     pub fn tz_localize(&self, tz: Option<crate::Tz>, budget: &mut MemoryBudget) -> Result<Series> {
-        let index = self.index.tz_localize_in_budget(tz, budget)?;
-        Series::new(self.name.clone(), self.data.clone(), SharedIndex::try_new(index)?)
+        let mut scope = budget.scope();
+        let index = self.index.tz_localize_in_budget(tz, scope.budget_mut())?;
+        let shared = SharedIndex::try_new_in_budget(index, scope.budget_mut())?;
+        let result = Series::new(self.name.clone(), self.data.clone(), shared)?;
+        scope.commit();
+        Ok(result)
     }
 
     /// Change an aware `DatetimeIndex`'s display timezone without moving any
@@ -196,10 +217,25 @@ impl Series {
     pub fn dt_isocalendar(&self, budget: &mut MemoryBudget) -> Result<crate::DataFrame> {
         let mut scope = budget.scope();
         let [year, week, day] = self.data.dt_isocalendar(scope.budget_mut())?;
-        let df = crate::DataFrame::new(
-            vec!["year".to_string(), "week".to_string(), "day".to_string()],
-            vec![year, week, day],
-            Some(self.index.as_ref().clone()),
+        let (names, columns) = {
+            let mut sink = scope.sink("isocalendar frame");
+            let mut names = sink.vec::<crate::AdmittedString>(3)?;
+            for label in ["year", "week", "day"] {
+                let mut s = sink.string(label.len())?;
+                s.try_push_str(label, &mut sink)?;
+                names.push_reserved(s);
+            }
+            let mut cols = sink.vec::<Column>(3)?;
+            cols.push_reserved(year);
+            cols.push_reserved(week);
+            cols.push_reserved(day);
+            (names, cols)
+        };
+        let df = crate::DataFrame::from_admitted_parts_funded(
+            names,
+            columns,
+            self.index.as_ref().clone(),
+            &mut scope,
         )?;
         scope.commit();
         Ok(df)

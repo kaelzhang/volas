@@ -13,7 +13,7 @@ use volas_core::{Column, MemoryBudget, PhysicalRow, ReductionOptions, VolasError
 #[test]
 fn window_span_fixed_and_expanding_with_obs_count_semantics() {
     let data = Column::f64(vec![10.0, 20.0, 30.0, 40.0, 50.0]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     // Fixed window of 3 rows requiring at least 2 observations.
     let fixed = WindowRequest::Trailing {
@@ -105,7 +105,7 @@ fn mfi_batch_and_incremental_step_are_bit_identical() {
     )
     .unwrap();
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let batch = codec.column(&cols, origin, &mut budget).unwrap();
 
     let mut scope = budget.scope();

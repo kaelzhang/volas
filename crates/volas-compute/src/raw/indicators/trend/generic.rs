@@ -239,7 +239,7 @@ mod tests {
         use crate::raw::indicators::MaStage;
         assert!(MaStage::new(1, 6).is_some() && MaStage::new(2, 6).is_some());
         // Recursive and finite stages publish the same continuation representation.
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         assert!(MaStage::new(2, 6).unwrap().pass(&[3.0, 1.5, 4.25], &mut ws).unwrap().is_some());

@@ -1,9 +1,14 @@
 use volas_core::index::SharedIndex;
-use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, validity_bytes, vec_bytes};
+use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout, ValidityLayout, VecLayout};
 use volas_core::{
-    BudgetLedgerHandle, Column, ColumnView, DType, Index, IndexKind, Series, StrBuffer, Tz,
-    UnaryOp, VolasError,
+    BudgetLedgerHandle, Column, ColumnView, DType, Element, Index, IndexKind, MemoryBudget, Series,
+    StrBuffer, Tz, UnaryOp, VolasError,
 };
+
+fn buffer_bytes<T: Element>(n: usize) -> u128 { BufferLayout::<T>::new(n).exact_bytes().unwrap() }
+fn utf8_buffer_bytes(rows: usize, payload: usize) -> u128 { Utf8BufferLayout::new(rows, payload).exact_bytes().unwrap() }
+fn validity_bytes(n: usize) -> u128 { ValidityLayout::new(n).exact_bytes().unwrap() }
+fn vec_bytes<T>(n: usize) -> u128 { VecLayout::<T>::new(n).exact_bytes().unwrap() }
 
 #[test]
 fn column_admission_exposes_named_operations() {
@@ -50,16 +55,16 @@ fn series_drop_and_index_take_share_label_layout() {
     let wide = (1i64 << 53) + 1;
     for index in indexes {
         assert!(matches!(
-            index.take(&[0, 0]),
+            index.take_in_budget(&[0, 0], &mut MemoryBudget::tracked()),
             Err(VolasError::Value(message)) if message.contains("duplicate labels")
         ));
         assert!(matches!(
-            index.take(&[3]),
+            index.take_in_budget(&[3], &mut MemoryBudget::tracked()),
             Err(VolasError::Index(message)) if message.contains("out of bounds")
         ));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
             assert!(matches!(
-                index.take(&[1, 0]),
+                index.take_in_budget(&[1, 0], &mut MemoryBudget::tracked()),
                 Err(VolasError::Value(message)) if message.contains("strictly increasing")
             ));
         }
@@ -71,7 +76,7 @@ fn series_drop_and_index_take_share_label_layout() {
                 expected_values.iter().enumerate().map(|(i, &v)| positions.contains(&i).then_some(v)),
             );
             let series = Series::new(Some("values".into()), data, index.clone()).unwrap();
-            let gathered = index.take(positions).unwrap();
+            let gathered = index.take_in_budget(positions, &mut MemoryBudget::tracked()).unwrap();
             let index_bytes = match index.kind() {
                 IndexKind::Str(_) => {
                     (positions.len() + 1) * size_of::<i64>()

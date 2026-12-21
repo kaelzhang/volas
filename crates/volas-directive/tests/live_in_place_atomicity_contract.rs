@@ -27,7 +27,7 @@ fn close_frame(values: &[f64]) -> DataFrame {
 
 #[test]
 fn in_place_step_falls_back_on_generation_growth_and_anchor_write() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let initial: Vec<f64> = (1..=16).map(|i| i as f64).collect();
     let mut live = LiveFrame::new_in_budget(close_frame(&initial), &mut budget).unwrap();
 
@@ -83,7 +83,7 @@ fn in_place_step_falls_back_on_generation_growth_and_anchor_write() {
 
 #[test]
 fn with_series_callback_failure_rolls_back_in_place_step_completely() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut live = LiveFrame::new_in_budget(close_frame(&[10.0, 12.0, 14.0, 16.0, 18.0]), &mut budget)
         .unwrap();
 
@@ -132,7 +132,7 @@ fn with_series_callback_failure_rolls_back_in_place_step_completely() {
 
 #[test]
 fn continuation_decode_propagates_oom_as_memory_error() {
-    let mut ample = MemoryBudget::unbounded();
+    let mut ample = MemoryBudget::tracked();
     let values: Vec<f64> = (1..=64).map(|i| i as f64).collect();
     let mut live = LiveFrame::new_in_budget(close_frame(&values), &mut ample).unwrap();
     live.with_series(
@@ -172,7 +172,7 @@ fn continuation_decode_propagates_oom_as_memory_error() {
 
 #[test]
 fn f32_and_i32_single_row_steps_preserve_consistent_dtypes_in_single_and_chain() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let f32_df = DataFrame::new(
         vec!["close".into()],
         vec![Column::f32(vec![1.0, 2.0, 3.0, 4.0, 5.0])],
@@ -237,7 +237,7 @@ fn f32_and_i32_single_row_steps_preserve_consistent_dtypes_in_single_and_chain()
 
 #[test]
 fn visible_view_bounds_hold_across_compacted_bounded_window() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let initial: Vec<f64> = (1..=6).map(|i| i as f64).collect();
     let mut live = LiveFrame::bounded(
         close_frame(&initial),

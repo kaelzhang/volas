@@ -240,13 +240,52 @@ pub fn observation_end(
         .map_or(usize::MAX, |row| row + 1)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObservationPlanTokens {
+    classes: Option<volas_core::materialization::LayoutToken<volas_core::materialization::VecLayout<KernelRow>>>,
+    selected: Option<volas_core::materialization::LayoutToken<volas_core::materialization::VecLayout<usize>>>,
+}
+
+impl ObservationPlanTokens {
+    pub(crate) fn release(&self, plan: &mut volas_core::materialization::AllocPlan) {
+        if let Some(classes) = &self.classes {
+            plan.release_scratch(classes);
+        }
+        if let Some(selected) = &self.selected {
+            plan.release_scratch(selected);
+        }
+    }
+}
+
+pub(crate) struct FundedObservationPlan<'f> {
+    rows: Range<usize>,
+    classes: Option<volas_core::materialization::ScratchGuard<'f, AdmittedVec<KernelRow>>>,
+    _selected: Option<volas_core::materialization::ScratchGuard<'f, AdmittedVec<usize>>>,
+}
+
+impl FundedObservationPlan<'_> {
+    pub(crate) fn row(&self, absolute: usize) -> KernelRow {
+        if !self.rows.contains(&absolute) {
+            KernelRow::Gap
+        } else if let Some(classes) = &self.classes {
+            classes.as_slice()[absolute - self.rows.start]
+        } else {
+            KernelRow::Value
+        }
+    }
+}
+
 impl ObservationPlan {
-    pub(crate) fn structural_bytes(
+    pub(crate) fn plan_scratch(
         rows: Range<usize>,
+        plan: &mut volas_core::materialization::AllocPlan,
         classify: impl Fn(usize) -> KernelRow,
-    ) -> u128 {
+    ) -> Result<ObservationPlanTokens> {
         if rows.is_empty() {
-            return 0;
+            return Ok(ObservationPlanTokens {
+                classes: None,
+                selected: None,
+            });
         }
         let mut count = 0usize;
         let mut participating = rows.end..rows.end;
@@ -262,17 +301,53 @@ impl ObservationPlan {
                 participating.end = absolute + 1;
             }
         }
-        let classes_bytes = if all_values {
-            0
+        let classes = if all_values {
+            None
         } else {
-            volas_core::materialization::vec_bytes::<KernelRow>(rows.len())
+            Some(plan.scratch(volas_core::materialization::VecLayout::<KernelRow>::new(rows.len()))?)
         };
-        let selected_bytes = if count == participating.len() {
-            0
+        let selected = if count == participating.len() {
+            None
         } else {
-            volas_core::materialization::vec_bytes::<usize>(count)
+            Some(plan.scratch(volas_core::materialization::VecLayout::<usize>::new(count))?)
         };
-        classes_bytes.saturating_add(selected_bytes)
+        Ok(ObservationPlanTokens { classes, selected })
+    }
+
+    pub(crate) fn classify_funded<'f>(
+        rows: Range<usize>,
+        tokens: ObservationPlanTokens,
+        funded: &'f volas_core::materialization::FundedPlan<'_, '_>,
+        aux_sink: &mut AllocSink<'_, '_>,
+        classify: impl Fn(usize) -> KernelRow,
+    ) -> Result<FundedObservationPlan<'f>> {
+        let classes = if let Some(token) = tokens.classes {
+            let mut classes = funded.alloc_scratch(token)?;
+            for row in rows.clone() {
+                classes.try_push(classify(row), aux_sink)?;
+            }
+            Some(classes)
+        } else {
+            None
+        };
+        let selected = if let Some(token) = tokens.selected {
+            let mut selected = funded.alloc_scratch(token)?;
+            if let Some(classes) = &classes {
+                for (offset, class) in classes.as_slice().iter().enumerate() {
+                    if *class != KernelRow::Gap {
+                        selected.try_push(rows.start + offset, aux_sink)?;
+                    }
+                }
+            }
+            Some(selected)
+        } else {
+            None
+        };
+        Ok(FundedObservationPlan {
+            rows,
+            classes,
+            _selected: selected,
+        })
     }
 
     pub(crate) fn classify(
@@ -318,16 +393,6 @@ impl ObservationPlan {
             Some(selected)
         };
         Ok(Self { rows, participating, selected, classes })
-    }
-
-    pub(crate) fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        if let Some(classes) = self.classes {
-            sink.reclaim_scratch(classes)?;
-        }
-        if let Some(selected) = self.selected {
-            sink.reclaim_scratch(selected)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn row(&self, absolute: usize) -> KernelRow {
@@ -536,7 +601,7 @@ mod tests {
             vec![0.0, f64::INFINITY, NAN, NAN, 4.0],
             Validity::from_valid_iter(5, [true, true, false, true, true]).unwrap(),
         ).unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("observation test workspace");
         let rows = plan_observations(&[&source], 1..5, KernelClock::Recursive, IndicatorOptions::default(), &mut sink).unwrap();

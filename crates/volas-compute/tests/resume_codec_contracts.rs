@@ -200,8 +200,11 @@ fn recursive_ppo_column_recovers_kama_windows_spanning_many_binades() {
 
         // The borrowed F64 input needs no gather buffer. Two dense result lines
         // and the workspace owner fit exactly, leaving no room during the slow pass.
-        let cap = volas_core::materialization::vec_bytes::<f64>(prices.len())
-            + volas_core::materialization::wide_spill_bytes();
+        let cap = {
+            use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
+            VecLayout::<f64>::new(prices.len()).exact_bytes().unwrap()
+                + WideSpillLayout::new().exact_bytes().unwrap()
+        };
         let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap as u64);
         let error = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget).unwrap_err();
         assert!(matches!(&error, VolasError::Memory(_)),
@@ -220,13 +223,14 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
         .collect::<Vec<_>>();
     prices.push(2.0_f64.powi(-1000));
 
+    use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
     let words = ppo.state_len();
-    let cap = volas_core::materialization::vec_bytes::<f64>(2 * words);
+    let cap = VecLayout::<f64>::new(2 * words).exact_bytes().unwrap();
     let advance = |rows: &[f64], ceiling: u128| {
         let mut state = vec![0.0; words];
         let mut next = vec![0.0; words];
         let spill = volas_numeric::SpillBudget::new(
-            ceiling - volas_core::materialization::vec_bytes::<f64>(state.capacity() + next.capacity()),
+            ceiling - VecLayout::<f64>::new(state.capacity() + next.capacity()).exact_bytes().unwrap(),
         );
         for (row, &value) in rows.iter().enumerate() {
             assert!(ppo.step(value, row, &state, &mut next, &spill)?.is_some());
@@ -241,8 +245,8 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
     let codec = IndicatorCodec::new(IndicatorKernel::RecursivePpo(ppo), IndicatorOptions::default()).unwrap();
     let batch = |rows: &[f64], stage_bytes: u128| {
         let input = Column::f64(rows.to_vec());
-        let output_bytes = volas_core::materialization::vec_bytes::<f64>(rows.len());
-        let admitted = stage_bytes + output_bytes + volas_core::materialization::wide_spill_bytes();
+        let output_bytes = VecLayout::<f64>::new(rows.len()).exact_bytes().unwrap();
+        let admitted = stage_bytes + output_bytes + WideSpillLayout::new().exact_bytes().unwrap();
         let (budget_h, mut budget) = volas_core::test_support::capped_budget(admitted as u64);
         let output = codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget);
         if output.is_err() {
@@ -408,7 +412,7 @@ mod checkpoint_validation {
 
     #[test]
     fn tillson_checkpoint_roundtrips_underflowing_cascade_state() {
-        let mut b = MemoryBudget::unbounded();
+        let mut b = MemoryBudget::tracked();
         let mut b_scope = b.scope();
         let mut b_sink = b_scope.sink("indicator checkpoint");
         let codec = IndicatorCodec::new(
@@ -429,7 +433,7 @@ mod checkpoint_validation {
 
     #[test]
     fn smi_checkpoint_roundtrips_after_scale_switch() {
-        let mut b = MemoryBudget::unbounded();
+        let mut b = MemoryBudget::tracked();
         let mut b_scope = b.scope();
         let mut b_sink = b_scope.sink("indicator checkpoint");
         let codec = IndicatorCodec::new(
@@ -484,8 +488,11 @@ fn regression_recovery_fits_the_admitted_column_peak_during_allocation() {
     use volas_compute::indicators::linearreg_slope;
 
     let input = Column::f64((0..16).map(|i| if i % 2 == 0 { f64::MAX } else { -f64::MAX }).collect());
-    let cap = (volas_core::materialization::vec_bytes::<f64>(2 * 16)
-        + volas_core::materialization::wide_spill_bytes()) as usize;
+    let cap = {
+        use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
+        (VecLayout::<f64>::new(2 * 16).exact_bytes().unwrap()
+            + WideSpillLayout::new().exact_bytes().unwrap()) as usize
+    };
     let mut budget = MemoryBudget::with_cap(cap as u64);
     let (result, trace) = trace_allocations(None, || {
         linearreg_slope(&input, 4, 0, IndicatorOptions::default(), &mut budget)
@@ -512,8 +519,11 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     let mut prices: Vec<_> = (20..52).map(f64::from).collect();
     prices[31] = 2.0_f64.powi(-920);
     let input = Column::f64(prices);
-    let cap = (volas_core::materialization::vec_bytes::<f64>(32 + 2 * ppo.state_len())
-        + volas_core::materialization::wide_spill_bytes()) as usize;
+    let cap = {
+        use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
+        (VecLayout::<f64>::new(32 + 2 * ppo.state_len()).exact_bytes().unwrap()
+            + WideSpillLayout::new().exact_bytes().unwrap()) as usize
+    };
     let mut budget = MemoryBudget::with_cap(cap as u64);
     let (result, trace) = trace_allocations(None, || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
     let column = result.unwrap();

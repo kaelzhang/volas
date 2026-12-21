@@ -35,7 +35,7 @@ fn borrowed_batch_matches_evaluate_node_and_admits_its_output() {
             assert_eq!(short_handle.committed(), 0, "{expr}");
 
             let direct = execute(&df, &bound, options).unwrap();
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let evaluated = evaluate_node(Frame::new(&df).with_options(options), bound.node(), &mut budget).unwrap();
             assert_eq!(direct.validity(), evaluated.validity(), "{expr}");
             assert!(direct.as_f64().unwrap().iter().map(|v| v.to_bits())
@@ -48,7 +48,7 @@ fn borrowed_batch_matches_evaluate_node_and_admits_its_output() {
 fn borrowed_batch_leaves_other_inputs_and_errors_to_general_evaluation() {
     let df = frame(Column::f64(vec![1.0, 2.0, 4.0, 5.0]));
     let view = Frame::new(&df);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for expr in ["ma:3,7", "ema:2@(close + 1)", "sum:2@(ma:2)", "sum:2@missing", "sum:2 + 1", "beta:2@close,open"] {
         let node = parse(expr).unwrap();
         let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
@@ -80,23 +80,23 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
         let df = frame(close);
         let node = parse("sum:2").unwrap();
         let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-        assert!(execute_borrowed_batch(Frame::new(&df), bound.node(), &mut MemoryBudget::unbounded()).is_none());
+        assert!(execute_borrowed_batch(Frame::new(&df), bound.node(), &mut MemoryBudget::tracked()).is_none());
     }
 
     let mut df = crate::live::LiveFrame::new(frame(Column::f64(vec![1.0, 2.0, 4.0]))).unwrap();
     let options = IndicatorOptions::default();
     let cached = parse("close").unwrap();
-    df.install_computed("cached", (*cached).clone(), options, &mut MemoryBudget::unbounded()).unwrap();
+    df.install_computed("cached", (*cached).clone(), options, &mut MemoryBudget::tracked()).unwrap();
     let node = parse("sum:2@cached").unwrap();
     let bound = crate::bind_frame(&node, &|name| df.frame().has_column(name)).unwrap();
-    assert!(execute_borrowed_batch(Frame::new(df.frame()).with_source(Some(df.source_view())), bound.node(), &mut MemoryBudget::unbounded()).is_none());
+    assert!(execute_borrowed_batch(Frame::new(df.frame()).with_source(Some(df.source_view())), bound.node(), &mut MemoryBudget::tracked()).is_none());
     assert_eq!(execute(df.frame(), &bound, options).unwrap().get_f64(2), 6.0);
 }
 
 #[test]
 fn sum_evaluates_sliced_and_derived_inputs_under_budget() {
     let df = frame(Column::f64(vec![1.0, 2.0, 4.0, 8.0]));
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let tail = df.slice_rows_in_budget(1, df.height(), volas_core::SliceMode::ReadOnly, &mut budget).unwrap();
     let options = IndicatorOptions::default();
     for (text, expected) in [("sum:2", 12.0), ("sum:2@(close + 1)", 14.0)] {

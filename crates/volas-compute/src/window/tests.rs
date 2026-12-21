@@ -24,7 +24,7 @@ fn trailing(
         metric,
         options: ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() },
     };
-    Ok(unpack(request.run(&data, other.as_ref(), &mut MemoryBudget::unbounded()).unwrap()))
+    Ok(unpack(request.run(&data, other.as_ref(), &mut MemoryBudget::tracked()).unwrap()))
 }
 
 macro_rules! trailing_fixture {
@@ -68,7 +68,7 @@ fn weighted(
         metric,
         nan_policy: NanPolicy::Omit,
     };
-    Ok(unpack(request.run(&x, y.as_ref(), &mut MemoryBudget::unbounded()).unwrap()))
+    Ok(unpack(request.run(&x, y.as_ref(), &mut MemoryBudget::tracked()).unwrap()))
 }
 
 fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore: bool, min: usize) -> Values {

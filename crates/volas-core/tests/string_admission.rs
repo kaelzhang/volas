@@ -16,12 +16,12 @@ use volas_core::column::selection::{Keep, Replacement, Selection};
 fn frame_extreme_quote_matches_non_default_column_outputs() {
     use volas_core::{BudgetLedgerHandle, NanPolicy, Reduction, ReductionOptions};
 
-    let text = Column::str_from_options([
+    let text = Column::str_from_options_in_budget([
         Some("a long key".into()),
         Some("b".into()),
         None,
         Some("c".into()),
-    ]);
+    ], &mut volas_core::MemoryBudget::tracked()).unwrap();
     let float = Column::f64(vec![1.0, f64::NAN, 2.0, 3.0]);
     let columns = [text.clone(), text, float];
     for options in [
@@ -96,7 +96,7 @@ fn select(
         },
         replacement,
     )?
-    .execute(&mut volas_core::MemoryBudget::unbounded())
+    .execute(&mut volas_core::MemoryBudget::tracked())
 }
 
 fn oversized_rows(cell_len: usize) -> usize {
@@ -165,8 +165,8 @@ fn column_string_gather_optional_fill_and_scatter_admit_total_bytes() {
     assert!(spared.equals(&Column::str(vec!["bb".into()])));
 
     // Column::select on DType::Utf8 (present left, present right, missing)
-    let lhs = Column::str_from_options([Some("L".into()), None, Some("keep".into())]);
-    let rhs = Column::str_from_options([Some("R".into()), Some("fill".into()), None]);
+    let lhs = Column::str_from_options_in_budget([Some("L".into()), None, Some("keep".into())], &mut volas_core::MemoryBudget::tracked()).unwrap();
+    let rhs = Column::str_from_options_in_budget([Some("R".into()), Some("fill".into()), None], &mut volas_core::MemoryBudget::tracked()).unwrap();
     let picked = select(&lhs, &[true, true, false], Replacement::Aligned(&rhs)).unwrap();
     assert!(picked.is_valid(0) && !picked.is_valid(1) && !picked.is_valid(2));
     let picked2 = select(&lhs, &[false, false, true], Replacement::Aligned(&rhs)).unwrap();
@@ -184,7 +184,7 @@ fn column_string_gather_optional_fill_and_scatter_admit_total_bytes() {
     let mut target = Column::str(vec![String::new(); rows]);
     let positions: Vec<usize> = (0..rows).collect();
     assert!(matches!(
-        target.scatter(&positions, &single),
+        target.scatter_in_budget(&positions, &single, &mut volas_core::MemoryBudget::tracked()),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(target.len(), rows);
@@ -226,7 +226,7 @@ fn column_string_gather_optional_fill_and_scatter_admit_total_bytes() {
 #[test]
 fn selection_rejects_cross_domain_replacements_regardless_of_mask() {
     let text = Column::str(vec!["x".into()]);
-    let text_na = Column::str_from_options([None]);
+    let text_na = Column::str_from_options_in_budget([None], &mut volas_core::MemoryBudget::tracked()).unwrap();
     let int_col = Column::i64(vec![1]);
     let dt_col = Column::datetime(vec![1]).unwrap();
 
@@ -286,17 +286,18 @@ fn selection_rejects_cross_domain_replacements_regardless_of_mask() {
 
 #[test]
 fn compare_str_scalar_and_stage_cell_writes_string_atomicity() {
-    let col = Column::str_from_options([Some("b".into()), None, Some("a".into())]);
-    let eq = col.compare_str_scalar("a", CmpOp::Eq).unwrap();
+    let mut budget = volas_core::MemoryBudget::tracked();
+    let col = Column::str_from_options_in_budget([Some("b".into()), None, Some("a".into())], &mut budget).unwrap();
+    let eq = col.compare_str_scalar_in_budget("a", CmpOp::Eq, &mut budget).unwrap();
     assert_eq!(eq.as_bool().unwrap(), &[false, false, true]);
-    let ne = col.compare_str_scalar("a", CmpOp::Ne).unwrap();
+    let ne = col.compare_str_scalar_in_budget("a", CmpOp::Ne, &mut budget).unwrap();
     assert_eq!(
         ne,
         Column::bool_from_options([Some(true), None, Some(false)])
     );
     assert!(!eq.is_valid(1));
     assert!(matches!(
-        Column::i64(vec![1]).compare_str_scalar("a", CmpOp::Eq),
+        Column::i64(vec![1]).compare_str_scalar_in_budget("a", CmpOp::Eq, &mut budget),
         Err(VolasError::DType(_))
     ));
 
@@ -322,10 +323,10 @@ fn compare_str_scalar_and_stage_cell_writes_string_atomicity() {
                 rows: vec![1],
                 values: Column::str(vec!["q".into()]),
             },
-        ], &mut volas_core::MemoryBudget::unbounded())
+        ], &mut volas_core::MemoryBudget::tracked())
         .unwrap();
     batch.land();
-    let after = df.slice_rows_in_budget(1, 2, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+    let after = df.slice_rows_in_budget(1, 2, volas_core::SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert!(after
         .column("s")
         .unwrap()
@@ -359,7 +360,7 @@ fn compare_str_scalar_and_stage_cell_writes_string_atomicity() {
             rows: all_rows,
             values: Column::str(vec![big]),
         },
-    ], &mut volas_core::MemoryBudget::unbounded());
+    ], &mut volas_core::MemoryBudget::tracked());
     assert!(matches!(err, Err(VolasError::Memory(_))));
     assert_eq!(wide.column("x").unwrap().get_f64(0), 1.0);
 }
@@ -369,8 +370,9 @@ fn index_take_rejects_duplicate_and_misordered_positions_before_materializing() 
     let big = "a".repeat(16_000_000);
     let rows = oversized_rows(big.len());
     let str_idx = Index::new(None, IndexKind::Str(StrBuffer::from_vec(vec![big]))).unwrap();
+    let mut budget = volas_core::MemoryBudget::tracked();
     assert!(matches!(
-        str_idx.take(&vec![0; rows]),
+        str_idx.take_in_budget(&vec![0; rows], &mut budget),
         Err(VolasError::Value(m)) if m.contains("duplicate")
     ));
 
@@ -384,20 +386,20 @@ fn index_take_rejects_duplicate_and_misordered_positions_before_materializing() 
         ])),
     )
     .unwrap();
-    assert_eq!(str3.take(&[2, 0, 1]).unwrap().len(), 3);
-    assert!(matches!(str3.take(&[2, 0, 2]), Err(VolasError::Value(m)) if m.contains("duplicate")));
+    assert_eq!(str3.take_in_budget(&[2, 0, 1], &mut budget).unwrap().len(), 3);
+    assert!(matches!(str3.take_in_budget(&[2, 0, 2], &mut budget), Err(VolasError::Value(m)) if m.contains("duplicate")));
 
     let int3 = Index::new(None, IndexKind::Int64(vec![10, 20, 30].into())).unwrap();
     assert_eq!(
-        int3.take(&[2, 0, 1]).unwrap().to_i64_labels().unwrap(),
-        vec![30, 10, 20]
+        int3.take_in_budget(&[2, 0, 1], &mut budget).unwrap().to_i64_labels_in(&mut budget.scope().sink("test")).unwrap().as_slice(),
+        &[30, 10, 20]
     );
-    assert!(matches!(int3.take(&[2, 0, 2]), Err(VolasError::Value(m)) if m.contains("duplicate")));
+    assert!(matches!(int3.take_in_budget(&[2, 0, 2], &mut budget), Err(VolasError::Value(m)) if m.contains("duplicate")));
 
     let dt3 = Index::new(None, IndexKind::Datetime(vec![10, 20, 30].into(), Tz::Utc)).unwrap();
-    assert!(matches!(dt3.take(&[1, 1]), Err(VolasError::Value(m)) if m.contains("duplicate")));
+    assert!(matches!(dt3.take_in_budget(&[1, 1], &mut budget), Err(VolasError::Value(m)) if m.contains("duplicate")));
     assert!(
-        matches!(dt3.take(&[2, 0]), Err(VolasError::Value(m)) if m.contains("strictly increasing"))
+        matches!(dt3.take_in_budget(&[2, 0], &mut budget), Err(VolasError::Value(m)) if m.contains("strictly increasing"))
     );
 }
 
@@ -411,7 +413,7 @@ fn strftime_output_matches_the_exact_admitted_size_for_each_format() {
         "%z %Z",
         "%-Y %-m %-d %j %G %C %y %g %V %U %W %q %w %u %s",
     ];
-    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut budget = volas_core::MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut ws = scope.sink("strftime");
     let mut out = ws.string(64).unwrap();
@@ -435,7 +437,7 @@ fn strftime_output_matches_the_exact_admitted_size_for_each_format() {
 
 #[test]
 fn strftime_output_bytes_is_exact_and_admits_variable_directives() {
-    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut budget = volas_core::MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut ws = scope.sink("strftime");
     let fixed_specs = [
@@ -530,12 +532,12 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     assert_eq!(m1.storage_identity(), m1.clone().storage_identity());
 
     // Exact byte estimators across dtypes and shift / fill / cummax / cast.
-    let s = Column::str_from_options([Some("alpha".into()), None, Some("beta".into())]);
+    let s = Column::str_from_options_in_budget([Some("alpha".into()), None, Some("beta".into())], &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert_eq!(s.shift(1).unwrap().storage_bytes(), 4 * 8 + 5 + 8);
     assert_eq!(s.shift(-1).unwrap().storage_bytes(), 4 * 8 + 4 + 8);
     assert_eq!(s.shift(0).unwrap().storage_bytes(), 4 * 8 + 9 + 8);
     assert_eq!(s.shift(5).unwrap().storage_bytes(), 4 * 8 + 8);
-    assert_eq!(s.slice(1, 3).unwrap().storage_bytes(), s.slice_bytes(1, 3));
+    assert_eq!(s.slice_in_budget(1, 3, &mut volas_core::MemoryBudget::tracked()).unwrap().storage_bytes(), s.slice_bytes(1, 3));
     assert_eq!(s.fill_dir(true).unwrap().storage_bytes(), 4 * 8 + 14);
     assert_eq!(s.fill_dir(false).unwrap().storage_bytes(), 4 * 8 + 13);
     assert_eq!(s.cummax().unwrap().storage_bytes(), 4 * 8 + 9 + 8);
@@ -600,7 +602,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     assert!(total_bytes > u128::from(host_memory()));
     assert!(matches!(
         {
-            let mut b = volas_core::MemoryBudget::unbounded();
+            let mut b = volas_core::MemoryBudget::tracked();
             let mut s = b.scope();
             let mut sink = s.sink("shared frame");
             let r = sink.reserve(3, total_bytes).map(|_| ());
@@ -612,18 +614,18 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
 
     let mut df = DataFrame::new(names.clone(), cols, None).unwrap();
     assert!(matches!(
-        df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()),
+        df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        df.slice_rows_in_budget(0, 2, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::unbounded()),
+        df.slice_rows_in_budget(0, 2, SliceMode::LiveAppend, &mut volas_core::MemoryBudget::tracked()),
         Err(VolasError::Memory(_))
     ));
-    assert!(matches!(df.slice_data(0, 2), Err(VolasError::Memory(_))));
-    assert!(matches!(df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Memory(_))));
+    assert!(matches!(df.plan_owned_slice(0, 2).execute(None, Tz::Utc, &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Memory(_))));
+    assert!(matches!(df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Memory(_))));
     assert!(matches!(
         {
-            let mut b = volas_core::MemoryBudget::unbounded();
+            let mut b = volas_core::MemoryBudget::tracked();
             let mut s = b.scope();
             let mut sink = s.sink("frame slice");
             let r = df.slice_data_for_execution(0, 2, &mut sink, 0);
@@ -637,17 +639,17 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
             1,
             3,
             SliceMode::LiveAppend,
-            &mut volas_core::MemoryBudget::unbounded()
+            &mut volas_core::MemoryBudget::tracked()
         ),
         Err(VolasError::Memory(_))
     ));
-    assert!(matches!(df.take_in_budget(&[1, 0], &mut volas_core::MemoryBudget::unbounded()), Err(VolasError::Memory(_))));
+    assert!(matches!(df.take_in_budget(&[1, 0], &mut volas_core::MemoryBudget::tracked()), Err(VolasError::Memory(_))));
     assert!(matches!(
-        df.take_data_stride_in_budget(RowStride::new(1, 2, -1), &mut volas_core::MemoryBudget::unbounded()),
+        df.take_data_stride_in_budget(RowStride::new(1, 2, -1), &mut volas_core::MemoryBudget::tracked()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        df.project_in_budget(&names, 0, 2, &mut volas_core::MemoryBudget::unbounded()),
+        df.project_in_budget(&names, 0, 2, &mut volas_core::MemoryBudget::tracked()),
         Err(VolasError::Memory(_))
     ));
 
@@ -661,7 +663,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
         })
         .collect();
     assert!(matches!(
-        df.stage_cell_writes(&writes, &mut volas_core::MemoryBudget::unbounded()),
+        df.stage_cell_writes(&writes, &mut volas_core::MemoryBudget::tracked()),
         Err(VolasError::Memory(_))
     ));
 
@@ -677,7 +679,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
             col: 0,
             rows: vec![2, 0, 2],
             values: Column::str(vec!["first".into(), "zero".into(), "last".into()]),
-        }], &mut volas_core::MemoryBudget::unbounded())
+        }], &mut volas_core::MemoryBudget::tracked())
         .unwrap();
     batch.land();
     assert!(small.column("s").unwrap().equals(&Column::str(vec![

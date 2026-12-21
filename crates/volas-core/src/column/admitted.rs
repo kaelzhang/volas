@@ -82,25 +82,26 @@ impl Column {
     /// Exact peak bytes that [`Self::unary_in`] will reserve from a caller's `AllocSink`.
     #[doc(hidden)]
     pub fn unary_peak_bytes(&self, op: UnaryOp) -> Result<u128> {
-        use crate::materialization::{buffer_bytes, validity_bytes, vec_bytes};
+        use crate::materialization::{AllocLayout as _, BufferLayout, ValidityLayout, VecLayout};
         let len = self.len();
+        let val_exact = || ValidityLayout::new(len).exact_bytes().unwrap_or(u128::MAX);
         match op {
             UnaryOp::Abs => match &self.data {
                 ColumnValues::Bool(_) => Ok(0),
-                ColumnValues::I64(_) => Ok(buffer_bytes::<i64>(len)),
-                ColumnValues::I32(_) => Ok(buffer_bytes::<i32>(len)),
-                ColumnValues::F64(_) => Ok(buffer_bytes::<f64>(len)),
-                ColumnValues::F32(_) => Ok(buffer_bytes::<f32>(len)),
+                ColumnValues::I64(_) => BufferLayout::<i64>::new(len).exact_bytes(),
+                ColumnValues::I32(_) => BufferLayout::<i32>::new(len).exact_bytes(),
+                ColumnValues::F64(_) => BufferLayout::<f64>::new(len).exact_bytes(),
+                ColumnValues::F32(_) => BufferLayout::<f32>::new(len).exact_bytes(),
                 _ => Err(VolasError::DType(format!(
                     "a numeric operation is not supported on a {} column",
                     self.dtype()
                 ))),
             },
             UnaryOp::Neg => match &self.data {
-                ColumnValues::F64(_) => Ok(buffer_bytes::<f64>(len)),
-                ColumnValues::F32(_) => Ok(buffer_bytes::<f32>(len)),
-                ColumnValues::I64(_) => Ok(buffer_bytes::<i64>(len)),
-                ColumnValues::I32(_) => Ok(buffer_bytes::<i32>(len)),
+                ColumnValues::F64(_) => BufferLayout::<f64>::new(len).exact_bytes(),
+                ColumnValues::F32(_) => BufferLayout::<f32>::new(len).exact_bytes(),
+                ColumnValues::I64(_) => BufferLayout::<i64>::new(len).exact_bytes(),
+                ColumnValues::I32(_) => BufferLayout::<i32>::new(len).exact_bytes(),
                 _ => Err(VolasError::DType(format!(
                     "cannot negate a {} column",
                     self.dtype()
@@ -108,17 +109,17 @@ impl Column {
             },
             UnaryOp::Not => {
                 let operand = self.checked_bitwise_operand()?;
-                Ok(match operand {
-                    BitwiseOperand::Bool(_) => buffer_bytes::<bool>(len),
-                    BitwiseOperand::I32(_) => buffer_bytes::<i32>(len),
-                    BitwiseOperand::I64(_) => buffer_bytes::<i64>(len),
-                })
+                match operand {
+                    BitwiseOperand::Bool(_) => BufferLayout::<bool>::new(len).exact_bytes(),
+                    BitwiseOperand::I32(_) => BufferLayout::<i32>::new(len).exact_bytes(),
+                    BitwiseOperand::I64(_) => BufferLayout::<i64>::new(len).exact_bytes(),
+                }
             }
             UnaryOp::Round { .. } => match &self.data {
-                ColumnValues::F64(_) => Ok(buffer_bytes::<f64>(len)),
-                ColumnValues::F32(_) => Ok(buffer_bytes::<f32>(len)),
-                ColumnValues::I64(_) => Ok(buffer_bytes::<i64>(len)),
-                ColumnValues::I32(_) => Ok(buffer_bytes::<i32>(len)),
+                ColumnValues::F64(_) => BufferLayout::<f64>::new(len).exact_bytes(),
+                ColumnValues::F32(_) => BufferLayout::<f32>::new(len).exact_bytes(),
+                ColumnValues::I64(_) => BufferLayout::<i64>::new(len).exact_bytes(),
+                ColumnValues::I32(_) => BufferLayout::<i32>::new(len).exact_bytes(),
                 ColumnValues::Bool(_) => Ok(0),
                 _ => Err(VolasError::DType(format!(
                     "cannot round a {} column",
@@ -143,13 +144,13 @@ impl Column {
                     VolasError::DType(format!("cannot clip a {dtype} column"))
                 })?;
                 ClipBound::validate_interval(lower, upper)?;
-                Ok(match output {
-                    DType::Bool => buffer_bytes::<bool>(len),
-                    DType::I64 => buffer_bytes::<i64>(len),
-                    DType::I32 => buffer_bytes::<i32>(len),
-                    DType::F32 => buffer_bytes::<f32>(len),
-                    _ => buffer_bytes::<f64>(len),
-                })
+                match output {
+                    DType::Bool => BufferLayout::<bool>::new(len).exact_bytes(),
+                    DType::I64 => BufferLayout::<i64>::new(len).exact_bytes(),
+                    DType::I32 => BufferLayout::<i32>::new(len).exact_bytes(),
+                    DType::F32 => BufferLayout::<f32>::new(len).exact_bytes(),
+                    _ => BufferLayout::<f64>::new(len).exact_bytes(),
+                }
             }
             UnaryOp::Diff { n } => {
                 self.require_numeric()?;
@@ -160,18 +161,18 @@ impl Column {
                 } else {
                     true
                 };
-                let val_bytes = if has_missing { validity_bytes(len) } else { 0 };
+                let val_bytes = if has_missing { val_exact() } else { 0 };
                 Ok(match &self.data {
-                    ColumnValues::Bool(_) => buffer_bytes::<bool>(len).saturating_add(val_bytes),
-                    ColumnValues::F64(_) => buffer_bytes::<f64>(len).saturating_add(val_bytes),
-                    ColumnValues::F32(_) => buffer_bytes::<f32>(len).saturating_add(val_bytes),
+                    ColumnValues::Bool(_) => BufferLayout::<bool>::new(len).exact_bytes()?.saturating_add(val_bytes),
+                    ColumnValues::F64(_) => BufferLayout::<f64>::new(len).exact_bytes()?.saturating_add(val_bytes),
+                    ColumnValues::F32(_) => BufferLayout::<f32>::new(len).exact_bytes()?.saturating_add(val_bytes),
                     _ => {
                         let buf = match self.dtype() {
-                            DType::I32 => buffer_bytes::<i32>(len),
-                            _ => buffer_bytes::<i64>(len),
+                            DType::I32 => BufferLayout::<i32>::new(len).exact_bytes()?,
+                            _ => BufferLayout::<i64>::new(len).exact_bytes()?,
                         };
-                        let shifted_val = if has_missing { validity_bytes(len) } else { 0 };
-                        let diffed_val = if self.has_missing() { validity_bytes(len) } else { 0 };
+                        let shifted_val = if has_missing { val_exact() } else { 0 };
+                        let diffed_val = if self.has_missing() { val_exact() } else { 0 };
                         buf.saturating_mul(2)
                             .saturating_add(shifted_val)
                             .saturating_add(diffed_val)
@@ -189,8 +190,10 @@ impl Column {
                 let (has_missing, data_len) = self.fill_dir_layout(forward)?;
                 Ok(self.fill_dir_peak_bytes_for(has_missing, data_len))
             }
-            UnaryOp::Rank { .. } => Ok(vec_bytes::<usize>(len).saturating_add(buffer_bytes::<f64>(len))),
-            UnaryOp::NaMask { .. } => Ok(buffer_bytes::<bool>(len)),
+            UnaryOp::Rank { .. } => Ok(VecLayout::<usize>::new(len)
+                .exact_bytes()?
+                .saturating_add(BufferLayout::<f64>::new(len).exact_bytes()?)),
+            UnaryOp::NaMask { .. } => BufferLayout::<bool>::new(len).exact_bytes(),
         }
     }
 
@@ -309,18 +312,16 @@ impl Column {
                 self.admitted_in(budget, |col, scope| col.rank_kernel(method, ascending, pct, scope))
             }
             UnaryOp::NaMask { present } => self.admitted_in(budget, |col, scope| {
-                let mut sink = scope.pre_reserve(
-                    "column values",
-                    col.len(),
-                    crate::materialization::buffer_bytes::<bool>(col.len()),
-                )?;
-                let values = stats::collect_rows(
-                    (0..col.len()).map(|i| col.is_valid_in_bounds(i) == present),
-                    &mut sink,
-                )?;
-                let buf = sink.buffer(values)?;
+                use crate::materialization::{AllocPlan, BufferLayout};
+                let mut plan = AllocPlan::empty();
+                let tok = plan.output(BufferLayout::<bool>::new(col.len()))?;
+                let funded = plan.fund(scope, "column values", col.len())?;
+                let mut builder = funded.alloc(tok)?;
+                for i in 0..col.len() {
+                    builder.push(col.is_valid_in_bounds(i) == present);
+                }
                 Ok(Column {
-                    data: ColumnValues::Bool(buf),
+                    data: ColumnValues::Bool(builder.finish()?),
                     validity: Validity::dense(),
                 })
             }),
@@ -330,7 +331,7 @@ impl Column {
     /// [`unary_in_budget`](Self::unary_in_budget) against the host's physical memory.
     #[doc(hidden)]
     pub fn unary(&self, op: UnaryOp) -> Result<Column> {
-        self.unary_in_budget(op, &mut MemoryBudget::unbounded())
+        self.unary_in_budget(op, &mut MemoryBudget::tracked())
     }
 
     /// Element-wise arithmetic with `rhs` under `budget`.
@@ -344,6 +345,20 @@ impl Column {
         let Some(dtype) = arithmetic_dtype(pair.left.dtype(), pair.right.dtype(), op, mode) else {
             return Err(VolasError::DType("arithmetic operator is unsupported for two Boolean operands".into()));
         };
+        // M16(a) / V-15: refuse when the fixed integer output floor cannot fit
+        // BEFORE scanning the divisor column for zero divisors.
+        if op == ArithOp::FloorDiv && matches!(dtype, DType::I32 | DType::I64) {
+            use crate::materialization::{AllocPlan, BufferLayout};
+            let mut floor_plan = AllocPlan::empty();
+            if dtype == DType::I32 {
+                floor_plan.output(BufferLayout::<i32>::new(self.len()))?;
+            } else {
+                floor_plan.output(BufferLayout::<i64>::new(self.len()))?;
+            }
+            let mut floor_scope = budget.scope();
+            let floor = floor_plan.fund(&mut floor_scope, "column values", self.len())?;
+            drop(floor);
+        }
         let zero_divisor = op == ArithOp::FloorDiv
             && matches!(dtype, DType::I32 | DType::I64)
             && pair.zero_divisor();
@@ -390,42 +405,7 @@ impl Column {
     /// lengths are a [`VolasError::Shape`] error. Admitted against the host.
     #[doc(hidden)]
     pub fn binary<'a>(&self, rhs: impl Into<Operand<'a>>, op: BinOp) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::Bin(op), &mut MemoryBudget::unbounded())
-    }
-
-    /// True division `self / rhs` (pandas `/`): always float. `bool / bool` is
-    /// an error, matching pandas (division is not defined on bool).
-    #[doc(hidden)]
-    pub fn div<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::Div, &mut MemoryBudget::unbounded())
-    }
-
-    /// Floor division `self // rhs` (pandas `//`), dtype-preserving like pandas:
-    /// `int // int` stays integer (the supertype, exact even past 2^53) **unless** a
-    /// present dividend has a present zero divisor. That pair promotes the whole
-    /// result to float64 (`inf` / `-inf` / `nan`). Anything involving a float is
-    /// float64. NA in either operand propagates. `bool // bool` is an error, like
-    /// true division.
-    #[doc(hidden)]
-    pub fn floordiv<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
-        self.arith_in_budget(rhs.into(), ArithOp::FloorDiv, &mut MemoryBudget::unbounded())
-    }
-
-    /// Compare matching cells in their exact value domains. NA yields Boolean NA.
-    #[doc(hidden)]
-    pub fn compare<'a>(&self, rhs: impl Into<Operand<'a>>, op: CmpOp) -> Result<Column> {
-        self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::unbounded())
-    }
-
-    /// Bitwise `&` / `|` / `^`. Integer pairs propagate missing values and
-    /// preserve the wider dtype. Boolean pairs use Kleene logic. False determines
-    /// AND and true determines OR even against a missing value.
-    /// Mixing boolean and integer operands or using another dtype raises
-    /// [`VolasError::DType`]. An untyped missing scalar keeps the column dtype.
-    /// Unequal lengths raise [`VolasError::Shape`].
-    #[doc(hidden)]
-    pub fn logical<'a>(&self, rhs: impl Into<Operand<'a>>, op: BoolOp) -> Result<Column> {
-        self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::unbounded())
+        self.arith_in_budget(rhs.into(), ArithOp::Bin(op), &mut MemoryBudget::tracked())
     }
 
     /// Bitwise complement (`~`), preserving boolean or integer dtype and validity.

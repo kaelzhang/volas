@@ -29,7 +29,7 @@ fn bar_i64(ts: i64, names: &[&str], vals: &[i64]) -> DataFrame {
 
 #[test]
 fn fold_forming_row_combines_in_place() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let seed = bar_f64(0, &["high", "vol"], &[2.0, 20.0]);
     let spec = AggSpec::new(
         CombineOp::Replace,
@@ -58,7 +58,7 @@ fn fold_forming_row_combines_in_place() {
 
 #[test]
 fn a_fold_that_overflows_changes_nothing() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let spec = AggSpec::new(
         CombineOp::Replace,
         [("high".into(), CombineOp::Max), ("volume".into(), CombineOp::Sum)],
@@ -127,7 +127,7 @@ fn a_fold_that_overflows_changes_nothing() {
 
 #[test]
 fn fold_forming_row_over_the_only_nan() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let spec = AggSpec::new(CombineOp::Replace, Vec::new());
     let seed = bar_f64(0, &["x"], &[f64::NAN]);
     assert!(seed.column("x").unwrap().has_nan());
@@ -165,7 +165,7 @@ fn fold_forming_row_over_the_only_nan() {
 
 #[test]
 fn fold_forming_row_writing_a_nan() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for agg in [CombineOp::Replace, CombineOp::Sum] {
         let spec = AggSpec::new(agg, Vec::new());
         let seed = bar_f64(0, &["x"], &[1.0]);
@@ -262,7 +262,7 @@ fn history_and_reduction_errors_leave_the_period_unchanged() {
 
 #[test]
 fn defer_non_memory_propagates_memory_and_defers_other_errors() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let spec = AggSpec::new(CombineOp::Replace, Vec::new());
     let seed = bar_i64(0, &["x"], &[1]);
     let before = seed.try_clone().unwrap();

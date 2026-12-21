@@ -6,6 +6,7 @@ use crate::operands::Frame;
 pub(crate) use crate::operands::{operand, require_numeric};
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node, Number};
 use volas_core::column::ColumnSegment;
+use volas_core::materialization::{AllocPlan, BufferLayout, FundedPlan, LayoutToken};
 use volas_core::{Buffer, Column, DataFrame, MemoryBudget, PhysicalRow, Result, Validity, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_time::Span;
@@ -30,7 +31,7 @@ use operands::Operands;
 pub fn execute(
     frame: &DataFrame, directive: &Ast, options: IndicatorOptions,
 ) -> std::result::Result<Column, ServiceError> {
-    execute_in(frame, directive, options, &mut MemoryBudget::unbounded())
+    execute_in(frame, directive, options, &mut MemoryBudget::tracked())
 }
 
 pub fn execute_in(
@@ -127,37 +128,50 @@ pub(crate) fn has_scalar_operand(node: &BoundNode) -> bool {
     }
 }
 
-/// Lower-bound working-set bytes required to evaluate `node` over `rows` rows.
-pub(crate) fn working_set_bytes(
+/// Lower-bound working-set [`AllocPlan`] required to evaluate `node` over `rows` rows.
+pub(crate) fn working_set_plan(
     data: &DataFrame,
     node: &BoundNode,
     rows: usize,
-) -> u128 {
-    use volas_core::materialization::buffer_bytes;
+) -> Result<AllocPlan> {
+    let mut plan = AllocPlan::empty();
     if rows == 0 {
-        return 0;
+        return Ok(plan);
     }
     match node {
-        Node::Data(_) => return 0,
-        Node::Name(name) if data.has_column(name) => return 0,
-        Node::Scalar(_) => return buffer_bytes::<f64>(rows),
+        Node::Data(_) => return Ok(plan),
+        Node::Name(name) if data.has_column(name) => return Ok(plan),
+        Node::Scalar(Number::Int(_)) => {
+            plan.output(BufferLayout::<i64>::new(rows))?;
+            return Ok(plan);
+        }
+        Node::Scalar(Number::Float(_)) => {
+            plan.output(BufferLayout::<f64>::new(rows))?;
+            return Ok(plan);
+        }
         _ => {}
     }
-    let out_bytes: u128 = match crate::element::node_output_dtype(node, data) {
-        Some(volas_core::DType::Bool) => buffer_bytes::<bool>(rows),
-        Some(volas_core::DType::F32) => buffer_bytes::<f32>(rows),
-        Some(volas_core::DType::I32) => buffer_bytes::<i32>(rows),
-        _ => buffer_bytes::<f64>(rows),
-    };
-    let literal_bytes: u128 = if has_scalar_operand(node) {
-        buffer_bytes::<f64>(rows)
-    } else {
-        0
-    };
-    out_bytes.saturating_add(literal_bytes)
+    match crate::element::node_output_dtype(node, data) {
+        Some(volas_core::DType::Bool) => {
+            plan.output(BufferLayout::<bool>::new(rows))?;
+        }
+        Some(volas_core::DType::F32) => {
+            plan.output(BufferLayout::<f32>::new(rows))?;
+        }
+        Some(volas_core::DType::I32) => {
+            plan.output(BufferLayout::<i32>::new(rows))?;
+        }
+        _ => {
+            plan.output(BufferLayout::<f64>::new(rows))?;
+        }
+    }
+    if has_scalar_operand(node) {
+        plan.output(BufferLayout::<f64>::new(rows))?;
+    }
+    Ok(plan)
 }
 
-/// Preflight directive output + literal working-set bytes on `budget` before allocating
+/// Preflight directive output + literal working-set plan on `budget` before allocating
 /// anchor schedules or operand columns.
 pub(crate) fn preflight_directive_output(
     data: &DataFrame,
@@ -165,10 +179,11 @@ pub(crate) fn preflight_directive_output(
     rows: usize,
     budget: &mut MemoryBudget,
 ) -> Result<()> {
-    let bytes = working_set_bytes(data, node, rows);
-    if bytes > 0 {
+    let plan = working_set_plan(data, node, rows)?;
+    if plan.peak_bytes() > 0 {
         let mut scope = budget.scope();
-        let _sink = scope.pre_reserve("directive output", rows, bytes)?;
+        let funded = plan.fund(&mut scope, "directive output", rows)?;
+        drop(funded);
     }
     Ok(())
 }
@@ -179,15 +194,27 @@ pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, budget: &mut Memory
     if let Some(result) = execute_borrowed_batch(frame, node.node(), budget) {
         return result.map_err(ServiceError::from);
     }
-    let bytes = working_set_bytes(frame.data(), node.node(), frame.height());
-    if bytes > 0 {
+    match node.node() {
+        Node::Scalar(Number::Int(v)) => {
+            return repeat_literal(*v, frame.height(), budget, Column::from_i64_buffer)
+                .map_err(ServiceError::from);
+        }
+        Node::Scalar(Number::Float(v)) => {
+            return repeat_literal(*v, frame.height(), budget, Column::from_f64_buffer)
+                .map_err(ServiceError::from);
+        }
+        _ => {}
+    }
+    let plan = working_set_plan(frame.data(), node.node(), frame.height())?;
+    if plan.peak_bytes() > 0 {
         let role = if has_scalar_operand(node.node()) {
             "literal values"
         } else {
             "directive output"
         };
         let mut scope = budget.scope();
-        let _sink = scope.pre_reserve(role, frame.height(), bytes)?;
+        let funded = plan.fund(&mut scope, role, frame.height())?;
+        drop(funded);
     }
     evaluate_node(frame, node.node(), budget)
 }
@@ -237,22 +264,32 @@ fn execute_borrowed_batch(
     })
 }
 
+pub(crate) fn repeat_literal_funded<T: volas_core::Element>(
+    value: T,
+    count: usize,
+    funded: &FundedPlan<'_, '_>,
+    token: LayoutToken<BufferLayout<T>>,
+    column: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
+) -> Result<Column> {
+    let mut builder = funded.alloc(token)?;
+    builder.resize(count, value);
+    let buf = builder.finish()?;
+    column(buf, Validity::dense())
+}
+
 fn repeat_literal<T: volas_core::Element>(
     value: T,
     count: usize,
     budget: &mut MemoryBudget,
     column: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
 ) -> Result<Column> {
+    let mut plan = AllocPlan::empty();
+    let token = plan.output(BufferLayout::<T>::new(count))?;
     let mut scope = budget.scope();
-    let buf = {
-        let mut sink = scope.sink("literal values");
-        let mut out = sink.vec::<T>(count)?;
-        for _ in 0..count {
-            out.try_push(value, &mut sink)?;
-        }
-        Buffer::from_admitted(out, &mut sink)?
+    let col = {
+        let funded = plan.fund(&mut scope, "literal values", count)?;
+        repeat_literal_funded(value, count, &funded, token, column)?
     };
-    let col = column(buf, Validity::dense())?;
     scope.commit();
     Ok(col)
 }
@@ -379,7 +416,7 @@ mod workspace_tests {
         let mut short = MemoryBudget::with_cap(16);
         assert!(matches!(ma_complete(frame, column, 2, 0, 0, &mut short), Err(VolasError::Memory(_))));
 
-        let mut host = MemoryBudget::unbounded();
+        let mut host = MemoryBudget::tracked();
         assert!(matches!(ma_complete(frame, column, 2, 99, 0, &mut host), Err(VolasError::Value(_))));
         let expected = [None, Some(1.5_f64.to_bits()), Some(3.0_f64.to_bits())];
         let plain = ma_complete(frame, column, 2, 0, 0, &mut host).unwrap();

@@ -262,8 +262,9 @@ mod tests {
             -1073
         );
         let data = [min_sub, 3.0 * min_sub];
+        use volas_core::materialization::{AllocLayout, WideSpillLayout};
         let mut budget = volas_core::MemoryBudget::with_cap(
-            volas_core::materialization::wide_spill_bytes() as u64,
+            WideSpillLayout::new().exact_bytes().unwrap() as u64,
         );
         let mut _workspace_scope = budget.scope();
         let mut workspace = _workspace_scope.sink("inline variance");

@@ -867,7 +867,7 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
 
         // 8 & 9. Vortex(3) (+VI and -VI) and CHOP(3) via batch indicator entries
         {
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let ch = Column::f64(h_bad.clone());
             let cl = Column::f64(wsr_l.clone());
             let cc = Column::f64(wsr_c.clone());

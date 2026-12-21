@@ -122,7 +122,7 @@ fn cmf_wide_at<'a>(
 /// Batch computation admitted under `workspace`.
 pub fn kst_pass(
     close: &[f64], workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     kst_pass_with(close, false, workspace)
 }
 
@@ -131,13 +131,13 @@ pub fn kst_pass(
 pub fn kst_pass_with(
     close: &[f64],
     complete: bool, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<Vec<f64>> {
+) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
     let rows = close.len();
     let slide = Slide::<1>::at(0);
     let mut previous = [0.0; KST_STATE_WORDS];
     let mut next = [0.0; KST_STATE_WORDS];
     for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
-    let (mut out, _out_owner) = workspace.vec(rows)?.into_parts();
+    let mut out = workspace.vec(rows)?;
     for row in 0..rows {
         let value = if complete {
             kst_step_at::<true>(|j| close[j], row, &previous, &mut next, workspace, 0)?
@@ -145,7 +145,7 @@ pub fn kst_pass_with(
             kst_step_at::<false>(|j| close[j], row, &previous, &mut next, workspace, 0)?
         }
         .unwrap_or(f64::NAN);
-        out.push(value);
+        out.try_push(value, workspace)?;
         previous.copy_from_slice(&next);
     }
     Ok(out)
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn final_state_declines_when_unseeded() {
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = budget.scope();
         let mut ws = _ws_scope.sink("empty cumulative");
         let empty = volas_core::Column::f64(Vec::new());
@@ -405,7 +405,7 @@ mod tests {
             assert_eq!(state.cursor().last_observation, None);
         }
         let (high, low, _) = ohlc(20);
-        let mi_short = values(crate::indicators::mass_index(&col(&high), &col(&low), 25, 0, obs_options(), &mut volas_core::MemoryBudget::unbounded()).unwrap());
+        let mi_short = values(crate::indicators::mass_index(&col(&high), &col(&low), 25, 0, obs_options(), &mut volas_core::MemoryBudget::tracked()).unwrap());
         assert!(mi_short.iter().all(|x| x.is_nan()));
     }
 

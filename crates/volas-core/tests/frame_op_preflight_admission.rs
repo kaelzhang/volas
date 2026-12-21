@@ -208,7 +208,7 @@ fn map_columns_shift_ffill_and_preflight_refuse_before_allocating_all_shared_col
     assert!(report.peak_committed_bytes < (cell_len * 2) as u128);
 
     // fill_dir(true) on 12 shared columns (["a"*64K, NA] -> 128 KiB per col) under 256 KiB cap
-    let ffill_df = shared_frame(Column::str_from_options([Some(big), None]), 12);
+    let ffill_df = shared_frame(Column::str_from_options_in_budget([Some(big), None], &mut MemoryBudget::tracked()).unwrap(), 12);
     let budget_h = BudgetLedgerHandle::with_cap(256 * 1024);
     let mut budget = budget_h.open_budget();
     let err = ffill_df

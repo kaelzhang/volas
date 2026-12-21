@@ -49,7 +49,7 @@ fn grouped_and_incremental_folds_agree_on_bits_and_validity() {
     let mut stream = Cumulator::new(TimeFrame::Sec1, spec);
     for i in 0..frame.height() {
         let single = frame.slice_rows_in_budget(
-            i, i + 1, SliceMode::ReadOnly, &mut MemoryBudget::unbounded(),
+            i, i + 1, SliceMode::ReadOnly, &mut MemoryBudget::tracked(),
         ).unwrap();
         stream.append(&single, &mut budget).unwrap();
     }
@@ -83,7 +83,7 @@ fn resend_and_rollover_keep_both_dst_hours() {
     let corrected = fine(&[early, latest, repeated], &[4, 8, 32], &ny);
     let append_rows = fine(&[latest, repeated], &[8, 32], &Tz::Utc);
     let batch = cumulate(&corrected, TimeFrame::Hour1, &spec).unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut forming = FormingBar::from_bars(initial, TimeFrame::Hour1, spec, &mut budget).unwrap();
     let next = append(&mut forming, &append_rows, &ny, &mut budget).unwrap();
     assert!(next.replaces_last());

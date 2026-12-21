@@ -13,7 +13,8 @@ use crate::export_target::{ExportTarget, NativeTarget, TextCells};
 use crate::numpy_array::admit_shape;
 
 use super::{
-    column_to_numpy, object_array, object_export_plan, requested_descr, set_numpy_missing, Instant,
+    column_to_numpy_in, object_array, object_export_plan, requested_descr, set_numpy_missing,
+    Instant,
 };
 
 /// The rows a route converts: every row, or only the present rows of a masked
@@ -133,7 +134,7 @@ pub(crate) fn column_to_numpy_with<'py>(
         );
     }
     // The default NA model is independent of explicit target conversion.
-    column_to_numpy(py, col, na_value)
+    column_to_numpy_in(py, col, na_value, &volas_core::MemoryBudget::tracked())
 }
 
 /// Refuse a missing cell the target cannot represent when no fill replaces it.

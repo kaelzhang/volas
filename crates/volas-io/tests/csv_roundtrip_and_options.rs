@@ -77,7 +77,7 @@ fn write_csv_handles_formatting_options_and_single_empty_field() {
         None,
     )
     .unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let s = frame_to_csv_string(
         &nums,
         &WriteCsvOptions {
@@ -119,7 +119,7 @@ fn missing_index_column_fails_fast_before_typing_columns() {
         dates: &dates,
         index: Some(CsvIndexOptions { selector: CsvIndexSelector::Name("no_such_index"), tz: Tz::Utc, parse: None }),
     };
-    let err = read_csv_reader_in(Cursor::new(&csv[..]), &ReadCsvOptions::default(), selection, &mut MemoryBudget::unbounded()).unwrap_err();
+    let err = read_csv_reader_in(Cursor::new(&csv[..]), &ReadCsvOptions::default(), selection, &mut MemoryBudget::tracked()).unwrap_err();
     assert!(
         matches!(err, volas_io::IoError::Core(VolasError::ColumnNotFound(ref name)) if name == "no_such_index"),
         "expected fast ColumnNotFound for missing index, got {err:?}",
@@ -138,7 +138,7 @@ fn quoted_and_unquoted_empty_cells_stay_missing_with_custom_markers() {
             na_values: vec!["MISSING".into()],
             ..Default::default()
         };
-        let frame = read_csv_reader_in(&input[..], &options, index_selection("label"), &mut MemoryBudget::unbounded())
+        let frame = read_csv_reader_in(&input[..], &options, index_selection("label"), &mut MemoryBudget::tracked())
             .unwrap();
         let IndexKind::Str(labels) = frame.index().kind() else { panic!("expected string index") };
         assert_eq!(labels.to_vec(), ["first", "second", "third", "fourth", "fifth"]);
@@ -166,7 +166,7 @@ fn csv_string_index_rejects_missing_labels_and_keeps_disabled_markers() {
             na_values: vec!["MISSING".into()],
             ..Default::default()
         };
-        let result = read_csv_reader_in(input, &options, index_selection("label"), &mut MemoryBudget::unbounded());
+        let result = read_csv_reader_in(input, &options, index_selection("label"), &mut MemoryBudget::tracked());
         if let Some(first) = expected {
             let frame = result.unwrap();
             let IndexKind::Str(labels) = frame.index().kind() else { panic!("expected string index") };
@@ -185,7 +185,7 @@ fn date_parse_text_reads_nat_as_na_even_without_default_na() {
         let opts = ReadCsvOptions { keep_default_na, ..ReadCsvOptions::default() };
         let dates = [("t".to_string(), DateParse::Text(Tz::Utc))];
         let selection = CsvReadSelection { dates: &dates, index: None };
-        let frame = read_csv_reader_in(Cursor::new(&csv[..]), &opts, selection, &mut MemoryBudget::unbounded()).unwrap();
+        let frame = read_csv_reader_in(Cursor::new(&csv[..]), &opts, selection, &mut MemoryBudget::tracked()).unwrap();
         let col = &frame.columns()[0];
         assert_eq!(col.len(), 3);
         assert!(col.is_valid(0));
@@ -232,7 +232,7 @@ fn csv_resolved_index_uses_the_supplied_parser_and_keeps_the_header_name() {
             parse: Some(DateParse::Epoch(EpochUnit::parse("s").unwrap())),
         }),
     };
-    let frame = read_csv_reader_in(Cursor::new(csv), &ReadCsvOptions::default(), selection, &mut MemoryBudget::unbounded()).unwrap();
+    let frame = read_csv_reader_in(Cursor::new(csv), &ReadCsvOptions::default(), selection, &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(frame.names(), ["qty", "flag"]);
     assert_eq!(frame.index().name(), Some("elapsed"));
     let IndexKind::Datetime(labels, zone) = frame.index().kind() else { panic!("expected datetime labels") };
@@ -258,7 +258,7 @@ fn csv_epoch_columns_decode_all_four_units_exactly() {
         ("ns".to_string(), DateParse::Epoch(EpochUnit::parse("ns").unwrap())),
     ];
     let selection = CsvReadSelection { dates: &dates, index: None };
-    let frame = read_csv_reader_in(Cursor::new(csv.as_bytes()), &ReadCsvOptions::default(), selection, &mut MemoryBudget::unbounded()).unwrap();
+    let frame = read_csv_reader_in(Cursor::new(csv.as_bytes()), &ReadCsvOptions::default(), selection, &mut MemoryBudget::tracked()).unwrap();
     for name in ["sec", "ms", "us", "ns"] {
         let col = frame.column(name).unwrap();
         assert_eq!(col.len(), 3, "{name}");
@@ -275,7 +275,7 @@ fn leading_bom_codepoint_roundtrips_in_the_first_wire_field() {
         let mut stream = Vec::new();
         write_csv(frame, &mut stream, &opts).unwrap();
         assert_eq!(stream.as_slice(), expected.as_bytes());
-        let text = frame_to_csv_string(frame, &opts, &mut MemoryBudget::unbounded()).unwrap();
+        let text = frame_to_csv_string(frame, &opts, &mut MemoryBudget::tracked()).unwrap();
         assert_eq!(text.as_str(), expected);
         stream
     }
@@ -283,7 +283,7 @@ fn leading_bom_codepoint_roundtrips_in_the_first_wire_field() {
     fn decode(bytes: &[u8], has_header: bool, index: Option<&str>) -> DataFrame {
         let opts = ReadCsvOptions { has_header, ..Default::default() };
         let selection = index.map_or(CsvReadSelection { dates: &[], index: None }, index_selection);
-        read_csv_reader_in(bytes, &opts, selection, &mut MemoryBudget::unbounded()).unwrap()
+        read_csv_reader_in(bytes, &opts, selection, &mut MemoryBudget::tracked()).unwrap()
     }
 
     let frame = DataFrame::new(
@@ -342,7 +342,7 @@ fn declared_epoch_columns_keep_zero_and_treat_nat_as_missing() {
     let opts = ReadCsvOptions { keep_default_na: false, ..ReadCsvOptions::default() };
     let data = b"date,value\n0,10\nnAt,20\n";
     let dates = [("date".to_owned(), DateParse::Epoch(EpochUnit::Nanoseconds))];
-    let frame = read_csv_reader_in(&data[..], &opts, CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::unbounded()).unwrap();
+    let frame = read_csv_reader_in(&data[..], &opts, CsvReadSelection { dates: &dates, index: None }, &mut MemoryBudget::tracked()).unwrap();
     let column = frame.column("date").unwrap();
     assert_eq!(column.dtype(), volas_core::DType::Datetime);
     assert_eq!(column.as_datetime().unwrap(), &[0, 0]);

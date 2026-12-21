@@ -150,7 +150,12 @@ impl<'py> IndexPlan<'py> {
                         Index::validate_i64_slice(&[0, 0], &mut sink).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
-                        let table = volas_core::materialization::hashset_table_bytes::<&i64>(*len);
+                        let table = {
+                            use volas_core::materialization::{AllocLayout, HashSetLayout};
+                            HashSetLayout::<&i64>::new(*len)
+                                .exact_bytes()
+                                .map_err(pyerr)?
+                        };
                         let peak = total.checked_add(table).ok_or_else(|| {
                             pyerr(volas_core::materialization::capacity_overflow(
                                 "index label uniqueness table",
@@ -176,8 +181,12 @@ impl<'py> IndexPlan<'py> {
                         Index::validate_str_slice(&["a", "a"], &mut sink).map_err(pyerr)?;
                     }
                     LabelScan::Unordered => {
-                        let table =
-                            volas_core::materialization::hashset_table_bytes::<&str>(scan.len);
+                        let table = {
+                            use volas_core::materialization::{AllocLayout, HashSetLayout};
+                            HashSetLayout::<&str>::new(scan.len)
+                                .exact_bytes()
+                                .map_err(pyerr)?
+                        };
                         let peak = total.checked_add(table).ok_or_else(|| {
                             pyerr(volas_core::materialization::capacity_overflow(
                                 "index label uniqueness table",

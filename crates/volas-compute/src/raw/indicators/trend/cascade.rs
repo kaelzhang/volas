@@ -141,8 +141,12 @@ pub fn tema_pass(
 }
 
 /// Fused TRIMA batch pass admitted under `workspace`.
-pub fn trima_pass(data: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>) -> VolasResult<Vec<f64>> {
-    trima_pass_admitted(data, period, workspace).map(|out| out.into_parts().0)
+pub fn trima_pass(
+    data: &[f64],
+    period: usize,
+    workspace: &mut AllocSink<'_, '_>,
+) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
+    trima_pass_admitted(data, period, workspace)
 }
 
 volas_numeric::fma_dispatch! {
@@ -177,9 +181,12 @@ pub(crate) fn trima_pass_admitted(
     let mut numerator = Csum::default();
     let mut reproject = false;
     let mut clean = true;
-    let (mut ring, _ring_owner) = workspace.vec(b)?.into_parts();
+    let mut ring = workspace.vec(b)?;
     let spill = std::cell::OnceCell::new();
-    ring.resize(b, 0.0);
+    for _ in 0..b {
+        ring.try_push(0.0, workspace)?;
+    }
+    let ring = ring.as_mut_slice();
     let mut slot = 0usize;
     let mut inner_cnt = 0usize;
     let mut ahead = Csum::default();
@@ -267,7 +274,7 @@ pub(crate) fn trima_pass_admitted(
         }
         return Ok(out);
     }
-    drop((ring, _ring_owner, out));
+    drop((ring, out));
     crate::buf::admit_f64_vec(trima_composed(data, period, workspace)?, workspace)
 }
 }
@@ -325,12 +332,17 @@ impl T3 {
     /// `c1·e6 + c2·e5 + c3·e4 + c4·e3` over the stages `e = [e1..e6]`.
     #[inline(always)]
     fn combine(&self, e: &[f64; 6]) -> f64 {
+        self.combine_in(e, &crate::buf::INLINE_SPILL)
+    }
+
+    #[inline(always)]
+    fn combine_in(&self, e: &[f64; 6], spill: &volas_numeric::SpillBudget) -> f64 {
         let [c1, c2, c3, c4] = self.c;
         let value = c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2];
         if value.is_finite() {
-            self.settle(e, value)
+            self.settle_in(e, value, spill)
         } else {
-            self.wide(e, value)
+            self.wide_in(e, value, spill)
         }
     }
 
@@ -338,21 +350,21 @@ impl T3 {
     /// rule on the stages scaled into it, so its rounding is the in-range read's.
     #[cold]
     #[inline(never)]
-    fn wide(&self, e: &[f64; 6], value: f64) -> f64 {
+    fn wide_in(&self, e: &[f64; 6], value: f64, spill: &volas_numeric::SpillBudget) -> f64 {
         if !self.vfactor.is_finite() || !e[2..].iter().all(|word| word.is_finite()) {
             return value;
         }
         volas_numeric::scale::rescaled([e[2], e[3], e[4], e[5]], 1, |[e3, e4, e5, e6]| {
             let scaled = [0.0, 0.0, e3, e4, e5, e6];
             let [c1, c2, c3, c4] = self.c;
-            self.settle(&scaled, c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
+            self.settle_in(&scaled, c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3, spill)
         })
     }
 
     /// A finite combine, or the polynomial from the original factor where a tiny
     /// factor, a cancellation or a tiny result lost the rounded coefficients' bits.
     #[inline(always)]
-    fn settle(&self, e: &[f64; 6], value: f64) -> f64 {
+    fn settle_in(&self, e: &[f64; 6], value: f64, spill: &volas_numeric::SpillBudget) -> f64 {
         let peak = e[2].abs().max(e[3].abs()).max(e[4].abs()).max(e[5].abs());
         let cancellation = peak != 0.0 && value.abs() <= peak * f64::from_bits((1023 - 44) << 52);
         if self.vfactor.is_finite()
@@ -362,7 +374,7 @@ impl T3 {
                 || (value != 0.0 && value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR))
             && e[2..].iter().all(|word| word.is_finite())
         {
-            self.polynomial(e).value()
+            self.polynomial(e, spill).value()
         } else {
             value
         }
@@ -372,28 +384,27 @@ impl T3 {
     /// Keep their exact expansions through multiplication by the original v.
     #[cold]
     #[inline(never)]
-    fn polynomial(&self, e: &[f64; 6]) -> Wide {
+    fn polynomial(&self, e: &[f64; 6], spill: &volas_numeric::SpillBudget) -> Wide {
         let [_, _, e3, e4, e5, e6] = *e;
         let v = self.vfactor;
         let eval = || -> std::result::Result<Wide, volas_numeric::SpillExhausted> {
-            let spill = volas_numeric::SpillBudget::new(8192);
-            let mut cubic = WideExpansion::of_in(e3, &spill);
+            let mut cubic = WideExpansion::of_in(e3, spill);
             cubic.try_add_float_product(Wide::of(e4), Wide::of(-3.0))?;
             cubic.try_add_float_product(Wide::of(e5), Wide::of(3.0))?;
             cubic.try_add_f64(-e6)?;
             cubic.compress();
-            let mut quadratic = WideExpansion::with_budget(&spill);
+            let mut quadratic = WideExpansion::with_budget(spill);
             quadratic.try_add_scaled(&cubic, v)?;
             quadratic.try_add_float_product(Wide::of(e3), Wide::of(3.0))?;
             quadratic.try_add_float_product(Wide::of(e4), Wide::of(-6.0))?;
             quadratic.try_add_float_product(Wide::of(e5), Wide::of(3.0))?;
             quadratic.compress();
-            let mut linear = WideExpansion::with_budget(&spill);
+            let mut linear = WideExpansion::with_budget(spill);
             linear.try_add_scaled(&quadratic, v)?;
             linear.try_add_float_product(Wide::of(e3), Wide::of(3.0))?;
             linear.try_add_float_product(Wide::of(e4), Wide::of(-3.0))?;
             linear.compress();
-            let mut result = WideExpansion::with_budget(&spill);
+            let mut result = WideExpansion::with_budget(spill);
             result.try_add_scaled(&linear, v)?;
             result.try_add_f64(e3)?;
             result.try_mean(1)
@@ -424,18 +435,23 @@ impl T3 {
     /// Advance the six stages by `x` and combine them.
     #[inline(always)]
     fn advance(&self, e: &mut [f64; 6], x: f64) -> f64 {
+        self.advance_in(e, x, &crate::buf::INLINE_SPILL)
+    }
+
+    #[inline(always)]
+    fn advance_in(&self, e: &mut [f64; 6], x: f64, spill: &volas_numeric::SpillBudget) -> f64 {
         let stage = self.stage;
         kernels::cascade_step(e, x, move |prev: f64, x: f64| stage.step(prev, x));
-        self.combine(e)
+        self.combine_in(e, spill)
     }
 
     /// [`Self::advance`] with the stages' plain steps ([`Weighted::plain`]) for a
     /// proven input range.
     #[inline(always)]
-    fn advance_plain(&self, e: &mut [f64; 6], x: f64) -> f64 {
+    fn advance_plain_in(&self, e: &mut [f64; 6], x: f64, spill: &volas_numeric::SpillBudget) -> f64 {
         let stage = self.stage;
         kernels::cascade_step(e, x, move |prev: f64, x: f64| stage.plain(prev, x));
-        self.combine(e)
+        self.combine_in(e, spill)
     }
 }
 
@@ -512,12 +528,13 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool>(
     else {
         return Ok(out);
     };
-    out[lookback] = t3.combine(&e);
+    let spill = workspace.admit_wide_spill()?;
+    out[lookback] = t3.combine_in(&e, &spill);
     for i in (lookback + 1)..n {
         out[i] = if TESTED {
-            t3.advance(&mut e, data[i])
+            t3.advance_in(&mut e, data[i], &spill)
         } else {
-            t3.advance_plain(&mut e, data[i])
+            t3.advance_plain_in(&mut e, data[i], &spill)
         };
     }
     Ok(out)

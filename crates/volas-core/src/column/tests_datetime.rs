@@ -198,7 +198,7 @@ fn dt_round_and_round_freq_handle_modes_nat_and_errors() {
     let mut ov_budget = MemoryBudget::tracked();
     let err = max_col.dt_round(datetime::NS_PER_DAY, Rounding::Ceil, &mut ov_budget).unwrap_err();
     assert!(matches!(err, VolasError::Overflow(_)), "unexpected error: {err:?}");
-    assert_eq!(ov_budget.shared_handle().unwrap().committed(), 0);
+    assert_eq!(ov_budget.ledger().committed(), 0);
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn dt_isocalendar_handles_iso_boundaries_nat_empty_and_preserves_index() {
 
     let df = series.dt_isocalendar(&mut budget).unwrap();
     assert_eq!(df.names(), &["year", "week", "day"]);
-    assert_eq!(df.index().to_i64_labels().unwrap(), vec![10, 20, 30, 40]);
+    assert_eq!(df.index().to_i64_labels_in(&mut budget.scope().sink("test")).unwrap().as_slice(), &[10, 20, 30, 40]);
     assert_eq!(i64_opt(df.column("year").unwrap()), vec![Some(2020), None, Some(2021), Some(2024)]);
     assert_eq!(i64_opt(df.column("week").unwrap()), vec![Some(53), None, Some(1), Some(9)]);
     assert_eq!(i64_opt(df.column("day").unwrap()), vec![Some(5), None, Some(1), Some(4)]);
@@ -241,11 +241,11 @@ fn dt_primitives_reject_non_datetime_and_enforce_budget() {
     let col = sample_col();
     let mut tight = MemoryBudget::with_cap(8);
     assert!(matches!(col.dt_field(DatetimeField::Year, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
+    assert_eq!(tight.ledger().committed(), 0);
     assert!(matches!(col.dt_name(DatetimeName::Day, &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
+    assert_eq!(tight.ledger().committed(), 0);
     assert!(matches!(col.dt_strftime("%Y-%m-%d", &mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
+    assert_eq!(tight.ledger().committed(), 0);
     assert!(matches!(col.dt_isocalendar(&mut tight), Err(VolasError::Memory(_))));
-    assert_eq!(tight.shared_handle().unwrap().committed(), 0);
+    assert_eq!(tight.ledger().committed(), 0);
 }

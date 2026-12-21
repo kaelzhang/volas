@@ -29,7 +29,7 @@ fn f32_rolling_sum_dense_and_with_na_are_bit_exact_single_rounded() {
     )
     .unwrap();
 
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let options = ReductionOptions::default();
     let dense_out = window::sum(&dense, 3, 3, options, &mut budget).unwrap();
     let leading_na_out = window::sum(&with_leading_na, 3, 3, options, &mut budget).unwrap();
@@ -59,26 +59,26 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
         window_clock: Clock::Observations,
         ..IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     let run_exact = |req: WindowRequest, col: &Column, label: &str| {
-        use volas_core::materialization::{buffer_bytes, validity_bytes, vec_bytes};
+        use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout, VecLayout};
         let n = col.len();
         let valid_count = n - col.null_count();
         let compact = Column::i64(vec![0; valid_count]);
-        let phase1 = vec_bytes::<usize>(valid_count)
-            + buffer_bytes::<i64>(valid_count)
+        let phase1 = VecLayout::<usize>::new(valid_count).exact_bytes().unwrap()
+            + BufferLayout::<i64>::new(valid_count).exact_bytes().unwrap()
             + req.planned_bytes(&compact, None);
-        let phase2 = vec_bytes::<usize>(valid_count)
-            + buffer_bytes::<f64>(valid_count)
-            + buffer_bytes::<f64>(n)
-            + validity_bytes(n);
+        let phase2 = VecLayout::<usize>::new(valid_count).exact_bytes().unwrap()
+            + BufferLayout::<f64>::new(valid_count).exact_bytes().unwrap()
+            + BufferLayout::<f64>::new(n).exact_bytes().unwrap()
+            + ValidityLayout::new(n).exact_bytes().unwrap();
         let cap = u64::try_from(phase1.max(phase2)).unwrap();
         let mut exact = MemoryBudget::with_cap(cap);
         let exact_out = req
             .run_with_options(col, None, 0, obs, &mut exact)
             .unwrap_or_else(|e| panic!("planned cap ({cap}) must admit {label}: {e:?}"));
-        let (tight_h, mut tight) = volas_core::test_support::capped_budget(buffer_bytes::<f64>(n) as u64 - 1);
+        let (tight_h, mut tight) = volas_core::test_support::capped_budget(BufferLayout::<f64>::new(n).exact_bytes().unwrap() as u64 - 1);
         assert!(
             matches!(req.run_with_options(col, None, 0, obs, &mut tight), Err(VolasError::Memory(_))),
             "below output floor must refuse {label}"
@@ -170,7 +170,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
     let options = ReductionOptions::default();
 
     let sample = Column::f64(vec![1.0; 10]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let (zero_h, mut zero) = volas_core::test_support::capped_budget(0);
 
     let centered = WindowRequest::Trailing {
@@ -259,7 +259,7 @@ fn observation_clock_f32_and_i32_sum_gap_matches_gap_free() {
         metric: WindowMetric::Sum,
         options: ReductionOptions::default(),
     };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     // F32 Sum: 16_777_216.0_f32 + 1.0_f32 rounds to 16_777_216.0 in f32 (even),
     // whereas promoting to f64 yields 16_777_217.0. Gap and gap-free must match.
@@ -345,7 +345,7 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
         },
     };
     let with_nan = Column::f64(vec![1.0, f64::NAN, 3.0]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let err = raise_req.run_from(&with_nan, None, 100, &mut budget).unwrap_err();
     match err {
         VolasError::Value(msg) => {
@@ -372,7 +372,7 @@ fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_rin
         window_clock: Clock::Observations,
         ..IndicatorOptions::default()
     };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
 
     // Production WindowRequest::Trailing preserves I64 precision when the published
     // minimum/maximum is representable in f64 even while 2^60+1 sits in the window.
@@ -521,7 +521,7 @@ fn ring_window_reduction_reports_true_origin_on_nan_raise() {
 
 #[test]
 fn period_above_2_53_and_positions_ring_tail_validation() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let huge_period = (1usize << 53) + 17;
     let data = Column::f64(vec![10.0, 20.0, 30.0]);
 

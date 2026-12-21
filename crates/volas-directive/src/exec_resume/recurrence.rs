@@ -428,34 +428,84 @@ impl<'a> TypedInputs<'a> {
         budget: &mut MemoryBudget,
     ) -> ExecResult<Self> {
         let names = cmd.spec.series;
-        let distinct_scalars = (0..names.len())
-            .filter(|&slot| {
-                crate::operands::repeated_literal(cmd.series, slot).is_none()
-                    && matches!(
-                        crate::operands::operand(cmd.series, slot),
-                        Some(crate::types::Node::Scalar(_))
-                    )
-            })
-            .count();
-        if distinct_scalars > 0 && ops.len() > 0 {
-            use volas_core::materialization::buffer_bytes;
-            let out_bytes: u128 = match cmd.spec.output_dtype() {
-                volas_core::DType::Bool => buffer_bytes::<bool>(ops.len()),
-                volas_core::DType::F32 => buffer_bytes::<f32>(ops.len()),
-                volas_core::DType::I32 => buffer_bytes::<i32>(ops.len()),
-                _ => buffer_bytes::<f64>(ops.len()),
-            };
-            let working = (distinct_scalars as u128)
-                .saturating_mul(buffer_bytes::<f64>(ops.len()))
-                .saturating_add(out_bytes);
-            if working > 0 {
-                let mut scope = budget.scope();
-                let _sink = scope.pre_reserve("literal values", ops.len(), working)?;
+        let mut scalar_slots: [Option<(usize, crate::types::Number)>; crate::operands::SLOTS] =
+            [None; crate::operands::SLOTS];
+        let mut scalar_count = 0usize;
+        for slot in 0..names.len() {
+            if crate::operands::repeated_literal(cmd.series, slot).is_none() {
+                if let Some(crate::types::Node::Scalar(num)) =
+                    crate::operands::operand(cmd.series, slot)
+                {
+                    scalar_slots[scalar_count] = Some((slot, *num));
+                    scalar_count += 1;
+                }
             }
         }
         let mut columns: [Option<(Cow<'_, Column>, usize)>; crate::operands::SLOTS] =
             std::array::from_fn(|_| None);
+        if scalar_count > 0 && ops.len() > 0 {
+            use volas_core::materialization::{AllocPlan, BufferLayout, LayoutToken};
+            let mut plan = AllocPlan::empty();
+            type ScalarTokens<T> =
+                [Option<(usize, T, LayoutToken<BufferLayout<T>>)>; crate::operands::SLOTS];
+            let mut i64_tokens: ScalarTokens<i64> = [None; crate::operands::SLOTS];
+            let mut f64_tokens: ScalarTokens<f64> = [None; crate::operands::SLOTS];
+            for entry in scalar_slots[..scalar_count].iter().flatten() {
+                match *entry {
+                    (slot, crate::types::Number::Int(v)) => {
+                        let tok = plan.output(BufferLayout::<i64>::new(ops.len()))?;
+                        i64_tokens[slot] = Some((slot, v, tok));
+                    }
+                    (slot, crate::types::Number::Float(v)) => {
+                        let tok = plan.output(BufferLayout::<f64>::new(ops.len()))?;
+                        f64_tokens[slot] = Some((slot, v, tok));
+                    }
+                }
+            }
+            match cmd.spec.output_dtype() {
+                volas_core::DType::Bool => {
+                    plan.scratch(BufferLayout::<bool>::new(ops.len()))?;
+                }
+                volas_core::DType::F32 => {
+                    plan.scratch(BufferLayout::<f32>::new(ops.len()))?;
+                }
+                volas_core::DType::I32 => {
+                    plan.scratch(BufferLayout::<i32>::new(ops.len()))?;
+                }
+                _ => {
+                    plan.scratch(BufferLayout::<f64>::new(ops.len()))?;
+                }
+            }
+            let mut scope = budget.scope();
+            {
+                let funded = plan.fund(&mut scope, "literal values", ops.len())?;
+                for (slot, v, tok) in i64_tokens.into_iter().flatten() {
+                    let col = crate::exec::repeat_literal_funded(
+                        v,
+                        ops.len(),
+                        &funded,
+                        tok,
+                        Column::from_i64_buffer,
+                    )?;
+                    columns[slot] = Some((Cow::Owned(col), 0));
+                }
+                for (slot, v, tok) in f64_tokens.into_iter().flatten() {
+                    let col = crate::exec::repeat_literal_funded(
+                        v,
+                        ops.len(),
+                        &funded,
+                        tok,
+                        Column::from_f64_buffer,
+                    )?;
+                    columns[slot] = Some((Cow::Owned(col), 0));
+                }
+            }
+            scope.commit();
+        }
         for (slot, name) in names.iter().enumerate() {
+            if columns[slot].is_some() {
+                continue;
+            }
             if let Some(prior) = crate::operands::repeated_literal(cmd.series, slot) {
                 columns[slot] = columns[prior].clone();
                 continue;
@@ -643,6 +693,7 @@ pub(crate) fn required_history_command(
         },
         PhysicalRow(row),
         state,
+        budget,
     )?))
 }
 

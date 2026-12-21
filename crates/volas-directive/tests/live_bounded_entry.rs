@@ -20,7 +20,7 @@ fn f64_slice(df: &DataFrame, name: &str, start: usize, len: usize) -> Vec<f64> {
 
 #[test]
 fn bounded_window_keeps_visible_rows_and_exact_refreshed_ma_values() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let initial = close_frame(&[10.0, 20.0, 30.0, 40.0]);
     let mut live = LiveFrame::bounded(
         initial,
@@ -78,7 +78,7 @@ fn bounded_window_keeps_visible_rows_and_exact_refreshed_ma_values() {
 
 #[test]
 fn bounded_compacts_initial_frame_past_drop_bound() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let values: Vec<f64> = (1..=14).map(|i| i as f64 * 10.0).collect();
     let live = LiveFrame::bounded(
         close_frame(&values),
@@ -116,7 +116,7 @@ fn bounded_rejects_directive_matching_data_column_with_language_neutral_message(
         None,
     )
     .unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let err = LiveFrame::bounded(
         df,
         4,
@@ -143,7 +143,7 @@ fn bounded_rejects_directive_sharing_identity_with_data_column() {
         None,
     )
     .unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let err = LiveFrame::bounded(
         df,
         4,
@@ -161,7 +161,7 @@ fn bounded_rejects_directive_sharing_identity_with_data_column() {
 
 #[test]
 fn bounded_rejects_window_zero_and_empty_declarations() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let err = LiveFrame::bounded(
         close_frame(&[10.0, 20.0, 30.0]),
         0,
@@ -255,7 +255,7 @@ fn try_clone_under_tiny_budget_errors_and_leaves_frame_unchanged() {
         "ema:3",
         ast,
         IndicatorOptions::default(),
-        &mut MemoryBudget::unbounded(),
+        &mut MemoryBudget::tracked(),
     )
     .unwrap();
 
@@ -331,7 +331,7 @@ fn evaluated_output_remains_funded_until_presentation_returns() {
 
 #[test]
 fn hidden_history_cast_refusal_preserves_the_memory_diagnostic_and_rows() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut live = LiveFrame::bounded_with(
         close_frame(&vec![1.0; 130]),
         BoundedOptions::new(2, BoundedLookback::Count(128), Default::default()).unwrap(),
@@ -358,7 +358,7 @@ fn hidden_history_cast_refusal_preserves_the_memory_diagnostic_and_rows() {
 
 #[test]
 fn slice_rows_on_fresh_budget_charges_only_output_slice() {
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     let values: Vec<f64> = (0..6000).map(|i| i as f64).collect();
     let labels: Vec<i64> = (0..6000_i64).map(|i| 5 + 7 * i + (i % 3)).collect();
     let index = volas_core::Index::new(
@@ -397,7 +397,7 @@ fn try_clone_serving_leases_refund_foreign_ledger_while_source_lives() {
         "ema:5",
         ast,
         IndicatorOptions::default(),
-        &mut support::unbounded_budget(),
+        &mut support::tracked_budget().1,
     )
     .unwrap();
 
@@ -471,12 +471,12 @@ fn assign_column_leases_shared_storage_and_refunds_on_drop_while_clones_live() {
 
 #[test]
 fn stale_refresh_presentation_failure_releases_leases_while_source_lives() {
-    let mut unbounded = support::unbounded_budget();
+    let (_, mut setup) = support::tracked_budget();
     let mut live = LiveFrame::new(close_frame(&[2.0, 4.0, 8.0, 16.0])).unwrap();
     let ast = bind_live_frame(&live, &parse("ema:2@close").unwrap()).unwrap();
-    live.install_computed("ema:2", ast, IndicatorOptions::default(), &mut unbounded)
+    live.install_computed("ema:2", ast, IndicatorOptions::default(), &mut setup)
         .unwrap();
-    live.append_rows(&close_frame(&[32.0, 64.0]), &mut unbounded)
+    live.append_rows(&close_frame(&[32.0, 64.0]), &mut setup)
         .unwrap();
 
     let (handle, mut budget) = support::tracked_budget();
@@ -495,4 +495,83 @@ fn stale_refresh_presentation_failure_releases_leases_while_source_lives() {
     assert!(matches!(err, VolasError::Value(_)));
     support::assert_reclaimed(&handle, 1);
     assert!(live.has_stale_computed());
+}
+
+#[test]
+fn live_frame_clone_publish_mutate_merge_leases_without_premature_release() {
+    let source_df = close_frame(&(1..=32).map(|i| i as f64).collect::<Vec<_>>());
+    let retained_source = source_df.clone();
+
+    // Ledger B owns initial LiveFrame serving leases on source_df.
+    let (handle_b, mut budget_b) = support::tracked_budget();
+    let mut live = LiveFrame::new_in_budget(source_df, &mut budget_b).unwrap();
+    assert!(handle_b.committed() > 0, "new_in_budget must lease source storage");
+
+    // 1. try_clone onto foreign Ledger C keeps Ledger B > 0 and debits Ledger C > 0.
+    let (handle_c, mut budget_c) = support::tracked_budget();
+    let cloned = live.try_clone(&mut budget_c).unwrap();
+    assert!(handle_b.committed() > 0);
+    assert!(handle_c.committed() > 0);
+
+    // 2. publish (install_computed + append + refresh_cached via FrameTransaction) on Ledger D
+    //    must merge leases rather than overwriting Ledger B's leases.
+    let (handle_d, mut budget_d) = support::tracked_budget();
+    let ast = bind_live_frame(&live, &parse("ema:5@close").unwrap()).unwrap();
+    live.install_computed("ema:5", ast, IndicatorOptions::default(), &mut budget_d)
+        .unwrap();
+    assert!(handle_b.committed() > 0, "install_computed must preserve prior serving leases");
+    assert!(handle_d.committed() > 0);
+
+    let extra_rows = close_frame(&[33.0, 34.0]);
+    live.append_rows(&extra_rows, &mut budget_d).unwrap();
+    assert!(handle_b.committed() > 0, "append_rows must preserve prior serving leases");
+    live.refresh_cached(Some("ema:5"), &mut budget_d).unwrap();
+    assert!(handle_b.committed() > 0, "refresh_cached publish must preserve prior serving leases");
+    assert!(handle_d.committed() > 0);
+
+    // 3. mutate (assign_column replacing two columns on Ledger E & F) must merge column leases.
+    let col_a = Column::f64((1..=34).map(|i| (i * 2) as f64).collect());
+    let col_b = Column::f64((1..=34).map(|i| (i * 3) as f64).collect());
+    let (handle_e, mut budget_e) = support::tracked_budget();
+    let (handle_f, mut budget_f) = support::tracked_budget();
+    live.assign_column("extra_a", col_a.clone(), &mut budget_e).unwrap();
+    live.assign_column("extra_b", col_b.clone(), &mut budget_f).unwrap();
+    assert!(handle_b.committed() > 0);
+    assert!(handle_d.committed() > 0);
+    assert!(handle_e.committed() > 0, "second assign_column must not drop first column lease");
+    assert!(handle_f.committed() > 0);
+
+    // 4. Dropping cloned releases Ledger C while live retains B, D, E, F.
+    drop(cloned);
+    support::assert_reclaimed(&handle_c, 1);
+    assert!(handle_b.committed() > 0);
+    assert!(handle_d.committed() > 0);
+    assert!(handle_e.committed() > 0);
+    assert!(handle_f.committed() > 0);
+
+    // 5. Dropping live releases all foreign leases even while external source clones stay alive.
+    drop(live);
+    support::assert_reclaimed(&handle_b, 1);
+    support::assert_reclaimed(&handle_d, 1);
+    support::assert_reclaimed(&handle_e, 1);
+    support::assert_reclaimed(&handle_f, 1);
+    assert_eq!(retained_source.height(), 32);
+    assert_eq!(col_a.len(), 34);
+    assert_eq!(col_b.len(), 34);
+}
+
+#[test]
+fn into_bounded_in_budget_admits_declared_directives_without_reservation_param() {
+    let df = close_frame(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let options = BoundedOptions::from_directives(3, &["ma:3"], IndicatorOptions::default()).unwrap();
+    let (handle, mut budget) = support::tracked_budget();
+    let live = LiveFrame::new_in_budget(df, &mut budget)
+        .unwrap()
+        .into_bounded_in_budget(options, &mut budget)
+        .unwrap();
+    assert!(live.is_windowed());
+    assert!(live.is_computed("ma:3"));
+    assert!(handle.committed() > 0);
+    drop(live);
+    support::assert_reclaimed(&handle, 1);
 }

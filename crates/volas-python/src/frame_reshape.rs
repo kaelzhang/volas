@@ -27,7 +27,7 @@ impl PyDataFrame {
     pub(crate) fn head(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.rows(), true);
-        self.derive_rows(&view, &RowSel::range(a, b))
+        self.derive_rows_in(&view, &RowSel::range(a, b), &mut MemoryBudget::tracked())
     }
 
     /// Last `n` rows (pandas `tail` = `iloc[-n:]`, so a negative `n` drops the
@@ -36,7 +36,7 @@ impl PyDataFrame {
     pub(crate) fn tail(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.rows(), false);
-        self.derive_rows(&view, &RowSel::range(a, b))
+        self.derive_rows_in(&view, &RowSel::range(a, b), &mut MemoryBudget::tracked())
     }
     /// The `n` rows with the largest values in `column` (pandas `nlargest`).
     pub(crate) fn nlargest(
@@ -110,7 +110,7 @@ impl PyDataFrame {
             let mut budget = MemoryBudget::tracked();
             let df = view.frame_in(&mut budget)?;
             let out = df.mode_in_budget(true, &mut budget).map_err(pyerr)?;
-            PyDataFrame::plain(out)
+            PyDataFrame::plain_in(out, &mut budget)
         })
     }
     /// Counts of unique values (pandas `df.value_counts()`); volas has no
@@ -500,7 +500,7 @@ impl PyDataFrame {
 mod tests {
     use super::*;
     use pyo3::exceptions::PyMemoryError;
-    use volas_core::materialization::utf8_buffer_bytes;
+    use volas_core::materialization::{AllocLayout, Utf8BufferLayout};
     use volas_core::{Column, DType, DataFrame, Validity};
 
     #[test]
@@ -516,7 +516,7 @@ mod tests {
             let validity = Validity::from_valid_iter(rows, (0..rows).map(|i| i != 0)).unwrap();
             let col = Column::datetime_with(values, validity).unwrap();
 
-            let expected = utf8_buffer_bytes(rows, valid_rows * 29);
+            let expected = Utf8BufferLayout::new(rows, valid_rows * 29).exact_bytes().unwrap();
             let measured = volas_core::column::CastPlan::for_column(&col, DType::Utf8)
                 .unwrap()
                 .peak_bytes();

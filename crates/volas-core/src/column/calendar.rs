@@ -202,35 +202,46 @@ impl Column {
     /// without compiling `fmt`.
     #[doc(hidden)]
     pub fn dt_strftime(&self, fmt: &str, budget: &mut MemoryBudget) -> Result<Column> {
-        use crate::materialization::{utf8_buffer_bytes, vec_bytes};
+        use crate::materialization::{AllocPlan, Utf8BufferLayout, VecLayout};
         let ns = self.datetime_ns()?;
         let n = ns.len();
         let source_validity = &self.validity;
         let present = self.count();
-        let mut scope = budget.scope();
-        let count = n.checked_add(1)
+        let count = n
+            .checked_add(1)
             .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
+        let mut scope = budget.scope();
         if present == 0 {
-            let mut sink = scope.pre_reserve("string bytes", count, utf8_buffer_bytes(n, 0))?;
-            let mut off_sink = sink.with_role("string offsets");
-            let mut offsets = off_sink.vec::<i64>(count)?;
-            for _ in 0..count {
-                offsets.try_push(0, &mut off_sink)?;
+            let mut plan = AllocPlan::empty();
+            let tok = plan.output(Utf8BufferLayout::new(n, 0))?;
+            let funded = plan.fund(&mut scope, "string bytes", count)?;
+            let mut builder = funded.alloc(tok)?;
+            for _ in 0..n {
+                builder.push_empty()?;
             }
-            let offsets_buf = off_sink.buffer(offsets)?;
-            drop(off_sink);
-            let data = sink.vec::<u8>(0)?;
-            let data_buf = sink.buffer(data)?;
-            drop(sink);
+            let strbuf = builder.finish()?;
+            drop(funded);
             source_validity.admit_storage_in(&mut scope)?;
-            let strbuf = StrBuffer::try_from_buffers(offsets_buf, data_buf, source_validity)?;
             let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
             scope.commit();
             return Ok(col);
         }
-        let formatter = datetime::Strftime::new_in_budget(fmt, scope.budget_mut())?;
+        // M16(b): refuse below the Utf8 offsets+header metadata floor before
+        // compiling the format or scanning timestamps.
+        {
+            let mut floor_plan = AllocPlan::empty();
+            floor_plan.output(Utf8BufferLayout::new(n, 0))?;
+            let floor = floor_plan.fund(&mut scope, "string bytes", count)?;
+            drop(floor);
+        }
+        let formatter = {
+            let mut tok_sink = scope.sink("strftime format tokens");
+            datetime::Strftime::new_in(fmt, &mut tok_sink)?
+        };
         let (total_bytes, scratch_bytes) = if formatter.is_fixed_width() {
-            let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
+            let sample = (0..n)
+                .find(|&row| source_validity.is_valid(row))
+                .expect("present datetime");
             let per_row = formatter.output_bytes(ns[sample], &Tz::DATETIME_COLUMN)?;
             (per_row * present as u128, per_row)
         } else {
@@ -249,40 +260,41 @@ impl Column {
             .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
         let scratch_len = usize::try_from(scratch_bytes)
             .map_err(|_| crate::materialization::capacity_overflow("strftime bytes"))?;
-        let peak = vec_bytes::<u8>(scratch_len).saturating_add(utf8_buffer_bytes(n, data_len));
-        let mut sink = scope.pre_reserve("string bytes", count, peak)?;
-        let scratch_vec = {
-            let mut s = sink.with_role("strftime bytes");
-            s.vec::<u8>(scratch_len)?
-        };
-        let (scratch_raw, _scratch_owner) = scratch_vec.into_parts();
-        let mut scratch = String::from_utf8(scratch_raw).expect("empty UTF-8 scratch");
-        let mut offsets = {
-            let mut off_sink = sink.with_role("string offsets");
-            let mut v = off_sink.vec::<i64>(count)?;
-            v.try_push(0, &mut off_sink)?;
-            drop(off_sink);
-            v
-        };
-        let mut data = sink.vec::<u8>(data_len)?;
+        let mut plan = AllocPlan::empty();
+        let scratch_tok = plan.scratch(VecLayout::<u8>::new(scratch_len))?;
+        let out_tok = plan.output(Utf8BufferLayout::new(n, data_len))?;
+        let funded = plan.fund(&mut scope, "string bytes", count)?;
+        let mut scratch = funded.alloc_scratch(scratch_tok)?;
+        scratch.resize_within_capacity(scratch_len, 0);
+        let mut builder = funded.alloc(out_tok)?;
+        struct SliceWriter<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl std::fmt::Write for SliceWriter<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let b = s.as_bytes();
+                self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+                self.len += b.len();
+                Ok(())
+            }
+        }
         for (row, &instant) in ns.iter().enumerate() {
             if source_validity.is_valid(row) {
-                formatter.write_prepared(instant, &Tz::DATETIME_COLUMN, &mut scratch);
-                data.try_extend_from_slice(scratch.as_bytes(), &mut sink)?;
+                let mut writer = SliceWriter { buf: scratch.as_mut_slice(), len: 0 };
+                formatter.write_prepared_to(instant, &Tz::DATETIME_COLUMN, &mut writer);
+                let len = writer.len;
+                let s = std::str::from_utf8(&scratch.as_slice()[..len])
+                    .expect("strftime output is valid UTF-8");
+                builder.push(s)?;
+            } else {
+                builder.push_empty()?;
             }
-            let offset = i64::try_from(data.len())
-                .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
-            let mut off_sink = sink.with_role("string offsets");
-            offsets.try_push(offset, &mut off_sink)?;
-            drop(off_sink);
         }
         drop(scratch);
-        drop(_scratch_owner);
-        let offsets_buf = sink.buffer(offsets)?;
-        let data_buf = sink.buffer(data)?;
-        drop(sink);
+        let strbuf = builder.finish()?;
+        drop(funded);
         source_validity.admit_storage_in(&mut scope)?;
-        let strbuf = StrBuffer::try_from_buffers(offsets_buf, data_buf, source_validity)?;
         let col = Column::from_str_buffer(strbuf, source_validity.clone())?;
         scope.commit();
         Ok(col)

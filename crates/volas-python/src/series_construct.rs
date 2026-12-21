@@ -4,7 +4,7 @@
 use pyo3::prelude::*;
 use volas_core::{ColumnView, MemoryBudget, Tz};
 
-use crate::convert::index_values;
+use crate::convert::index_values_in;
 use crate::errors::pyerr;
 use crate::scalar::tz_from_py;
 use crate::series::PySeries;
@@ -40,7 +40,7 @@ impl PySeries {
     ///     numpy.ndarray
     #[getter]
     pub(crate) fn index<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        index_values(py, self.inner.index())
+        index_values_in(py, self.inner.index(), &MemoryBudget::tracked())
     }
 
     /// The DatetimeIndex timezone name, or `None` for a tz-naive / non-datetime

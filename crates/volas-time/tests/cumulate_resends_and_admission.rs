@@ -60,7 +60,7 @@ fn dedup_keeps_last_same_timestamp() {
         &[99.0, 13.0],
         &[7.0, 100.0],
     );
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::from_frame(&first, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
     cum.append(&follow, &mut budget).unwrap();
     let out = cum.into_frame(&mut budget).unwrap();
@@ -75,7 +75,7 @@ fn dedup_keeps_last_same_timestamp() {
 fn raw_resends_are_last_wins_before_frame_construction() {
     let first = volume_frame(vec![0], vec![100]).unwrap();
     let next = volume_frame(vec![0, 60_000_000_000], vec![7, 2]).unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::from_frame(&first, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
     cum.append(&next, &mut budget).unwrap();
     assert_eq!(
@@ -120,7 +120,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
     );
 
     // Out-of-order append through Cumulator is also rejected as non-monotonic / out-of-order.
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::from_frame(
         &volume_frame(vec![2], vec![1]).unwrap(),
         TimeFrame::Min5,

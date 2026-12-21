@@ -25,15 +25,13 @@ pub(crate) fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> Py
 /// Exact physical byte footprint of a `len`-cell string column holding `data_bytes`
 /// of UTF-8 text and an optional validity bitmap.
 pub(crate) fn str_column_bytes(len: usize, data_bytes: u128, has_nulls: bool) -> u128 {
-    use volas_core::materialization::buffer_bytes;
-    let offsets = buffer_bytes::<i64>(len.saturating_add(1));
-    let payload = if data_bytes == 0 {
-        0
-    } else {
-        data_bytes.saturating_add(volas_core::Buffer::<u8>::VEC_OWNER_BYTES as u128)
-    };
+    use volas_core::materialization::{AllocLayout, Utf8BufferLayout};
+    let payload_usize = usize::try_from(data_bytes).unwrap_or(usize::MAX);
+    let text = Utf8BufferLayout::new(len, payload_usize)
+        .exact_bytes()
+        .unwrap_or(u128::MAX);
     let validity = if has_nulls { crate::frame_input::mask_bytes(len) } else { 0 };
-    offsets.saturating_add(payload).saturating_add(validity)
+    text.saturating_add(validity)
 }
 
 /// Counts the UTF-8 bytes of Python strings from their code points: exact for any string
@@ -245,14 +243,18 @@ pub(super) fn admit_str_column_builder(
 }
 
 /// Read NumPy Unicode storage with its declared StringDType missing sentinel.
-pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned: Planned) -> PyResult<Column> {
+pub(crate) fn numpy_str_column(
+    array: &Bound<'_, numpy::PyUntypedArray>,
+    planned: Planned,
+    budget: &volas_core::MemoryBudget,
+) -> PyResult<Column> {
     use numpy::PyUntypedArrayMethods;
     use crate::array_like::ndarray_method;
     use crate::coerce::expect_list;
 
     let rows = array.len();
     let _admitted = if planned.is_none() {
-        Some(admit_cells(Some(rows), LIST_SLOT, "NumPy values", &volas_core::MemoryBudget::tracked())?)
+        Some(admit_cells(Some(rows), LIST_SLOT, "NumPy values", budget)?)
     } else {
         None
     };
@@ -273,7 +275,7 @@ pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned
             missing = true;
         }
     }
-    let mut builder = admit_str_column_builder(rows, data_bytes, missing, planned, &volas_core::MemoryBudget::tracked())?;
+    let mut builder = admit_str_column_builder(rows, data_bytes, missing, planned, budget)?;
     for cell in list.iter() {
         builder.push(if present(&cell) { cell.cast::<PyString>()?.to_str()? } else { "" });
     }
@@ -288,10 +290,6 @@ pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned
 /// Build a dense `count`-row UTF-8 [`Column`] repeating `s`, admitting total offset +
 /// UTF-8 bytes (as [`numpy_str_column`] admits them) before copying once into a
 /// fallibly reserved `StrBuffer`.
-pub(crate) fn repeated_str_column(s: &Bound<'_, PyString>, count: usize, planned: Planned) -> PyResult<Column> {
-    repeated_str_column_in(s, count, planned, &volas_core::MemoryBudget::tracked())
-}
-
 pub(crate) fn repeated_str_column_in(
     s: &Bound<'_, PyString>, count: usize, planned: Planned, budget: &volas_core::MemoryBudget,
 ) -> PyResult<Column> {
@@ -308,28 +306,16 @@ pub(crate) fn repeated_str_column_in(
 pub(crate) fn repeat_column_cell_in(
     one: &Column, rows: usize, budget: &volas_core::MemoryBudget,
 ) -> PyResult<Column> {
-    let nullable = !one.is_valid(0);
-    let output = if one.dtype() == DType::Utf8 {
-        str_column_bytes(rows, 0, nullable)
-    } else {
-        crate::frame_input::fixed_bytes(one.dtype(), rows, nullable)
-    };
-    let _guard = crate::frame_budget::reserve_shared(
-        budget,
-        rows,
-        one.allocated_bytes().saturating_add(output),
-        "broadcast values",
-    )?;
-    one.repeat_first(rows).map_err(crate::pyerr)
+    let mut sub = budget.ledger().open_budget();
+    let mut scope = sub.scope();
+    let mut sink = scope.sink("broadcast values");
+    let col = one.repeat_first_in(rows, &mut sink).map_err(crate::pyerr)?;
+    drop(sink);
+    scope.commit();
+    Ok(col)
 }
 
-/// [`string_items`] of the method argument `argument`, its error noted the way PyO3
-/// notes an argument it could not extract (`while processing 'columns'`).
-pub(crate) fn argument_strings(obj: &Bound<'_, PyAny>, argument: &str, storage: &'static str) -> PyResult<Vec<String>> {
-    argument_strings_in(obj, argument, storage, &mut volas_core::MemoryBudget::tracked())
-}
-
-/// [`sequence_with`] of the method argument `argument`, noted as [`argument_strings`]
+/// [`sequence_with_in`] of the method argument `argument`, noted as [`argument_strings_in`]
 /// notes it; `read` keeps or skips each item (it never finds the argument no such sequence).
 pub(crate) fn argument_with_in<'py, T: Copy>(
     obj: &Bound<'py, PyAny>,
@@ -370,13 +356,17 @@ pub(super) fn noted<T>(read: PyResult<T>, obj: &Bound<'_, PyAny>, argument: &str
     })
 }
 
-/// [`argument_strings`] of an optional argument: `None` stays `None`.
+/// [`argument_strings_in`] of an optional argument: `None` stays `None`.
 pub(crate) fn optional_argument_strings(
     obj: Option<&Bound<'_, PyAny>>,
     argument: &str,
     storage: &'static str,
 ) -> PyResult<Option<Vec<String>>> {
-    obj.map(|obj| argument_strings(obj, argument, storage)).transpose()
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    let mut budget = volas_core::MemoryBudget::tracked();
+    argument_strings_in(obj, argument, storage, &mut budget).map(Some)
 }
 
 /// Iterate a single-instant snapshot of a Python `dict` as `(key, value)` pairs.

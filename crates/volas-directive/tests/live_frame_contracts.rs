@@ -8,7 +8,7 @@ use volas_time::{AggSpec, TimeFrame};
 
 #[test]
 fn with_series_inherits_cached_options_when_none_and_enforces_explicit_options() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let df = DataFrame::new(
         vec!["close".into()],
         vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0])],
@@ -46,7 +46,7 @@ fn with_series_inherits_cached_options_when_none_and_enforces_explicit_options()
 
 #[test]
 fn frame_edit_localize_and_attach_forming_bar_preserve_schema_and_continue() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let idx = Index::new(
         None,
         IndexKind::Datetime(vec![0, 60_000_000_000].into(), Tz::Naive),
@@ -72,7 +72,7 @@ fn frame_edit_localize_and_attach_forming_bar_preserve_schema_and_continue() {
 
 #[test]
 fn live_frame_preserves_na_versus_nan_across_refresh() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let valid = Validity::from_valid_iter(3, [true, false, true]).unwrap();
     let df = DataFrame::new(
         vec!["close".into()],

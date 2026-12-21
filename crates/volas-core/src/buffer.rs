@@ -64,6 +64,7 @@ struct SlabAllocation<T> {
 }
 
 struct ForeignAllocation {
+    #[allow(dead_code)]
     guard: Arc<dyn Any + Send + Sync>,
     values_owner: AllocationOwner,
     bytes: u128,
@@ -186,7 +187,7 @@ impl<T: Element> Buffer<T> {
     }
 
     #[inline]
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Buffer::with(
             NonNull::dangling(),
             0,
@@ -864,6 +865,13 @@ impl<T: Element> FromIterator<T> for Buffer<T> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
         Buffer::from_vec(values.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+impl<T: Element> Buffer<T> {
+    pub(crate) fn foreign_header_bytes() -> u128 {
+        AdmittedArc::<ForeignAllocation>::allocation_bytes()
     }
 }
 

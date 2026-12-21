@@ -17,7 +17,7 @@ fn dpo_can_resume_before_its_first_full_window() {
     assert!(IndicatorCodec::new(IndicatorKernel::DetrendedPrice { period: 0 }, options).is_err());
 
     let prices = Column::f64(vec![2.0, 4.0, 6.0]);
-    let head = prices.slice(0, 2).unwrap();
+    let head = prices.slice_in_budget(0, 2, &mut MemoryBudget::tracked()).unwrap();
     let mut ws_budget = budget_with(1 << 20);
     let mut ws_scope = ws_budget.scope();
     let mut ws = ws_scope.sink("dpo resume");
@@ -58,7 +58,7 @@ fn dpo_resumes_overflowing_sums_without_rescanning() {
     const N: usize = 192;
     const W: usize = 32;
     let close = Column::f64(vec![f64::MAX; N]);
-    let head = close.slice(0, W).unwrap();
+    let head = close.slice_in_budget(0, W, &mut MemoryBudget::tracked()).unwrap();
     let mut ws_budget = budget_with(1 << 20);
     let mut ws_scope = ws_budget.scope();
     let mut ws = ws_scope.sink("dpo resume");

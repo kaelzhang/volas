@@ -5,18 +5,89 @@
 
 use super::{abs_dev, win_start};
 use volas_core::Result;
-use volas_core::materialization::{AdmittedVec, AllocSink};
+use volas_core::materialization::{
+    AdmittedVec, AllocPlan, AllocSink, FundedPlan, LayoutToken, ScratchGuard, VecLayout,
+};
 use volas_numeric::exact::{Csum, RecoveryBox};
 use crate::missing::is_nan;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
-pub(super) struct Order<'a> {
-    values: Option<AdmittedVec<f64>>,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OrderTokens {
+    values: LayoutToken<VecLayout<f64>>,
+    counts: LayoutToken<VecLayout<usize>>,
+    modes: Option<LayoutToken<VecLayout<usize>>>,
+}
+
+impl OrderTokens {
+    pub(super) fn plan_scratch(
+        rows: usize,
+        window: usize,
+        mode: bool,
+        plan: &mut AllocPlan,
+    ) -> Result<Self> {
+        let (coordinates, nodes) = scratch_sizes(rows, window);
+        let coordinates = usize::try_from(coordinates)
+            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
+        let nodes = usize::try_from(nodes)
+            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
+        let values = plan.scratch(VecLayout::<f64>::new(coordinates))?;
+        let counts = plan.scratch(VecLayout::<usize>::new(nodes))?;
+        let modes = mode
+            .then(|| plan.scratch(VecLayout::<usize>::new(nodes)))
+            .transpose()?;
+        Ok(Self { values, counts, modes })
+    }
+
+    pub(super) fn release(&self, plan: &mut AllocPlan) {
+        plan.release_scratch(&self.values);
+        plan.release_scratch(&self.counts);
+        if let Some(modes) = &self.modes {
+            plan.release_scratch(modes);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DevTokens {
+    present: LayoutToken<VecLayout<f64>>,
+    order: Option<(OrderTokens, LayoutToken<VecLayout<Total<'static>>>, usize)>,
+}
+
+impl DevTokens {
+    pub(super) fn plan_scratch(rows: usize, window: usize, plan: &mut AllocPlan) -> Result<Self> {
+        let capacity = dev_present_capacity(rows, window);
+        let present = plan.scratch(VecLayout::<f64>::new(capacity))?;
+        let order = if rows.min(window) > super::moments::DIRECT_ROWS {
+            let order_tokens = OrderTokens::plan_scratch(rows, window, false, plan)?;
+            let (_, nodes) = scratch_sizes(rows, window);
+            let nodes = usize::try_from(nodes).map_err(|_| {
+                volas_core::materialization::capacity_overflow("window order workspace")
+            })?;
+            let sums = plan.scratch(VecLayout::<Total<'static>>::new(nodes))?;
+            Some((order_tokens, sums, nodes))
+        } else {
+            None
+        };
+        Ok(Self { present, order })
+    }
+
+    pub(super) fn release(&self, plan: &mut AllocPlan) {
+        plan.release_scratch(&self.present);
+        if let Some((order, sums, _)) = &self.order {
+            order.release(plan);
+            plan.release_scratch(sums);
+        }
+    }
+}
+
+pub(super) struct Order<'f, 'a> {
+    values: Option<ScratchGuard<'f, AdmittedVec<f64>>>,
     values_len: usize,
-    counts: Option<AdmittedVec<usize>>,
-    modes: Option<AdmittedVec<usize>>,
-    sums: Option<AdmittedVec<Total<'a>>>,
+    counts: Option<ScratchGuard<'f, AdmittedVec<usize>>>,
+    modes: Option<ScratchGuard<'f, AdmittedVec<usize>>>,
+    sums: Option<ScratchGuard<'f, AdmittedVec<Total<'a>>>>,
     leaves: usize,
     budget: &'a SpillBudget,
 }
@@ -94,7 +165,7 @@ fn order_present(mode: OrderMode, value: f64) -> bool {
     if mode == OrderMode::Dev { value.is_finite() } else { !value.is_nan() }
 }
 
-impl<'a> Order<'a> {
+impl<'f, 'a> Order<'f, 'a> {
     fn empty(budget: &'a SpillBudget) -> Self {
         Self {
             values: None,
@@ -112,27 +183,27 @@ impl<'a> Order<'a> {
     }
 
     fn counts_slice(&self) -> &[usize] {
-        self.counts.as_ref().map_or(&[], AdmittedVec::as_slice)
+        self.counts.as_ref().map_or(&[], |v| v.as_slice())
     }
 
     fn counts_mut(&mut self) -> &mut [usize] {
-        self.counts.as_mut().map_or(&mut [], AdmittedVec::as_mut_slice)
+        self.counts.as_mut().map_or(&mut [], |v| v.as_mut_slice())
     }
 
     fn modes_slice(&self) -> &[usize] {
-        self.modes.as_ref().map_or(&[], AdmittedVec::as_slice)
+        self.modes.as_ref().map_or(&[], |v| v.as_slice())
     }
 
     fn modes_mut(&mut self) -> &mut [usize] {
-        self.modes.as_mut().map_or(&mut [], AdmittedVec::as_mut_slice)
+        self.modes.as_mut().map_or(&mut [], |v| v.as_mut_slice())
     }
 
     fn sums_slice(&self) -> &[Total<'a>] {
-        self.sums.as_ref().map_or(&[], AdmittedVec::as_slice)
+        self.sums.as_ref().map_or(&[], |v| v.as_slice())
     }
 
     fn sums_mut(&mut self) -> &mut [Total<'a>] {
-        self.sums.as_mut().map_or(&mut [], AdmittedVec::as_mut_slice)
+        self.sums.as_mut().map_or(&mut [], |v| v.as_mut_slice())
     }
 
     fn load(&mut self, mode: OrderMode, data: &[f64]) {
@@ -167,26 +238,27 @@ impl<'a> Order<'a> {
         }
     }
 
-    pub(super) fn admitted(
-        rows: usize, window: usize, mode: bool, sink: &mut AllocSink<'_, '_>, budget: &'a SpillBudget,
+    pub(super) fn funded(
+        tokens: OrderTokens,
+        funded: &'f FundedPlan<'_, '_>,
+        aux_sink: &mut AllocSink<'_, '_>,
+        budget: &'a SpillBudget,
     ) -> Result<Self> {
-        let (coordinates, nodes) = scratch_sizes(rows, window);
-        let coordinates = usize::try_from(coordinates)
-            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
-        let nodes = usize::try_from(nodes)
-            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
-        let mut values = sink.vec(coordinates)?;
+        let mut values = funded.alloc_scratch(tokens.values)?;
+        let coordinates = values.capacity();
         for _ in 0..coordinates {
-            values.try_push(0.0, sink)?;
+            values.try_push(0.0, aux_sink)?;
         }
-        let mut counts = sink.vec(nodes)?;
+        let mut counts = funded.alloc_scratch(tokens.counts)?;
+        let nodes = counts.capacity();
         for _ in 0..nodes {
-            counts.try_push(0, sink)?;
+            counts.try_push(0, aux_sink)?;
         }
-        let modes = if mode {
-            let mut m = sink.vec(nodes)?;
-            for _ in 0..nodes {
-                m.try_push(0, sink)?;
+        let modes = if let Some(modes_token) = tokens.modes {
+            let mut m = funded.alloc_scratch(modes_token)?;
+            let cap = m.capacity();
+            for _ in 0..cap {
+                m.try_push(0, aux_sink)?;
             }
             Some(m)
         } else {
@@ -198,22 +270,6 @@ impl<'a> Order<'a> {
             modes,
             ..Self::empty(budget)
         })
-    }
-
-    pub(super) fn reclaim_in(self, sink: &mut AllocSink<'_, '_>) -> Result<()> {
-        if let Some(values) = self.values {
-            sink.reclaim_scratch(values)?;
-        }
-        if let Some(counts) = self.counts {
-            sink.reclaim_scratch(counts)?;
-        }
-        if let Some(modes) = self.modes {
-            sink.reclaim_scratch(modes)?;
-        }
-        if let Some(sums) = self.sums {
-            sink.reclaim_scratch(sums)?;
-        }
-        Ok(())
     }
 
     #[inline(always)]
@@ -382,48 +438,31 @@ fn dev_present_capacity(rows: usize, window: usize) -> usize {
     rows.min(window).min(super::moments::DIRECT_ROWS)
 }
 
-pub(super) fn order_structural_bytes(rows: usize, window: usize, mode: bool) -> u128 {
-    let (coordinates, nodes) = scratch_sizes(rows, window);
-    coordinates
-        .saturating_mul(size_of::<f64>() as u128)
-        .saturating_add(nodes.saturating_mul(size_of::<usize>() as u128).saturating_mul(if mode { 2 } else { 1 }))
+pub(super) struct DevStorage<'f, 'a> {
+    present: ScratchGuard<'f, AdmittedVec<f64>>,
+    order: Order<'f, 'a>,
 }
 
-pub(super) fn dev_structural_bytes(rows: usize, window: usize) -> u128 {
-    let mut bytes = (dev_present_capacity(rows, window) as u128).saturating_mul(size_of::<f64>() as u128);
-    if rows.min(window) > super::moments::DIRECT_ROWS {
-        let (_, nodes) = scratch_sizes(rows, window);
-        bytes = bytes
-            .saturating_add(order_structural_bytes(rows, window, false))
-            .saturating_add(nodes.saturating_mul(size_of::<Total<'_>>() as u128));
-    }
-    bytes
-}
-
-pub(super) struct DevStorage<'a> {
-    present: AdmittedVec<f64>,
-    order: Order<'a>,
-}
-
-impl<'a> DevStorage<'a> {
-    pub(super) fn admitted(
-        rows: usize, window: usize, sink: &mut AllocSink<'_, '_>, budget: &'a SpillBudget,
+impl<'f, 'a> DevStorage<'f, 'a> {
+    pub(super) fn funded(
+        tokens: DevTokens,
+        funded: &'f FundedPlan<'_, '_>,
+        aux_sink: &mut AllocSink<'_, '_>,
+        budget: &'a SpillBudget,
     ) -> Result<Self> {
-        let capacity = dev_present_capacity(rows, window);
-        let mut present = sink.vec(capacity)?;
+        let mut present = funded.alloc_scratch(tokens.present)?;
+        let capacity = present.capacity();
         for _ in 0..capacity {
-            present.try_push(0.0, sink)?;
+            present.try_push(0.0, aux_sink)?;
         }
-        if rows.min(window) <= super::moments::DIRECT_ROWS {
+        let Some((order_tokens, _, nodes)) = tokens.order else {
             return Ok(Self { present, order: Order::empty(budget) });
-        }
-        let mut order = Order::admitted(rows, window, false, sink, budget)?;
-        let (_, nodes) = scratch_sizes(rows, window);
-        let nodes = usize::try_from(nodes)
-            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
-        let mut sums = sink.vec(nodes)?;
+        };
+        let mut order = Order::funded(order_tokens, funded, aux_sink, budget)?;
+        let sums_token = AllocPlan::empty().scratch(VecLayout::<Total<'a>>::new(nodes))?;
+        let mut sums = funded.alloc_scratch(sums_token)?;
         for _ in 0..nodes {
-            sums.try_push(Total::default(), sink)?;
+            sums.try_push(Total::default(), aux_sink)?;
         }
         order.sums = Some(sums);
         Ok(Self { present, order })
@@ -437,15 +476,13 @@ pub(super) fn slide_into(
     data: &[f64],
     window: usize,
     minimum: usize,
-    read: impl FnMut(&Order<'_>, usize) -> f64,
+    read: impl FnMut(&Order<'_, '_>, usize) -> f64,
     out: &mut [f64],
-    mut order: Order<'_>,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<()> {
+    mut order: Order<'_, '_>,
+) {
     let mut read = read;
     try_slide_into(mode, data, window, minimum, |order, i| Ok(read(order, i)), out, &mut order)
         .expect("ordinary order storage can grow");
-    order.reclaim_in(sink)
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
@@ -454,9 +491,9 @@ fn try_slide_into(
     data: &[f64],
     window: usize,
     minimum: usize,
-    mut read: impl FnMut(&Order<'_>, usize) -> std::result::Result<f64, SpillExhausted>,
+    mut read: impl FnMut(&Order<'_, '_>, usize) -> std::result::Result<f64, SpillExhausted>,
     out: &mut [f64],
-    order: &mut Order<'_>,
+    order: &mut Order<'_, '_>,
 ) -> std::result::Result<(), SpillExhausted> {
     let minimum = minimum.max(1);
     // Reuse the coordinate and tree buffers across blocks, including overlap.
@@ -493,8 +530,8 @@ pub(super) fn dev_into(
     window: usize,
     minimum: usize,
     out: &mut [f64],
-    storage: DevStorage<'_>,
-    sink: &mut AllocSink<'_, '_>,
+    storage: DevStorage<'_, '_>,
+    aux_sink: &AllocSink<'_, '_>,
 ) -> Result<()> {
     let DevStorage { mut present, mut order } = storage;
     let budget = order.budget;
@@ -517,10 +554,9 @@ pub(super) fn dev_into(
     if window.min(data.len()) <= super::moments::DIRECT_ROWS {
         for (i, slot) in out.iter_mut().take(data.len()).enumerate() {
             *slot = direct_at(i)
-                .map_err(|_| sink.over_budget_for_spill("window expansion scratch"))?;
+                .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))?;
         }
-        sink.reclaim_scratch(present)?;
-        return order.reclaim_in(sink);
+        return Ok(());
     }
     try_slide_into(OrderMode::Dev, data, window, minimum, |order, i| {
         if i - win_start(i, window) < super::moments::DIRECT_ROWS {
@@ -529,8 +565,6 @@ pub(super) fn dev_into(
             order.dev()
         }
     }, out, &mut order)
-    .map_err(|_| sink.over_budget_for_spill("window expansion scratch"))?;
-    sink.reclaim_scratch(present)?;
-    order.reclaim_in(sink)
+    .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))
 }
 }

@@ -295,7 +295,7 @@ mod tests {
         // unreachable from the validated directive boundary — are exercised
         // directly: the underflow-prone tools, the ADX/ADXR pair, and the
         // EMA-cascade warm-up (via DEMA / TEMA / T3).
-        let mut budget = volas_core::MemoryBudget::unbounded();
+        let mut budget = volas_core::MemoryBudget::tracked();
         let opts = volas_compute::IndicatorOptions::default();
         let assert_guarded = |res: Result<Column>| match res {
             Ok(col) => assert!((0..col.len()).all(|i| !col.is_valid(i))),
@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn empty_name_is_an_error() {
         let df = stock();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         assert!(evaluate_node(Frame::new(&df), &Node::Name(String::new()), &mut budget).is_err());
     }
 }

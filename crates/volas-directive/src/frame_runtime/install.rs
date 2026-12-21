@@ -62,10 +62,17 @@ pub(crate) fn prepare_install_change(
             .marks_in_budget(eval_origin, eval_origin, end.saturating_sub(1), budget)
             .map_err(ServiceError::execution)?
     } else {
-        Vec::new()
+        volas_core::materialization::AdmittedVec::empty()
     };
 
-    let captured = match states::capture_directive(frame, &bound, eval_origin..end, &marks, None, budget) {
+    let captured = match states::capture_directive(
+        frame,
+        &bound,
+        eval_origin..end,
+        marks.as_slice(),
+        None,
+        budget,
+    ) {
         Ok(captured) => captured,
         Err(ServiceError::Core(err))
             if error_allows_retained_restart(&err) && live.window().is_some() =>

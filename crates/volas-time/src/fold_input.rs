@@ -18,4 +18,4 @@ pub(crate) fn single_row_slice<'a>(
 }
 
 mod bound;
-pub(crate) use bound::CheckpointFold;
+pub(crate) use bound::{CheckpointFold, CheckpointSeedLayout};

@@ -88,7 +88,7 @@ fn directional_family_raw_ieee_states_resume() {
         let full = codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget).expect(name);
         let head_cols: Vec<Column> = inputs
             .iter()
-            .map(|col| col.slice(0, from).unwrap())
+            .map(|col| col.slice_in_budget(0, from, &mut budget).unwrap())
             .collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
 

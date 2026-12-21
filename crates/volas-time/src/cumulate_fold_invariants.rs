@@ -40,7 +40,10 @@ fn columns() -> Vec<Column> {
         Column::i32_with(vec![1, 3, i32::MIN, 4, 5, 6, 7, 8], valid.clone()).unwrap(),
         { let values = vec![8, 7, i64::MIN, 5, 4, 3, 2, 1]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         Column::bool_with(vec![true, false, true, false, true, false, true, false], valid.clone()).unwrap(),
-        Column::str_from_options([Some("a".into()), Some("长".into()), None, Some("four".into()), Some("".into()), Some("z".into()), Some("longer text".into()), Some("last".into())]),
+        Column::str_with(
+            vec!["a".into(), "长".into(), String::new(), "four".into(), "".into(), "z".into(), "longer text".into(), "last".into()],
+            valid.clone(),
+        ).unwrap(),
     ]
 }
 
@@ -59,26 +62,27 @@ fn column_builders_match_the_period_fold_for_every_dtype_and_aggregator() {
                 continue;
             }
             let mut want = aggregate_period(
-                &df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(),
+                &df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(),
                 &spec,
                 TimeFrame::Min5,
                 &Tz::Utc,
             )
             .unwrap();
             for (a, b) in [(2, 5), (5, 6)] {
-                want.append(
+                want.append_new_with_budget(
                     &aggregate_period(
-                        &df.slice_rows_in_budget(a, b, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(),
+                        &df.slice_rows_in_budget(a, b, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(),
                         &spec,
                         TimeFrame::Min5,
                         &Tz::Utc,
                     )
                     .unwrap(),
+                    &mut MemoryBudget::tracked(),
                 )
                 .unwrap();
             }
             same_bits(&cumulate(&df, TimeFrame::Min5, &spec).unwrap(), &want);
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let mut live = Cumulator::new(TimeFrame::Min5, spec.clone());
             live.append(&df, &mut budget).unwrap();
             let snapshot = live.frame(&mut budget).unwrap();
@@ -99,8 +103,14 @@ fn grouped_reductions_keep_missing_endpoints_and_the_first_failure_position() {
                 assert_eq!(got.unwrap_err().0, 0);
                 continue;
             }
-            let mut want = col.reduce_selection(agg, &rows[0], Default::default()).unwrap();
-            want.append(&col.reduce_selection(agg, &rows[1], Default::default()).unwrap()).unwrap();
+            let mut budget = MemoryBudget::tracked();
+            let mut want = col
+                .reduce_selection_in_budget(agg, &rows[0], Default::default(), &mut budget)
+                .unwrap();
+            let second = col
+                .reduce_selection_in_budget(agg, &rows[1], Default::default(), &mut budget)
+                .unwrap();
+            want.append_in_budget(&second, &mut budget).unwrap();
             same_bits(&frame(&[0, MINUTE], vec![got.unwrap()]), &frame(&[0, MINUTE], vec![want]));
         }
     }
@@ -118,26 +128,26 @@ fn live_checkpoints_match_refolding_after_first_last_and_middle_corrections() {
             if !agg.supports(col.dtype()) { continue; }
             let values = frame(&(0..8).map(|i| i * MINUTE).collect::<Vec<_>>(), vec![col]);
             let spec = spec(agg, 1);
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let mut live = Cumulator::new(TimeFrame::Day1, spec.clone());
-            let mut raw = values.slice_rows_in_budget(0, 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap();
+            let mut raw = values.slice_rows_in_budget(0, 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap();
             live.append(&raw, &mut budget).unwrap();
             for i in 0..8 {
-                let bar = values.slice_rows_in_budget(i, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap();
-                raw.append(&bar).unwrap();
+                let bar = values.slice_rows_in_budget(i, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap();
+                raw.append_in_window(&bar, 0, 0, &mut budget).unwrap();
                 live.append(&bar, &mut budget).unwrap();
                 // Revise first, middle, and last bars while each is latest, then
                 // restore it: a missing/NaN/extreme last value must be removable.
                 for j in [7, 2, i] {
-                    let correction = frame(&[i as i64 * MINUTE], vec![values.columns()[0].slice(j, j + 1).unwrap()]);
-                    raw.append(&correction).unwrap();
+                    let correction = frame(&[i as i64 * MINUTE], vec![values.columns()[0].take(&[j]).unwrap()]);
+                    raw.append_in_window(&correction, 0, 0, &mut budget).unwrap();
                     live.append(&correction, &mut budget).unwrap();
                     same_bits(&live.last(&mut budget).unwrap().unwrap(), &aggregate_period(&raw, &spec, TimeFrame::Day1, &Tz::Utc).unwrap());
                 }
             }
             let before = live.frame(&mut budget).unwrap();
             for i in [0, 3] {
-                assert!(live.append(&values.slice_rows_in_budget(i, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget).is_err());
+                assert!(live.append(&values.slice_rows_in_budget(i, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget).is_err());
                 same_bits(&live.frame(&mut budget).unwrap(), &before);
             }
         }
@@ -153,23 +163,23 @@ fn overflow_priority_is_period_then_column_and_open_errors_stay_deferred() {
     let spec = spec(CombineOp::Sum, 2);
     let err = cumulate(&df, TimeFrame::Min5, &spec).unwrap_err();
     assert!(err.to_string().contains("int32"), "{err}");
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut live = Cumulator::new(TimeFrame::Min5, spec.clone());
-    live.append(&df.slice_rows_in_budget(0, 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget).unwrap();
-    live.append(&df.slice_rows_in_budget(1, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget).unwrap(); // only the open aggregate overflows
+    live.append(&df.slice_rows_in_budget(0, 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget).unwrap();
+    live.append(&df.slice_rows_in_budget(1, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget).unwrap(); // only the open aggregate overflows
     assert!(matches!(live.last(&mut budget), Err(VolasError::Overflow(_))));
     let mut failing = Cumulator::new(TimeFrame::Min5, spec.clone());
-    failing.append(&df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget).unwrap();
+    failing.append(&df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget).unwrap();
     assert!(matches!(failing.into_parts(&mut budget), Err(VolasError::Overflow(_))));
-    let batch = Cumulator::from_frame(&df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), TimeFrame::Min5, spec.clone()).unwrap();
+    let batch = Cumulator::from_frame(&df.slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), TimeFrame::Min5, spec.clone()).unwrap();
     assert!(matches!(batch.into_parts(&mut budget), Err(VolasError::Overflow(_))));
     let held = live.forming_bar().unwrap().bars().unwrap().clone();
-    assert!(live.append(&df.slice_rows_in_budget(2, 3, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget).is_err()); // cannot close it
+    assert!(live.append(&df.slice_rows_in_budget(2, 3, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget).is_err()); // cannot close it
     assert!(live.forming_bar().unwrap().bars().unwrap().equals(&held));
     let fix = frame(&[MINUTE], vec![Column::i64(vec![1]), Column::i32(vec![-1])]);
     live.append(&fix, &mut budget).unwrap();
     assert!(live.last(&mut budget).is_ok());
-    live.append(&df.slice_rows_in_budget(2, 3, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget).unwrap();
+    live.append(&df.slice_rows_in_budget(2, 3, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget).unwrap();
     assert_eq!(live.frame(&mut budget).unwrap().height(), 2);
 }
 
@@ -198,12 +208,12 @@ fn float_folds_preserve_zero_signs_nan_payloads_and_exact_cancellation() {
         ]);
         for (agg, expected) in ops.into_iter().zip(prefixes) {
             let spec = spec(agg, 2);
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let mut live = Cumulator::new(TimeFrame::Day1, spec.clone());
             for (i, value) in expected.into_iter().enumerate() {
-                live.append(&raw.slice_rows_in_budget(i, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &mut budget).unwrap();
+                live.append(&raw.slice_rows_in_budget(i, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &mut budget).unwrap();
                 let last = live.last(&mut budget).unwrap().unwrap();
-                let rebuilt = aggregate_period(&raw.slice_rows_in_budget(0, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::unbounded()).unwrap(), &spec, TimeFrame::Day1, &Tz::Utc).unwrap();
+                let rebuilt = aggregate_period(&raw.slice_rows_in_budget(0, i + 1, SliceMode::ReadOnly, &mut volas_core::MemoryBudget::tracked()).unwrap(), &spec, TimeFrame::Day1, &Tz::Utc).unwrap();
                 same_bits(&last, &rebuilt);
                 assert_eq!(last.index().label_at(0), volas_core::Label::I64(0));
                 let ColumnView::F32(narrow, _) = last.columns()[0].view() else { panic!("expected float32"); };
@@ -225,13 +235,13 @@ fn float_folds_preserve_zero_signs_nan_payloads_and_exact_cancellation() {
 fn rollover_keeps_the_original_grid_when_incoming_bars_use_another_zone() {
     let spec = spec(CombineOp::Sum, 1);
     let seed = frame(&[0], vec![Column::f64(vec![1.])]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut live = Cumulator::new(TimeFrame::Day1, spec.clone());
     live.append(&seed, &mut budget).unwrap();
     let mut raw = seed;
     for stamp in [1_440 * MINUTE, 2_500 * MINUTE, 2_880 * MINUTE] {
         let bar = frame(&[stamp], vec![Column::f64(vec![2.])]).set_index_tz(Tz::parse("+08:00").unwrap()).unwrap();
-        raw.append(&bar).unwrap();
+        raw.append_in_window(&bar, 0, 0, &mut budget).unwrap();
         live.append(&bar, &mut budget).unwrap();
         same_bits(&live.frame(&mut budget).unwrap(), &cumulate(&raw, TimeFrame::Day1, &spec).unwrap());
     }
@@ -245,7 +255,7 @@ fn ieee_inputs_participate_in_initial_fold_and_resend_checkpoints() {
         for col in [Column::f64(vec![bad, 2., 3.]), Column::f32(vec![bad as f32, 2., 3.])] {
             for agg in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum] {
                 let spec = spec(agg, 1);
-                let mut budget = MemoryBudget::unbounded();
+                let mut budget = MemoryBudget::tracked();
                 let seed_two = frame(&[0], vec![col.take(&[1]).unwrap()]);
                 let bar_bad_same = frame(&[MINUTE], vec![col.take(&[0]).unwrap()]);
                 let bar_bad_next = frame(&[5 * MINUTE], vec![col.take(&[0]).unwrap()]);
@@ -272,7 +282,7 @@ fn ieee_inputs_participate_in_initial_fold_and_resend_checkpoints() {
 
                 let raw = frame(&[0, MINUTE, 2 * MINUTE], vec![col.clone()]);
                 let mut live = Cumulator::from_frame(&raw, TimeFrame::Min5, spec.clone()).unwrap();
-                live.append(&frame(&[2 * MINUTE], vec![col.slice(1, 2).unwrap()]), &mut budget).unwrap();
+                live.append(&frame(&[2 * MINUTE], vec![col.take(&[1]).unwrap()]), &mut budget).unwrap();
                 let expected = match (agg, bad) {
                     (_, bad) if bad.is_nan() => bad,
                     (CombineOp::Replace, _) | (CombineOp::Min, f64::INFINITY) | (CombineOp::Max, f64::NEG_INFINITY) => 2.,

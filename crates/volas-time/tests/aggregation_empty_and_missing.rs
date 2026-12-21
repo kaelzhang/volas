@@ -3,7 +3,7 @@ use volas_time::{aggregate_period, CombineOp, AggSpec, Cumulator, TimeFrame};
 
 #[test]
 fn empty_reduction_returns_a_missing_cell() {
-    let result = Column::f64(vec![]).reduce_selection(CombineOp::Keep, &[], ReductionOptions::default()).unwrap();
+    let result = Column::f64(vec![]).reduce_selection_in_budget(CombineOp::Keep, &[], ReductionOptions::default(), &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(result.len(), 1);
     assert!(!result.is_valid(0));
 }
@@ -17,17 +17,18 @@ fn one_period_aggregator_rejects_multiple_periods() {
 
 #[test]
 fn reduction_rejects_out_of_range_positions_for_every_aggregator() {
+    let mut budget = MemoryBudget::tracked();
     for agg in [CombineOp::Keep, CombineOp::Replace, CombineOp::Min, CombineOp::Max, CombineOp::Sum, CombineOp::Count] {
         let col = Column::i64(vec![1, 2]);
-        let empty = col.reduce_selection(agg, &[], ReductionOptions::default()).unwrap();
+        let empty = col.reduce_selection_in_budget(agg, &[], ReductionOptions::default(), &mut budget).unwrap();
         if agg == CombineOp::Count {
             assert!(empty.is_valid(0));
             assert_eq!(empty.as_i64().unwrap(), [0]);
         } else {
             assert!(!empty.is_valid(0));
         }
-        assert!(col.reduce_selection(agg, &[0,2], ReductionOptions::default()).is_err());
-        assert!(col.reduce_selection(agg, &[usize::MAX], ReductionOptions::default()).is_err());
+        assert!(col.reduce_selection_in_budget(agg, &[0,2], ReductionOptions::default(), &mut budget).is_err());
+        assert!(col.reduce_selection_in_budget(agg, &[usize::MAX], ReductionOptions::default(), &mut budget).is_err());
     }
 }
 
@@ -48,7 +49,7 @@ fn one_period_aggregator_keeps_last_duplicate_and_grid_label() {
         )
         .unwrap()
     };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     cum.append(&bar(60_000_000_000, 1., 10.), &mut budget).unwrap();
     cum.append(&bar(60_000_000_000, 2., 20.), &mut budget).unwrap();
@@ -56,5 +57,5 @@ fn one_period_aggregator_keeps_last_duplicate_and_grid_label() {
     let out = cum.into_frame(&mut budget).unwrap();
     assert_eq!(out.column("open").unwrap().to_f64_vec().unwrap(), [2.]);
     assert_eq!(out.column("close").unwrap().to_f64_vec().unwrap(), [30.]);
-    assert_eq!(out.index().to_column().unwrap().to_f64_vec().unwrap(), [0.]);
+    assert_eq!(out.index().to_column_in_budget(&mut budget).unwrap().to_f64_vec().unwrap(), [0.]);
 }

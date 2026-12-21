@@ -4,13 +4,15 @@
 
 use std::alloc::Layout;
 use std::ops::Index;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use volas_numeric::{SpillAccount, SpillExhausted};
 
 use crate::{Result, VolasError};
 
 use super::alloc::{AllocSink, CreditInner};
+use super::arc::{AdmittedArc, ArcSlot};
+use super::bookkeeping_layout::{AdmissionsLayout, LedgerEntryLayout};
 use super::state::{Capacity, StateShare};
 use super::{capacity_overflow, growth_target, reservation_error, BudgetScope, StateLock};
 
@@ -29,7 +31,6 @@ pub struct MemoryReservation {
 pub struct AllocationOwner {
     pub(super) original: Option<StateShare<Capacity>>,
     pub(super) bytes: u64,
-    pub(super) credit_id: u64,
     role: &'static str,
     admitted: OnceLock<StateShare<Admissions>>,
 }
@@ -38,11 +39,31 @@ impl std::fmt::Debug for AllocationOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AllocationOwner")
             .field("bytes", &self.bytes)
-            .field("credit_id", &self.credit_id)
             .field("role", &self.role)
             .field("has_original", &self.original.is_some())
             .field("has_admitted", &self.admitted.get().is_some())
             .finish()
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(super) enum LeaseNode {
+    Leaf(AdmittedVec<LeaseHandle>),
+    Pair(AdmittedArc<LeaseNode>, AdmittedArc<LeaseNode>),
+}
+
+impl LeaseNode {
+    fn is_any_ledger_live(&self, owner: &AllocationOwner) -> bool {
+        match self {
+            Self::Leaf(_) => owner
+                .original
+                .as_ref()
+                .is_none_or(|cap| cap.get().is_live()),
+            Self::Pair(lhs, rhs) => {
+                lhs.is_any_ledger_live(lhs.owner()) || rhs.is_any_ledger_live(rhs.owner())
+            }
+        }
     }
 }
 
@@ -53,15 +74,76 @@ impl std::fmt::Debug for AllocationOwner {
 /// foreign entry's lease count and frees its debit as soon as `pending == 0 && leases == 0`
 /// (unless permanently pinned by a non-leased [`BudgetScope::commit`]).
 #[derive(Clone, Debug, Default)]
-pub struct ServingLeases(#[allow(dead_code)] Option<Arc<Vec<LeaseHandle>>>);
+pub struct ServingLeases(Option<AdmittedArc<LeaseNode>>);
 
 impl ServingLeases {
-    pub(super) fn from_handles(handles: Vec<LeaseHandle>) -> Self {
+    pub(super) fn from_handles(
+        handles: AdmittedVec<LeaseHandle>,
+        slot: ArcSlot<LeaseNode>,
+    ) -> Self {
         if handles.is_empty() {
+            drop(slot);
             Self(None)
         } else {
-            Self(Some(Arc::new(handles)))
+            Self(Some(slot.init(LeaseNode::Leaf(handles))))
         }
+    }
+
+    /// Returns `true` when no foreign-ledger leases are held.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Returns `true` when at least one held lease belongs to a ledger with a
+    /// live [`super::BudgetLedgerHandle`] or [`super::MemoryBudget`].
+    #[inline]
+    pub fn is_ledger_live(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|node| node.is_any_ledger_live(node.owner()))
+    }
+
+    /// Merge `other` into `self` without dropping any prior live leases (`V-02`).
+    /// Dead-ledger leases are pruned instead of retaining unreachable ledgers.
+    /// The combined lease-set node is funded on the lease set's ledger before
+    /// allocation (`V-03`).
+    pub fn merge(&mut self, other: ServingLeases) -> Result<()> {
+        if !other.is_ledger_live() {
+            if !self.is_ledger_live() {
+                self.0 = None;
+            }
+            return Ok(());
+        }
+        if !self.is_ledger_live() {
+            self.0 = other.0;
+            return Ok(());
+        }
+        let Some(rhs) = other.0 else {
+            return Ok(());
+        };
+        let Some(lhs) = self.0.as_ref() else {
+            self.0 = Some(rhs);
+            return Ok(());
+        };
+        if AdmittedArc::ptr_eq(lhs, &rhs) {
+            return Ok(());
+        }
+        let capacity = rhs
+            .owner()
+            .original
+            .as_ref()
+            .or_else(|| lhs.owner().original.as_ref())
+            .expect("ServingLeases node is always funded on a ledger")
+            .clone();
+        let bytes = AdmittedArc::<LeaseNode>::allocation_bytes();
+        let debit = Debit::reserve(&capacity, 1, bytes, "serving leases")?;
+        let bytes_u64 = u64::try_from(bytes).expect("lease node bytes fit in u64");
+        let owner = AllocationOwner::new(Some(debit.into_capacity()), bytes_u64, "serving leases");
+        let slot = ArcSlot::<LeaseNode>::try_alloc(owner, "serving leases")?;
+        let lhs = self.0.take().expect("checked Some above");
+        self.0 = Some(slot.init(LeaseNode::Pair(lhs, rhs)));
+        Ok(())
     }
 }
 
@@ -73,20 +155,19 @@ pub(super) struct LeaseHandle {
 
 impl Drop for LeaseHandle {
     fn drop(&mut self) {
-        let mut charges = self.admissions.get().charges.lock();
-        if let Some(index) = charges
+        let mut inner = self.admissions.get().inner.lock();
+        if let Some(index) = inner
+            .charges
             .iter()
             .position(|entry| entry.debit.capacity().identity() == self.ledger_id)
         {
-            let entry = &mut charges[index];
+            let entry = &mut inner.charges[index];
             entry.leases = entry.leases.saturating_sub(1);
             if !entry.pinned && entry.pending == 0 && entry.leases == 0 {
-                charges.swap_remove(index);
+                inner.charges.swap_remove(index);
             }
         }
-        if charges.is_empty() {
-            *charges = Vec::new();
-        }
+        inner.clear_if_empty();
     }
 }
 
@@ -124,6 +205,26 @@ impl Debit {
         })
     }
 
+    pub(super) fn empty(capacity: StateShare<Capacity>) -> Self {
+        Self {
+            capacity: Some(capacity),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn absorb(&mut self, other: &mut Self) {
+        debug_assert!(
+            self.capacity().identity() == other.capacity().identity(),
+            "cannot absorb a debit from a different ledger"
+        );
+        self.bytes = self
+            .bytes
+            .checked_add(other.bytes)
+            .expect("same-ledger live debits fit in u64");
+        other.bytes = 0;
+        other.capacity = None;
+    }
+
     pub(super) fn capacity(&self) -> &StateShare<Capacity> {
         self.capacity.as_ref().expect("active debit holds capacity")
     }
@@ -156,12 +257,11 @@ impl MemoryReservation {
     /// bytes in every build.
     pub fn into_owner(self, actual_bytes: u128) -> Result<AllocationOwner> {
         let (debit, bytes, role) = self.into_debit(actual_bytes)?;
-        Ok(AllocationOwner::new(
-            debit.map(Debit::into_capacity),
-            bytes,
-            0,
-            role,
-        ))
+        let original = match debit {
+            Some(debit) if bytes > 0 => Some(debit.into_capacity()),
+            _ => None,
+        };
+        Ok(AllocationOwner::new(original, bytes, role))
     }
 
     /// Transfer a funded reservation to a physical owner during staging.
@@ -171,8 +271,10 @@ impl MemoryReservation {
         actual_bytes: u128,
     ) -> Result<AllocationOwner> {
         let Some(ref debit) = self.debit else {
-            let (_, bytes, role) = self.into_debit(actual_bytes)?;
-            return Ok(AllocationOwner::new(None, bytes, 0, role));
+            return Err(super::state::state_protocol_error(
+                self.role,
+                "cannot publish a scratch reservation into a scope",
+            ));
         };
         if !scope.matches_ledger(debit.capacity()) {
             return Err(super::state::state_protocol_error(
@@ -181,7 +283,7 @@ impl MemoryReservation {
             ));
         }
         let (debit, bytes, role) = self.into_debit(actual_bytes)?;
-        let owner = AllocationOwner::new(None, bytes, 0, role);
+        let owner = AllocationOwner::new(None, bytes, role);
         if let Some(debit) = debit {
             if debit.bytes != 0 {
                 // The allocation may be newly constructed or already visible in
@@ -218,13 +320,11 @@ impl AllocationOwner {
     pub(super) fn new(
         original: Option<StateShare<Capacity>>,
         bytes: u64,
-        credit_id: u64,
         role: &'static str,
     ) -> Self {
         Self {
             original,
             bytes,
-            credit_id,
             role,
             admitted: OnceLock::new(),
         }
@@ -232,13 +332,13 @@ impl AllocationOwner {
 
     #[inline]
     pub(crate) fn untracked(role: &'static str) -> Self {
-        Self::new(None, 0, 0, role)
+        Self::new(None, 0, role)
     }
 
     #[inline]
     pub(crate) fn untracked_with_bytes(bytes: u128, role: &'static str) -> Self {
         let bytes = u64::try_from(bytes).expect("static owner bytes fit in u64");
-        Self::new(None, bytes, 0, role)
+        Self::new(None, bytes, role)
     }
 
     #[inline]
@@ -247,7 +347,7 @@ impl AllocationOwner {
             || self
                 .admitted
                 .get()
-                .is_some_and(|existing| !existing.charges.lock().is_empty())
+                .is_some_and(|existing| !existing.inner.lock().charges.is_empty())
     }
 
     /// Returns `true` iff this owner is already committed on `sink`'s ledger
@@ -255,9 +355,7 @@ impl AllocationOwner {
     #[doc(hidden)]
     #[inline]
     pub fn shares_ledger(&self, sink: &AllocSink<'_, '_>) -> bool {
-        let Some(ledger_id) = sink.ledger_id() else {
-            return false;
-        };
+        let ledger_id = sink.ledger_id();
         if self
             .original
             .as_ref()
@@ -266,7 +364,7 @@ impl AllocationOwner {
             return true;
         }
         if let Some(existing) = self.admitted.get() {
-            return existing.charges.lock().iter().any(|entry| {
+            return existing.inner.lock().charges.iter().any(|entry| {
                 entry.debit.capacity().identity() == ledger_id && entry.is_committed()
             });
         }
@@ -277,7 +375,6 @@ impl AllocationOwner {
     /// continues to follow the backing store, including through old views.
     pub fn admit_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
         if self.bytes == 0
-            || scope.is_unbounded()
             || self
                 .original
                 .as_ref()
@@ -286,8 +383,8 @@ impl AllocationOwner {
             return Ok(());
         }
 
-        let capacity = scope.state_capacity(self.role)?;
-        self.attach_charge(scope, capacity.identity(), self.role, || {
+        let capacity = scope.capacity_share().clone();
+        self.attach_charge(scope, &capacity, self.role, || {
             Debit::reserve(&capacity, 1, u128::from(self.bytes), self.role)
         })
     }
@@ -304,71 +401,138 @@ impl AllocationOwner {
         if self.bytes != 0 {
             return self.admit_in(scope);
         }
-        if bytes == 0 || scope.is_unbounded() {
+        if bytes == 0 {
             return Ok(());
         }
-        let capacity = scope.state_capacity(role)?;
-        self.attach_charge(scope, capacity.identity(), role, || {
+        let capacity = scope.capacity_share().clone();
+        self.attach_charge(scope, &capacity, role, || {
             Debit::reserve(&capacity, count, bytes, role)
         })
     }
 
     fn attach(&self, scope: &mut BudgetScope<'_>, debit: Debit) -> Result<()> {
-        self.attach_charge(scope, debit.capacity().identity(), self.role, || Ok(debit))
+        let capacity = debit.capacity().clone();
+        self.attach_charge(scope, &capacity, self.role, || Ok(debit))
     }
 
-    fn get_or_init_admissions(&self, role: &'static str) -> Result<StateShare<Admissions>> {
+    fn get_or_init_admissions(
+        &self,
+        capacity: &StateShare<Capacity>,
+        role: &'static str,
+    ) -> Result<(StateShare<Admissions>, Option<Debit>)> {
         if let Some(existing) = self.admitted.get() {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), None));
         }
+        let adm_debit = AdmissionsLayout::new().reserve_debit(capacity, role)?;
         let fresh = StateShare::try_new(Admissions::default(), role)?;
         match self.admitted.set(fresh.clone()) {
-            Ok(()) => Ok(fresh),
-            Err(_) => Ok(self
-                .admitted
-                .get()
-                .expect("admitted initialized by racing thread")
-                .clone()),
+            Ok(()) => Ok((fresh, Some(adm_debit))),
+            Err(_) => {
+                // Another thread won the race; drop `fresh` and `adm_debit`
+                // before locking `inner` so racing same-ledger threads do not
+                // hold duplicate `Admissions` debits while contending on the lock.
+                drop(fresh);
+                drop(adm_debit);
+                Ok((
+                    self.admitted
+                        .get()
+                        .expect("admitted initialized by racing thread")
+                        .clone(),
+                    None,
+                ))
+            }
         }
     }
 
     fn attach_charge(
         &self,
         scope: &mut BudgetScope<'_>,
-        ledger_id: usize,
+        capacity: &StateShare<Capacity>,
         role: &'static str,
         make_debit: impl FnOnce() -> Result<Debit>,
     ) -> Result<()> {
-        // V-08: Hold the Admissions lock across lookup + first Debit::reserve + push
+        let ledger_id = capacity.identity();
+        // Hold the Admissions lock across lookup + first Debit::reserve + push
         // so concurrent first admissions onto one ledger never race for 2x headroom.
-        let admissions = self.get_or_init_admissions(role)?;
-        let mut charges = admissions.get().charges.lock();
-        if let Some(entry) = charges
+        let (admissions, mut adm_debit) = self.get_or_init_admissions(capacity, role)?;
+        let mut inner = admissions.get().inner.lock();
+        if let Some(entry) = inner
+            .charges
             .iter_mut()
             .find(|entry| entry.debit.capacity().identity() == ledger_id)
         {
-            if entry.pinned {
+            drop(adm_debit);
+            let scope_id = scope.scope_id();
+            if entry.pinned
+                || (entry.pending > 0
+                    && (entry.max_scope() == scope_id
+                        || (entry.max_scope() > scope_id && scope.has_pending(&admissions))))
+            {
                 return Ok(());
             }
             scope.reserve_admission(role)?;
             entry.pending += 1;
+            entry.record_scope(scope_id);
             scope.record_admission(PendingAdmission {
                 admissions: admissions.clone(),
                 ledger_id,
             });
             return Ok(());
         }
+
+        // Reclaim entries belonging to unreachable ledgers (no live handle or
+        // budget can ever observe them again) before reserving growth capacity.
+        inner
+            .charges
+            .retain(|entry| entry.pending > 0 || entry.debit.capacity().get().is_live());
+
+        let mut adm_debit = match adm_debit.take() {
+            Some(debit) => debit,
+            None => AdmissionsLayout::new().reserve_debit(capacity, role)?,
+        };
+        let mut entry_debit = LedgerEntryLayout::new().reserve_debit(capacity, role)?;
+
+        let grown_charges = if inner.charges.len() == inner.charges.capacity() {
+            let needed = inner
+                .charges
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| capacity_overflow(role))?;
+            let mut new_vec = Vec::new();
+            new_vec
+                .try_reserve_exact(needed)
+                .map_err(|_| reservation_error(needed, role))?;
+            Some(new_vec)
+        } else {
+            None
+        };
+
         scope.reserve_admission(role)?;
-        charges
-            .try_reserve(1)
-            .map_err(|_| reservation_error(1, role))?;
-        let debit = make_debit()?;
-        charges.push(LedgerEntry {
+        let mut debit = match make_debit() {
+            Ok(debit) => debit,
+            Err(err) => {
+                scope.release_empty_admissions();
+                return Err(err);
+            }
+        };
+
+        if let Some(mut new_vec) = grown_charges {
+            new_vec.append(&mut inner.charges);
+            inner.charges = new_vec;
+        }
+        debit.absorb(&mut adm_debit);
+        debit.absorb(&mut entry_debit);
+        let scope_id = scope.scope_id();
+        let mut entry = LedgerEntry {
             debit,
             pending: 1,
             leases: 0,
+            max_scope_lo: 0,
+            max_scope_hi: 0,
             pinned: false,
-        });
+        };
+        entry.record_scope(scope_id);
+        inner.charges.push(entry);
         scope.record_admission(PendingAdmission {
             admissions: admissions.clone(),
             ledger_id,
@@ -384,7 +548,7 @@ impl AllocationOwner {
     pub(crate) fn admitted_entry_count(&self) -> usize {
         self.admitted
             .get()
-            .map_or(0, |existing| existing.charges.lock().len())
+            .map_or(0, |existing| existing.inner.lock().charges.len())
     }
 }
 
@@ -396,16 +560,19 @@ impl Drop for AllocationOwner {
         // A scope or lease may hold an undo/lease record longer than the physical
         // allocation. Release the charges now; those records then have nothing to free.
         if let Some(admissions) = self.admitted.get() {
-            *admissions.get().charges.lock() = Vec::new();
+            let mut inner = admissions.get().inner.lock();
+            inner.charges = Vec::new();
         }
     }
 }
 
 #[derive(Debug)]
-struct LedgerEntry {
+pub(super) struct LedgerEntry {
     debit: Debit,
     pending: usize,
     leases: usize,
+    max_scope_lo: u32,
+    max_scope_hi: u16,
     pinned: bool,
 }
 
@@ -414,23 +581,49 @@ impl LedgerEntry {
     fn is_committed(&self) -> bool {
         self.pinned || self.leases > 0
     }
+
+    #[inline]
+    fn max_scope(&self) -> u64 {
+        u64::from(self.max_scope_lo) | (u64::from(self.max_scope_hi) << 32)
+    }
+
+    #[inline]
+    fn record_scope(&mut self, scope_id: u64) {
+        let next = self.max_scope().max(scope_id).min(super::budget::MAX_SCOPE_ID);
+        self.max_scope_lo = next as u32;
+        self.max_scope_hi = (next >> 32) as u16;
+    }
 }
 
 #[derive(Debug, Default)]
-struct Admissions {
-    charges: StateLock<Vec<LedgerEntry>>,
+struct AdmissionsInner {
+    charges: Vec<LedgerEntry>,
+}
+
+impl AdmissionsInner {
+    fn clear_if_empty(&mut self) {
+        if self.charges.is_empty() {
+            self.charges = Vec::new();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Admissions {
+    inner: StateLock<AdmissionsInner>,
 }
 
 #[derive(Debug)]
 pub(super) struct PendingAdmission {
-    admissions: StateShare<Admissions>,
+    pub(super) admissions: StateShare<Admissions>,
     ledger_id: usize,
 }
 
 impl PendingAdmission {
     pub(super) fn commit(self) {
-        let mut charges = self.admissions.get().charges.lock();
-        if let Some(entry) = charges
+        let mut inner = self.admissions.get().inner.lock();
+        if let Some(entry) = inner
+            .charges
             .iter_mut()
             .find(|entry| entry.debit.capacity().identity() == self.ledger_id)
         {
@@ -441,8 +634,9 @@ impl PendingAdmission {
 
     pub(super) fn commit_leased(self) -> LeaseHandle {
         {
-            let mut charges = self.admissions.get().charges.lock();
-            if let Some(entry) = charges
+            let mut inner = self.admissions.get().inner.lock();
+            if let Some(entry) = inner
+                .charges
                 .iter_mut()
                 .find(|entry| entry.debit.capacity().identity() == self.ledger_id)
             {
@@ -457,20 +651,19 @@ impl PendingAdmission {
     }
 
     pub(super) fn cancel(self) {
-        let mut charges = self.admissions.get().charges.lock();
-        if let Some(index) = charges
+        let mut inner = self.admissions.get().inner.lock();
+        if let Some(index) = inner
+            .charges
             .iter()
             .position(|entry| entry.debit.capacity().identity() == self.ledger_id)
         {
-            let entry = &mut charges[index];
+            let entry = &mut inner.charges[index];
             entry.pending = entry.pending.saturating_sub(1);
             if !entry.pinned && entry.pending == 0 && entry.leases == 0 {
-                charges.swap_remove(index);
+                inner.charges.swap_remove(index);
             }
         }
-        if charges.is_empty() {
-            *charges = Vec::new();
-        }
+        inner.clear_if_empty();
     }
 }
 
@@ -489,14 +682,14 @@ impl LedgerSpill {
 }
 
 pub(super) struct PreReservedSpill {
-    credit: Arc<StateLock<CreditInner>>,
+    credit: AdmittedArc<StateLock<CreditInner>>,
     capacity: StateShare<Capacity>,
     _header: AllocationOwner,
 }
 
 impl PreReservedSpill {
     pub(super) fn new(
-        credit: Arc<StateLock<CreditInner>>,
+        credit: AdmittedArc<StateLock<CreditInner>>,
         capacity: StateShare<Capacity>,
         header: AllocationOwner,
     ) -> Self {
@@ -508,14 +701,26 @@ impl PreReservedSpill {
     }
 }
 
-const fn max_usize(a: usize, b: usize) -> usize {
-    if a > b { a } else { b }
+#[repr(C)]
+struct StdArcInnerLayout<T> {
+    strong: std::sync::atomic::AtomicUsize,
+    weak: std::sync::atomic::AtomicUsize,
+    data: T,
 }
 
-pub(super) const LEDGER_SPILL_HEADER_BYTES: u128 = (max_usize(
-    std::mem::size_of::<LedgerSpill>(),
-    std::mem::size_of::<PreReservedSpill>(),
-) + 2 * std::mem::size_of::<usize>()) as u128;
+pub(super) const fn std_arc_bytes<T>() -> u128 {
+    std::mem::size_of::<StdArcInnerLayout<T>>() as u128
+}
+
+pub(super) const DIRECT_SPILL_HEADER_BYTES: u128 = std_arc_bytes::<LedgerSpill>();
+
+pub(super) const FUNDED_SPILL_PROMOTION_BYTES: u128 =
+    AdmittedArc::<StateLock<CreditInner>>::allocation_bytes();
+
+pub(super) const FUNDED_SPILL_ACCOUNT_BYTES: u128 = std_arc_bytes::<PreReservedSpill>();
+
+pub(super) const WIDE_SPILL_EXACT_BYTES: u128 =
+    FUNDED_SPILL_PROMOTION_BYTES + FUNDED_SPILL_ACCOUNT_BYTES;
 
 impl SpillAccount for LedgerSpill {
     fn try_acquire(&self, bytes: u128) -> std::result::Result<(), SpillExhausted> {
@@ -542,33 +747,72 @@ impl SpillAccount for PreReservedSpill {
             return Err(SpillExhausted);
         };
         let mut inner = self.credit.lock();
-        if inner.closed || bytes > inner.remaining {
-            self.capacity.get().record_refusal();
-            return Err(SpillExhausted);
+        let from_credit = if inner.closed {
+            0
+        } else {
+            bytes.min(inner.remaining)
+        };
+        let from_credit_u64 =
+            u64::try_from(from_credit).expect("from_credit <= bytes fits in u64");
+        let from_ledger_u64 = bytes_u64 - from_credit_u64;
+        if from_ledger_u64 > 0 {
+            self.capacity
+                .get()
+                .reserve(from_ledger_u64, from_ledger_u64)
+                .map_err(|_| SpillExhausted)?;
         }
-        inner.remaining -= bytes;
-        inner.spill_held = inner.spill_held.saturating_add(bytes_u64);
+        inner.remaining -= from_credit;
+        inner.spill_held = inner.spill_held.saturating_add(from_credit_u64);
+        inner.spill_direct_held = inner.spill_direct_held.saturating_add(from_ledger_u64);
         Ok(())
     }
 
     fn release(&self, bytes: u128) {
         let bytes_u64 = u64::try_from(bytes).expect("spill only releases acquired bytes");
         let mut inner = self.credit.lock();
-        inner.spill_held = inner.spill_held.saturating_sub(bytes_u64);
-        if inner.closed {
-            let held = inner.spill_held;
-            if let Some(debit) = &mut inner.debit {
-                debit.refund_unused(held);
+        let to_ledger = bytes_u64.min(inner.spill_direct_held);
+        if to_ledger > 0 {
+            inner.spill_direct_held -= to_ledger;
+            self.capacity.get().refund(to_ledger);
+        }
+        let to_credit = bytes_u64 - to_ledger;
+        if to_credit > 0 {
+            inner.spill_held = inner.spill_held.saturating_sub(to_credit);
+            if inner.closed {
+                let held = inner.spill_held;
+                inner.debit.refund_unused(held);
+            } else {
+                inner.remaining = inner.remaining.saturating_add(u128::from(to_credit));
             }
-        } else {
-            inner.remaining = inner.remaining.saturating_add(bytes);
         }
     }
 }
 
 impl<T> AdmittedVec<T> {
+    pub fn empty() -> Self {
+        Self {
+            values: Vec::new(),
+            owner: AllocationOwner::untracked("empty vector"),
+        }
+    }
+
     pub(crate) fn from_parts(values: Vec<T>, owner: AllocationOwner) -> Self {
         Self { values, owner }
+    }
+
+    pub(super) fn append_from(&mut self, other: &mut Self) {
+        self.values.append(&mut other.values);
+    }
+
+    pub(super) fn drain_range(
+        &mut self,
+        range: std::ops::RangeFrom<usize>,
+    ) -> std::vec::Drain<'_, T> {
+        self.values.drain(range)
+    }
+
+    pub(super) fn drain_all(&mut self) -> std::vec::Drain<'_, T> {
+        self.values.drain(..)
     }
 
     pub fn as_slice(&self) -> &[T] {
@@ -607,9 +851,14 @@ impl<T> AdmittedVec<T> {
     }
 
     #[inline]
-    pub(crate) fn push_reserved(&mut self, value: T) {
+    pub fn push_reserved(&mut self, value: T) {
         debug_assert!(self.values.len() < self.values.capacity());
         self.values.push(value);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.values.clear();
     }
 
     pub fn try_push(&mut self, value: T, sink: &mut AllocSink<'_, '_>) -> Result<()> {

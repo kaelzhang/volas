@@ -129,7 +129,7 @@ fn chunk_import_expands_text_and_checks_decimal_schema() {
         Arc::new(StringArray::from(vec!["ab"])),
         Arc::new(StringArray::from(vec!["cde", ""])),
     ];
-    let column = import_chunks(&strings, owned, &mut MemoryBudget::unbounded()).unwrap();
+    let column = import_chunks(&strings, owned, &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(column.dtype(), DType::Utf8);
     assert_eq!((column.str_at(0), column.str_at(1), column.str_at(2)), (Some("ab"), Some("cde"), Some("")));
 
@@ -139,7 +139,7 @@ fn chunk_import_expands_text_and_checks_decimal_schema() {
         .with_precision_and_scale(40, 2).unwrap());
     for array in [dec128, dec256] {
         assert_eq!(make_arrow_input(&array).schema().dtype(), DType::F64);
-        let column = import_chunks(&[array], owned, &mut MemoryBudget::unbounded()).unwrap();
+        let column = import_chunks(&[array], owned, &mut MemoryBudget::tracked()).unwrap();
         assert_eq!(column.as_f64().unwrap(), &[1.0]);
     }
 }
@@ -342,9 +342,9 @@ fn budgeted_column_and_stream_preserve_float_bits_under_either_nan_policy() {
 
     for nan_to_na in [false, true] {
         let options = BudgetImportOptions { copy: false, nan_to_na: if nan_to_na { FloatNaNMode::AsNA } else { FloatNaNMode::Preserve } };
-        let mut column_budget = MemoryBudget::unbounded();
+        let mut column_budget = MemoryBudget::tracked();
         let column = import_chunks(std::slice::from_ref(&array), options, &mut column_budget).unwrap();
-        let mut stream_budget = MemoryBudget::unbounded();
+        let mut stream_budget = MemoryBudget::tracked();
         // SAFETY: a fresh, valid stream backed by immutable Arrow storage.
         let stream_column = unsafe {
             import_column_stream_in(make_stream(), options, &mut stream_budget)
@@ -424,8 +424,8 @@ fn array_and_stream_operations_decode_nullable_chunks_and_dictionaries() {
         assert!(matches!(import_chunks(&arrays, options, &mut tight), Err(VolasError::Memory(_))));
         assert!(matches!(unsafe { import_column_stream_in(stream(), options, &mut tight) }, Err(VolasError::Memory(_))));
         assert_eq!(tight_handle.committed(), 0);
-        let array_column = import_chunks(&arrays, options, &mut MemoryBudget::unbounded()).unwrap();
-        let stream_column = unsafe { import_column_stream_in(stream(), options, &mut MemoryBudget::unbounded()) }.unwrap();
+        let array_column = import_chunks(&arrays, options, &mut MemoryBudget::tracked()).unwrap();
+        let stream_column = unsafe { import_column_stream_in(stream(), options, &mut MemoryBudget::tracked()) }.unwrap();
         assert!(array_column.equals_exact(&stream_column));
         assert!(!array_column.is_valid(1));
         if let Some(values) = array_column.as_i64() {
@@ -449,7 +449,7 @@ fn capsule_budget_errors_report_combined_rows_and_preserve_the_ledger() {
         let error = import_chunks(&arrays, options, &mut tight).unwrap_err();
         assert!(matches!(error, VolasError::Memory(message) if message.message.contains(&format!("cannot reserve {rows} "))));
         assert_eq!(tight_handle.committed(), 0);
-        let column = import_chunks(&arrays, options, &mut MemoryBudget::unbounded()).unwrap();
+        let column = import_chunks(&arrays, options, &mut MemoryBudget::tracked()).unwrap();
         for (chunk, values) in column.as_i64().unwrap().chunks_exact(4096).enumerate() {
             assert!(values.iter().all(|&value| value == chunk as i64));
         }
@@ -498,7 +498,7 @@ fn arrow_export_funds_its_identity_map_and_reuses_aliased_bitmaps() {
     assert!(matches!(denied, Err(VolasError::Memory(message)) if message.message.contains("Arrow export identities")));
     assert_eq!(tight_handle.committed(), 0);
 
-    let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &cols, 3, &mut MemoryBudget::unbounded())
+    let stream = volas_arrow::frame_to_c_stream_in_budget(&names, &cols, 3, &mut MemoryBudget::tracked())
         .unwrap();
     let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
     let a = batch.column(0).to_data();

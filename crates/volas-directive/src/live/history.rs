@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::BudgetScope;
+use volas_core::materialization::{AdmittedArc, AdmittedVec, AllocSink, BudgetScope};
 use volas_core::{Column, Result, VolasError};
 
 use super::generation::GenerationSpan;
@@ -60,16 +60,42 @@ impl CheckpointBinding {
     }
 }
 
+/// Backing storage for raw checkpoint columns (either owned or budget-admitted).
+#[derive(Clone, Debug)]
+pub(crate) enum RawColumns {
+    Owned(Box<[(String, Column)]>),
+    Admitted(AdmittedArc<AdmittedVec<(String, Column)>>),
+}
+
+impl Default for RawColumns {
+    #[inline]
+    fn default() -> Self {
+        Self::Owned(Box::default())
+    }
+}
+
+impl std::ops::Deref for RawColumns {
+    type Target = [(String, Column)];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(b) => b,
+            Self::Admitted(a) => a.as_slice(),
+        }
+    }
+}
+
 /// A verified continuation checkpoint at absolute row `at` (`covered.end - 1`).
 #[derive(Clone, Debug)]
 pub(crate) struct Checkpoint {
     pub(crate) at: usize,
     binding: Arc<CheckpointBinding>,
     pub(crate) state: Option<Arc<CarriedState>>,
-    pub(crate) raw: Box<[(String, Column)]>,
+    pub(crate) raw: RawColumns,
 }
 
-pub(crate) type CheckpointRef = Arc<Checkpoint>;
+pub(crate) type CheckpointRef = AdmittedArc<Checkpoint>;
 
 impl Checkpoint {
     pub(crate) fn with_state(binding: CheckpointBinding, state: Arc<CarriedState>) -> Result<Self> {
@@ -81,11 +107,38 @@ impl Checkpoint {
             at,
             binding: Arc::new(binding),
             state: Some(state),
-            raw: Box::default(),
+            raw: RawColumns::default(),
         })
     }
 
     pub(crate) fn with_raw(binding: CheckpointBinding, raw: Vec<(String, Column)>) -> Result<Self> {
+        Self::validate_raw(&binding, &raw)?;
+        let at = binding.covered.end - 1;
+        Ok(Self {
+            at,
+            binding: Arc::new(binding),
+            state: None,
+            raw: RawColumns::Owned(raw.into_boxed_slice()),
+        })
+    }
+
+    pub(crate) fn with_raw_in(
+        binding: CheckpointBinding,
+        raw: AdmittedVec<(String, Column)>,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<Self> {
+        Self::validate_raw(&binding, raw.as_slice())?;
+        let at = binding.covered.end - 1;
+        let admitted = sink.arc(raw)?;
+        Ok(Self {
+            at,
+            binding: Arc::new(binding),
+            state: None,
+            raw: RawColumns::Admitted(admitted),
+        })
+    }
+
+    fn validate_raw(binding: &CheckpointBinding, raw: &[(String, Column)]) -> Result<()> {
         if !binding.valid_extent() {
             return Err(VolasError::Value("invalid raw checkpoint extent".into()));
         }
@@ -103,13 +156,7 @@ impl Checkpoint {
             }
             col.check_layout()?;
         }
-        let at = binding.covered.end - 1;
-        Ok(Self {
-            at,
-            binding: Arc::new(binding),
-            state: None,
-            raw: raw.into_boxed_slice(),
-        })
+        Ok(())
     }
 
     pub(crate) fn binding(&self) -> &CheckpointBinding {
@@ -150,6 +197,9 @@ impl Checkpoint {
     pub(crate) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
         if let Some(state) = &self.state {
             state.admit_storage_in(scope)?;
+        }
+        if let RawColumns::Admitted(admitted) = &self.raw {
+            admitted.owner().admit_in(scope)?;
         }
         for (_, col) in self.raw.iter() {
             col.admit_storage_in(scope)?;

@@ -1,11 +1,13 @@
-use volas_core::materialization::{AdmittedVec, AllocSink};
+use volas_core::materialization::{AdmittedVec, AllocLayout, AllocPlan, AllocSink};
 use volas_core::{
     BudgetScope, Column, DataFrame, Index, MemoryBudget, Result, RowGroups, ServingLeases, Tz,
 };
 
 use crate::agg::AggSpec;
-use crate::fold_input::CheckpointFold;
-use crate::fold_plan::{row_positions, CheckI64, FrameFold, FrameFoldError, GridLabels};
+use crate::fold_input::{CheckpointFold, CheckpointSeedLayout};
+use crate::fold_plan::{
+    checked_add_bytes, row_positions, CheckI64, FrameFold, FrameFoldError, GridLabels, ROLE,
+};
 use crate::time_frame::{period_key, TimeFrame};
 
 /// The running aggregate and checkpoint for an open period.
@@ -41,33 +43,18 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         })
     }
 
-    pub(crate) fn output_bytes(&self, spec: &AggSpec) -> u128 {
-        self.index
-            .bytes()
-            .saturating_add(self.current.execute_bytes())
-            .saturating_add(CheckpointFold::seed_bytes(self.bars, self.positions, spec))
-    }
-
     pub(crate) fn admit_shared(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
         self.current.admit_shared(scope)
     }
 
-    pub(crate) fn execute_parts_in(
+    pub(crate) fn into_layout<'a, 'c, 'd>(
         self,
-        spec: &AggSpec,
-        index_name: Option<&str>,
-        tz: &Tz,
-        check_i64: Option<&mut CheckI64<'_>>,
-        share_from: Option<&[Column]>,
-        sink: &mut AllocSink<'_, '_>,
-    ) -> std::result::Result<(AdmittedVec<String>, AdmittedVec<Column>, Index, CheckpointFold), FrameFoldError> {
-        if check_i64.is_none() {
-            self.current.check()?;
-        }
-        let index = self.index.execute_in(index_name, tz, sink)?;
-        let (names, columns) = self.current.execute_parts_in(sink, check_i64, share_from)?;
-        let checkpoint = CheckpointFold::seed_in(self.bars, self.positions, spec, sink)?;
-        Ok((names, columns, index, checkpoint))
+        spec: &'a AggSpec,
+        index_name: Option<&'a str>,
+        tz: &'a Tz,
+        check_i64: Option<&'c mut CheckI64<'d>>,
+    ) -> RunningAggregateLayout<'a, 'g, 's, 'c, 'd> {
+        RunningAggregateLayout { plan: self, spec, index_name, tz, check_i64 }
     }
 
     pub(crate) fn execute(
@@ -83,19 +70,82 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         let _shared_leases = {
             let mut lease_scope = budget.scope();
             self.current.admit_shared(&mut lease_scope)?;
-            lease_scope.commit_leased()
+            lease_scope.commit_leased()?
         };
-        let mut scope = budget.scope();
-        let total_bytes = self.output_bytes(spec);
         let width = self.bars.width();
         let index_name = self.bars.index().name();
+        let mut scope = budget.scope();
         let (names, columns, index, checkpoint) = {
-            let mut sink = scope.pre_reserve(crate::fold_plan::ROLE, width, total_bytes)?;
-            self.execute_parts_in(spec, index_name, tz, check_i64, None, &mut sink)?
+            let mut plan = AllocPlan::empty();
+            let agg_tok = plan.output(self.into_layout(spec, index_name, tz, check_i64))?;
+            let funded = plan.fund(&mut scope, ROLE, width)?;
+            funded.alloc(agg_tok)??
         };
         let aggregate = RunningAggregate::from_parts(names, columns, index, checkpoint, &mut scope)?;
         scope.commit();
         Ok(aggregate)
+    }
+}
+
+pub(crate) type RunningAggregateParts = (AdmittedVec<String>, AdmittedVec<Column>, Index, CheckpointFold);
+
+/// Composable layout for executing a [`RunningAggregatePlan`] (index, current row, and checkpoint).
+pub(crate) struct RunningAggregateLayout<'a, 'g, 's, 'c, 'd> {
+    plan: RunningAggregatePlan<'g, 's>,
+    spec: &'a AggSpec,
+    index_name: Option<&'a str>,
+    tz: &'a Tz,
+    check_i64: Option<&'c mut CheckI64<'d>>,
+}
+
+impl RunningAggregateLayout<'_, '_, '_, '_, '_> {
+    pub(crate) fn allocate_with_share(
+        self,
+        share_from: Option<&[Column]>,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<std::result::Result<RunningAggregateParts, FrameFoldError>> {
+        if self.check_i64.is_none() {
+            if let Err(err) = self.plan.current.check() {
+                return Ok(Err(err.into()));
+            }
+        }
+        let index = self
+            .plan
+            .index
+            .into_layout(self.index_name, self.tz)
+            .allocate(sink)?;
+        let (names, columns) = match self
+            .plan
+            .current
+            .execute_parts_in(sink, self.check_i64, share_from)?
+        {
+            Ok(parts) => parts,
+            Err(err) => return Ok(Err(err)),
+        };
+        let checkpoint =
+            CheckpointSeedLayout::new(self.plan.bars, self.plan.positions, self.spec)
+                .allocate(sink)?;
+        Ok(Ok((names, columns, index, checkpoint)))
+    }
+}
+
+impl AllocLayout for RunningAggregateLayout<'_, '_, '_, '_, '_> {
+    type Output = std::result::Result<RunningAggregateParts, FrameFoldError>;
+
+    fn exact_bytes(&self) -> Result<u128> {
+        let index_bytes = GridLabels::new(&[0], 1)
+            .into_layout(self.index_name, self.tz)
+            .exact_bytes()?;
+        let mut total = checked_add_bytes(index_bytes, self.plan.current.layout_bytes()?, ROLE)?;
+        let seed_bytes =
+            CheckpointSeedLayout::new(self.plan.bars, self.plan.positions, self.spec)
+                .exact_bytes()?;
+        total = checked_add_bytes(total, seed_bytes, ROLE)?;
+        Ok(total)
+    }
+
+    fn allocate(self, sink: &mut AllocSink<'_, '_>) -> Result<Self::Output> {
+        self.allocate_with_share(None, sink)
     }
 }
 
@@ -174,7 +224,7 @@ impl RunningAggregate {
         drop(positions);
         let mut scope = budget.scope();
         current.admit_storage_in(&mut scope)?;
-        let leases = scope.commit_leased();
+        let leases = scope.commit_leased()?;
         Ok(Self { current, checkpoint, _leases: leases })
     }
 
@@ -192,7 +242,7 @@ impl RunningAggregate {
         let mut scope = budget.scope();
         self.checkpoint.admit_in(&mut scope)?;
         let checkpoint = self.checkpoint.clone();
-        let leases = scope.commit_leased();
+        let leases = scope.commit_leased()?;
         Ok(Self { current, checkpoint, _leases: leases })
     }
 

@@ -54,12 +54,11 @@ impl DataFrame {
     /// Copy the frame, sharing schema and copy-on-write column/index buffers.
     #[doc(hidden)]
     pub fn try_clone(&self) -> Result<Self> {
-        self.try_clone_in_budget(&mut MemoryBudget::unbounded())
+        self.try_clone_in_budget(&mut MemoryBudget::tracked())
     }
 
     pub fn try_clone_in_budget(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let mut scope = budget.scope();
-        self.admit_shared_storage_in(&mut scope)?;
         let columns = {
             let mut sink = scope.sink("frame columns");
             let mut columns = sink.vec(self.width())?;
@@ -68,8 +67,8 @@ impl DataFrame {
             }
             columns
         };
-        let mut result = self.same_schema_admitted(columns, self.index.clone())?;
-        result.serving_leases = scope.commit_leased();
+        let mut result = self.same_schema_admitted(columns, self.index.clone(), &mut scope)?;
+        result.serving_leases.merge(scope.commit_leased()?)?;
         Ok(result)
     }
 
@@ -95,16 +94,6 @@ impl DataFrame {
     pub fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
         let mut res = Ok(());
         self.visit_owners(&mut |visit| {
-            if res.is_ok() {
-                res = visit.admit_in(scope);
-            }
-        });
-        res
-    }
-
-    fn admit_shared_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
-        let mut res = Ok(());
-        self.visit_shared_owners(&mut |visit| {
             if res.is_ok() {
                 res = visit.admit_in(scope);
             }
@@ -146,13 +135,38 @@ impl DataFrame {
     /// Returns [`VolasError::Shape`] on mismatched column/index lengths, [`VolasError::Value`]
     /// on duplicate column names, or [`VolasError::Memory`] if allocation fails.
     pub fn new(names: Vec<String>, columns: Vec<Column>, index: Option<Index>) -> Result<Self> {
-        Self::admit(names, columns, index, None, &mut MemoryBudget::unbounded())
+        Self::admit(names, columns, index, None, &mut MemoryBudget::tracked())
     }
 
     pub fn new_in_budget(
         names: Vec<String>, columns: Vec<Column>, index: Index, budget: &mut MemoryBudget,
     ) -> Result<Self> {
         Self::admit_parts(schema::FrameNames::owned(names), columns, StorageCharge::default(), Some(index), None, budget)
+    }
+
+    /// Assemble a `DataFrame` whose column vector is already funded on `budget`,
+    /// funding `names` as a single aggregate owner on `budget` (zero per-name
+    /// foreign owners and zero same-ledger serving leases).
+    #[doc(hidden)]
+    pub fn new_funded_in_budget(
+        names: &[String],
+        columns: crate::materialization::AdmittedVec<Column>,
+        index: Index,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        let mut scope = budget.scope();
+        let frame_names = Self::fund_names(names.len(), names.iter().map(String::as_str), &mut scope)?;
+        let (columns, columns_owner) = columns.into_parts();
+        let frame = Self::admit_parts_in_scope(
+            frame_names,
+            columns,
+            StorageCharge::owned(columns_owner),
+            Some(index),
+            None,
+            &mut scope,
+        )?;
+        scope.commit();
+        Ok(frame)
     }
 
     /// Assemble a `DataFrame` from already-funded `AdmittedVec` name and column
@@ -175,6 +189,27 @@ impl DataFrame {
         )
     }
 
+    /// Assemble a `DataFrame` transferring ownership of already-funded
+    /// `AdmittedString` names and `AdmittedVec<Column>` without re-charging
+    /// name payload bytes (`V-09`).
+    pub fn from_admitted_parts_funded(
+        names: crate::materialization::AdmittedVec<crate::materialization::AdmittedString>,
+        columns: crate::materialization::AdmittedVec<Column>,
+        index: Index,
+        scope: &mut BudgetScope<'_>,
+    ) -> Result<Self> {
+        let frame_names = schema::FrameNames::from_funded(names, scope)?;
+        let (columns, columns_owner) = columns.into_parts();
+        Self::admit_parts_in_scope(
+            frame_names,
+            columns,
+            StorageCharge::owned(columns_owner),
+            Some(index),
+            None,
+            scope,
+        )
+    }
+
     /// Admit columns with an explicit row count and a checked positional index.
     /// The row count also preserves zero-column Arrow tables.
     ///
@@ -184,7 +219,7 @@ impl DataFrame {
     /// duplicate column names, or [`VolasError::Overflow`] / [`VolasError::Memory`] if the
     /// positional index cannot be represented or allocated.
     pub fn from_columns(names: Vec<String>, columns: Vec<Column>, height: usize) -> Result<Self> {
-        Self::from_columns_in_budget(names, columns, height, &mut MemoryBudget::unbounded())
+        Self::from_columns_in_budget(names, columns, height, &mut MemoryBudget::tracked())
     }
 
     /// Assemble already-owned inputs on the caller's ledger.
@@ -292,7 +327,7 @@ impl DataFrame {
         let mut frame = Self::assemble_schema(names, columns, index, height, &mut inner)?;
         frame.columns_charge = columns_charge;
         frame.admit_storage_in(&mut inner)?;
-        frame.serving_leases = inner.commit_leased();
+        frame.serving_leases = inner.commit_leased()?;
         Ok(frame)
     }
 
@@ -408,60 +443,17 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Stage only the validity buffer when a scalar write can reuse its values.
-    #[doc(hidden)]
-    pub fn stage_scalar_validity(
-        &self,
-        pos: usize,
-        row: usize,
-        missing: bool,
-        _resident: u128,
-        sink: &mut AllocSink<'_, '_>,
-    ) -> Result<Option<(crate::Validity, u128)>> {
-        let column = &self.columns[pos];
-        if column.scatter_value_growth_bytes(row)? != 0 {
-            return Ok(None);
-        }
-        let mut sub_sink = sink.with_role("scalar validity scatter");
-        let validity = crate::Validity::from_flags_in(
-            (0..self.height).map(|i| if i == row { !missing } else { column.is_valid(i) }),
-            false,
-            &mut sub_sink,
-        )?;
-        let bytes = validity.allocated_bytes();
-        Ok(Some((validity, bytes)))
-    }
-
-    #[doc(hidden)]
-    pub fn publish_scalar_validity(&mut self, pos: usize, validity: crate::Validity) {
-        self.columns[pos].install_scalar_validity(validity);
-    }
-
-    /// Write a single `value` into row `row` of column `pos` after
-    /// [`prepare_column_scatter`](Self::prepare_column_scatter) and close its
-    /// temporary growth flags, validating column/row bounds and dtype.
+    /// Write a single `value` into row `row` of column `pos`, validating column/row
+    /// bounds and dtype and funding any copy-on-write storage from `sink` (`V-01`).
     #[doc(hidden)]
     pub fn write_admitted_scalar_at(
         &mut self,
         pos: usize,
         row: usize,
         value: crate::Scalar,
+        sink: &mut AllocSink<'_, '_>,
     ) -> Result<()> {
-        crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
-        crate::bounds::check_pos(row, self.height, "row position")?;
-        let actual = value.dtype();
-        let expected = self.columns[pos].dtype();
-        if actual != expected {
-            return Err(VolasError::DType(format!(
-                "cannot write a {actual} scalar into a {expected} column"
-            )));
-        }
-        let column = &mut self.columns[pos];
-        column.write_admitted_scalar(row, value)?;
-        column.finish_growth();
-        #[cfg(debug_assertions)]
-        self.debug_check();
-        Ok(())
+        cells::write_admitted_scalar_at_in(self, pos, row, value, sink)
     }
 
     /// The shared row index.
@@ -544,23 +536,12 @@ impl DataFrame {
         let col = self.column(&name)?;
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
+        let mut budget = MemoryBudget::tracked();
         Ok(Series::from_frame_parts(
             Some(name),
-            col.slice(start, end)?,
-            SharedIndex::try_new(self.index.try_slice(start, end)?)?,
+            col.slice_in_budget(start, end, &mut budget)?,
+            SharedIndex::try_new_in_budget(self.index.try_slice_in_budget(start, end, &mut budget)?, &mut budget)?,
         ))
-    }
-
-    /// Add a new column or replace an existing one (must match `height`, unless
-    /// the frame has neither columns nor rows: a column-less frame that has rows
-    /// keeps them and their labels).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VolasError::Shape`] if `col.len()` does not match the frame height, or
-    /// [`VolasError::Overflow`] / [`VolasError::Memory`] if building the default index fails.
-    pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
-        self.set_column_in_budget(name, col, &mut MemoryBudget::unbounded())
     }
 
     #[doc(hidden)]
@@ -883,8 +864,9 @@ mod tests_row_duplicate_admission {
     fn scatter_str_admits_validity_cow_without_mutating_shared_clone() {
         let base = Column::str(vec!["a".into(), "b".into(), "c".into()]);
         let mut target = base.clone();
-        let na = Column::str_from_options([None]);
-        target.scatter(&[1], &na).unwrap();
+        let mut budget = crate::MemoryBudget::tracked();
+        let na = Column::str_from_options_in_budget([None], &mut budget).unwrap();
+        target.scatter_in_budget(&[1], &na, &mut budget).unwrap();
         assert!(base.is_valid(1));
         assert!(!target.is_valid(1));
         assert_eq!(target.str_at(0), Some("a"));
@@ -899,33 +881,33 @@ mod tests_row_duplicate_admission {
             None,
         )
         .unwrap();
-        assert!(df.write_column_rows(1, 0, &Column::f64(vec![9.0]), &mut crate::MemoryBudget::unbounded()).is_err());
-        df.write_column_rows(0, 1, &Column::f64(vec![20.0, 30.0]), &mut crate::MemoryBudget::unbounded())
+        assert!(df.write_column_rows(1, 0, &Column::f64(vec![9.0]), &mut crate::MemoryBudget::tracked()).is_err());
+        df.write_column_rows(0, 1, &Column::f64(vec![20.0, 30.0]), &mut crate::MemoryBudget::tracked())
             .unwrap();
         assert_eq!(df.columns()[0].to_f64_vec().unwrap(), vec![1.0, 20.0, 30.0]);
 
         {
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let mut scope = budget.scope();
             {
                 let mut sink = scope.sink("column scatter");
                 assert!(df.prepare_column_scatter(1, 0, false, 0, &mut sink, "column scatter").is_err());
                 assert!(df.prepare_column_scatter(0, 3, false, 0, &mut sink, "column scatter").is_err());
                 df.prepare_column_scatter(0, 2, true, 0, &mut sink, "column scatter").unwrap();
+                assert!(df
+                    .write_admitted_scalar_at(0, 2, crate::Scalar::I64(7), &mut sink)
+                    .is_err());
+                assert!(df
+                    .write_admitted_scalar_at(0, 3, crate::Scalar::F64(7.0), &mut sink)
+                    .is_err());
+                df.write_admitted_scalar_at(0, 2, crate::Scalar::NA(crate::DType::F64), &mut sink)
+                    .unwrap();
             }
             scope.commit();
         }
-        assert!(df
-            .write_admitted_scalar_at(0, 2, crate::Scalar::I64(7))
-            .is_err());
-        assert!(df
-            .write_admitted_scalar_at(0, 3, crate::Scalar::F64(7.0))
-            .is_err());
-        df.write_admitted_scalar_at(0, 2, crate::Scalar::NA(crate::DType::F64))
-            .unwrap();
         assert!(!df.columns()[0].is_valid(2));
 
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let mut scope = budget.scope();
         let col = {
             let mut sink = scope.sink("prefix f64");

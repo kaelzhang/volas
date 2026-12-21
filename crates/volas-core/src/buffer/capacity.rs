@@ -30,12 +30,21 @@ enum BufferGrowth {
 }
 
 impl BufferGrowth {
-    fn bytes<T: Element>(self) -> u128 {
+    fn bytes<T: Element>(self) -> crate::Result<u128> {
         let capacity = match self {
             Self::Reset => 0,
             Self::Grow(capacity) | Self::Copy(capacity) => capacity,
         };
-        crate::materialization::buffer_bytes::<T>(capacity)
+        use crate::materialization::AllocLayout as _;
+        match crate::materialization::BufferLayout::<T>::new(capacity).exact_bytes() {
+            Ok(bytes) => Ok(bytes),
+            Err(crate::VolasError::Overflow(_)) if capacity <= crate::bounds::MAX_ROWS + 1 => {
+                Ok((capacity as u128)
+                    .saturating_mul(std::mem::size_of::<T>() as u128)
+                    .saturating_add(Buffer::<T>::VEC_OWNER_BYTES as u128))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -84,8 +93,8 @@ impl<T: Element + Clone> Buffer<T> {
         self.has_tail(additional) && (self.is_exclusive_from(from) || self.is_sole_owner())
     }
 
-    pub(crate) fn try_reserve_from_funded(
-        &mut self, from: usize, additional: usize, scope: &mut crate::BudgetScope<'_>,
+    pub(crate) fn try_reserve_from_in(
+        &mut self, from: usize, additional: usize, sink: &mut crate::materialization::AllocSink<'_, '_>,
     ) -> crate::Result<()> {
         if self.is_reserved_from(from, additional) {
             return Ok(());
@@ -97,11 +106,11 @@ impl<T: Element + Clone> Buffer<T> {
             }
             BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
         };
-        let mut sink = scope.sink("column growth");
-        let mut values = sink.vec(capacity)?;
-        values.try_extend_from_slice(self.as_slice(), &mut sink)?;
-        let output = sink.buffer(values)?;
-        drop(sink);
+        let mut growth_sink = sink.with_role("column growth");
+        let mut values = growth_sink.vec(capacity)?;
+        values.try_extend_from_slice(self.as_slice(), &mut growth_sink)?;
+        let output = growth_sink.buffer(values)?;
+        drop(growth_sink);
         output.facts.update(u64::MAX, self.facts.load());
         if output.nan_state() == IMMUTABLE_UNKNOWN { output.set_nan_state(UNKNOWN); }
         if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN { output.set_input_state(UNKNOWN); }
@@ -203,7 +212,7 @@ impl<T: Element + Clone> Buffer<T> {
         &self, from: usize, additional: usize, cloned: bool,
     ) -> crate::Result<Option<u128>> {
         let reserved = if cloned {
-            from >= self.len && self.has_tail(additional)
+            from >= self.len && self.is_exclusive_from(from) && self.has_tail(additional)
         } else {
             self.is_reserved_from(from, additional)
         };
@@ -213,7 +222,7 @@ impl<T: Element + Clone> Buffer<T> {
         let growth = self.plan_growth_for_owner(additional, !cloned && self.is_sole_owner())?;
         Ok(match growth {
             BufferGrowth::Reset => None,
-            growth => Some(growth.bytes::<T>()),
+            growth => Some(growth.bytes::<T>()?),
         })
     }
 

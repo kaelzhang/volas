@@ -210,7 +210,7 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
 
     let price = Column::f64((0..240).map(|i| 100.0 + 9.0 * (i as f64 * 0.3).sin() + (i % 5) as f64).collect(),);
     let from = 200usize;
-    let head = price.slice(0, from).unwrap();
+    let head = price.slice_in_budget(0, from, &mut MemoryBudget::tracked()).unwrap();
     let mut ws_budget = MemoryBudget::with_cap(1 << 20);
     let mut ws_scope = ws_budget.scope();
     let mut sink = ws_scope.sink("resume state sweep");
@@ -317,7 +317,7 @@ fn early_marks_carry_complete_rings() {
     let mut budget = MemoryBudget::tracked();
     for (name, kernel, inputs) in cases {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice(0, mark).unwrap()).collect();
+        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_in_budget(0, mark, &mut MemoryBudget::tracked()).unwrap()).collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
         let cap = codec.capture(&head_refs, 0, 0..mark, &mut sink).expect(name);
         let mut words = vec![0.0; cap.word_len()];
@@ -358,7 +358,7 @@ fn malformed_state_is_declined_before_a_missing_or_initial_row() {
 
     for (name, kernel, inputs, vals) in cases {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice(0, 1).unwrap()).collect();
+        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_in_budget(0, 1, &mut MemoryBudget::tracked()).unwrap()).collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
         let cap = codec.capture(&head_refs, 0, 0..1, &mut sink).expect(name);
         let mut words = vec![0.0; cap.word_len()];
@@ -453,9 +453,10 @@ fn smi_failure_preserves_an_existing_output_prefix() {
         IndicatorKernel::StochasticMomentum { period: 5, smoothing: 3, signal: Some(3) },
         IndicatorOptions::default(),
     ).expect("smi");
-    let h40 = h.slice(0, 40).unwrap();
-    let l40 = l.slice(0, 40).unwrap();
-    let c40 = c.slice(0, 40).unwrap();
+    let mut slice_b = MemoryBudget::tracked();
+    let h40 = h.slice_in_budget(0, 40, &mut slice_b).unwrap();
+    let l40 = l.slice_in_budget(0, 40, &mut slice_b).unwrap();
+    let c40 = c.slice_in_budget(0, 40, &mut slice_b).unwrap();
     let cap = codec.capture(&[&h40, &l40, &c40], 0, 0..40, &mut sink).expect("capture");
     let mut state = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut state).expect("write");
@@ -512,7 +513,7 @@ fn resume_scale_markers_are_validated_before_reading() {
         ),
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice(0, 40).unwrap()).collect();
+        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_in_budget(0, 40, &mut MemoryBudget::tracked()).unwrap()).collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
         let cap = codec.capture(&head_refs, 0, 0..40, &mut sink).expect(name);
         let mut valid = vec![0.0; cap.word_len()];
@@ -548,9 +549,10 @@ fn resume_scale_markers_are_validated_before_reading() {
 
     // Negative ATR state values must be rejected.
     let atr = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(5)), options).unwrap();
-    let h40 = h.slice(0, 40).unwrap();
-    let l40 = l.slice(0, 40).unwrap();
-    let c40 = c.slice(0, 40).unwrap();
+    let mut slice_b = MemoryBudget::tracked();
+    let h40 = h.slice_in_budget(0, 40, &mut slice_b).unwrap();
+    let l40 = l.slice_in_budget(0, 40, &mut slice_b).unwrap();
+    let c40 = c.slice_in_budget(0, 40, &mut slice_b).unwrap();
     let cap = atr.capture(&[&h40, &l40, &c40], 0, 0..40, &mut sink).unwrap();
     let mut atr_words = vec![0.0; cap.word_len()];
     atr.write_words(&cap, &mut atr_words).unwrap();
@@ -658,9 +660,10 @@ fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     let codec = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(2)), IndicatorOptions::default())
     .expect("atr");
 
-    let h3 = high.slice(0, 3).unwrap();
-    let l3 = low.slice(0, 3).unwrap();
-    let c3 = close.slice(0, 3).unwrap();
+    let mut slice_b = MemoryBudget::tracked();
+    let h3 = high.slice_in_budget(0, 3, &mut slice_b).unwrap();
+    let l3 = low.slice_in_budget(0, 3, &mut slice_b).unwrap();
+    let c3 = close.slice_in_budget(0, 3, &mut slice_b).unwrap();
     let cap3 = codec.capture(&[&h3, &l3, &c3], 0, 0..3, &mut sink).expect("capture 3");
     let mut words3 = vec![0.0; cap3.word_len()];
     codec.write_words(&cap3, &mut words3).expect("write 3");

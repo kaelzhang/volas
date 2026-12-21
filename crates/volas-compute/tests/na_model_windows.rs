@@ -32,11 +32,11 @@ fn first_observation_ewm_displays_its_estimate_in_the_gap() {
         (Clock::Positions, [Some(1.0), Some(1.0), Some(2.5), Some(3.25)], [None, Some(7.0 / 3.0), Some(19.0 / 6.0)]),
     ] {
         let actual = window::ewm_mean(
-            &data, 0.5, false, clock, 1, NanPolicy::Propagate, &mut MemoryBudget::unbounded(),
+            &data, 0.5, false, clock, 1, NanPolicy::Propagate, &mut MemoryBudget::tracked(),
         ).unwrap();
         assert_f64(&actual, &expected);
         let options = IndicatorOptions { recursive_clock: clock, ..IndicatorOptions::default() };
-        let technical = kernels::ewma_with_init(&data, 2, 1.0, options, &mut MemoryBudget::unbounded()).unwrap();
+        let technical = kernels::ewma_with_init(&data, 2, 1.0, options, &mut MemoryBudget::tracked()).unwrap();
         let [gap, resumed, next] = technical_expected;
         assert_f64(&technical, &[Some(1.0), gap, resumed, next]);
     }
@@ -50,7 +50,7 @@ fn periodic_ema_and_wilder_seed_with_the_period_mean_and_continue_after_a_gap() 
         (Clock::Positions, 7.0, 39.0 / 7.0),
     ] {
         let options = IndicatorOptions { recursive_clock: clock, ..IndicatorOptions::default() };
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let actual = kernels::ema_seeded(&data, 3, options, &mut budget).unwrap();
         assert_f64(&actual, &[None, None, Some(3.0), None, Some(ema)]);
         let actual = kernels::wilder(&data, 3, options, &mut budget).unwrap();
@@ -79,7 +79,7 @@ fn recursive_nan_policy_keeps_poison_separate_from_gap_and_seed() {
 #[test]
 fn rolling_and_technical_windows_use_their_respective_clock_and_bollinger_shares_it() {
     let data = samples(&[1.0, 2.0, f64::NAN, 4.0, 5.0], &[true, true, false, true, true]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let options = IndicatorOptions::default();
     let positions = IndicatorOptions { window_clock: Clock::Positions, ..options };
     let expected_positions = [None, Some(1.5), None, None, Some(4.5)];
@@ -103,7 +103,7 @@ fn rolling_and_technical_windows_use_their_respective_clock_and_bollinger_shares
 fn lowered_minimum_reads_present_slots_at_a_missing_label_and_center_keeps_labels() {
     let data = samples(&[1.0, 2.0, f64::NAN, 4.0, 5.0], &[true, true, false, true, true]);
     let options = ReductionOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let trailing = window::mean(&data, 2, 1, options, &mut budget).unwrap();
     assert_f64(&trailing, &[Some(1.0), Some(1.5), Some(2.0), Some(4.0), Some(4.5)]);
     let centred = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(1), center: true, metric: WindowMetric::Mean, options }
@@ -119,7 +119,7 @@ fn count_uses_validity_for_nan_and_both_infinity_signs() {
         &[1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY, 0.0],
         &[true, true, true, true, false],
     );
-    let actual = window::count(&data, 2, 1, false, &mut MemoryBudget::unbounded()).unwrap();
+    let actual = window::count(&data, 2, 1, false, &mut MemoryBudget::tracked()).unwrap();
     assert!(actual.validity().bitmap().is_none());
     assert_eq!(actual.as_i64().unwrap(), &[1, 2, 2, 2, 1]);
 }
@@ -129,7 +129,7 @@ fn ddof_counts_only_joint_participants() {
     let x = samples(&[1.0, 2.0, f64::NAN, 4.0], &[true, true, false, true]);
     let y = samples(&[2.0, f64::NAN, 6.0, 8.0], &[true, false, true, true]);
     let options = ReductionOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let actual = window::var(&x, 2, 1, 1, options, &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(0.5), None, None]);
     let actual = window::cov(&x, &y, 4, 1, 1, options, &mut budget).unwrap();
@@ -166,7 +166,7 @@ fn finite_windows_recover_as_nan_and_infinities_leave() {
 #[test]
 fn exact_finite_overflow_is_a_valid_projection_and_does_not_poison_the_next_window() {
     let data = Column::f64(vec![f64::MAX, f64::MAX, -f64::MAX, 1.0]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let actual = window::sum(&data, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(f64::INFINITY), Some(0.0), Some(-f64::MAX)]);
     let actual = kernels::sma(&data, 2, 0, IndicatorOptions::default(), &mut budget).unwrap();
@@ -189,7 +189,7 @@ fn invalid_period_and_operand_errors_precede_budget_and_pair_masks_hide_unused_v
     assert!(matches!(request.run(&x, None, &mut budget), Err(VolasError::Value(_))));
     assert!(matches!(request.run(&x, Some(&Column::f64(vec![2.0])), &mut budget), Err(VolasError::Value(_))));
     assert_eq!(budget_h.committed(), 0);
-    assert_f64(&request.run(&x, Some(&y), &mut MemoryBudget::unbounded()).unwrap(), &[None, None, Some(9.0)]);
+    assert_f64(&request.run(&x, Some(&y), &mut MemoryBudget::tracked()).unwrap(), &[None, None, Some(9.0)]);
 }
 
 
@@ -294,7 +294,7 @@ fn every_generic_ma_uses_the_same_state_before_and_after_dropping_the_prefix() {
                 continue;
             }
             let codec = IndicatorCodec::new(kernel, options).unwrap();
-            let full = indicators::generic_ma(&source, 3, matype, origin, options, &mut MemoryBudget::unbounded()).unwrap();
+            let full = indicators::generic_ma(&source, 3, matype, origin, options, &mut MemoryBudget::tracked()).unwrap();
             for split in 0..=source.len() {
                 let state = codec.capture(&[&source], origin, 0..split, &mut workspace).unwrap();
                 let mut words = vec![0.0; state.word_len()];
@@ -349,7 +349,7 @@ fn mavp_restores_phases_that_the_selector_has_never_used() {
                 exact_row(&full.values, 9, Some(expected));
                 exact_row(&full.values, 11, Some(f64::NAN));
             }
-            let selected = indicators::generic_ma(&prices, 4, matype, origin, options, &mut MemoryBudget::unbounded()).unwrap();
+            let selected = indicators::generic_ma(&prices, 4, matype, origin, options, &mut MemoryBudget::tracked()).unwrap();
             if full.values.is_valid(7) {
                 exact_row(&selected, 7, Some(full.values.get_f64(7)));
             }
@@ -532,7 +532,7 @@ fn atr_raise_checks_the_first_complete_bar_and_skips_an_incomplete_one() {
         .capture(&mut workspace)
         .unwrap();
     assert_f64(&pass.values, &[None, None, None, Some(3.0)]);
-    let batch = indicators::atr(&high, &low, &close, 2, options, &mut MemoryBudget::unbounded()).unwrap();
+    let batch = indicators::atr(&high, &low, &close, 2, options, &mut MemoryBudget::tracked()).unwrap();
     let expected = [None, None, None, Some(3.0)];
     for (row, value) in expected.into_iter().enumerate() { exact_row(&batch, row, value); }
     for split in 1..4 {
@@ -561,7 +561,7 @@ fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
     let view = volas_core::Buffer::from_shared_range(owner, 1..2).unwrap();
     let column = Column::from_f64_buffer(full, Validity::dense()).unwrap();
     let view = Column::from_f64_buffer(view, Validity::dense()).unwrap();
-    let mut _ws_budget = MemoryBudget::unbounded();
+    let mut _ws_budget = MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("kernel pass test");
     let mut points = KernelPoints::try_with_in(1, 3, &mut ws).unwrap();
@@ -577,7 +577,7 @@ fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
 #[test]
 fn rolling_min_compares_original_i64_before_converting_only_the_result() {
     let source = Column::i64(vec![(1 << 54) + 1, 1]);
-    let actual = window::min(&source, 2, 2, ReductionOptions::default(), &mut MemoryBudget::unbounded()).unwrap();
+    let actual = window::min(&source, 2, 2, ReductionOptions::default(), &mut MemoryBudget::tracked()).unwrap();
     assert_f64(&actual, &[None, Some(1.0)]);
 }
 
@@ -636,7 +636,7 @@ fn bollinger_and_finite_composition_restore_gap_and_exact_recovery() {
 #[test]
 fn rolling_rank_follows_nan_policy() {
     let data = samples(&[1.0, f64::NAN, 3.0, f64::INFINITY, 99.0], &[true, true, true, true, false]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let prop = ReductionOptions { nan_policy: NanPolicy::Propagate, ..ReductionOptions::default() };
     let rank = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, false, prop, &mut budget).unwrap();
     assert_f64(&rank, &[Some(1.0), Some(f64::NAN), Some(2.0), Some(2.0), None]);
@@ -664,7 +664,7 @@ fn rolling_rank_follows_nan_policy() {
 #[test]
 fn empty_window_sum_requires_min_count_zero_for_identity() {
     let data = samples(&[0.0, 0.0, 1.0], &[false, false, true]);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let default_sum = window::sum(&data, 2, 0, ReductionOptions::default(), &mut budget).unwrap();
     assert_f64(&default_sum, &[None, None, Some(1.0)]);
     let zero_min = ReductionOptions { min_count: 0, ..ReductionOptions::default() };
@@ -676,7 +676,7 @@ fn empty_window_sum_requires_min_count_zero_for_identity() {
 fn infinity_in_dispersion_windows_is_valid_and_expires() {
     let source = Column::f64(vec![1.0, f64::INFINITY, 2.0, f64::NEG_INFINITY, 3.0, 4.0, 5.0, 6.0]);
     let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for (metric, want) in [
         (WindowMetric::Sem(1), (5.0_f64 / 12.0).sqrt()),
         (WindowMetric::Skew, 0.0),
@@ -700,7 +700,7 @@ fn ema_and_ewm_keep_an_infinity_until_the_opposite_sign_participates() {
             &[true, true, true, true, true, false, true, true]);
         for clock in [Clock::Observations, Clock::Positions] {
             let options = IndicatorOptions { recursive_clock: clock, nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let seeded = kernels::ema_seeded(&source, 3, options, &mut budget).unwrap();
             assert_f64(&seeded, &[None, None, Some(1.0), Some(infinity), Some(infinity), None,
                 Some(f64::NAN), Some(f64::NAN)]);
@@ -737,7 +737,7 @@ fn ewm_omit_handles_valid_nan_as_a_gap_and_raise_leaves_the_budget_unchanged() {
 fn positional_sma_distinguishes_an_absent_value_from_a_participating_nan() {
     let data = samples(&[1.0, 2.0, 999.0, 4.0, f64::NAN, 6.0, 7.0], &[true, true, false, true, true, true, true]);
     let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
-    let actual = kernels::sma(&data, 2, 0, options, &mut MemoryBudget::unbounded()).unwrap();
+    let actual = kernels::sma(&data, 2, 0, options, &mut MemoryBudget::tracked()).unwrap();
     assert_f64(&actual, &[None, Some(1.5), None, None, Some(f64::NAN), Some(f64::NAN), Some(6.5)]);
 }
 
@@ -745,7 +745,7 @@ fn positional_sma_distinguishes_an_absent_value_from_a_participating_nan() {
 fn rolling_count_checks_window_coverage_and_valid_rows_independently() {
     let data = samples(&[9.0, f64::NAN, 9.0, f64::INFINITY, 4.0], &[false, true, false, true, true]);
     let options = ReductionOptions { min_count: 2, nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let output = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: false, metric: WindowMetric::Count, options }
         .run(&data, None, &mut budget).unwrap();
     assert_eq!((0..output.len()).map(|i| output.is_valid(i)).collect::<Vec<_>>(), [false, false, false, true, true]);
@@ -765,7 +765,7 @@ fn dense_moving_averages_and_bands_match_the_gapped_path_bit_for_bit() {
     let values = [19.75, 21.5, 20.125, 20.875, 24.5, 22.75, 21.25, 26.0, 24.25, 27.5, 29.75, 29.125];
     let dense = Column::f64(values.to_vec());
     let gapped = samples(&[&[0.0][..], &values[..]].concat(), &[&[false][..], &[true; 12][..]].concat());
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let options = IndicatorOptions::default();
     let mut compare = |calculate: &mut dyn FnMut(&Column, usize, &mut MemoryBudget) -> volas_core::Result<Column>| {
         let plain = calculate(&dense, 1, &mut budget).unwrap();
@@ -793,7 +793,7 @@ fn dense_window_reductions_match_sliding_after_an_absent_prefix_expires() {
     let gap = |data: &[f64]| samples(&[&[0.0][..], data].concat(), &[&[false][..], &[true; 8][..]].concat());
     let sparse = gap(&values);
     let sparse_other = gap(&other);
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for metric in [WindowMetric::Sum, WindowMetric::Mean, WindowMetric::Min, WindowMetric::Max,
         WindowMetric::Var(1), WindowMetric::Std(1), WindowMetric::Sem(1), WindowMetric::Skew,
         WindowMetric::Kurt, WindowMetric::Cov(1), WindowMetric::Corr]
@@ -878,7 +878,7 @@ fn dense_float32_contiguous_windows_keep_the_sliding_result_bits() {
     let data = Column::f32(vec![1.0, f32::EPSILON, 2.0, 3.0, 4.0]);
     let gapped = Column::f32_with(vec![0.0, 1.0, f32::EPSILON, 2.0, 3.0, 4.0],
         Validity::from_valid_iter(6, [false, true, true, true, true, true]).unwrap()).unwrap();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for metric in [WindowMetric::Sum, WindowMetric::Mean, WindowMetric::Var(0)] {
         let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(3), center: false, metric, options: ReductionOptions::default() };
         let dense = request.run(&data, None, &mut budget).unwrap();
@@ -929,7 +929,7 @@ fn higher_moments_agree_after_gaps_at_extreme_magnitudes() {
         let sparse = samples(&[&[0.0][..], &data[..]].concat(), &[&[false][..], &[true; 8][..]].concat());
         for metric in [WindowMetric::Skew, WindowMetric::Kurt, WindowMetric::Std(1)] {
             let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(4)), min_periods: volas_compute::ObsCount(4), center: false, metric, options: ReductionOptions::default() };
-            let mut budget = MemoryBudget::unbounded();
+            let mut budget = MemoryBudget::tracked();
             let dense = request.run(&dense, None, &mut budget).unwrap();
             let sparse = request.run(&sparse, None, &mut budget).unwrap();
             for row in 3..data.len() {

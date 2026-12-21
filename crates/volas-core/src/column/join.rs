@@ -503,7 +503,7 @@ mod tests_join_nan {
         assert!(!col_f64.has_nan());
         assert_eq!(col_f64.known_has_nan(), Some(false));
         let segs_f64 = [ColumnSegment::Slice(&col_f64, 0..2)];
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let joined_f64 = Column::join_segments_in_budget(&segs_f64, &mut budget).unwrap();
         match &joined_f64.data {
             ColumnValues::F64(buf) => {

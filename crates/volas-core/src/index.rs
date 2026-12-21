@@ -9,6 +9,8 @@ use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
 use crate::tz::Tz;
 mod admission;
+mod lookup;
+use lookup::increasing_bounds;
 mod numeric;
 mod period;
 mod range;
@@ -41,14 +43,52 @@ pub use range::{RangeLabels, RowSelection, RowStride};
 /// in O(appended labels), so a label slice never rescans the labels to learn it.
 /// The labels are reachable only through [`kind`](Self::kind) (read-only), which
 /// keeps the stored order true to them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
+pub(super) enum IndexName {
+    Plain(String),
+    Admitted(crate::AdmittedArc<(String, crate::AllocationOwner)>),
+}
+
+impl IndexName {
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Plain(s) => s.as_str(),
+            Self::Admitted(s) => s.0.as_str(),
+        }
+    }
+
+    #[inline]
+    fn plain_capacity(&self) -> u128 {
+        match self {
+            Self::Plain(s) => s.capacity() as u128,
+            Self::Admitted(_) => 0,
+        }
+    }
+
+    #[inline]
+    fn total_capacity(&self) -> u128 {
+        match self {
+            Self::Plain(s) => s.capacity() as u128,
+            Self::Admitted(s) => s.0.capacity() as u128,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Index {
     /// Optional index name (pandas `Index.name`); `None` when unnamed.
-    name: Option<String>,
+    name: Option<IndexName>,
     /// The label storage / kind.
     kind: IndexKind,
     /// Whether the labels are non-decreasing / non-increasing.
     order: LabelOrder,
+}
+
+impl PartialEq for Index {
+    fn eq(&self, other: &Self) -> bool {
+        self.name() == other.name() && self.kind == other.kind && self.order == other.order
+    }
 }
 
 /// The monotonicity of an index's labels (pandas `is_monotonic_increasing` /
@@ -301,7 +341,10 @@ impl Index {
     /// increasing; integer/string: unique). # Errors: returns `Value`/`Overflow`/`Memory` on invalid labels or OOM.
     #[inline]
     pub fn new(name: Option<String>, kind: IndexKind) -> Result<Index> {
-        Self::new_in_budget(name, kind, &mut crate::MemoryBudget::unbounded())
+        let mut budget = crate::MemoryBudget::tracked();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink("index label uniqueness table");
+        Self::new_in(name, kind, &mut sink)
     }
 
     /// Construct an index after validating every label invariant against `sink`.
@@ -314,9 +357,7 @@ impl Index {
     ) -> Result<Self> {
         let mut check_sink = sink.with_role("index label uniqueness table");
         let labels = ValidatedLabels::check_in(kind, &mut check_sink)?;
-        let index = Self::from_validated(name, labels);
-        index.admit_storage_in(check_sink.scope_mut())?;
-        Ok(index)
+        Ok(Self::from_validated(name, labels))
     }
 
     /// Construct an index after validating every label invariant against `budget`.
@@ -332,15 +373,34 @@ impl Index {
             let mut sink = scope.sink("index label uniqueness table");
             Self::new_in(name, kind, &mut sink)?
         };
+        index.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(index)
     }
 
     pub(crate) fn name_capacity(&self) -> u128 {
-        self.name.as_ref().map_or(0, |name| name.capacity() as u128)
+        self.name.as_ref().map_or(0, IndexName::total_capacity)
+    }
+
+    pub(crate) fn plain_name_capacity(&self) -> u128 {
+        self.name.as_ref().map_or(0, IndexName::plain_capacity)
     }
 
     pub(crate) fn visit_owners(&self, f: &mut impl FnMut(crate::buffer::OwnerVisit<'_>)) {
+        if let Some(IndexName::Admitted(name)) = &self.name {
+            f(crate::buffer::OwnerVisit::Owner {
+                owner: name.owner(),
+                count: 1,
+                fallback_bytes: 0,
+                role: "index name",
+            });
+            f(crate::buffer::OwnerVisit::Owner {
+                owner: &name.1,
+                count: 1,
+                fallback_bytes: 0,
+                role: "index name",
+            });
+        }
         match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {}
             IndexKind::Int64(values) => values.visit_owners(f),
@@ -406,7 +466,12 @@ impl Index {
         self.range_labels().map(|labels| {
             let (first, step, _) = labels.parts();
             let first = if selection.len == 0 { first } else { labels.at(selection.first) };
-            Self::integer_range(self.name.clone(), first, step as i128 * selection.step as i128, selection.len)
+            Self::integer_range(
+                self.name.as_ref().map(|n| n.as_str().to_owned()),
+                first,
+                step as i128 * selection.step as i128,
+                selection.len,
+            )
         }).transpose()
     }
 
@@ -438,6 +503,10 @@ impl Index {
 
     /// The only publication point for owned labels and their validation proof.
     fn from_validated(name: Option<String>, labels: ValidatedLabels) -> Self {
+        Self::from_validated_name(name.map(IndexName::Plain), labels)
+    }
+
+    fn from_validated_name(name: Option<IndexName>, labels: ValidatedLabels) -> Self {
         let (kind, order) = labels.into_parts();
         Self { name, kind, order }
     }
@@ -449,12 +518,12 @@ impl Index {
 
     /// The index name, if any (pandas `Index.name`).
     pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.name.as_ref().map(IndexName::as_str)
     }
 
     /// Return this index with its name set (builder; consumes `self`).
     #[doc(hidden)] pub fn with_name(mut self, name: Option<String>) -> Index {
-        self.name = name;
+        self.name = name.map(IndexName::Plain);
         self
     }
 
@@ -462,18 +531,7 @@ impl Index {
     /// column becomes a `DatetimeIndex`, an `I64` column an `Int64Index`, a `Str`
     /// column a string index. Float / bool columns are not valid labels.
     #[doc(hidden)] pub fn from_column(col: &Column) -> Result<Index> {
-        Index::from_column_tz(col, Tz::Naive)
-    }
-
-    /// Build an unnamed index from a column, tagging a `Datetime` column with
-    /// `tz` (otherwise the tz is ignored).
-    ///
-    /// An `I64` / `Str` column carrying `volas.NA` is rejected: an int/str index
-    /// has no missing-label representation, so building one would silently turn
-    /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
-    /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
-    #[doc(hidden)] pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
-        Self::from_column_tz_in_budget(col, tz, &mut crate::MemoryBudget::unbounded())
+        Self::from_column_tz_in_budget(col, Tz::Naive, &mut crate::MemoryBudget::tracked())
     }
 
     /// Build and validate column labels against the caller's remaining budget.
@@ -556,31 +614,27 @@ impl Index {
         self.len() == 0
     }
 
-    /// Materialize the numeric labels as `i64`. Numeric indexes only — string
-    /// indexes are handled by their own paths (`label_slice` / `append` guard).
-    #[doc(hidden)] pub fn to_i64_labels(&self) -> Result<Vec<i64>> {
+    /// Materialize the numeric labels as `i64`, funded from `sink`. Numeric indexes only —
+    /// string indexes are handled by their own paths (`label_slice` / `append` guard).
+    #[doc(hidden)]
+    pub fn to_i64_labels_in(&self, sink: &mut AllocSink<'_, '_>) -> Result<crate::AdmittedVec<i64>> {
         use admission::IndexLabels;
+        let mut label_sink = sink.with_role("index labels");
         match self.kind.labels() {
-            IndexLabels::Range(labels) => labels.materialize(&mut crate::MemoryBudget::unbounded()),
+            IndexLabels::Range(labels) => {
+                let mut out = label_sink.vec::<i64>(labels.len())?;
+                for label in labels.iter() {
+                    out.try_push(label, &mut label_sink)?;
+                }
+                Ok(out)
+            }
             IndexLabels::Int64(v) | IndexLabels::Datetime(v) => {
-                let mut budget = crate::MemoryBudget::unbounded();
-                let mut scope = budget.scope();
-                let out = {
-                    let mut sink = scope.sink("index labels");
-                    let mut out = sink.vec::<i64>(v.len())?;
-                    out.try_extend_from_slice(v, &mut sink)?;
-                    out
-                };
-                scope.commit();
-                Ok(out.into_parts().0)
+                let mut out = label_sink.vec::<i64>(v.len())?;
+                out.try_extend_from_slice(v, &mut label_sink)?;
+                Ok(out)
             }
             IndexLabels::Str => Err(VolasError::DType("string indexes have no int64 labels".into())),
         }
-    }
-
-    /// Gather the given positions (preserving name and datetime tz). # Errors: `Index`/`Value`/`Memory` on out-of-bounds or invalid labels.
-    pub fn take(&self, idx: &[usize]) -> Result<Index> {
-        self.take_in_budget(idx, &mut crate::MemoryBudget::unbounded())
     }
 
     #[doc(hidden)]
@@ -636,42 +690,35 @@ impl Index {
         }
     }
 
-    /// The positions that sort the index by label (`sort_index`). Numeric kinds
-    /// sort numerically, a string index lexicographically.
-    #[doc(hidden)] pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
-        let mut budget = crate::MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let mut idx_buf = {
-            let mut sink = scope.sink("row positions for index sorting");
-            let mut idx_buf = sink.vec::<usize>(self.len())?;
-            for i in 0..self.len() {
-                idx_buf.try_push(i, &mut sink)?;
-            }
-            idx_buf
-        };
-        scope.commit();
+    /// The positions that sort the index by label (`sort_index`), funded from `sink`.
+    /// Numeric kinds sort numerically, a string index lexicographically.
+    #[doc(hidden)]
+    pub fn argsort_in(&self, asc: bool, sink: &mut AllocSink<'_, '_>) -> Result<crate::AdmittedVec<usize>> {
+        let mut sort_sink = sink.with_role("row positions for index sorting");
+        let mut idx_buf = sort_sink.vec::<usize>(self.len())?;
+        for i in 0..self.len() {
+            idx_buf.try_push(i, &mut sort_sink)?;
+        }
+        drop(sort_sink);
         let idx = idx_buf.as_mut_slice();
-        let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
+        let cmp_dir = |o: std::cmp::Ordering| if asc { o } else { o.reverse() };
         match &self.kind {
             IndexKind::Str(v) => idx.sort_unstable_by(|&a, &b| cmp_dir(v.get(a).cmp(v.get(b)))),
             IndexKind::Int64(v) | IndexKind::Datetime(v, _) => {
                 idx.sort_unstable_by(|&a, &b| cmp_dir(v[a].cmp(&v[b])))
             }
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-                if ascending != self.order.increasing {
+                if asc != self.order.increasing {
                     idx.reverse();
                 }
             }
         }
-        Ok(idx_buf.into_parts().0)
+        Ok(idx_buf)
     }
 
-    /// Materialize the labels as a [`Column`] (for `reset_index`).
-    #[doc(hidden)] pub fn to_column(&self) -> Result<Column> {
-        self.to_column_in_budget(&mut crate::MemoryBudget::unbounded())
-    }
-
-    pub(crate) fn to_column_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
+    /// Materialize the labels as a [`Column`] (for `reset_index`), admitted against `budget`.
+    #[doc(hidden)]
+    pub fn to_column_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let labels = self.range_labels().expect("range index labels");
@@ -753,7 +800,17 @@ impl Index {
     /// # Errors: returns `Value`/`DType`/`Overflow`/`Memory` if `other` violates kind, timezone, ordering, or uniqueness rules.
     pub fn extend(&mut self, other: &Index) -> Result<()> {
         let plan = self.plan_append(other, AppendMode::Extend)?;
-        let prepared = self.prepare_append(&plan)?;
+        let mut budget = MemoryBudget::tracked();
+        let mut scope = budget.scope();
+        let mut sink = scope.sink(self.growth_role());
+        let mut staged = self.growth_needs_staging(&plan)?.then(|| self.clone());
+        let candidate = staged.as_mut().unwrap_or(&mut *self);
+        let prepared = candidate.prepare_append_in(&plan, &mut sink)?;
+        if let Some(staged) = staged {
+            *self = staged;
+        }
+        drop(sink);
+        scope.commit();
         self.commit_append(plan, prepared);
         Ok(())
     }
@@ -785,14 +842,13 @@ impl Index {
         let name = match &self.name {
             Some(name) => {
                 let mut name_sink = loc_sink.with_role("index name");
-                let mut s = name_sink.string(name.len())?;
-                s.try_push_str(name, &mut name_sink)?;
-                Some(s.into_parts().0)
+                let mut s = name_sink.string(name.as_str().len())?;
+                s.try_push_str(name.as_str(), &mut name_sink)?;
+                Some(IndexName::Admitted(name_sink.arc(s.into_parts())?))
             }
             None => None,
         };
-        let index = Self::from_validated(name, labels);
-        index.admit_storage_in(loc_sink.scope_mut())?;
+        let index = Self::from_validated_name(name, labels);
         Ok(index)
     }
 
@@ -805,6 +861,7 @@ impl Index {
             let mut sink = scope.sink("tz_localize index");
             self.tz_localize_in(tz, &mut sink)?
         };
+        index.admit_storage_in(&mut scope)?;
         scope.commit();
         Ok(index)
     }
@@ -850,127 +907,6 @@ impl Index {
     #[doc(hidden)] pub fn position_of(&self, label: &Label) -> Option<usize> {
         self.position_in(label, 0..self.len())
     }
-
-    /// `[start, end)` positions of the inclusive label slice `[lo, hi]` (pandas
-    /// `.loc[lo:hi]`); either bound may be `None` for open-ended. Numeric labels
-    /// compare by value, string labels by code point.
-    ///
-    /// The search follows the index's [`LabelOrder`] (pandas `slice_locs`):
-    /// - non-decreasing labels: the rows with `lo <= label <= hi` (a bound need not
-    ///   be a label of the index);
-    /// - otherwise non-increasing labels: the rows with `lo >= label >= hi`;
-    /// - neither (int / str labels need only be unique): each bound is located by
-    ///   the position of its one equal label, and the slice runs between the two.
-    ///   A bound that is not a label, or that labels several rows, is a
-    ///   [`VolasError::Key`] — an ordered comparison would select rows outside the
-    ///   requested labels.
-    ///
-    /// A bound of the other label kind (a string against a numeric index, or the
-    /// reverse) is a [`VolasError::DType`].
-    #[doc(hidden)] pub fn label_slice(
-        &self,
-        lo: Option<&SliceBound>,
-        hi: Option<&SliceBound>,
-    ) -> Result<(usize, usize)> {
-        match &self.kind {
-            IndexKind::Range { start: first, len } => {
-                let (lo, hi) = (i64_bound(lo, "a range")?, i64_bound(hi, "a range")?);
-                // the labels are first..first + len, at positions 0..len
-                let clamp = |x: i128| (x - *first as i128).clamp(0, *len as i128) as usize;
-                let start = lo.map_or(0, |l| clamp(l as i128));
-                let end = hi.map_or(*len, |h| clamp(h as i128 + 1));
-                Ok((start, end.max(start)))
-            }
-            IndexKind::IntRange(labels) => {
-                let (lo, hi) = (i64_bound(lo, "an int64")?, i64_bound(hi, "an int64")?);
-                Ok(labels.bounds(lo, hi))
-            }
-            IndexKind::Int64(v) => {
-                let (lo, hi) = (i64_bound(lo, "an int64")?, i64_bound(hi, "an int64")?);
-                slice_bounds(v.as_slice(), self.order, lo.as_ref(), hi.as_ref(), |x| {
-                    x.to_string()
-                })
-            }
-            IndexKind::Datetime(v, _) => {
-                let (lo, hi) = (i64_bound(lo, "a datetime")?, i64_bound(hi, "a datetime")?);
-                Ok(increasing_bounds(v.as_slice(), lo.as_ref(), hi.as_ref()))
-            }
-            IndexKind::Str(v) => {
-                let (lo, hi) = (str_bound(lo)?, str_bound(hi)?);
-                slice_bounds(&v.cells(), self.order, lo, hi, |x| format!("'{x}'"))
-            }
-        }
-    }
-}
-
-/// A numeric slice bound: an integer / datetime label, or `None` (open-ended).
-/// A string label against the numeric index of `kind` is a `DType` error.
-fn i64_bound(bound: Option<&SliceBound>, kind: &str) -> Result<Option<i64>> {
-    match bound.map(|b| &b.label) {
-        None => Ok(None),
-        Some(Label::I64(x)) => Ok(Some(*x)),
-        Some(Label::Str(s)) => Err(VolasError::DType(format!(
-            "cannot do slice indexing on {kind} index with these indexers [{s}] of type str"
-        ))),
-    }
-}
-
-/// A string slice bound, or `None` (open-ended). An integer / datetime label
-/// against a string index is a `DType` error.
-fn str_bound(bound: Option<&SliceBound>) -> Result<Option<&str>> {
-    match bound.map(|b| &b.label) {
-        None => Ok(None),
-        Some(Label::Str(s)) => Ok(Some(s.as_str())),
-        Some(Label::I64(x)) => Err(VolasError::DType(format!(
-            "cannot do slice indexing on a string index with these indexers [{x}] of type int"
-        ))),
-    }
-}
-
-/// Search present increasing labels; datetime construction already proves this
-/// order, while the generic integer/string search selects it from its fact.
-fn increasing_bounds<R: LabelRun + ?Sized>(labels: &R, lo: Option<&R::Label>, hi: Option<&R::Label>) -> (usize, usize) {
-    let start = lo.map_or(0, |lo| labels.partition_point(|x| x < lo));
-    let end = hi.map_or(labels.count(), |hi| labels.partition_point(|x| x <= hi));
-    (start, end.max(start))
-}
-
-/// The `[start, end)` positions of the inclusive slice `[lo, hi]` over `labels`
-/// whose monotonicity is `order` (the rule of [`Index::label_slice`]). An ordered
-/// index is binary-searched; an unordered one locates each bound exactly.
-/// `render` spells a label in a `Key` error.
-fn slice_bounds<R: LabelRun + ?Sized>(
-    labels: &R,
-    order: LabelOrder,
-    lo: Option<&R::Label>,
-    hi: Option<&R::Label>,
-    render: impl Fn(&R::Label) -> String,
-) -> Result<(usize, usize)> {
-    let n = labels.count();
-    let (start, end) = if order.increasing {
-        return Ok(increasing_bounds(labels, lo, hi));
-    } else if order.decreasing {
-        (
-            lo.map_or(0, |lo| labels.partition_point(|x| x > lo)),
-            hi.map_or(n, |hi| labels.partition_point(|x| x >= hi)),
-        )
-    } else {
-        let exact = |bound: &R::Label, side: &str| -> Result<usize> {
-            match labels.position(bound) {
-                Some(p) => Ok(p),
-                None => Err(VolasError::Key(format!(
-                    "Cannot get {side} slice bound for non-monotonic index with a missing \
-                     label {}. Either sort the index or specify an existing label.",
-                    render(bound)
-                ))),
-            }
-        };
-        (
-            lo.map_or(Ok(0), |lo| exact(lo, "left"))?,
-            hi.map_or(Ok(n), |hi| exact(hi, "right").map(|p| p + 1))?,
-        )
-    };
-    Ok((start, end.max(start)))
 }
 
 #[cfg(test)] mod tests_order;

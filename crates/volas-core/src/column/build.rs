@@ -5,42 +5,44 @@
 use super::*;
 
 impl Column {
-    /// Broadcast the first cell, retaining its exact dtype and missingness.
+    /// Broadcast the first cell, retaining its exact dtype and missingness,
+    /// funding all output allocations from `sink`.
     #[doc(hidden)]
-    pub fn repeat_first(&self, count: usize) -> Result<Column> {
-        crate::admit_rows(count)?;
+    pub fn repeat_first_in(&self, len: usize, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self> {
+        crate::admit_rows(len)?;
         if self.is_empty() {
             return Err(VolasError::Index("cannot repeat a cell from an empty column".into()));
         }
         if !self.is_valid(0) {
-            return Column::na_of(self.dtype(), count);
+            return Column::na_of_in(self.dtype(), len, sink);
         }
-        let mut budget = MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("broadcast values");
-        macro_rules! values {
-            ($buf:ident) => {{
-                let mut out = sink.vec(count)?;
-                for _ in 0..count {
-                    out.try_push($buf[0], &mut sink)?;
-                }
-                out.into_parts().0
+        let mut val_sink = sink.with_role("broadcast values");
+        macro_rules! repeat_buf {
+            ($buf:ident, $ctor:expr) => {{
+                let mut out = val_sink.vec(len)?;
+                out.resize_within_capacity(len, $buf[0]);
+                let buf = val_sink.buffer(out)?;
+                $ctor(buf)
             }};
         }
         let col = match &self.data {
-            ColumnValues::F64(v) => Column::f64(values!(v)),
-            ColumnValues::F32(v) => Column::f32(values!(v)),
-            ColumnValues::Datetime(v) => Column::datetime(values!(v))?,
-            ColumnValues::I64(v) => Column::i64(values!(v)),
-            ColumnValues::I32(v) => Column::i32(values!(v)),
-            ColumnValues::Bool(v) => Column::bool(values!(v)),
+            ColumnValues::F64(v) => repeat_buf!(v, |b| Ok(Column { data: ColumnValues::F64(b), validity: Validity::dense() })),
+            ColumnValues::F32(v) => repeat_buf!(v, |b| Ok(Column { data: ColumnValues::F32(b), validity: Validity::dense() })),
+            ColumnValues::Datetime(v) => repeat_buf!(v, |b| Column::from_datetime_buffer(b, Validity::dense())),
+            ColumnValues::I64(v) => repeat_buf!(v, |b| Ok(Column { data: ColumnValues::I64(b), validity: Validity::dense() })),
+            ColumnValues::I32(v) => repeat_buf!(v, |b| Ok(Column { data: ColumnValues::I32(b), validity: Validity::dense() })),
+            ColumnValues::Bool(v) => repeat_buf!(v, |b| Ok(Column { data: ColumnValues::Bool(b), validity: Validity::dense() })),
             ColumnValues::Str(v) => {
-                let values = StrBuffer::repeat(v.get(0), count)?;
-                Column { data: ColumnValues::Str(values), validity: Validity::dense() }
+                let cell = v.get(0);
+                let payload = cell
+                    .len()
+                    .checked_mul(len)
+                    .ok_or_else(|| crate::materialization::capacity_overflow("string bytes"))?;
+                let values = StrBuffer::build_in(len, payload, (0..len).map(|_| Ok(cell)), &mut val_sink)?;
+                Ok(Column { data: ColumnValues::Str(values), validity: Validity::dense() })
             }
-        };
-        drop(sink);
-        scope.commit();
+        }?;
+        drop(val_sink);
         Ok(col)
     }
 
@@ -122,41 +124,60 @@ impl Column {
     }
 
     pub(super) fn try_i64_from_options(cells: impl IntoIterator<Item = Option<i64>>) -> Result<Column> {
-        let (values, validity) = try_split_options(cells, 0)?;
+        let (values, validity) = try_split_options_in(cells, 0, &mut MemoryBudget::tracked())?;
         Ok(Column::i64_masked(values, validity))
     }
 
     pub(super) fn try_bool_from_options(cells: impl IntoIterator<Item = Option<bool>>) -> Result<Column> {
-        let (values, validity) = try_split_options(cells, false)?;
+        let (values, validity) = try_split_options_in(cells, false, &mut MemoryBudget::tracked())?;
         Ok(Column::bool_masked(values, validity))
     }
 
-    /// Build a `Str` column from optional cells (`None` is `volas.NA`).
-    pub fn str_from_options(cells: impl IntoIterator<Item = Option<String>>) -> Column {
-        let cells = cells.into_iter();
-        let mut builder = crate::StrBufferBuilder::with_capacity(cells.size_hint().0);
-        let mut budget = MemoryBudget::unbounded();
+    /// Build a `Str` column from optional cells (`None` is `volas.NA`), funded on `budget`.
+    #[doc(hidden)]
+    pub fn str_from_options_in_budget(
+        cells: impl IntoIterator<Item = Option<String>>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Column> {
         let mut scope = budget.scope();
-        let mut sink = scope.sink("column validity");
-        let mut valid = sink.vec::<bool>(cells.size_hint().0)
-            .expect("validity buffer for materialized values");
+        let out = {
+            let mut sink = scope.sink("string column");
+            Self::str_from_options_in(cells, &mut sink)?
+        };
+        scope.commit();
+        Ok(out)
+    }
+
+    /// Build a `Str` column from optional cells (`None` is `volas.NA`), funded from `sink`.
+    #[doc(hidden)]
+    pub fn str_from_options_in(
+        cells: impl IntoIterator<Item = Option<String>>,
+        sink: &mut crate::AllocSink<'_, '_>,
+    ) -> Result<Column> {
+        let cells = cells.into_iter();
+        let hint = cells.size_hint().0;
+        let mut offsets = sink.with_role("string offsets").vec::<i64>(hint.saturating_add(1))?;
+        offsets.try_push(0, &mut sink.with_role("string offsets"))?;
+        let mut data = sink.with_role("string bytes").vec::<u8>(0)?;
+        let mut flags = sink.with_role("column validity").vec::<bool>(hint)?;
         for cell in cells {
             match cell {
                 Some(s) => {
-                    valid.try_push(true, &mut sink).expect("validity buffer for materialized values");
-                    builder.push(&s);
+                    flags.try_push(true, &mut sink.with_role("column validity"))?;
+                    data.try_extend_from_slice(s.as_bytes(), &mut sink.with_role("string bytes"))?;
                 }
                 None => {
-                    valid.try_push(false, &mut sink).expect("validity buffer for materialized values");
-                    builder.push("");
+                    flags.try_push(false, &mut sink.with_role("column validity"))?;
                 }
             }
+            let off = i64::try_from(data.len())
+                .map_err(|_| crate::materialization::capacity_overflow("string offsets"))?;
+            offsets.try_push(off, &mut sink.with_role("string offsets"))?;
         }
-        drop(sink);
-        scope.commit();
-        let valid = valid.into_parts().0;
-        let validity = Validity::from_valid_iter(valid.len(), valid).expect("validity bitmap for materialized values");
-        Column { data: ColumnValues::Str(builder.finish()), validity }
+        let validity = Validity::from_flags_in(flags.as_slice().iter().copied(), false, sink)?;
+        drop(flags);
+        let strbuf = StrBuffer::from_admitted_parts_in(offsets, data, sink)?;
+        Ok(Column { data: ColumnValues::Str(strbuf), validity })
     }
 
     /// This column with every cell where `missing[i]` holds made missing, in the
@@ -247,77 +268,97 @@ impl Column {
     /// # Errors
     ///
     /// Returns [`VolasError::Overflow`] if the column layout cannot be represented
-    /// or [`VolasError::Memory`] if it exceeds host physical memory.
-    pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
-        Self::na_of_in_budget(dtype, len, &mut crate::MemoryBudget::unbounded())
-    }
-
-    pub(crate) fn na_of_in_budget(dtype: DType, len: usize, budget: &mut MemoryBudget) -> Result<Column> {
-        use crate::materialization::{buffer_bytes, capacity_overflow, utf8_buffer_bytes};
-        let value_bytes = match dtype {
-            DType::Utf8 => len.checked_add(1).and_then(|n| n.checked_mul(8)),
-            DType::F64 | DType::I64 | DType::Datetime => len.checked_mul(8),
-            DType::F32 | DType::I32 => len.checked_mul(4),
-            DType::Bool => Some(len),
-        }
-        .ok_or_else(|| capacity_overflow("missing column values"))?;
-        let val_words_bytes = crate::validity::words_for(len)
-            .checked_mul(8)
-            .ok_or_else(|| capacity_overflow("missing column values"))?;
-        value_bytes
-            .checked_add(val_words_bytes)
-            .ok_or_else(|| capacity_overflow("missing column values"))?;
-        let peak = match dtype {
-            DType::Utf8 => utf8_buffer_bytes(len, 0),
-            DType::F64 => buffer_bytes::<f64>(len),
-            DType::F32 => buffer_bytes::<f32>(len),
-            DType::I64 | DType::Datetime => buffer_bytes::<i64>(len),
-            DType::I32 => buffer_bytes::<i32>(len),
-            DType::Bool => buffer_bytes::<bool>(len),
-        };
+    /// An all-missing column of `dtype` with `len` rows, admitted against `budget`.
+    #[doc(hidden)]
+    pub fn na_of_in_budget(dtype: DType, len: usize, budget: &mut MemoryBudget) -> Result<Column> {
+        use crate::materialization::{AllocPlan, BufferLayout, Utf8BufferLayout};
+        let mut plan = AllocPlan::empty();
         let mut scope = budget.scope();
-        let mut sink = scope.pre_reserve("missing column values", len, peak)?;
-        let out = Self::na_of_in(dtype, len, &mut sink)?;
-        drop(sink);
+        let col = match dtype {
+            DType::F64 => {
+                let tok = plan.output(BufferLayout::<f64>::new(len))?;
+                let funded = plan.fund(&mut scope, "missing column values", len)?;
+                let mut b = funded.alloc(tok)?;
+                b.resize(len, 0.0);
+                Column { data: ColumnValues::F64(b.finish()?), validity: Validity::missing_prefix(len, len) }
+            }
+            DType::F32 => {
+                let tok = plan.output(BufferLayout::<f32>::new(len))?;
+                let funded = plan.fund(&mut scope, "missing column values", len)?;
+                let mut b = funded.alloc(tok)?;
+                b.resize(len, 0.0);
+                Column { data: ColumnValues::F32(b.finish()?), validity: Validity::missing_prefix(len, len) }
+            }
+            DType::I64 => {
+                let tok = plan.output(BufferLayout::<i64>::new(len))?;
+                let funded = plan.fund(&mut scope, "missing column values", len)?;
+                let mut b = funded.alloc(tok)?;
+                b.resize(len, 0);
+                Column { data: ColumnValues::I64(b.finish()?), validity: Validity::missing_prefix(len, len) }
+            }
+            DType::I32 => {
+                let tok = plan.output(BufferLayout::<i32>::new(len))?;
+                let funded = plan.fund(&mut scope, "missing column values", len)?;
+                let mut b = funded.alloc(tok)?;
+                b.resize(len, 0);
+                Column { data: ColumnValues::I32(b.finish()?), validity: Validity::missing_prefix(len, len) }
+            }
+            DType::Bool => {
+                let tok = plan.output(BufferLayout::<bool>::new(len))?;
+                let funded = plan.fund(&mut scope, "missing column values", len)?;
+                let mut b = funded.alloc(tok)?;
+                b.resize(len, false);
+                Column { data: ColumnValues::Bool(b.finish()?), validity: Validity::missing_prefix(len, len) }
+            }
+            DType::Datetime => {
+                let tok = plan.output(BufferLayout::<i64>::new(len))?;
+                let funded = plan.fund(&mut scope, "missing column values", len)?;
+                let mut b = funded.alloc(tok)?;
+                b.resize(len, 0);
+                Column { data: ColumnValues::Datetime(b.finish()?), validity: Validity::missing_prefix(len, len) }
+            }
+            DType::Utf8 => {
+                let tok = plan.output(Utf8BufferLayout::new(len, 0))?;
+                let funded = plan.fund(&mut scope, "missing column values", len)?;
+                let mut b = funded.alloc(tok)?;
+                for _ in 0..len {
+                    b.push_empty()?;
+                }
+                Column { data: ColumnValues::Str(b.finish()?), validity: Validity::missing_prefix(len, len) }
+            }
+        };
         scope.commit();
-        Ok(out)
+        Ok(col)
     }
 
-    pub(crate) fn na_of_in(
+    #[doc(hidden)]
+    pub fn na_of_in(
         dtype: DType,
         len: usize,
         sink: &mut crate::AllocSink<'_, '_>,
     ) -> Result<Column> {
+        use crate::materialization::{AllocLayout as _, BufferLayout, Utf8BufferLayout};
         let mut val_sink = sink.with_role("missing column values");
         macro_rules! fill {
-            ($value:expr) => {{
-                let mut values = val_sink.vec(len)?;
-                values.resize_within_capacity(len, $value);
-                val_sink.buffer(values)?
+            ($ty:ty, $value:expr) => {{
+                let mut builder = BufferLayout::<$ty>::new(len).allocate(&mut val_sink)?;
+                builder.resize(len, $value);
+                builder.finish()?
             }};
         }
         let data = match dtype {
-            DType::F64 => ColumnValues::F64(fill!(0.0f64)),
-            DType::F32 => ColumnValues::F32(fill!(0.0f32)),
-            DType::I64 => ColumnValues::I64(fill!(0i64)),
-            DType::I32 => ColumnValues::I32(fill!(0i32)),
-            DType::Bool => ColumnValues::Bool(fill!(false)),
-            DType::Datetime => ColumnValues::Datetime(fill!(0i64)),
+            DType::F64 => ColumnValues::F64(fill!(f64, 0.0f64)),
+            DType::F32 => ColumnValues::F32(fill!(f32, 0.0f32)),
+            DType::I64 => ColumnValues::I64(fill!(i64, 0i64)),
+            DType::I32 => ColumnValues::I32(fill!(i32, 0i32)),
+            DType::Bool => ColumnValues::Bool(fill!(bool, false)),
+            DType::Datetime => ColumnValues::Datetime(fill!(i64, 0i64)),
             DType::Utf8 => {
-                let off_cap = len
-                    .checked_add(1)
-                    .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
-                let mut off_sink = val_sink.with_role("string offsets");
-                let mut offsets = off_sink.vec::<i64>(off_cap)?;
-                offsets.resize_within_capacity(off_cap, 0);
-                let offsets_buf = off_sink.buffer(offsets)?;
-                drop(off_sink);
-                let data = val_sink.vec::<u8>(0)?;
-                let data_buf = val_sink.buffer(data)?;
-                drop(val_sink);
-                let validity = Validity::missing_prefix(len, len);
-                let strbuf = StrBuffer::try_from_buffers(offsets_buf, data_buf, &validity)?;
-                return Ok(Column { data: ColumnValues::Str(strbuf), validity });
+                let mut builder = Utf8BufferLayout::new(len, 0).allocate(&mut val_sink)?;
+                for _ in 0..len {
+                    builder.push_empty()?;
+                }
+                ColumnValues::Str(builder.finish()?)
             }
         };
         drop(val_sink);
@@ -328,13 +369,16 @@ impl Column {
 
 /// Split optional cells into values (`placeholder` under a `None`) and the validity
 /// they imply — the two always have the same length.
-fn try_split_options<T>(cells: impl IntoIterator<Item = Option<T>>, placeholder: T) -> Result<(Vec<T>, Validity)>
+fn try_split_options_in<T>(
+    cells: impl IntoIterator<Item = Option<T>>,
+    placeholder: T,
+    budget: &mut MemoryBudget,
+) -> Result<(Vec<T>, Validity)>
 where
     T: Clone,
 {
     let cells = cells.into_iter();
     let rows = cells.size_hint().0;
-    let mut budget = MemoryBudget::unbounded();
     let mut scope = budget.scope();
     let mut sink = scope.sink("column values");
     let mut values = sink.vec::<T>(rows)?;

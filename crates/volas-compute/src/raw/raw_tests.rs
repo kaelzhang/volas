@@ -41,7 +41,7 @@ pub(super) fn ttm_squeeze_momentum_f64(
             &volas_core::Column::f64(c.to_vec()),
             n, origin,
             crate::IndicatorOptions::default(),
-            &mut volas_core::MemoryBudget::unbounded(),
+            &mut volas_core::MemoryBudget::tracked(),
         )
         .unwrap(),
     )

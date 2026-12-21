@@ -95,7 +95,7 @@ fn export_allocations_return_memory_error_when_allocator_refuses() {
         let col = Column::f64(vec![1.0; n]);
         let mut build = masked_plan(py, std::slice::from_ref(&col), n, false)
             .unwrap()
-            .admit("test masked")
+            .admit_in("test masked", &volas_core::MemoryBudget::tracked())
             .unwrap();
         let (res, fired) = crate::entry_budget::refuse_next_layout(
             n * size_of::<f64>(),
@@ -113,7 +113,7 @@ fn export_allocations_return_memory_error_when_allocator_refuses() {
         let (res, fired) = crate::entry_budget::refuse_next_layout(
             n * size_of::<i64>(),
             align_of::<i64>(),
-            || crate::convert::index_values(py, &dt_index),
+            || crate::convert::index_values_in(py, &dt_index, &volas_core::MemoryBudget::tracked()),
         );
         assert!(fired, "expected datetime index copy to hit refusal");
         assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));

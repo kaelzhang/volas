@@ -32,7 +32,7 @@ fn large_stochrsi_k_fits_the_output_and_one_suffix() {
     let period = 13;
     let cap = minimal_cap(|b| prod::stochrsi_from_rsi(&rc, period, opt, b));
     let actual = values(prod::stochrsi_from_rsi(&rc, period, opt, &mut MemoryBudget::with_cap(cap)).unwrap());
-    let expected = values(prod::stochrsi_from_rsi(&rc, period, opt, &mut MemoryBudget::unbounded()).unwrap());
+    let expected = values(prod::stochrsi_from_rsi(&rc, period, opt, &mut MemoryBudget::tracked()).unwrap());
     assert_bits(&actual, &expected);
     assert_eq!(actual.len(), 256);
     assert!(actual[..period].iter().all(|value| value.is_nan()));
@@ -50,7 +50,7 @@ fn stochrsi_k_empty_and_short_windows_keep_their_values() {
     let all_missing = [f64::NAN; 16];
     let opt = prop_options();
     assert!(matches!(
-        prod::stochrsi_from_rsi(&col(&clean), 0, opt, &mut MemoryBudget::unbounded()),
+        prod::stochrsi_from_rsi(&col(&clean), 0, opt, &mut MemoryBudget::tracked()),
         Err(VolasError::Value(_)),
     ));
     for (rsi, period, last) in [
@@ -61,7 +61,7 @@ fn stochrsi_k_empty_and_short_windows_keep_their_values() {
         let rc = col(rsi);
         let cap = minimal_cap(|b| prod::stochrsi_from_rsi(&rc, period, opt, b));
         let actual = values(prod::stochrsi_from_rsi(&rc, period, opt, &mut MemoryBudget::with_cap(cap)).unwrap());
-        let expected = values(prod::stochrsi_from_rsi(&rc, period, opt, &mut MemoryBudget::unbounded()).unwrap());
+        let expected = values(prod::stochrsi_from_rsi(&rc, period, opt, &mut MemoryBudget::tracked()).unwrap());
         assert_bits(&actual, &expected);
         assert!(actual[..rsi.len() - 1].iter().all(|value| value.is_nan()));
         assert_eq!(actual.last().unwrap().to_bits(), last.to_bits());

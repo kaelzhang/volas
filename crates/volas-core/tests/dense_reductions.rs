@@ -13,7 +13,7 @@ fn reduce_dense(col: &Column, op: Reduction) -> volas_core::Result<Scalar> {
             min_count: 0,
             ..ReductionOptions::default()
         },
-        &mut MemoryBudget::unbounded(),
+        &mut MemoryBudget::tracked(),
     )
 }
 

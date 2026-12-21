@@ -1,17 +1,25 @@
 //! Observation-clock execution for statistic windows.
 
+use super::execute::missing_prefix_validity_inline;
 use super::{
     Column, DType, MemoryBudget, NanPolicy, Result, VolasError, WindowMetric, WindowRequest,
 };
-use crate::buf::{f64_column_from_admitted, missing_prefix_validity};
 use crate::missing::{classify_row, scatter_f64_column, KernelRow};
 use crate::{Clock, IndicatorOptions};
-use volas_core::materialization::{buffer_bytes, vec_bytes};
-use volas_core::{Buffer, Validity};
+use volas_core::materialization::{AllocPlan, BufferLayout, LayoutToken, VecLayout};
+use volas_core::Validity;
 
 struct ObservationPlanSummary {
     count: usize,
     compact_dtype: DType,
+}
+
+#[derive(Clone, Copy)]
+enum CompactBufferToken {
+    I64(LayoutToken<BufferLayout<i64>>),
+    I32(LayoutToken<BufferLayout<i32>>),
+    F32(LayoutToken<BufferLayout<f32>>),
+    F64(LayoutToken<BufferLayout<f64>>),
 }
 
 impl WindowRequest {
@@ -129,84 +137,104 @@ impl WindowRequest {
         self.validate_operand_shapes(source, other)?;
         self.require_observation_trailing(other.is_some())?;
         let role = "windowed column bytes";
-        {
-            let mut scope = budget.scope();
-            let _floor = scope.pre_reserve(
-                role,
-                source.len(),
-                super::WindowPlan::admission_floor(self, source, None),
-            )?;
-        }
-        let Some(summary) = self.prepare_observation_trailing(source, other, origin)? else {
-            return self.run_from(source, other, origin, budget);
-        };
         let n = source.len();
+        let ledger = budget.ledger();
+        let floor_plan = super::WindowPlan::admission_floor_plan(self, source, None)?;
+        let mut scope = budget.scope();
+        let floor_funded = floor_plan.fund(&mut scope, role, n)?;
+        let Some(summary) = self.prepare_observation_trailing(source, other, origin)? else {
+            drop(floor_funded);
+            let output = self.run_in_scope(source, other, origin, &mut scope)?;
+            scope.commit();
+            return Ok(output);
+        };
         let count = summary.count;
         if count == 0 {
-            let mut scope = budget.scope();
-            let mut sink = scope.pre_reserve(role, n, buffer_bytes::<f64>(n))?;
-            let mut values = sink.vec(n)?;
-            for _ in 0..n {
-                values.try_push(0.0, &mut sink)?;
-            }
-            let validity = missing_prefix_validity(n, n, &sink)?;
-            let out = f64_column_from_admitted(values, validity, &mut sink)?;
-            drop(sink);
+            let mut zero_plan = AllocPlan::empty();
+            let out_token = zero_plan.output(BufferLayout::<f64>::new(n))?;
+            let out = if zero_plan.peak_bytes() <= floor_plan.peak_bytes() {
+                let mut values = floor_funded.alloc(out_token)?;
+                values.resize(n, 0.0);
+                let validity = missing_prefix_validity_inline(n, n);
+                drop(floor_funded);
+                Column::from_f64_buffer(values.finish()?, validity)?
+            } else {
+                drop(floor_funded);
+                let funded = zero_plan.fund(&mut scope, role, n)?;
+                let mut values = funded.alloc(out_token)?;
+                values.resize(n, 0.0);
+                let validity = missing_prefix_validity_inline(n, n);
+                drop(funded);
+                Column::from_f64_buffer(values.finish()?, validity)?
+            };
             scope.commit();
             return Ok(out);
         }
         let policy = self.effective_nan_policy();
         let is_gap = |row: usize| classify_row(&[source], row, policy) == KernelRow::Gap;
-        let compact_col_bytes = match summary.compact_dtype {
-            DType::I64 => buffer_bytes::<i64>(count),
-            DType::I32 => buffer_bytes::<i32>(count),
-            DType::F32 => buffer_bytes::<f32>(count),
-            _ => buffer_bytes::<f64>(count),
+        let mut stage_plan = AllocPlan::empty();
+        let positions_token = stage_plan.output(VecLayout::<usize>::new(count))?;
+        let compact_token = match summary.compact_dtype {
+            DType::I64 => CompactBufferToken::I64(stage_plan.output(BufferLayout::<i64>::new(count))?),
+            DType::I32 => CompactBufferToken::I32(stage_plan.output(BufferLayout::<i32>::new(count))?),
+            DType::F32 => CompactBufferToken::F32(stage_plan.output(BufferLayout::<f32>::new(count))?),
+            _ => CompactBufferToken::F64(stage_plan.output(BufferLayout::<f64>::new(count))?),
         };
-        let stage_peak = vec_bytes::<usize>(count)
-            .saturating_add(compact_col_bytes)
-            .max(buffer_bytes::<f64>(n));
-        let mut scope = budget.scope();
+        let mut aux_budget = ledger.open_budget();
+        let mut aux_scope = aux_budget.scope();
+        let mut aux_sink = aux_scope.sink(role);
         let (positions, compact_col) = {
-            let mut sink = scope.pre_reserve(role, n, stage_peak)?;
-            let mut positions = sink.vec::<usize>(count)?;
-            for row in 0..n {
-                if !is_gap(row) {
-                    positions.try_push(row, &mut sink)?;
-                }
-            }
-            let compact_col = match summary.compact_dtype {
-                DType::I64 => {
-                    let values = source.as_i64().expect("I64 column");
-                    let mut compact_vals = sink.vec::<i64>(count)?;
-                    for &row in positions.as_slice() {
-                        compact_vals.try_push(values[row], &mut sink)?;
+            let build_stage = |funded: &volas_core::materialization::FundedPlan<'_, '_>,
+                               aux_sink: &mut volas_core::materialization::AllocSink<'_, '_>|
+             -> Result<_> {
+                let mut positions = funded.alloc(positions_token)?;
+                for row in 0..n {
+                    if !is_gap(row) {
+                        positions.try_push(row, aux_sink)?;
                     }
-                    Column::from_i64_buffer(Buffer::from_admitted(compact_vals, &mut sink)?, Validity::dense())?
                 }
-                DType::I32 => {
-                    let mut compact_vals = sink.vec::<i32>(count)?;
-                    for &row in positions.as_slice() {
-                        compact_vals.try_push(source.get_f64(row) as i32, &mut sink)?;
+                let compact_col = match compact_token {
+                    CompactBufferToken::I64(tok) => {
+                        let values = source.as_i64().expect("I64 column");
+                        let mut compact_vals = funded.alloc(tok)?;
+                        for &row in positions.as_slice() {
+                            compact_vals.push(values[row]);
+                        }
+                        Column::from_i64_buffer(compact_vals.finish()?, Validity::dense())?
                     }
-                    Column::from_i32_buffer(Buffer::from_admitted(compact_vals, &mut sink)?, Validity::dense())?
-                }
-                DType::F32 => {
-                    let mut compact_vals = sink.vec::<f32>(count)?;
-                    for &row in positions.as_slice() {
-                        compact_vals.try_push(source.get_f64(row) as f32, &mut sink)?;
+                    CompactBufferToken::I32(tok) => {
+                        let mut compact_vals = funded.alloc(tok)?;
+                        for &row in positions.as_slice() {
+                            compact_vals.push(source.get_f64(row) as i32);
+                        }
+                        Column::from_i32_buffer(compact_vals.finish()?, Validity::dense())?
                     }
-                    Column::from_f32_buffer(Buffer::from_admitted(compact_vals, &mut sink)?, Validity::dense())?
-                }
-                _ => {
-                    let mut compact_vals = sink.vec::<f64>(count)?;
-                    for &row in positions.as_slice() {
-                        compact_vals.try_push(source.get_f64(row), &mut sink)?;
+                    CompactBufferToken::F32(tok) => {
+                        let mut compact_vals = funded.alloc(tok)?;
+                        for &row in positions.as_slice() {
+                            compact_vals.push(source.get_f64(row) as f32);
+                        }
+                        Column::from_f32_buffer(compact_vals.finish()?, Validity::dense())?
                     }
-                    f64_column_from_admitted(compact_vals, Validity::dense(), &mut sink)?
-                }
+                    CompactBufferToken::F64(tok) => {
+                        let mut compact_vals = funded.alloc(tok)?;
+                        for &row in positions.as_slice() {
+                            compact_vals.push(source.get_f64(row));
+                        }
+                        Column::from_f64_buffer(compact_vals.finish()?, Validity::dense())?
+                    }
+                };
+                Ok((positions, compact_col))
             };
-            (positions, compact_col)
+            if stage_plan.peak_bytes() <= floor_plan.peak_bytes() {
+                let staged = build_stage(&floor_funded, &mut aux_sink)?;
+                drop(floor_funded);
+                staged
+            } else {
+                drop(floor_funded);
+                let funded = stage_plan.fund(&mut scope, role, n)?;
+                build_stage(&funded, &mut aux_sink)?
+            }
         };
         let compact_out = {
             let mut run_scope = scope.nested_scope();

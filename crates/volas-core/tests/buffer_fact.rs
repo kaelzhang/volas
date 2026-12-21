@@ -120,7 +120,7 @@ fn frame_growth_from_immutable_range_tracks_appended_nan() {
     let mut frame = DataFrame::new(vec!["x".into()], vec![Column::from_f64_buffer(values, volas_core::Validity::dense()).unwrap()], None).unwrap();
     let src = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
     assert_eq!(frame.columns()[0].known_has_nan(), None);
-    frame.append(&src).unwrap();
+    frame.append_in_window(&src, 0, 0, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert_eq!(frame.columns()[0].known_has_nan(), Some(true));
     assert_eq!(frame.columns()[0].known_has_nonfinite(), Some(true));
     assert_eq!(owner.as_slice(), &[0., 1., 2.]);

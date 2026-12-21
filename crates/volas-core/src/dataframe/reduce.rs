@@ -17,13 +17,16 @@ use crate::validity::Validity;
 
 use super::DataFrame;
 
-fn str_index_in_budget(names: &[String], scope: &mut BudgetScope<'_>) -> Result<Index> {
-    let payload_bytes: u128 = names.iter().map(|s| s.len() as u128).sum();
+fn str_index_in_budget<'a>(
+    names: impl ExactSizeIterator<Item = &'a str> + Clone,
+    scope: &mut BudgetScope<'_>,
+) -> Result<Index> {
+    let payload_bytes: u128 = names.clone().map(|s| s.len() as u128).sum();
     let data_len = usize::try_from(payload_bytes)
         .map_err(|_| crate::materialization::capacity_overflow("index string bytes"))?;
     let strbuf = {
         let mut sink = scope.sink("index string bytes");
-        StrBuffer::build_in(names.len(), data_len, names.iter().map(|s| Ok(s.as_str())), &mut sink)?
+        StrBuffer::build_in(names.len(), data_len, names.map(Ok), &mut sink)?
     };
     Index::new_in_budget(None, IndexKind::Str(strbuf), scope.budget_mut())
 }
@@ -81,7 +84,7 @@ impl DataFrame {
             values.push((value.dtype(), value));
         }
         let data = Column::from_scalars_in_budget(&values, scope.budget_mut())?;
-        let index = str_index_in_budget(&names, &mut scope)?;
+        let index = str_index_in_budget(names.iter().map(String::as_str), &mut scope)?;
         let series = Series::new(None, data, SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(series)
@@ -110,7 +113,7 @@ impl DataFrame {
             values.push((DType::Bool, value));
         }
         let data = Column::from_scalars_in_budget(&values, scope.budget_mut())?;
-        let index = str_index_in_budget(&names, &mut scope)?;
+        let index = str_index_in_budget(names.iter().map(String::as_str), &mut scope)?;
         let series = Series::new(None, data, SharedIndex::try_new(index)?)?;
         scope.commit();
         Ok(series)
@@ -145,7 +148,7 @@ impl DataFrame {
             .count();
         let (mut names, mut cols) = {
             let mut sink = scope.sink("describe columns");
-            let names = sink.vec::<String>(numeric_count)?;
+            let names = sink.vec::<crate::AdmittedString>(numeric_count)?;
             let cols = sink.vec::<Column>(numeric_count)?;
             (names, cols)
         };
@@ -155,16 +158,21 @@ impl DataFrame {
             .zip(self.columns())
             .filter(|(_, col)| col.require_numeric().is_ok())
         {
-            names.push_reserved(DataFrame::copy_name(name)?);
+            let owned = {
+                let mut sink = scope.sink("describe column name");
+                let mut s = sink.string(name.len())?;
+                s.try_push_str(name, &mut sink)?;
+                s
+            };
+            names.push_reserved(owned);
             cols.push_reserved(col.describe(options, scope.budget_mut())?);
         }
         let index = if cols.is_empty() {
             Index::new(None, IndexKind::Str(Vec::<String>::new().into()))?
         } else {
-            let labels: Vec<String> = DESCRIBE_LABELS.iter().map(|&s| s.to_owned()).collect();
-            str_index_in_budget(&labels, &mut scope)?
+            str_index_in_budget(DESCRIBE_LABELS.iter().copied(), &mut scope)?
         };
-        let frame = DataFrame::from_admitted_parts(names, cols, index, &mut scope)?;
+        let frame = DataFrame::from_admitted_parts_funded(names, cols, index, &mut scope)?;
         scope.commit();
         Ok(frame)
     }
@@ -268,7 +276,7 @@ impl DataFrame {
             }
         };
         drop(positions);
-        let index = str_index_in_budget(&self.names, &mut scope)?;
+        let index = str_index_in_budget(self.names.iter().map(String::as_str), &mut scope)?;
         let result = Series::new(None, labels, SharedIndex::try_new_in_budget(index, scope.budget_mut())?)?;
         scope.commit();
         Ok(result)
@@ -294,53 +302,70 @@ impl DataFrame {
                 name_bytes = name_bytes.saturating_add(name.len() as u128);
             }
         }
+        use crate::materialization::{AllocLayout as _, AllocPlan, BufferLayout, ExternalLayout, VecLayout};
         let mut scope = budget.scope();
         let peak = (width as u128)
-            .saturating_mul(crate::materialization::buffer_bytes::<f64>(width))
-            .saturating_add(crate::materialization::vec_bytes::<Column>(width))
-            .saturating_add(crate::materialization::vec_bytes::<Option<f64>>(width))
-            .saturating_add(crate::materialization::vec_bytes::<String>(width))
-            .saturating_add(crate::materialization::vec_bytes::<&Column>(width))
+            .saturating_mul(BufferLayout::<f64>::new(width).exact_bytes()?)
+            .saturating_add(VecLayout::<Column>::new(width).exact_bytes()?)
+            .saturating_add(VecLayout::<Option<f64>>::new(width).exact_bytes()?)
+            .saturating_add(VecLayout::<crate::AdmittedString>::new(width).exact_bytes()?)
+            .saturating_add(VecLayout::<&Column>::new(width).exact_bytes()?)
             .saturating_add(name_bytes);
-        let (names, columns) = {
-            let mut sink = scope.pre_reserve("pairwise output", width, peak)?;
-            let mut names = sink.vec::<String>(width)?;
+        {
+            let mut floor_plan = AllocPlan::empty();
+            floor_plan.output(ExternalLayout::new(width, peak))?;
+            let floor = floor_plan.fund(&mut scope, "pairwise output", width)?;
+            drop(floor);
+        }
+        let (names, sources) = {
+            let mut sink = scope.sink("pairwise output");
+            let mut names = sink.vec::<crate::AdmittedString>(width)?;
             let mut sources = sink.vec::<&Column>(width)?;
             for (name, col) in self.names.iter().zip(&self.columns) {
                 if col.require_numeric().is_ok() {
                     let mut owned = sink.string(name.len())?;
                     owned.try_push_str(name, &mut sink)?;
-                    names.push_reserved(owned.into_parts().0);
+                    names.push_reserved(owned);
                     sources.push_reserved(col);
                 }
             }
-            let mut columns = sink.vec::<Column>(width)?;
-            for right in sources.as_slice() {
-                let mut row_values = sink.vec::<Option<f64>>(width)?;
-                let mut has_nulls = false;
-                {
-                    let mut reduce_scope = sink.scope_mut().nested_scope();
-                    for left in sources.as_slice() {
-                        match left.reduce(operation, Some(*right), options, reduce_scope.budget_mut())? {
-                            Scalar::NA(_) => {
-                                row_values.push_reserved(None);
-                                has_nulls = true;
-                            }
-                            Scalar::F64(v) => row_values.push_reserved(Some(v)),
-                            other => {
-                                return Err(VolasError::DType(format!(
-                                    "unexpected pairwise reduction scalar: {other:?}"
-                                )));
-                            }
+            (names, sources)
+        };
+        let mut columns = {
+            let mut sink = scope.sink("pairwise output");
+            sink.vec::<Column>(width)?
+        };
+        for right in sources.as_slice() {
+            let mut row_values = {
+                let mut sink = scope.sink("pairwise output");
+                sink.vec::<Option<f64>>(width)?
+            };
+            let mut has_nulls = false;
+            {
+                let mut reduce_scope = scope.nested_scope();
+                for left in sources.as_slice() {
+                    match left.reduce(operation, Some(*right), options, reduce_scope.budget_mut())? {
+                        Scalar::NA(_) => {
+                            row_values.push_reserved(None);
+                            has_nulls = true;
+                        }
+                        Scalar::F64(v) => row_values.push_reserved(Some(v)),
+                        other => {
+                            return Err(VolasError::DType(format!(
+                                "unexpected pairwise reduction scalar: {other:?}"
+                            )));
                         }
                     }
                 }
+            }
+            let col = {
+                let mut sink = scope.sink("pairwise output");
                 let mut values = sink.vec::<f64>(width)?;
                 for v in row_values.as_slice() {
                     values.push_reserved(v.unwrap_or(0.0));
                 }
                 let validity = if has_nulls {
-                    let mut val_sink = sink.scope_mut().sink("pairwise validity");
+                    let mut val_sink = sink.with_role("pairwise validity");
                     Validity::from_flags_in(
                         row_values.as_slice().iter().map(Option::is_some),
                         false,
@@ -349,14 +374,14 @@ impl DataFrame {
                 } else {
                     Validity::dense()
                 };
-                sink.reclaim_scratch(row_values)?;
-                columns.push_reserved(Column::from_f64_buffer(sink.buffer(values)?, validity)?);
-            }
-            drop(sources);
-            (names, columns)
-        };
-        let index = str_index_in_budget(names.as_slice(), &mut scope)?;
-        let df = DataFrame::from_admitted_parts(names, columns, index, &mut scope)?;
+                drop(row_values);
+                Column::from_f64_buffer(sink.buffer(values)?, validity)?
+            };
+            columns.push_reserved(col);
+        }
+        drop(sources);
+        let index = str_index_in_budget(names.as_slice().iter().map(|s| s.as_str()), &mut scope)?;
+        let df = DataFrame::from_admitted_parts_funded(names, columns, index, &mut scope)?;
         scope.commit();
         Ok(df)
     }
@@ -392,7 +417,7 @@ impl DataFrame {
             let buf = sink.buffer(counts)?;
             Column::from_i64_buffer(buf, Validity::dense())?
         };
-        let index = str_index_in_budget(&self.names, &mut scope)?;
+        let index = str_index_in_budget(self.names.iter().map(String::as_str), &mut scope)?;
         let result = Series::new(None, col, SharedIndex::try_new_in_budget(index, scope.budget_mut())?)?;
         scope.commit();
         Ok(result)
@@ -416,7 +441,7 @@ impl DataFrame {
                         let first = if modes.is_empty() {
                             None
                         } else {
-                            Some(modes.slice(0, 1)?)
+                            Some(modes.slice_in_budget(0, 1, sink.scope_mut().budget_mut())?)
                         };
                         drop(modes);
                         cache.try_insert(id, first.clone(), &mut sink)?;
@@ -431,11 +456,11 @@ impl DataFrame {
         };
         let names = {
             let mut names_sink = scope.sink("mode column names");
-            let mut names = names_sink.vec::<String>(self.width())?;
+            let mut names = names_sink.vec::<crate::AdmittedString>(self.width())?;
             for name in self.names.iter() {
                 let mut owned = names_sink.string(name.len())?;
                 owned.try_push_str(name, &mut names_sink)?;
-                names.push_reserved(owned.into_parts().0);
+                names.push_reserved(owned);
             }
             names
         };
@@ -445,11 +470,11 @@ impl DataFrame {
         };
         if !any_present {
             for col in &self.columns {
-                cols.push_reserved(col.slice(0, 0)?);
+                cols.push_reserved(col.slice_in_budget(0, 0, scope.budget_mut())?);
             }
             drop(winners);
-            let idx = crate::Index::new(None, crate::IndexKind::Range { start: 0, len: 0 })?;
-            let df = DataFrame::from_admitted_parts(names, cols, idx, &mut scope)?;
+            let idx = crate::Index::positional(0)?;
+            let df = DataFrame::from_admitted_parts_funded(names, cols, idx, &mut scope)?;
             scope.commit();
             return Ok(df);
         }
@@ -457,12 +482,12 @@ impl DataFrame {
         for (col, winner) in self.columns.iter().zip(winners_vec) {
             let c = match winner {
                 Some(c) => c,
-                None => Column::na_of(col.dtype(), 1)?,
+                None => Column::na_of_in_budget(col.dtype(), 1, scope.budget_mut())?,
             };
             cols.push_reserved(c);
         }
-        let idx = crate::Index::new(None, crate::IndexKind::Range { start: 0, len: 1 })?;
-        let df = DataFrame::from_admitted_parts(names, cols, idx, &mut scope)?;
+        let idx = crate::Index::positional(1)?;
+        let df = DataFrame::from_admitted_parts_funded(names, cols, idx, &mut scope)?;
         scope.commit();
         Ok(df)
     }

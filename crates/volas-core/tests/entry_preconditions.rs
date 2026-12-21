@@ -19,7 +19,7 @@ fn a_week_date_at_the_end_of_the_calendar_is_no_instant() {
 }
 
 fn explicit_utc(text: &str, format: &str) -> volas_core::Result<i64> {
-    let mut budget = volas_core::MemoryBudget::unbounded();
+    let mut budget = volas_core::MemoryBudget::tracked();
     Ok(volas_core::datetime::Strptime::new_in_budget(format, &mut budget)?
         .parse_in_budget(text, &volas_core::Tz::Utc, volas_core::DatetimeParseErrors::Raise, &mut budget)?
         .expect("strict explicit parse yields an instant"))

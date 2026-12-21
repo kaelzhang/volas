@@ -171,7 +171,11 @@ impl ComputedMeta {
         })
     }
 
-    pub(super) fn trim_generations(&mut self, min_row: usize) {
+    pub(super) fn trim_generations(
+        &mut self,
+        min_row: usize,
+        sink: &mut AllocSink<'_, '_>,
+    ) -> Result<()> {
         if let Some(binding) = &mut self.state_binding {
             super::generation::trim_generations(&mut binding.generations, min_row);
         }
@@ -183,7 +187,7 @@ impl ComputedMeta {
                 let mut binding = cp.binding().clone();
                 super::generation::trim_generations(&mut binding.generations, min_row);
                 if let Ok(trimmed) = cp.with_binding(binding) {
-                    *cp = Arc::new(trimmed);
+                    *cp = sink.arc(trimmed)?;
                 }
             }
         }
@@ -192,10 +196,11 @@ impl ComputedMeta {
                 let mut binding = cp.binding().clone();
                 super::generation::trim_generations(&mut binding.generations, min_row);
                 if let Ok(trimmed) = cp.with_binding(binding) {
-                    *cp = Arc::new(trimmed);
+                    *cp = sink.arc(trimmed)?;
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn admit_storage_in(&self, scope: &mut BudgetScope<'_>) -> Result<()> {
@@ -206,9 +211,11 @@ impl ComputedMeta {
             state.admit_storage_in(scope)?;
         }
         if let Some(cp) = &self.checkpoint {
+            cp.owner().admit_in(scope)?;
             cp.admit_storage_in(scope)?;
         }
         if let Some(cp) = &self.pending {
+            cp.owner().admit_in(scope)?;
             cp.admit_storage_in(scope)?;
         }
         self.anchors.admit_storage_in(scope)?;
@@ -242,7 +249,7 @@ impl LiveFrame {
         let height = self.height();
         self.frame.names().iter().map(String::as_str).filter(move |name| {
             self.computed
-                .get(*name)
+                .get(name)
                 .is_some_and(|meta| meta.valid_rows < height)
         })
     }
@@ -286,15 +293,19 @@ impl LiveFrame {
 
     pub(super) fn invalidate_computed_forming_row(&mut self, row: usize) {
         let origin = self.origin;
-        for meta in self.computed.values_mut() {
-            meta.invalidate_from(row, origin);
+        for name in self.frame.names() {
+            if let Some(meta) = self.computed.get_mut(name.as_str()) {
+                meta.invalidate_from(row, origin);
+            }
         }
     }
 
     pub(super) fn invalidate_all_computed_from(&mut self, first_stale_row: usize) {
         let origin = self.origin;
-        for meta in self.computed.values_mut() {
-            meta.invalidate_from(first_stale_row, origin);
+        for name in self.frame.names() {
+            if let Some(meta) = self.computed.get_mut(name.as_str()) {
+                meta.invalidate_from(first_stale_row, origin);
+            }
         }
     }
 }

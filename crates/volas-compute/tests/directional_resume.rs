@@ -55,7 +55,7 @@ fn resume_tail(
     from: usize,
     ws: &mut AllocSink<'_, '_>,
 ) -> Vec<Option<f64>> {
-    let head_cols: Vec<Column> = inputs.iter().map(|c| c.slice(0, from).unwrap()).collect();
+    let head_cols: Vec<Column> = inputs.iter().map(|c| c.slice_in_budget(0, from, &mut MemoryBudget::tracked()).unwrap()).collect();
     let head_refs: Vec<&Column> = head_cols.iter().collect();
     let captured = codec.capture(&head_refs, 0, 0..from, ws).expect("capture");
     let mut words = vec![0.0; captured.word_len()];
@@ -191,7 +191,7 @@ fn adxr_batch_resume_moves_a_single_window() {
     const N: usize = START + 2 * W;
     let close_v: Vec<f64> = (1..=N).map(|i| i as f64).collect();
     let close = Column::f64(close_v.clone());
-    let seed = close.slice(0, START).unwrap();
+    let seed = close.slice_in_budget(0, START, &mut MemoryBudget::tracked()).unwrap();
     let mut ws_budget = budget_with(1 << 20);
     let mut ws_scope = ws_budget.scope();
     let mut ws = ws_scope.sink("directional resume");

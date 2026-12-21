@@ -113,6 +113,32 @@ def _refused(code, count, size, storage, held=0):
     assert out == expected, out
 
 
+def _parse_refused(line, count, storage):
+    prefix = f"MemoryError: cannot reserve {count} {storage}: "
+    suffix = f" bytes exceed the host's physical memory of {_HOST} bytes"
+    assert line.startswith(prefix) and line.endswith(suffix), line
+    charged = int(line[len(prefix):-len(suffix)])
+    assert charged > _HOST, line
+    return charged
+
+
+def _refused_scaled(code, count_1, count_2, size, storage, rescale, bitmap_1=0, bitmap_2=0):
+    """`code` raised `MemoryError` at both `count_1` and `count_2` (after `rescale` in the
+    same child): private owner headers cancel across the two sizes, leaving the exact
+    payload delta."""
+    lines = _outcome(f"{code}\n{rescale}\n{code}").splitlines()
+    assert len(lines) == 2, lines
+    charged_1 = _parse_refused(lines[0], count_1, storage)
+    charged_2 = _parse_refused(lines[1], count_2, storage)
+    payload_1 = count_1 * size + bitmap_1
+    payload_2 = count_2 * size + bitmap_2
+    assert charged_2 - charged_1 == payload_2 - payload_1, (charged_1, charged_2)
+    header_1 = charged_1 - payload_1
+    header_2 = charged_2 - payload_2
+    assert header_1 == header_2, (header_1, header_2)
+    assert header_1 > 0, header_1
+
+
 # A sequence whose first item is of the kind read, declaring 2**50 items: refused by
 # the bytes those items would take (a position or a row number is 8 bytes, a `String`
 # 24 plus the text it holds), before anything is reserved.
@@ -213,11 +239,6 @@ def test_a_count_past_the_address_space_is_refused_like_any_other():
     _refused("outcome(lambda: df.fill_into(np.zeros((3, 1)), columns=Lying('a', length=2**62)))", 2**62, 24, "column labels", 1)
 
 
-# Buffer::<T>::VEC_OWNER_BYTES (152) and Validity::OWNER_BYTES (152 + 144 = 296).
-_BUFFER_OWNER_BYTES = 152
-_VALIDITY_OWNER_BYTES = 296
-
-
 # A zero-stride array declares 2**45 cells over one element of memory: its values are
 # admitted before they are read, wherever NumPy values enter.
 @pytest.mark.parametrize(("code", "size"), [
@@ -236,13 +257,23 @@ _VALIDITY_OWNER_BYTES = 296
     ("outcome(lambda: df.append(DataFrame({'a': F, 'b': F})))", 8),
 ])
 def test_a_zero_stride_array_past_the_host_is_refused_before_it_is_read(code, size):
-    count = 2**45
+    count_1, count_2 = 2**45, 2**46
     mask_only = "df[M]" in code or "(M, 0)" in code
     has_bitmap = "'M8[ns]'" in code
-    bitmap = count // 8 if has_bitmap else 0
-    owner = 0 if mask_only else _BUFFER_OWNER_BYTES + (_VALIDITY_OWNER_BYTES if has_bitmap else 0)
     storage = "isin values" if "s.isin(" in code else "NumPy values"
-    _refused(code, count, size, storage, held=bitmap + owner)
+    if mask_only:
+        _refused(code, count_1, size, storage)
+        return
+    rescale = (
+        f"def zero_stride(dtype, n={count_2}):\n"
+        "    return as_strided(np.zeros(1, dtype), (n,), (0,))\n"
+        "B, M, F = zero_stride('int64'), zero_stride('bool'), zero_stride('float64')"
+    )
+    _refused_scaled(
+        code, count_1, count_2, size, storage, rescale,
+        bitmap_1=count_1 // 8 if has_bitmap else 0,
+        bitmap_2=count_2 // 8 if has_bitmap else 0,
+    )
 
 
 # Int64 positions are read where the array holds them, straight into the positions they
@@ -301,8 +332,8 @@ class Shaped:
     ("outcome(lambda: DataFrame({'a': range(Z)}))", Z, 8, "int64 values"),
     ("outcome(lambda: DataFrame({'a': R}))", N, 8, "int64 values"),
     ("outcome(lambda: df.__setitem__('c', range(Z)))", Z, 8, "int64 values"),
-    ("outcome(lambda: s.isin(range(Z)))", Z, 16, "isin values"),
-    ("outcome(lambda: s.isin(zero_stride('O', Z)))", Z, 16, "isin values"),
+    ("outcome(lambda: s.isin(range(Z)))", Z, 8, "isin values"),
+    ("outcome(lambda: s.isin(zero_stride('O', Z)))", Z, 8, "isin values"),
     ("outcome(lambda: DataFrame({'a': [1.]}, index=range(Z)))", Z, 8, "int64 values"),
     *[(f"outcome(lambda: {call})", Z, 8, "NumPy values") for call in [
         "DataFrame({'a': zero_stride('>M8[ns]', Z)})",
@@ -336,9 +367,15 @@ class Shaped:
 def test_what_python_or_numpy_would_expand_is_admitted_first(code, count, size, storage):
     has_bitmap = "'>M8[ns]'" in code or "np.ma.array" in code
     has_buffer = has_bitmap or "'i2'" in code
-    bitmap = count // 8 if has_bitmap else 0
-    owner = (_BUFFER_OWNER_BYTES if has_buffer else 0) + (_VALIDITY_OWNER_BYTES if has_bitmap else 0)
-    _refused(_SHAPED + code, count, size, storage, held=bitmap + owner)
+    if not has_buffer:
+        _refused(_SHAPED + code, count, size, storage)
+        return
+    count_2 = count * 2
+    _refused_scaled(
+        _SHAPED + code, count, count_2, size, storage, f"Z = {count_2}",
+        bitmap_1=count // 8 if has_bitmap else 0,
+        bitmap_2=count_2 // 8 if has_bitmap else 0,
+    )
 
 
 def test_a_mask_of_another_length_is_refused_before_the_values_expand():
@@ -377,8 +414,16 @@ def test_ordinary_inputs_keep_their_columns():
 
 def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit():
     # 2**40 float64 cells: 8 TiB the allocator would grant, then the host would kill
-    _refused("outcome(lambda: DataFrame({'a': zero_stride('f8', 2**40)}))", 2**40, 8, "NumPy values",
-             held=_BUFFER_OWNER_BYTES)
+    count_1, count_2 = 2**40, 2**41
+    lines = _outcome(
+        f"outcome(lambda: DataFrame({{'a': zero_stride('f8', {count_1})}}))\n"
+        f"outcome(lambda: DataFrame({{'a': zero_stride('f8', {count_2})}}))"
+    ).splitlines()
+    assert len(lines) == 2, lines
+    charged_1 = _parse_refused(lines[0], count_1, "NumPy values")
+    charged_2 = _parse_refused(lines[1], count_2, "NumPy values")
+    assert charged_2 - charged_1 == (count_2 - count_1) * 8, (charged_1, charged_2)
+    assert charged_1 - count_1 * 8 == charged_2 - count_2 * 8
 
 
 # A pickle state is input like any other: an untrusted one naming `range(2**50)` or a

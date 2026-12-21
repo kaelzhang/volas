@@ -93,7 +93,7 @@ fn wvad_keeps_the_smallest_close_open_difference() {
     let want = 0.25;
     let batch = values(prod::wvad(&col(&open), &col(&high), &col(&low), &col(&close), &col(&volume), 1, 0, opt, &mut budget()).unwrap());
     assert_eq!(batch, [want]);
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     let admitted = ind::wvad_pass_with(&open, &high, &low, &close, &volume, 1, Some(InputFact::Bounded), &mut ws).unwrap();
@@ -130,7 +130,7 @@ fn volume_indices_recover_a_finite_value_even_when_the_growth_factor_overflows()
     let close = volas_core::Column::f64(vec![1.0, 2f64.powi(-52), 2f64.powi(1000)]);
     let expected = [1000.0, 1000.0 * 2f64.powi(-52), 1000.0 * 2f64.powi(1000)];
     let opts = crate::IndicatorOptions::default();
-    let mut b = volas_core::MemoryBudget::unbounded();
+    let mut b = volas_core::MemoryBudget::tracked();
     assert_eq!(super::col_to_f64(crate::indicators::nvi(&close, &volas_core::Column::f64(vec![3.0, 2.0, 1.0]), opts, &mut b).unwrap()), expected);
     assert_eq!(super::col_to_f64(crate::indicators::pvi(&close, &volas_core::Column::f64(vec![1.0, 2.0, 3.0]), opts, &mut b).unwrap()), expected);
 }
@@ -140,7 +140,7 @@ fn volume_indices_keep_empty_series_and_recover_opposite_extreme_closes() {
     let close = volas_core::Column::f64(vec![f64::MAX, -f64::MAX]);
     let empty = volas_core::Column::f64(vec![]);
     let opts = crate::IndicatorOptions::default();
-    let mut b = volas_core::MemoryBudget::unbounded();
+    let mut b = volas_core::MemoryBudget::tracked();
     assert!(crate::indicators::nvi(&empty, &empty, opts, &mut b).unwrap().is_empty());
     assert!(crate::indicators::pvi(&empty, &empty, opts, &mut b).unwrap().is_empty());
     assert_eq!(super::col_to_f64(crate::indicators::nvi(&close, &volas_core::Column::f64(vec![2.0, 1.0]), opts, &mut b).unwrap()), [1000.0, -1000.0]);
@@ -181,7 +181,7 @@ fn ease_of_movement_keeps_the_subnormal_flow_of_a_tiny_nonflat_bar() {
     let volume = [1.0, 1e10];
     let out = values(prod::emv(&col(&high), &col(&low), &col(&volume), 1, 0, opt, &mut budget()).unwrap());
     assert_eq!(out[1], -f64::MIN_POSITIVE / 100.0);
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     for fact in [InputFact::Bounded, InputFact::Finite] {

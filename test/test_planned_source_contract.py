@@ -24,7 +24,7 @@ from struct import calcsize
 import pytest
 
 from test.input_admission_fixtures import UNREADABLE
-from test.test_frame_budget_bounds_built_bytes import N, outcome, run_probe
+from test.test_frame_budget_bounds_built_bytes import N, assert_text_changed, outcome, run_probe
 from test.test_frame_build_follows_plan import BYTES, COMPLEX, TIMEDELTA
 from test.test_string_materialization_admission import _host_memory_bytes
 
@@ -49,18 +49,6 @@ def converted(source, conversion, returned):
 
 def retyped(source):
     return f'ValueError: {source} values changed dtype after admission'
-
-
-def rewritten(source, planned, built):
-    return f'ValueError: {source} values changed from {planned} to {built} bytes after admission'
-
-
-_BUFFER_OWNER_BYTES = 152  # Buffer::<T>::VEC_OWNER_BYTES
-
-
-def text_bytes(cell_bytes, rows=N):
-    payload = rows * cell_bytes
-    return (rows + 1) * 8 + _BUFFER_OWNER_BYTES + payload + (_BUFFER_OWNER_BYTES if payload else 0)
 
 
 SUBCLASS = 'class Sub(np.ndarray):\n    pass\n'
@@ -163,7 +151,7 @@ CONTRACT_CHANGES = {
                    grown('NumPy array')),
     'numpy-dtype': ('col = np.arange(n, dtype="int64")\ndef change(): col.dtype = np.int32', retyped('NumPy array')),
     'numpy-text': ('col = np.array(["a"] * n, dtype=object)\ndef change(): col[:] = "bb"',
-                   rewritten('NumPy array', text_bytes(1), text_bytes(2))),
+                   ('NumPy array', 1, 2)),
     # a masked array: its mask is part of its type
     'masked-type': (SUBCLASS + 'col = np.ma.array(np.arange(n, dtype=float))\ndef change(): col.__class__ = Sub',
                     typed('NumPy masked array')),
@@ -198,7 +186,7 @@ CONTRACT_CHANGES = {
     # a list, read in place
     'list-rows': ('col = list(range(n))\ndef change(): col.append(0)', grown('Python list')),
     'list-text': ('col = ["a"] * n\ndef change(): col[:] = ["bb"] * n',
-                  rewritten('Python list', text_bytes(1), text_bytes(2))),
+                  ('Python list', 1, 2)),
     # a pandas object of a NumPy dtype is an array-like of that dtype
     'pandas-numpy-type': (OTHER_SERIES + 'col = pd.Series(np.arange(n, dtype=float))\ndef change(): col.__class__ = Other',
                           typed('pandas Series')),
@@ -259,7 +247,11 @@ def test_a_contract_field_changed_between_plan_and_build_is_refused(change):
     """The property: for every planned source kind, changing any field of its contract
     between its plan and its build is refused before its column is allocated."""
     setup, refused = CONTRACT_CHANGES[change]
-    assert outcome(setup) == refused
+    if isinstance(refused, tuple):
+        source, old_width, new_width = refused
+        assert_text_changed(setup, source, old_width, new_width)
+    else:
+        assert outcome(setup) == refused
 
 
 def test_nullable_pandas_text_is_priced_from_the_build_values():
@@ -317,24 +309,30 @@ def test_a_sequence_yielding_fewer_rows_than_it_declared_is_refused(build):
 # -- the input plan prices the physical buffers of each extension route ---------------------------
 
 PRECISION_ROWS = 1000
+PRECISION_EXTRA = 512
 PRECISION = r'''
 import numpy as np, pandas as pd, pyarrow as pa, volas
-host, n = {host}, {rows}
+host, base_rows, extra = {host}, {rows}, {extra}
 {unreadable}
-col = pd.Series({values})
-def admitted(spare):
-    try:
-        volas.DataFrame({{"f": Unreadable((host - spare) // 8), "a": col}})
-    except MemoryError:
-        return False
-    except TypeError:
-        return True
-    raise AssertionError("the filler is never built")
-low, high = 0, 1 << 20
-while high - low > 8:
-    mid = (low + high) // 2 // 8 * 8
-    low, high = (low, mid) if admitted(mid) else (mid, high)
-print(high, col.to_numpy().dtype)
+def measure(n):
+    col = pd.Series({values})
+    def admitted(spare):
+        try:
+            volas.DataFrame({{"f": Unreadable((host - spare) // 8), "a": col}})
+        except MemoryError:
+            return False
+        except TypeError:
+            return True
+        raise AssertionError("the filler is never built")
+    low, high = 0, 1 << 20
+    while high - low > 8:
+        mid = (low + high) // 2 // 8 * 8
+        low, high = (low, mid) if admitted(mid) else (mid, high)
+    assert admitted(high) and not admitted(high - 8)
+    return high, col.to_numpy().dtype
+base_peak, dtype = measure(base_rows)
+grown_peak, _ = measure(base_rows + extra)
+print(base_peak, grown_peak, dtype)
 '''
 
 ARROW_PRECISION = r'''
@@ -359,50 +357,56 @@ def measure(col):
 dense = pd.Series(pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32())))
 grown = pd.Series(pd.array(np.arange(n + k, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32())))
 nullable = pd.Series(pd.array(pa.array(np.arange(n, dtype=np.float32), mask=np.arange(n) == 0), dtype=pd.ArrowDtype(pa.float32())))
-print(measure(dense), measure(grown), measure(nullable), dense.to_numpy().dtype)
+nullable_grown = pd.Series(pd.array(pa.array(np.arange(n + k, dtype=np.float32), mask=np.arange(n + k) == 0), dtype=pd.ArrowDtype(pa.float32())))
+print(measure(dense), measure(grown), measure(nullable), measure(nullable_grown), dense.to_numpy().dtype)
 '''
 
 BITMAP = ((PRECISION_ROWS + 63) // 64) * 8
-# Shared owner headers charged by volas-core: Buffer::<T>::VEC_OWNER_BYTES (152 B) and
-# Validity::OWNER_BYTES (Buffer::<u64>::VEC_OWNER_BYTES 152 B + Bitmap::SHARED_BYTES 144 B = 296 B).
-VEC_OWNER = 152
-VALIDITY = BITMAP + 296
-GATHER = PRECISION_ROWS * 2 * calcsize('P')  # Option<usize> for each output row
 F32 = 4 * PRECISION_ROWS
-I64 = 8 * PRECISION_ROWS
+EXTRA_BITMAP = PRECISION_EXTRA // 8
+EXTRA_GATHER = PRECISION_EXTRA * 2 * calcsize('P')  # Option<usize> for each output row
+EXTRA_F32 = 4 * PRECISION_EXTRA
+EXTRA_I64 = 8 * PRECISION_EXTRA
 
 
-@pytest.mark.parametrize(('values', 'peak', 'produced'), [
-    # Present sparse fills price the dense conversion and the nullable output (+ filler owner header).
-    ('pd.arrays.SparseArray(np.zeros(n, bool))', VEC_OWNER + PRECISION_ROWS + (PRECISION_ROWS + VEC_OWNER + VALIDITY), 'bool'),
+@pytest.mark.parametrize(('values', 'delta', 'produced'), [
+    # Present sparse fills price the dense conversion and the nullable output (owner headers cancel across sizes).
+    ('pd.arrays.SparseArray(np.zeros(n, bool))', 2 * PRECISION_EXTRA + EXTRA_BITMAP, 'bool'),
     # A categorical keeps its three native category cells and gathers into a nullable column.
-    ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', VEC_OWNER + GATHER + (F32 + VEC_OWNER + VALIDITY) + (3 * 4 + VEC_OWNER), 'float32'),
-    # A dense Arrow backing shares its input; its fixed descriptor size is internal,
-    # so the contract pins payload lower bounds, null-only bitmap pricing, and per-row scaling.
+    ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', EXTRA_GATHER + EXTRA_F32 + EXTRA_BITMAP, 'float32'),
+    # A dense Arrow backing shares its input; its fixed descriptor and validity owner headers are
+    # internal, so the contract pins payload lower bounds and exact per-row/per-bitmap scaling.
     ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', None, 'float32'),
-    ('pd.arrays.SparseArray(np.zeros(n, np.int8))', VEC_OWNER + I64 + (I64 + VEC_OWNER + VALIDITY), 'int64'),
-    ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', VEC_OWNER + GATHER + (I64 + VEC_OWNER + VALIDITY) + (3 * 8 + VEC_OWNER), 'int8'),
+    ('pd.arrays.SparseArray(np.zeros(n, np.int8))', 2 * EXTRA_I64 + EXTRA_BITMAP, 'int64'),
+    ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', EXTRA_GATHER + EXTRA_I64 + EXTRA_BITMAP, 'int8'),
     # With a missing fill, the packed sparse values, their i32 indices, and the result
     # are priced alongside the gather positions. Here all zeros are explicitly stored.
-    ('pd.arrays.SparseArray(np.zeros(n, np.float32))', VEC_OWNER + GATHER + 2 * (F32 + VEC_OWNER + VALIDITY) + 4 * PRECISION_ROWS, 'float32'),
+    ('pd.arrays.SparseArray(np.zeros(n, np.float32))', EXTRA_GATHER + 3 * EXTRA_F32 + 2 * EXTRA_BITMAP, 'float32'),
 ], ids=['sparse-bool', 'categorical-float32', 'arrow-float32', 'sparse-int8', 'categorical-int8', 'sparse-float32'])
-def test_an_extension_column_is_priced_at_the_widest_layout_pandas_may_produce_for_its_dtype(values, peak, produced):
-    if peak is None:
-        extra = 512
+def test_an_extension_column_is_priced_at_the_widest_layout_pandas_may_produce_for_its_dtype(values, delta, produced):
+    if delta is None:
         probe = ARROW_PRECISION.format(
-            host=_host_memory_bytes(), rows=PRECISION_ROWS, extra=extra, unreadable=UNREADABLE,
+            host=_host_memory_bytes(), rows=PRECISION_ROWS, extra=PRECISION_EXTRA, unreadable=UNREADABLE,
         )
-        dense_peak, grown_peak, nullable_peak, dtype = run_probe(probe).split()
-        dense_peak, grown_peak, nullable_peak = int(dense_peak), int(grown_peak), int(nullable_peak)
+        dense_peak, grown_peak, nullable_peak, nullable_grown_peak, dtype = run_probe(probe).split()
+        dense_peak, grown_peak, nullable_peak, nullable_grown_peak = (
+            int(dense_peak), int(grown_peak), int(nullable_peak), int(nullable_grown_peak),
+        )
         assert dtype == produced
         assert dense_peak >= F32
         assert nullable_peak >= F32 + BITMAP
-        assert nullable_peak - dense_peak == BITMAP
-        assert grown_peak - dense_peak == extra * 4
+        assert grown_peak - dense_peak == PRECISION_EXTRA * 4
+        assert nullable_grown_peak - nullable_peak == PRECISION_EXTRA * 4 + EXTRA_BITMAP
+        assert (nullable_grown_peak - grown_peak) - (nullable_peak - dense_peak) == EXTRA_BITMAP
         return
-    probe = PRECISION.format(host=_host_memory_bytes(), rows=PRECISION_ROWS, values=values, unreadable=UNREADABLE)
-    quoted = (peak + 7) // 8 * 8  # the filler changes in whole int64 rows
-    assert run_probe(probe).split() == [str(quoted), produced]
+    probe = PRECISION.format(
+        host=_host_memory_bytes(), rows=PRECISION_ROWS, extra=PRECISION_EXTRA,
+        values=values, unreadable=UNREADABLE,
+    )
+    base_peak, grown_peak, dtype = run_probe(probe).split()
+    base_peak, grown_peak = int(base_peak), int(grown_peak)
+    assert dtype == produced
+    assert grown_peak - base_peak == delta
 
 
 # -- a column assignment uses the same admitted array-like routes --------------------------------

@@ -118,19 +118,15 @@ def exact_spare(col, base):
         else:
             lo = mid + 1
     return lo
-_BUFFER_OWNER_BYTES = 152  # Buffer::<T>::VEC_OWNER_BYTES (crates/volas-core/src/buffer/shared.rs:110)
-_VALIDITY_OWNER_BYTES = 296  # Validity::OWNER_BYTES = 152 + Bitmap::SHARED_BYTES 144 (crates/volas-core/src/validity.rs:396)
-# 2 owned buffers live at peak in build_source: list Buffer<i64> (frame_input/budget.rs:26)
-# + UnreadableFlags Buffer<bool> (array_like.rs:640)
-_DENSE_LIST_OWNERS = 2 * _BUFFER_OWNER_BYTES
 lo_min = exact_spare(list(range(64)), 8 * 64)
-directory = lo_min - 8 * 64 - _DENSE_LIST_OWNERS
-assert directory > 0, directory
+lo_null_min = exact_spare([None] + list(range(63)), 8 * 64 + 8)
 lo_dense = exact_spare(dense, 8 * {ROWS})
 lo_null = exact_spare(cells, {FIXED_LIST})
-assert lo_dense == 8 * {ROWS} + _DENSE_LIST_OWNERS + directory, (lo_dense, directory)
-assert lo_null == {FIXED_LIST} + _DENSE_LIST_OWNERS + _VALIDITY_OWNER_BYTES + directory, (lo_null, directory)
-assert lo_null - lo_dense == {ROWS // 64 * 8} + _VALIDITY_OWNER_BYTES, (lo_null, lo_dense)
+assert lo_dense - lo_min == 8 * ({ROWS} - 64), (lo_dense, lo_min)
+assert lo_null - lo_null_min == {FIXED_LIST} - (8 * 64 + 8), (lo_null, lo_null_min)
+assert (lo_null - lo_dense) - (lo_null_min - lo_min) == {ROWS // 64 * 8} - 8, (lo_null, lo_dense, lo_null_min, lo_min)
+assert try_spare(dense, lo_dense) == "admitted" and try_spare(dense, lo_dense - 1).startswith("MemoryError cannot reserve")
+assert try_spare(cells, lo_null) == "admitted" and try_spare(cells, lo_null - 1).startswith("MemoryError cannot reserve")
 if not {admitted}:
     assert try_spare(cells, {spare}).startswith("MemoryError cannot reserve")
 target = lo_null if {admitted} else lo_null - 1
@@ -255,15 +251,6 @@ def test_readable_float_cast_fits_exact_peak(values, dtype):
     # float can format to would refuse it at once
     host = _host_memory_bytes()
     lines = probe(f'''
-_BUFFER_OWNER_BYTES = 152  # Buffer::<T>::VEC_OWNER_BYTES (crates/volas-core/src/buffer/shared.rs:110)
-_VALIDITY_OWNER_BYTES = 296  # Validity::OWNER_BYTES = 152 + Bitmap::SHARED_BYTES 144 (crates/volas-core/src/validity.rs:396)
-# Float cast peak (FrameBudget::cast_peak, frame_budget.rs:121-135): 1 float column Buffer (frame_input/budget.rs:25-27)
-# + 2 cast UTF-8 Buffers (utf8_buffer_bytes, materialization/mod.rs:49-51)
-# + 2 UnreadableText index Buffers (str_column_bytes, sequence/text.rs:27-37, array_like.rs:620-638)
-_FLOAT_CAST_OWNERS = 5 * _BUFFER_OWNER_BYTES
-# Identity Utf8->Utf8 peak (FrameBudget::admit, frame_budget.rs:111-135; cast_bytes == 0, no directory):
-# 2 FixedText column Buffers + 2 UnreadableText index Buffers (str_column_bytes, sequence/text.rs:27-37)
-_FIXED_TEXT_OWNERS = 4 * _BUFFER_OWNER_BYTES
 values = np.array([{", ".join(values)}], dtype="{dtype if dtype != 'str' else 'U2'}")
 n = len(values)
 text = volas.DataFrame({{"a": values}}).astype({{"a": "str"}})["a"]
@@ -271,7 +258,7 @@ payload = sum(len(cell.encode()) for cell in text.to_list() if cell is not volas
 missing = any(cell is volas.NA for cell in text.to_list())
 width = values.dtype.itemsize
 column = (n + 1) * 8 + n * width if values.dtype.kind == "U" else n * width
-cast = 0 if values.dtype.kind == "U" else (n + 1) * 8 + payload + (8 + _VALIDITY_OWNER_BYTES if missing else 0)
+cast = 0 if values.dtype.kind == "U" else (n + 1) * 8 + payload + (8 if missing else 0)
 need = column + cast
 upper = ({host} - need - 8) // 12
 def try_rows(r, arr=values):
@@ -289,7 +276,7 @@ def exact_rows(arr):
     arr_missing = any(c is volas.NA for c in arr_text.to_list())
     w = arr.dtype.itemsize
     col_b = (arr_n + 1) * 8 + arr_n * w if arr.dtype.kind == "U" else arr_n * w
-    cast_b = 0 if arr.dtype.kind == "U" else (arr_n + 1) * 8 + arr_payload + (8 + _VALIDITY_OWNER_BYTES if arr_missing else 0)
+    cast_b = 0 if arr.dtype.kind == "U" else (arr_n + 1) * 8 + arr_payload + (8 if arr_missing else 0)
     arr_need = col_b + cast_b
     up = ({host} - arr_need - 8) // 12
     lo_r, hi_r = up - 256, max(({host} - 8) // 12, up + 1)
@@ -306,26 +293,35 @@ def exact_rows(arr):
 lo, main_need, _ = exact_rows(values)
 if values.dtype.kind == "f":
     lo_1, need_1, _ = exact_rows(np.array([0.0], dtype=values.dtype))
-    # UnreadableText steps by 12 bytes/row, pinning the A.0 directory vec_bytes::<(Column, MemoryReservation)>(2)
-    # in FrameBudget::cast_peak (frame_budget.rs:133) to [dir_lo, dir_hi] of width 11.
-    dir_hi = {host} - need_1 - _FLOAT_CAST_OWNERS - 8 - lo_1 * 12
-    dir_lo = dir_hi - 11
-    assert dir_hi > 0, dir_hi
-    assert ({host} - main_need - _FLOAT_CAST_OWNERS - dir_hi - 8) // 12 <= lo <= ({host} - main_need - _FLOAT_CAST_OWNERS - dir_lo - 8) // 12, (lo, main_need, dir_lo, dir_hi)
+    # UnreadableText steps by 12 bytes/row, pinning the O(1) owner + directory overhead
+    # to [overhead_lo, overhead_hi] of width 11 across all sizes.
+    overhead_hi = {host} - need_1 - 8 - lo_1 * 12
+    overhead_lo = overhead_hi - 11
+    assert overhead_hi > 0, overhead_hi
+    assert ({host} - main_need - overhead_hi - 8) // 12 <= lo <= ({host} - main_need - overhead_lo - 8) // 12, (lo, main_need, overhead_lo, overhead_hi)
     long_val = 2.2250738585072014e-308 if values.dtype == np.float64 else 1.17549435e-38
     lo_short, short_need, short_p = exact_rows(np.array([0.0] * 1000, dtype=values.dtype))
     lo_long, long_need, long_p = exact_rows(np.array([long_val] * 1000, dtype=values.dtype))
-    assert ({host} - short_need - _FLOAT_CAST_OWNERS - dir_hi - 8) // 12 <= lo_short <= ({host} - short_need - _FLOAT_CAST_OWNERS - dir_lo - 8) // 12, (lo_short, short_need, dir_lo, dir_hi)
-    assert ({host} - long_need - _FLOAT_CAST_OWNERS - dir_hi - 8) // 12 <= lo_long <= ({host} - long_need - _FLOAT_CAST_OWNERS - dir_lo - 8) // 12, (lo_long, long_need, dir_lo, dir_hi)
+    assert ({host} - short_need - overhead_hi - 8) // 12 <= lo_short <= ({host} - short_need - overhead_lo - 8) // 12, (lo_short, short_need, overhead_lo, overhead_hi)
+    assert ({host} - long_need - overhead_hi - 8) // 12 <= lo_long <= ({host} - long_need - overhead_lo - 8) // 12, (lo_long, long_need, overhead_lo, overhead_hi)
     assert abs((lo_short - lo_long) * 12 - (long_p - short_p)) <= 11, (lo_short, lo_long, short_p, long_p)
 else:
-    assert lo == ({host} - main_need - _FIXED_TEXT_OWNERS - 8) // 12, (lo, main_need)
+    # UnreadableText steps by 12 bytes/row while U2 arrays grow by 16 bytes/row (4 mod 12),
+    # so 1-, 2-, and 3-row U2 probes hit all three residues mod 12 and pin the O(1) owner
+    # overhead to an exact constant (mod 4) for every 4-byte-aligned fixed-text size.
+    owners = min(
+        {host} - need_p - 8 - lo_p * 12
+        for lo_p, need_p, _ in (
+            exact_rows(np.array(["a"] * k, dtype="U2")) for k in (1, 2, 3)
+        )
+    )
+    assert lo == ({host} - main_need - owners - 8) // 12, (lo, main_need, owners)
     narrow = np.array(["a"] * 1000, dtype="U2")
     wide = np.array(["a"] * 1000, dtype="U16")
     lo_narrow, narrow_need, _ = exact_rows(narrow)
     lo_wide, wide_need, _ = exact_rows(wide)
-    assert lo_narrow == ({host} - narrow_need - _FIXED_TEXT_OWNERS - 8) // 12, (lo_narrow, narrow_need)
-    assert lo_wide == ({host} - wide_need - _FIXED_TEXT_OWNERS - 8) // 12, (lo_wide, wide_need)
+    assert lo_narrow == ({host} - narrow_need - owners - 8) // 12, (lo_narrow, narrow_need, owners)
+    assert lo_wide == ({host} - wide_need - owners - 8) // 12, (lo_wide, wide_need, owners)
     assert try_rows(lo_narrow, narrow) == "admitted" and try_rows(lo_narrow + 1, narrow) == "refused"
     assert try_rows(lo_wide, wide) == "admitted" and try_rows(lo_wide + 1, wide) == "refused"
 for extra in (0, 1):
@@ -575,27 +571,22 @@ def exact_fixed(arr, upper):
     assert try_fixed(arr, lo - 1) == "fixed refused", lo
     assert try_fixed(arr, lo) == "fixed admitted", lo
     return lo
-_BUFFER_OWNER_BYTES = 152  # Buffer::<T>::VEC_OWNER_BYTES (crates/volas-core/src/buffer/shared.rs:110)
-# 3 owned buffers live at frame.peak() (frame_budget.rs:111-118, 241-251):
-# FixedText offsets Buffer<i64> + non-empty payload Buffer<u8> (sequence/text.rs:27-37, array_like.rs:620-638)
-# + UnreadableFlags filler Buffer<bool> (array_like.rs:640, frame_input/budget.rs:29)
-_FIXED_TEXT_FRAME_OWNERS = 3 * _BUFFER_OWNER_BYTES
-header = exact_fixed(np.array(["ab"], "U2"), 2 * 8 + 8 + _FIXED_TEXT_FRAME_OWNERS + 512) - 2 * 8
-assert header > 0, header
-lo = exact_fixed(fixed, base + _FIXED_TEXT_FRAME_OWNERS + 512)
-assert lo == max(base + _FIXED_TEXT_FRAME_OWNERS, 7 * 8 + header), (lo, base, header)
+owners = exact_fixed(np.array(["ab"], "U2"), 2 * 8 + 8 + 1024) - (2 * 8 + 8)
+assert owners > 0, owners
+lo = exact_fixed(fixed, base + owners + 512)
+assert lo == base + owners, (lo, base, owners)
 for spare in (lo, lo - 1):
     print(try_fixed(fixed, spare))
 u2 = np.array(["ab"] * 100, "U2")
 u64 = np.array(["ab"] * 100, "U64")
-u2_expected = 101 * 8 + 100 * 8 + _FIXED_TEXT_FRAME_OWNERS
-u64_expected = 101 * 8 + 100 * 256 + _FIXED_TEXT_FRAME_OWNERS
+u2_expected = 101 * 8 + 100 * 8 + owners
+u64_expected = 101 * 8 + 100 * 256 + owners
 lo_u2 = exact_fixed(u2, u2_expected + 512)
 lo_u64 = exact_fixed(u64, u64_expected + 512)
-assert lo_u2 == u2_expected, lo_u2
-assert lo_u64 == u64_expected, lo_u64
-assert try_fixed(u2, u2_expected - 1) == "fixed refused" and try_fixed(u2, u2_expected) == "fixed admitted"
-assert try_fixed(u64, u64_expected - 1) == "fixed refused" and try_fixed(u64, u64_expected) == "fixed admitted"
+assert lo_u2 == u2_expected, (lo_u2, u2_expected)
+assert lo_u64 == u64_expected, (lo_u64, u64_expected)
+assert try_fixed(u2, lo_u2 - 1) == "fixed refused" and try_fixed(u2, lo_u2) == "fixed admitted"
+assert try_fixed(u64, lo_u64 - 1) == "fixed refused" and try_fixed(u64, lo_u64) == "fixed admitted"
 assert lo_u64 - lo_u2 == 100 * (256 - 8), (lo_u64, lo_u2)
 variable = np.array(["x" * 4096] * 6, np.dtypes.StringDType())
 filler = UnreadableFlags({host} - (7 * 8) - 1000)

@@ -21,7 +21,7 @@ fn stochrsi_state_storage_is_bounded_by_its_rows() {
 
 #[test]
 fn an_unmet_recursive_average_does_not_publish_a_period_sized_state() {
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     for matype in [1, 3, 4, 6, 8] {

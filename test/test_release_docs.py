@@ -31,7 +31,7 @@ def test_mode_directive_documents_the_full_window_missing_rule():
         "`ndarray`", "`volas::directive::{parse, execute}`", "`volas::IndicatorOptions`",
         "`volas::LiveFrame`", "`volas::compute::window`", "`WindowRequest`",
         "`&Column`", "`&mut MemoryBudget`", "`Clock::Observations`",
-        "`MemoryBudget::unbounded()`", "`#[doc(hidden)]`", "not part of the documented API",
+        "`MemoryBudget::tracked()`", "`#[doc(hidden)]`", "not part of the documented API",
     ), (
         "volas_compute::", "volas::compute::indicators", "volas::compute::kernels",
         "IndicatorCodec", "ema_cascade_step", "rolling_mean_std",

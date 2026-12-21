@@ -238,13 +238,13 @@ fn try_multi_row_continue(
             .marks_in_budget(ctx.meta.since, resume_abs, ctx.end.saturating_sub(1), budget)
             .map_err(ServiceError::execution)?
     } else {
-        Vec::new()
+        volas_core::materialization::AdmittedVec::empty()
     };
     let captured = states::capture_directive(
         frame,
         &ctx.meta.directive,
         resume_abs..ctx.end,
-        &marks,
+        marks.as_slice(),
         Some(endpoint),
         budget,
     )
@@ -435,14 +435,14 @@ fn replay_from_state_or_restart(
             .marks_in_budget(new_since, capture_start, ctx.end.saturating_sub(1), budget)
             .map_err(ServiceError::execution)?
     } else {
-        Vec::new()
+        volas_core::materialization::AdmittedVec::empty()
     };
 
     let captured = match states::capture_directive(
         rows_frame,
         &ctx.meta.directive,
         capture_start..ctx.end,
-        &marks,
+        marks.as_slice(),
         initial_state,
         budget,
     ) {

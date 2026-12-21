@@ -48,7 +48,7 @@ fn aliased_nullable_floats_share_the_export_mask_after_append() {
     let values = || {
         let validity = volas_core::Validity::from_valid_iter(8192, (0..8192).map(|row| row != 2)).unwrap();
         let mut column = Column::f64_with(vec![1.0; 8192], validity).unwrap();
-        column.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
+        { let mut b = volas_core::MemoryBudget::tracked(); let na = Column::na_of_in_budget(DType::F64, 1, &mut b).unwrap(); column.append_in_budget(&na, &mut b).unwrap(); }
         column
     };
     let first = values();
@@ -78,7 +78,7 @@ fn export_retains_validity_after_the_source_appends_and_drops() {
     let validity = Validity::from_valid_iter(65, (0..65).map(|row| row != 2)).unwrap();
     let mut column = Column::f64_with(vec![1.0; 65], validity).unwrap();
     let exported = ffi_helpers::column_to_arrow(&column).unwrap();
-    column.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
+    { let mut b = volas_core::MemoryBudget::tracked(); let na = Column::na_of_in_budget(DType::F64, 1, &mut b).unwrap(); column.append_in_budget(&na, &mut b).unwrap(); }
     drop(column);
     assert_eq!(exported.len(), 65);
     assert_eq!(exported.null_count(), 1);
@@ -156,7 +156,7 @@ fn export_uses_validity_without_scanning_nan_facts() {
     let fill_missing = |source: &Column| {
         use volas_core::column::selection::{Keep, Replacement, Selection};
         Selection::new(source, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&fill))
-            .unwrap().execute(&mut volas_core::MemoryBudget::unbounded()).unwrap()
+            .unwrap().execute(&mut volas_core::MemoryBudget::tracked()).unwrap()
     };
     let filled = fill_missing(&c);
     assert_eq!(filled.as_f64().unwrap()[0].to_bits(), (-0f64).to_bits());

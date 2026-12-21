@@ -102,14 +102,14 @@ pub(crate) fn column_from_arrow_obj_in_budget(
 ) -> PyResult<Column> {
     let (import, empty) = column_import(obj, options, budget)?;
     let column = match empty {
-        Some(dtype) => Column::na_of(dtype, 0),
+        Some(dtype) => crate::cell_scalar::na_column(dtype, 0)?,
         None => obj.py().detach(|| {
             let mut scope = budget.scope();
             let col = import.finish(&mut scope)?;
             scope.commit();
             Ok(col)
-        }),
-    }.map_err(pyerr)?;
+        }).map_err(pyerr)?,
+    };
     Ok(column)
 }
 
@@ -128,14 +128,14 @@ pub(crate) fn column_from_arrow_obj(
     let data_options = BudgetImportOptions { copy: options.copy, nan_to_na: options.nan_to_na };
     let (import, empty) = column_import_with_cap(obj, data_options, &budget, true, true)?;
     let column = match empty {
-        Some(dtype) => Column::na_of(dtype, 0),
+        Some(dtype) => crate::cell_scalar::na_column(dtype, 0)?,
         None => obj.py().detach(|| {
             let mut scope = budget.scope();
             let col = import.finish_standalone(&mut scope)?;
             scope.commit();
             Ok(col)
-        }),
-    }.map_err(pyerr)?;
+        }).map_err(pyerr)?,
+    };
     Ok(column)
 }
 

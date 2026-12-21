@@ -94,41 +94,47 @@ else:
 '''
 
 
-def outcome(setup, build='volas.DataFrame({"a": col}, index=Later(n))', after=''):
-    return run_probe(PROBE.format(n=N, setup=setup, build=build, after=after)).strip()
+def outcome(setup, build='volas.DataFrame({"a": col}, index=Later(n))', after='', rows=N):
+    return run_probe(PROBE.format(n=rows, setup=setup, build=build, after=after)).strip()
 
 
-# Buffer::<T>::VEC_OWNER_BYTES (152) and Validity::OWNER_BYTES (152 + 144 = 296).
-_BUFFER_OWNER_BYTES = 152
-_VALIDITY_OWNER_BYTES = 296
+def parse_changed(out, source):
+    """Parse ``ValueError: <source> values changed from <planned> to <built> bytes after admission``
+    and return ``(planned, built)``."""
+    prefix = f'ValueError: {source} values changed from '
+    suffix = ' bytes after admission'
+    assert out.startswith(prefix) and out.endswith(suffix), out
+    planned, built = out[len(prefix):-len(suffix)].split(' to ')
+    return int(planned), int(built)
 
 
-def text_bytes(cell_bytes, nulls=False, rows=N, extra_data=0):
-    """The bytes of a `rows`-row string column of `cell_bytes` UTF-8 bytes a cell
-    (plus `extra_data` payload bytes): offsets buffer, payload buffer, and (with
-    missing cells) the validity bitmap, each including its volas owner header."""
-    payload = rows * cell_bytes + extra_data
-    offsets = (rows + 1) * 8 + _BUFFER_OWNER_BYTES
-    data = payload + (_BUFFER_OWNER_BYTES if payload else 0)
-    validity = (-(-rows // 64) * 8 + _VALIDITY_OWNER_BYTES) if (nulls and rows) else 0
-    return offsets + data + validity
-
-
-def changed(source, planned, built):
-    return f'ValueError: {source} values changed from {planned} to {built} bytes after admission'
+def assert_text_changed(setup, source, old_width, new_width,
+                        build='volas.DataFrame({"a": col}, index=Later(n))'):
+    """Assert exact payload deltas across two row counts so private owner headers cancel."""
+    p1, b1 = parse_changed(outcome(setup, build, rows=N), source)
+    p2, b2 = parse_changed(outcome(setup, build, rows=2 * N), source)
+    assert b1 - p1 == N * (new_width - old_width), (p1, b1)
+    assert b2 - p2 == 2 * N * (new_width - old_width), (p2, b2)
+    assert p2 - p1 == N * (8 + old_width), (p1, p2)
+    assert b2 - b1 == N * (8 + new_width), (b1, b2)
 
 
 # -- cells the plan read: their text is what was admitted ------------------------------------
 
 def test_a_list_given_longer_strings_after_admission_is_refused():
     setup = 'col = ["a"] * n\ndef change(): col[:] = ["bb"] * n'
-    assert outcome(setup) == changed('Python list', text_bytes(1), text_bytes(2))
+    assert_text_changed(setup, 'Python list', 1, 2)
 
 
 def test_a_list_of_numbers_given_strings_after_admission_is_refused():
-    # six integers are priced at their Buffer<i64> footprint (8 bytes/cell + owner header)
+    # six integers are priced at their Buffer<i64> footprint (8 bytes/cell + 1 owner header);
+    # the rebuilt UTF-8 column holds offsets, data, and 2 owner headers
     setup = 'col = [1] * n\ndef change(): col[:] = ["b"] * n'
-    assert outcome(setup) == changed('Python list', 8 * N + _BUFFER_OWNER_BYTES, text_bytes(1))
+    p1, b1 = parse_changed(outcome(setup, rows=N), 'Python list')
+    p2, b2 = parse_changed(outcome(setup, rows=2 * N), 'Python list')
+    assert p2 - p1 == 8 * N, (p1, p2)
+    assert b2 - b1 == N * (8 + 1), (b1, b2)
+    assert b1 - ((N + 1) * 8 + N) == 2 * (p1 - 8 * N), (p1, b1)
 
 
 TRIGGER = '''
@@ -155,27 +161,32 @@ def test_a_sequence_given_longer_strings_after_it_was_read_is_built_from_the_cel
 
 def test_an_object_array_given_longer_strings_after_admission_is_refused():
     setup = 'col = np.array(["a"] * n, dtype=object)\ndef change(): col[:] = "bb"'
-    assert outcome(setup) == changed('NumPy array', text_bytes(1), text_bytes(2))
+    assert_text_changed(setup, 'NumPy array', 1, 2)
 
 
 def test_a_zero_stride_object_array_given_a_longer_string_after_admission_is_refused():
     setup = ('cell = np.array(["a"], dtype=object)\n'
              'col = np.broadcast_to(cell, (n,))\n'
              'def change(): cell[0] = "bb"')
-    assert outcome(setup) == changed('NumPy array', text_bytes(1), text_bytes(2))
+    assert_text_changed(setup, 'NumPy array', 1, 2)
 
 
 def test_a_masked_object_array_given_longer_strings_after_admission_is_refused():
-    # a masked cell is built missing: the price holds a validity bitmap (8 + 296 = 304 bytes),
-    # so 52 bytes/cell is the smallest width whose unmasked build exceeds the admitted price
+    # a masked cell is built missing: the planned price holds a validity bitmap and owner
+    # headers, while the unmasked rebuild at 52 bytes/cell exceeds it; stepping by 64 rows
+    # adds one 8-byte validity word to the planned price and none to the unmasked build
     setup = 'col = np.ma.array(np.array(["a"] * n, dtype=object))\ndef change(): col.data[:] = "b" * 52'
-    assert outcome(setup) == changed('NumPy masked array', text_bytes(1, nulls=True), text_bytes(52))
+    p1, b1 = parse_changed(outcome(setup, rows=N), 'NumPy masked array')
+    p2, b2 = parse_changed(outcome(setup, rows=N + 64), 'NumPy masked array')
+    assert p2 - p1 == 64 * (8 + 1) + 8, (p1, p2)
+    assert b2 - b1 == 64 * (8 + 52), (b1, b2)
+    assert (b2 - p2) - (b1 - p1) == 64 * (52 - 1) - 8, (p1, b1, p2, b2)
 
 
 def test_a_pandas_object_series_given_longer_strings_after_admission_is_refused():
     # An object Series is planned through its pandas backing.
     setup = 'col = pd.Series(["a"] * n, dtype=object)\ndef change(): col.iloc[:] = "bb"'
-    assert outcome(setup) == changed('pandas Series', text_bytes(1), text_bytes(2))
+    assert_text_changed(setup, 'pandas Series', 1, 2)
 
 
 def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
@@ -226,8 +237,7 @@ def change(): pass
 def test_a_pandas_frame_column_whose_strings_outgrow_their_cells_is_refused(dtype):
     setup = LONGER.format(dtype=dtype)
     if dtype == 'object':
-        assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
-            changed('pandas Series', text_bytes(1), text_bytes(2))
+        assert_text_changed(setup, 'pandas Series', 1, 2, 'volas.DataFrame.from_pandas(frame)')
     else:
         # The nullable string Series subclass supplies its values through its public conversion.
         assert outcome(setup, 'volas.DataFrame.from_pandas(frame)', after='print(df["a"].to_list())') == \
@@ -272,11 +282,8 @@ def test_unchanged_pandas_string_columns_are_built_from_pandas():
 # A float64 filler declaring all but `SPARE` bytes of the host's memory is admitted (no
 # memory backs it, and no read of it succeeds) and leaves the string column before it
 # that much room; it is never built: the string column is refused first.
-# Pre-read minimum for a 2-column frame with a 6-row `string[python]` column beside the
-# filler: 152 (filler Buffer::VEC_OWNER_BYTES) + 320 (2-slot frame directory) + 208
-# (6-row string offsets: 7 * 8 + 152) + 304 (6-row Validity: 8 + 296) + 48 (6 DirectText
-# LIST_SLOT pointers) = 1032 bytes; 2048 covers this while staying well below the 6000-byte
-# text payload each test refuses.
+# 2048 bytes covers the O(1) frame directory, owner headers, 6-row offsets/validity, and
+# DirectText slot table while staying well below the 6000-byte text payload each test refuses.
 SPARE = 2048
 
 BUDGET = UNREADABLE + '''

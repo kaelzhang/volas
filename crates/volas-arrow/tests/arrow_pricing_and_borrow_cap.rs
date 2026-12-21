@@ -10,13 +10,16 @@ use arrow_array::ffi::to_ffi;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{Array, Float32Array, Float64Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use support::{assert_reclaimed, capped_budget, tracked_budget, unbounded_budget};
+use support::{assert_reclaimed, capped_budget, tracked_budget};
 use volas_arrow::{
-    import_frame_stream, import_frame_stream_bytes, import_frame_stream_in, ArrowColumnImport,
-    ArrowInput, BudgetImportOptions, ImportOptions,
+    frame_to_c_stream_in_budget, import_frame_stream, import_frame_stream_bytes,
+    import_frame_stream_in, ArrowColumnImport, ArrowInput, BudgetImportOptions, FFI_ArrowSchema,
+    ImportOptions,
 };
-use volas_core::materialization::{buffer_bytes, validity_bytes, vec_bytes};
-use volas_core::{FloatNaNMode, VolasError};
+use volas_core::materialization::{
+    AllocLayout, ArcLayout, BufferLayout, Utf8BufferLayout, ValidityLayout, VecLayout,
+};
+use volas_core::{Column, FloatNaNMode, VolasError};
 
 fn make_input(array: &dyn Array) -> ArrowInput {
     let (mut ffi_array, ffi_schema) = to_ffi(&array.to_data()).expect("export to FFI");
@@ -32,29 +35,30 @@ fn make_input(array: &dyn Array) -> ArrowInput {
 
 #[test]
 fn standalone_float_remask_refuses_below_and_accepts_exact_validity_bytes() {
-    let mask = validity_bytes(2) as u64;
+    let keepalive = ArcLayout::<arrow_buffer::Buffer>::new().exact_bytes().unwrap();
+    let total = (ValidityLayout::new(2).exact_bytes().unwrap() + keepalive) as u64;
     let f32_arr = Float32Array::from(vec![1.0_f32, f32::NAN]);
     let f64_arr = Float64Array::from(vec![1.0_f64, f64::NAN]);
     for arr in [&f32_arr as &dyn Array, &f64_arr as &dyn Array] {
         let err = make_input(arr)
             .into_column(ImportOptions {
                 copy: false,
-                max_bytes: Some(mask - 1),
+                max_bytes: Some(total - 1),
                 nan_to_na: FloatNaNMode::AsNA,
             })
             .unwrap_err();
         assert!(
-            matches!(&err, VolasError::Value(msg) if msg.contains(&format!("{mask} bytes")) && msg.contains(&format!("max_bytes={}", mask - 1))),
+            matches!(&err, VolasError::Value(msg) if msg.contains(&format!("{total} bytes")) && msg.contains(&format!("max_bytes={}", total - 1))),
             "unexpected error: {err:?}"
         );
 
         let col = make_input(arr)
             .into_column(ImportOptions {
                 copy: false,
-                max_bytes: Some(mask),
+                max_bytes: Some(total),
                 nan_to_na: FloatNaNMode::AsNA,
             })
-            .expect("exact validity bytes covers 2 rows");
+            .expect("exact validity + keepalive bytes covers 2 rows");
         assert!(col.is_valid(0));
         assert!(!col.is_valid(1));
     }
@@ -71,7 +75,7 @@ fn arrow_input_planned_bytes_includes_utf8_payload() {
             nan_to_na: FloatNaNMode::Preserve,
         })
         .expect("plan utf8");
-    let expected = vec_bytes::<i64>(7) + vec_bytes::<u8>(6 * 1000);
+    let expected = Utf8BufferLayout::new(6, 6 * 1000).exact_bytes().unwrap();
     assert_eq!(peak, expected);
     assert_eq!(retained, expected);
 }
@@ -82,14 +86,14 @@ fn arrow_column_import_planned_and_payload_bytes_track_chunks_and_nulls() {
         copy: true,
         nan_to_na: FloatNaNMode::Preserve,
     };
-    let budget = unbounded_budget();
+    let (_handle, budget) = tracked_budget();
 
     let dense = Float32Array::from(vec![1.0_f32; 1000]);
     let mut dense_import = ArrowColumnImport::new_in(opts, &budget);
     dense_import.push(make_input(&dense)).expect("push dense");
     let (dense_planned, dense_retained) = dense_import.planned_bytes().expect("dense planned");
     let (dense_payload, _) = dense_import.payload_bytes().expect("dense payload");
-    let one_chunk_payload = vec_bytes::<f32>(1000);
+    let one_chunk_payload = BufferLayout::<f32>::new(1000).exact_bytes().unwrap();
     assert_eq!(dense_payload, one_chunk_payload);
     assert_eq!(dense_retained, one_chunk_payload);
     let descriptor_overhead = dense_planned - dense_payload;
@@ -98,8 +102,8 @@ fn arrow_column_import_planned_and_payload_bytes_track_chunks_and_nulls() {
     dense_import.push(make_input(&dense)).expect("push second dense");
     let (two_planned, two_retained) = dense_import.planned_bytes().expect("two planned");
     let (two_payload, _) = dense_import.payload_bytes().expect("two payload");
-    assert_eq!(two_payload, vec_bytes::<f32>(2000));
-    assert_eq!(two_retained, vec_bytes::<f32>(2000));
+    assert_eq!(two_payload, BufferLayout::<f32>::new(2000).exact_bytes().unwrap());
+    assert_eq!(two_retained, BufferLayout::<f32>::new(2000).exact_bytes().unwrap());
     assert_eq!(two_planned - two_payload, 2 * descriptor_overhead);
 
     let mut nullable_vals = vec![Some(1.0_f32); 1000];
@@ -108,7 +112,7 @@ fn arrow_column_import_planned_and_payload_bytes_track_chunks_and_nulls() {
     let mut null_import = ArrowColumnImport::new_in(opts, &budget);
     null_import.push(make_input(&nullable)).expect("push nullable");
     let (null_payload, _) = null_import.payload_bytes().expect("nullable payload");
-    let bitmap = vec_bytes::<u64>(1000usize.div_ceil(64));
+    let bitmap = ValidityLayout::new(1000).exact_bytes().unwrap();
     assert_eq!(null_payload - dense_payload, bitmap);
 }
 
@@ -153,8 +157,8 @@ fn stream_copy_and_borrow_scale_according_to_ownership_contract() {
     let base_copy = exact_stream_cap(2, true);
     let floats_copy = exact_stream_cap(1000, true);
     assert_eq!(floats_borrow, base_borrow);
-    assert_eq!(floats_copy - base_copy, vec_bytes::<f64>(998) as u64);
-    assert!(floats_copy >= buffer_bytes::<f64>(1000) as u64);
+    assert_eq!(floats_copy - base_copy, VecLayout::<f64>::new(998).exact_bytes().unwrap() as u64);
+    assert!(floats_copy >= BufferLayout::<f64>::new(1000).exact_bytes().unwrap() as u64);
     assert!(floats_copy > floats_borrow);
 }
 
@@ -196,10 +200,11 @@ fn import_frame_stream_bytes_separates_working_set_quote_from_payload_cap() {
     assert_reclaimed(&borrow_handle, 1);
 
     // Multi-batch stream must materialize owned storage; quote scales by exact value bytes.
+    let f64_buf_1000 = BufferLayout::<f64>::new(1000).exact_bytes().unwrap();
     let multi_small = import_frame_stream_bytes(&schema, &[1, 1]);
     let multi_large = import_frame_stream_bytes(&schema, &[500, 500]);
-    assert_eq!(multi_large - multi_small, vec_bytes::<f64>(998));
-    assert!(multi_large >= buffer_bytes::<f64>(1000));
+    assert_eq!(multi_large - multi_small, VecLayout::<f64>::new(998).exact_bytes().unwrap());
+    assert!(multi_large >= f64_buf_1000);
     assert!(multi_large > single_large);
 
     let (multi_handle, mut multi_budget) = capped_budget(multi_large as u64);
@@ -216,12 +221,12 @@ fn import_frame_stream_bytes_separates_working_set_quote_from_payload_cap() {
     .expect("published working-set quote admits multi-batch owned import");
     assert_eq!(owned.height(), 1000);
     assert!(multi_handle.report().peak_committed_bytes <= multi_large);
-    assert!(multi_handle.committed() >= buffer_bytes::<f64>(1000));
+    assert!(multi_handle.committed() >= f64_buf_1000);
     drop(owned);
-    assert_reclaimed(&multi_handle, buffer_bytes::<f64>(1000));
+    assert_reclaimed(&multi_handle, f64_buf_1000);
 
     // A cap below the materialized column payload must fail closed with zero leak.
-    let (short_handle, mut short) = capped_budget((buffer_bytes::<f64>(1000) - 1) as u64);
+    let (short_handle, mut short) = capped_budget((f64_buf_1000 - 1) as u64);
     let err = unsafe {
         import_frame_stream_in(
             make_stream(&[500, 500]),
@@ -238,7 +243,7 @@ fn import_frame_stream_bytes_separates_working_set_quote_from_payload_cap() {
 }
 
 #[test]
-fn arrow_column_import_planned_bytes_prices_capacity_and_finish_on_checks_ledger() {
+fn arrow_column_import_planned_bytes_prices_capacity_and_finish_checks_ledger() {
     let opts = BudgetImportOptions {
         copy: true,
         nan_to_na: FloatNaNMode::Preserve,
@@ -255,13 +260,85 @@ fn arrow_column_import_planned_bytes_prices_capacity_and_finish_on_checks_ledger
     // 3 pushes grow the chunk directory capacity to 4; planned_bytes must price capacity, not len.
     let (planned, _) = import.planned_bytes().expect("planned");
     let (payload, _) = import.payload_bytes().expect("payload");
-    assert_eq!(planned - payload, vec_bytes::<ArrowInput>(4));
+    assert_eq!(planned - payload, VecLayout::<ArrowInput>::new(4).exact_bytes().unwrap());
 
-    // finish_on must enforce the same ledger check as finish.
+    // finish must enforce mandatory ledger_id match (V-04).
     let mut foreign_scope = budget_b.scope();
-    let err = import.finish_on(&mut foreign_scope).unwrap_err();
+    let err = import.finish(&mut foreign_scope).unwrap_err();
     assert!(matches!(err, VolasError::Value(_)), "expected cross-ledger refusal, got {err:?}");
     drop(foreign_scope);
     assert_eq!(handle_a.committed(), 0);
     assert_eq!(handle_b.committed(), 0);
+}
+
+#[test]
+fn stream_export_holds_first_schema_credit_across_shared_ledger_drain() {
+    let (handle, mut export_budget) = capped_budget(64 * 1024);
+    let mut sibling_budget = handle.open_budget();
+    let mut stream = frame_to_c_stream_in_budget(
+        &["x".into(), "y".into()],
+        &[Column::f64(vec![1.0, 2.0]), Column::i64(vec![3, 4])],
+        2,
+        &mut export_budget,
+    )
+    .expect("export stream");
+
+    // Drain every remaining byte on the shared ledger before calling get_schema (V-10).
+    let remaining = (handle.limit() - handle.committed()) as usize;
+    let drain = {
+        let mut scope = sibling_budget.scope();
+        let held = {
+            let mut sink = scope.sink("shared ledger drain");
+            sink.vec::<u8>(remaining).expect("drain remaining headroom")
+        };
+        scope.commit();
+        held
+    };
+    assert_eq!(handle.committed(), handle.limit());
+
+    let mut ffi_schema = FFI_ArrowSchema::empty();
+    let get_schema = stream.get_schema.expect("get_schema callback");
+    // SAFETY: `stream` is live and `ffi_schema` is an empty output slot.
+    let rc = unsafe { get_schema(&mut stream, &mut ffi_schema) };
+    assert_eq!(rc, 0, "first get_schema must use pre-funded credit without ENOMEM");
+    drop(ffi_schema);
+    drop(stream);
+    drop(drain);
+    assert_reclaimed(&handle, 1);
+}
+
+#[test]
+fn borrowed_column_funds_keepalive_arc_metadata_and_standalone_float_as_na_refuses_below_floor() {
+    // V-09 / M10: borrowed column charges keepalive Arc metadata on the caller's ledger.
+    let keepalive = ArcLayout::<arrow_buffer::Buffer>::new().exact_bytes().unwrap();
+    let (handle, mut budget) = tracked_budget();
+    let arr = Float64Array::from(vec![1.0_f64; 1024]);
+    let mut import = ArrowColumnImport::new_in(
+        BudgetImportOptions {
+            copy: false,
+            nan_to_na: FloatNaNMode::Preserve,
+        },
+        &budget,
+    );
+    import.push(make_input(&arr)).unwrap();
+    let col = {
+        let mut scope = budget.scope();
+        let col = import.finish(&mut scope).unwrap();
+        scope.commit();
+        col
+    };
+    assert!(handle.committed() >= keepalive);
+    drop(col);
+    assert_reclaimed(&handle, keepalive);
+
+    // V-15 cat (a): owned Float64 + AsNA refuses below BufferLayout::<f64> floor from metadata.
+    let floor = BufferLayout::<f64>::new(1024).exact_bytes().unwrap() as u64;
+    let err = make_input(&arr)
+        .into_column(ImportOptions {
+            copy: true,
+            max_bytes: Some(floor - 1),
+            nan_to_na: FloatNaNMode::AsNA,
+        })
+        .unwrap_err();
+    assert!(matches!(err, VolasError::Value(_)), "expected cap refusal, got {err:?}");
 }

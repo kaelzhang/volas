@@ -280,7 +280,7 @@ mod tests {
         // (1e35, 1e20, 1.3) whose running Csum loses exactness and re-sums inside
         // the fast loop, plus a non-finite window that falls back to sum_nonfinite.
         let clean = [f64::NAN, 1e35, 1e20, 1.3, -1e35, 2.0];
-        let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+        let mut _ws_budget = volas_core::MemoryBudget::tracked();
         let mut _ws_scope = _ws_budget.scope();
         let mut ws = _ws_scope.sink("indicator codec test");
         let got = sum_internal(&clean, 3, &mut ws, 0).unwrap();

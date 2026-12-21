@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use volas_core::index::RowStride;
 use volas_core::{
-    CellWrite, Column, DataFrame, MemoryBudget, Result, SeededHashMap, SliceMode, VolasError,
+    CellWrite, Column, DataFrame, MemoryBudget, Result, SliceMode, VolasError,
 };
 
 use super::transaction::FrameTransaction;
-use super::{ComputedMeta, LiveConflict, LiveFrame, ServiceError, StaleCause};
+use super::{LiveConflict, LiveFrame, ServiceError, StaleCause};
 
 impl LiveFrame {
     /// Return a pure tabular view of this frame's data columns only (borrowed when
@@ -114,7 +114,7 @@ impl LiveFrame {
         let leases = {
             let mut scope = budget.scope();
             self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let width = self.width();
         let mut dropped = {
@@ -146,19 +146,24 @@ impl LiveFrame {
 
         let (surviving_computed, initial_source) = {
             let mut scope = budget.scope();
-            let mut surviving_computed: SeededHashMap<Arc<str>, ComputedMeta> =
-                SeededHashMap::default();
-            let initial_source = {
+            let (surviving_computed, initial_source) = {
                 let mut meta_sink = scope.sink("surviving computed metadata");
+                let mut surviving_computed =
+                    super::ComputedMap::with_capacity_in(self.computed.len(), &mut meta_sink)?;
                 for n in next_frame.names() {
-                    if let Some((key, meta)) = self.computed.get_key_value(n.as_str()) {
+                    if let Some(meta) = self.computed.get(n.as_str()) {
                         if crate::exec_resume::history::inputs_present(&meta.directive, &next_frame) {
-                            surviving_computed
-                                .insert(Arc::clone(key), meta.fork_in(&mut meta_sink)?);
+                            let forked = meta.fork_in(&mut meta_sink)?;
+                            surviving_computed.try_insert(
+                                Arc::from(n.as_str()),
+                                forked,
+                                &mut meta_sink,
+                            )?;
                         }
                     }
                 }
-                self.source.fork_in(&mut meta_sink)?
+                let initial_source = self.source.fork_in(&mut meta_sink)?;
+                (surviving_computed, initial_source)
             };
             scope.commit();
             (surviving_computed, initial_source)
@@ -174,12 +179,15 @@ impl LiveFrame {
             lead: None,
             source: initial_source,
             window: self.window.clone(),
-            serving_leases: leases,
-            column_leases: volas_core::ServingLeases::default(),
+            serving_leases: super::LedgerLeases::from_one(budget.ledger().ledger_id(), leases),
+            column_leases: super::ColumnLeases::default(),
         };
         next.refresh_first_computed();
         if !next.computed.is_empty() {
-            next.lead = self.lead.as_ref().and_then(|l| l.over(&next));
+            next.lead = match &self.lead {
+                Some(l) => l.over_in(&next, budget)?,
+                None => None,
+            };
             next.retrim_lead(budget)?;
         }
         let retained_start = next.retained_start();
@@ -269,10 +277,11 @@ impl LiveFrame {
         force_replace_last: bool,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        let ledger_id = budget.ledger().ledger_id();
         let leases = {
             let mut scope = budget.scope();
             self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let (from, shown) = match self.window() {
             Some(w) => (
@@ -306,7 +315,7 @@ impl LiveFrame {
 
         if compact == 0 && drop_bound_keep.is_none() {
             if replaces && added == 0 && !last_changed && !self.has_computed() {
-                self.serving_leases = leases;
+                self.serving_leases.set(ledger_id, leases);
                 return Ok(());
             }
             // Non-compacting append: `prepare_row_append` stages any needed growth
@@ -330,7 +339,7 @@ impl LiveFrame {
                 let mut scope = budget.scope();
                 {
                     let mut sink = scope.sink("step spare state");
-                    for (name, meta) in &self.computed {
+                    for (name, meta) in self.computed.iter() {
                         if meta.spare_state.is_none() {
                             if let (Some(st), Some(b)) = (&meta.state, &meta.state_binding) {
                                 if let Ok(forked) = st.fork(&mut sink) {
@@ -347,12 +356,12 @@ impl LiveFrame {
                 .prepare_row_append(&admitted_rows, leads, plan, budget)?;
             prepared.land();
             self.source = next_source;
-            self.serving_leases = leases;
+            self.serving_leases.set(ledger_id, leases);
             if self.stale_by != StaleCause::Write
                 || self
                     .computed
-                    .values()
-                    .all(|meta| meta.valid_rows >= kept_height)
+                    .iter()
+                    .all(|(_, meta)| meta.valid_rows >= kept_height)
             {
                 self.stale_by = StaleCause::Append;
             }
@@ -398,8 +407,8 @@ impl LiveFrame {
         if candidate.stale_by != StaleCause::Write
             || candidate
                 .computed
-                .values()
-                .all(|meta| meta.valid_rows >= kept_height)
+                .iter()
+                .all(|(_, meta)| meta.valid_rows >= kept_height)
         {
             candidate.stale_by = StaleCause::Append;
         }
@@ -409,12 +418,14 @@ impl LiveFrame {
             let mut scope = budget.scope();
             {
                 let mut sink = scope.sink("step spare state");
-                for meta in candidate.computed.values_mut() {
-                    if meta.spare_state.is_none() {
-                        if let (Some(st), Some(b)) = (&meta.state, &meta.state_binding) {
-                            if let Ok(forked) = st.fork(&mut sink) {
-                                meta.spare_state = Some(std::sync::Arc::new(forked));
-                                meta.spare_binding = Some(b.clone());
+                for name in candidate.frame.names() {
+                    if let Some(meta) = candidate.computed.get_mut(name.as_str()) {
+                        if meta.spare_state.is_none() {
+                            if let (Some(st), Some(b)) = (&meta.state, &meta.state_binding) {
+                                if let Ok(forked) = st.fork(&mut sink) {
+                                    meta.spare_state = Some(std::sync::Arc::new(forked));
+                                    meta.spare_binding = Some(b.clone());
+                                }
                             }
                         }
                     }
@@ -439,11 +450,13 @@ impl LiveFrame {
             return;
         }
         let visible_start = self.visible_view().phys_start().as_usize();
-        for meta in self.computed.values_mut() {
-            if !meta.reach.history.recursive()
-                && meta.valid_rows < visible_start.saturating_sub(meta.reach.lookback)
-            {
-                meta.clear_endpoints();
+        for name in self.frame.names() {
+            if let Some(meta) = self.computed.get_mut(name.as_str()) {
+                if !meta.reach.history.recursive()
+                    && meta.valid_rows < visible_start.saturating_sub(meta.reach.lookback)
+                {
+                    meta.clear_endpoints();
+                }
             }
         }
     }
@@ -505,7 +518,7 @@ impl LiveFrame {
         let col_leases = {
             let mut scope = budget.scope();
             col.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         self.check_lead_values(name, &col, 0, col.len())?;
         let prev_height = self.frame.height();
@@ -529,10 +542,10 @@ impl LiveFrame {
         };
         if let Some(pos) = self.frame.column_pos(name) {
             self.frame.replace_column_at(pos, col)?;
-            self.column_leases = col_leases;
         } else {
             super::append_frame_column_leased(&mut self.frame, name, col, budget)?;
         }
+        self.column_leases.set(name, col_leases);
         if was_computed {
             self.computed.remove(name);
             self.refresh_first_computed();
@@ -584,10 +597,11 @@ impl LiveFrame {
         writes: &[CellWrite],
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        let _leases = {
+        let ledger_id = budget.ledger().ledger_id();
+        let leases = {
             let mut scope = budget.scope();
             self.admit_storage_in(&mut scope)?;
-            scope.commit_leased()
+            scope.commit_leased()?
         };
 
         let mut min_row: Option<usize> = None;
@@ -665,6 +679,7 @@ impl LiveFrame {
             self.stale_by = StaleCause::Write;
             self.invalidate_all_computed_from(first);
         }
+        self.serving_leases.set(ledger_id, leases);
         Ok(())
     }
 }

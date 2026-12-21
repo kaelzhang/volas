@@ -18,7 +18,7 @@ fn labelled(range: std::ops::Range<usize>) -> DataFrame {
 
 #[test]
 fn bounded_compaction_and_tail_replacement_preserve_exact_indicator_values() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let expr = "ema:4";
     let mut live = LiveFrame::bounded(
         labelled(0..6),
@@ -57,7 +57,7 @@ fn bounded_compaction_and_tail_replacement_preserve_exact_indicator_values() {
 
 #[test]
 fn bounded_stream_with_chained_comparison_refreshes_across_compaction() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let directives = ["ma:30", "ema:20", "atr:14", "rsi:14", "macd", "ma:30>ema:20"];
     let bar = |i: usize| {
         let idx = Index::new(None, IndexKind::Range { start: i as i64, len: 1 }).unwrap();
@@ -116,8 +116,8 @@ fn bounded_stream_with_chained_comparison_refreshes_across_compaction() {
     let abs_end = live.origin() + vis_end;
     for d in &directives {
         let expected = execute(&full, &parse(d).unwrap(), Default::default()).unwrap();
-        let actual = live.frame().column(d).unwrap().slice(vis_start, vis_end).unwrap();
-        let expected_vis = expected.slice(abs_start, abs_end).unwrap();
+        let actual = live.frame().column(d).unwrap().slice_in_budget(vis_start, vis_end, &mut budget).unwrap();
+        let expected_vis = expected.slice_in_budget(abs_start, abs_end, &mut budget).unwrap();
         assert!(actual.equals(&expected_vis), "mismatch on {d}");
     }
 }

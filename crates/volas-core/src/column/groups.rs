@@ -113,7 +113,7 @@ impl<'a> RowGroups<'a> {
 
     fn reduce_inner(&self, source: &Column, op: CombineOp, spare: usize, bytes: usize, headroom: bool) -> GroupResult<Column> {
         let capacity = FoldCapacity { spare, bytes, headroom };
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::try_tracked().map_err(|err| (0, err))?;
         let fold = self.plan_fold_inner(source, op, ReductionOptions::default(), capacity)?;
         fold.execute(&mut budget)
     }
@@ -231,6 +231,7 @@ impl FoldPlan<'_, '_> {
     /// owner headers, and validity).
     #[doc(hidden)]
     pub fn output_bytes(&self) -> u128 {
+        use crate::materialization::{AllocLayout as _, BufferLayout, ValidityLayout};
         let output = self.op.result_dtype(self.source.dtype());
         let cap = &self.capacity;
         let values = match output {
@@ -240,21 +241,21 @@ impl FoldPlan<'_, '_> {
                     .saturating_add(cap.spare_rows)
                     .saturating_add(1);
                 let total_bytes = cap.payload_bytes.saturating_add(cap.spare_bytes);
-                let offsets = crate::materialization::buffer_bytes::<i64>(total_rows);
+                let offsets = BufferLayout::<i64>::new(total_rows).exact_bytes().unwrap_or(u128::MAX);
                 let data = match usize::try_from(total_bytes) {
-                    Ok(bytes) => crate::materialization::buffer_bytes::<u8>(bytes),
+                    Ok(bytes) => BufferLayout::<u8>::new(bytes).exact_bytes().unwrap_or(u128::MAX),
                     Err(_) => total_bytes.saturating_add(Buffer::<u8>::VEC_OWNER_BYTES as u128),
                 };
                 offsets.saturating_add(data)
             }
-            DType::Bool => crate::materialization::buffer_bytes::<bool>(cap.rows),
-            DType::F32 => crate::materialization::buffer_bytes::<f32>(cap.rows),
-            DType::I32 => crate::materialization::buffer_bytes::<i32>(cap.rows),
-            DType::F64 => crate::materialization::buffer_bytes::<f64>(cap.rows),
-            DType::I64 | DType::Datetime => crate::materialization::buffer_bytes::<i64>(cap.rows),
+            DType::Bool => BufferLayout::<bool>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
+            DType::F32 => BufferLayout::<f32>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
+            DType::I32 => BufferLayout::<i32>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
+            DType::F64 => BufferLayout::<f64>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
+            DType::I64 | DType::Datetime => BufferLayout::<i64>::new(cap.rows).exact_bytes().unwrap_or(u128::MAX),
         };
         let validity = if cap.has_nulls {
-            crate::materialization::validity_bytes(self.groups.len())
+            ValidityLayout::new(self.groups.len()).exact_bytes().unwrap_or(u128::MAX)
         } else {
             0
         };

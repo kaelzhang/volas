@@ -237,7 +237,12 @@ pub(crate) fn period_rows(
     };
     let Some(selected) = labels
         .index
-        .period_rows(&text, volas_core::PeriodGranularity::YearMonth, labels.rows.clone())
+        .period_rows_in_budget(
+            &text,
+            volas_core::PeriodGranularity::YearMonth,
+            labels.rows.clone(),
+            budget,
+        )
         .map_err(pyerr)?
     else {
         return Ok(None);

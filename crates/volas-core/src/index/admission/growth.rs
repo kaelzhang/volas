@@ -414,24 +414,8 @@ impl Index {
         }
     }
 
-    /// Fallibly admit and reserve every buffer [`commit_append`](Self::commit_append)
-    /// will grow, without mutating labels, kind or order.
-    pub(crate) fn prepare_append(&mut self, plan: &AppendPlan<'_>) -> Result<PreparedIndex> {
-        let mut budget = crate::MemoryBudget::unbounded();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink(self.growth_role());
-        let mut staged = self.growth_needs_staging(plan)?.then(|| self.clone());
-        let candidate = staged.as_mut().unwrap_or(&mut *self);
-        let out = candidate.prepare_append_in(plan, &mut sink)?;
-        if let Some(staged) = staged {
-            *self = staged;
-        }
-        drop(sink);
-        scope.commit();
-        Ok(out)
-    }
-
     pub(crate) fn append_growth_bytes(&self, plan: &AppendPlan<'_>) -> Result<u128> {
+        use crate::materialization::{AllocLayout as _, BufferLayout};
         let added = plan.appended();
         Ok(match (&self.kind, &plan.labels.labels) {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => 0,
@@ -452,7 +436,7 @@ impl Index {
                 }
             }
             (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
-                crate::materialization::buffer_bytes::<i64>(self.materialized_range_capacity(added)?)
+                BufferLayout::<i64>::new(self.materialized_range_capacity(added)?).exact_bytes()?
             }
             _ => unreachable!("kind admitted"),
         })
@@ -559,7 +543,7 @@ impl Index {
                     }
                     _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
                 };
-                self.order = joined_order(order, held.last().as_ref(), tail_order, first.as_ref(), held.len() == 0, added == 0);
+                self.order = joined_order(order, held.last().as_ref(), tail_order, first.as_ref(), held.is_empty(), added == 0);
                 *kind = IndexKind::Int64(values);
             }
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE

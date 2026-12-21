@@ -24,7 +24,7 @@ fn test_dense_f32_valid_nan() {
 
 #[test]
 fn datetime_missing_is_typed_and_epoch_validation_respects_the_mask() {
-    let missing = Column::na_of(DType::Datetime, 2).unwrap();
+    let missing = Column::na_of_in_budget(DType::Datetime, 2, &mut MemoryBudget::tracked()).unwrap();
     assert_eq!(missing.dtype(), DType::Datetime);
     assert_eq!(missing.null_count(), 2);
     assert!(missing.validity().bitmap().is_some());
@@ -41,9 +41,10 @@ fn slice_gather_and_cow_preserve_float_validity_across_word_boundary() {
         Validity::from_valid_iter(130, (0..130).map(|i| i != 64 && i != 129)).unwrap(),
     ).unwrap();
     let snapshot = source.clone();
-    let sliced = snapshot.slice(63, 130).unwrap();
+    let mut budget = MemoryBudget::tracked();
+    let sliced = snapshot.slice_in_budget(63, 130, &mut budget).unwrap();
     assert_eq!(sliced.null_count(), 2);
-    source.scatter(&[64, 65], &Column::f64_with(vec![99.0, f64::INFINITY], mask(&[true, false])).unwrap()).unwrap();
+    source.scatter_in_budget(&[64, 65], &Column::f64_with(vec![99.0, f64::INFINITY], mask(&[true, false])).unwrap(), &mut budget).unwrap();
     assert_eq!(scalars(&source.take(&[63, 64, 65]).unwrap()),
         [Scalar::F64(63.0), Scalar::F64(99.0), Scalar::NA(DType::F64)]);
     assert_eq!(scalars(&sliced.take(&[0, 1, 2, 66]).unwrap()),
@@ -75,14 +76,15 @@ fn nullable_float_facts_stay_known_during_append_and_follow_mask_writes() {
     let hidden_infinity = Column::f64_with(vec![2.0, f64::INFINITY], holes).unwrap();
     assert!(!live.has_nan());
     assert_eq!(live.input_fact_with_floor(), InputFact::WithinBand);
+    let mut budget = MemoryBudget::tracked();
     for _ in 0..34 {
-        live.append(&hidden_infinity).unwrap();
+        live.append_in_budget(&hidden_infinity, &mut budget).unwrap();
         assert_eq!(live.known_has_nan(), Some(false));
         assert_eq!(live.known_input_fact(), Some(InputFact::Bounded));
         assert!(!live.valid_float_facts().has_infinity);
     }
     let snapshot = live.clone();
-    live.append(&Column::f64(vec![f64::MIN_POSITIVE, f64::NEG_INFINITY, f64::NAN])).unwrap();
+    live.append_in_budget(&Column::f64(vec![f64::MIN_POSITIVE, f64::NEG_INFINITY, f64::NAN]), &mut budget).unwrap();
     assert_eq!(live.known_input_fact(), Some(InputFact::NonFinite));
     assert!(live.has_nan() && live.valid_float_facts().has_infinity);
     assert_eq!(snapshot.known_input_fact(), Some(InputFact::Bounded));
@@ -90,7 +92,7 @@ fn nullable_float_facts_stay_known_during_append_and_follow_mask_writes() {
 
     live.set_last_na().unwrap();
     assert!(!live.has_nan() && live.valid_float_facts().has_infinity);
-    let finite = live.slice(snapshot.len(), snapshot.len() + 1).unwrap();
+    let finite = live.slice_in_budget(snapshot.len(), snapshot.len() + 1, &mut budget).unwrap();
     assert_eq!(finite.input_fact_with_floor(), InputFact::Bounded);
 
     let masked = Column::f32_with(vec![f32::NAN, f32::INFINITY], mask(&[false, true])).unwrap();
@@ -111,10 +113,11 @@ fn masked_arithmetic_checks_only_valid_pairs_in_both_operand_orders() {
     }
     let divisor = Column::i32_with(vec![0, -3], mask(&[false, true])).unwrap();
     let dividend = Column::i32(vec![i32::MIN, 7]);
-    assert_eq!(scalars(&dividend.floordiv(&divisor).unwrap()), [Scalar::NA(DType::I32), Scalar::I32(-3)]);
+    let mut budget = MemoryBudget::tracked();
+    assert_eq!(scalars(&dividend.arith_in_budget((&divisor).into(), ArithOp::FloorDiv, &mut budget).unwrap()), [Scalar::NA(DType::I32), Scalar::I32(-3)]);
     let negative_one = Column::i32(vec![-1]);
     let reflected = Operand::Cell { cell: &negative_one, reflected: true };
-    assert_eq!(scalars(&divisor.floordiv(reflected).unwrap()), [Scalar::NA(DType::I32), Scalar::I32(0)]);
+    assert_eq!(scalars(&divisor.arith_in_budget(reflected, ArithOp::FloorDiv, &mut budget).unwrap()), [Scalar::NA(DType::I32), Scalar::I32(0)]);
 }
 
 #[test]
@@ -196,10 +199,10 @@ fn scalar_negation_preserves_numeric_width_and_checked_overflow() {
 
 #[test]
 fn comparison_budget_includes_the_bitmap_when_it_must_be_built() {
-    use volas_core::materialization::buffer_bytes;
+    use volas_core::materialization::{AllocLayout, BufferLayout};
     let source = Column::f64_with(vec![0.0; 65], Validity::from_valid_iter(65, (0..65).map(|i| i != 64)).unwrap()).unwrap();
     let rhs = Column::f64(vec![0.0]);
-    let cap = buffer_bytes::<bool>(65) as u64;
+    let cap = BufferLayout::<bool>::new(65).exact_bytes().unwrap() as u64;
     let short_h = BudgetLedgerHandle::with_cap(cap - 1);
     let mut short = short_h.open_budget();
     assert!(matches!(
@@ -223,7 +226,7 @@ fn comparison_budget_includes_the_bitmap_when_it_must_be_built() {
 
 #[test]
 fn missing_scalar_short_circuits_promotion_in_both_directions() {
-    let missing = Column::na_of(DType::F64, 1).unwrap();
+    let missing = Column::na_of_in_budget(DType::F64, 1, &mut MemoryBudget::tracked()).unwrap();
     for source in [Column::i64(vec![i64::MAX]), Column::i32(vec![7]), Column::f32(vec![7.0])] {
         for reflected in [false, true] {
             for op in [ArithOp::Div, ArithOp::FloorDiv, ArithOp::Bin(BinOp::Add)] {
@@ -235,7 +238,7 @@ fn missing_scalar_short_circuits_promotion_in_both_directions() {
         }
     }
     let zero = Column::f64(vec![0.0]);
-    let quotient = zero.div(&zero).unwrap();
+    let quotient = zero.arith_in_budget((&zero).into(), ArithOp::Div, &mut MemoryBudget::tracked()).unwrap();
     assert!(quotient.is_valid(0));
     assert!(quotient.as_f64().unwrap()[0].is_nan());
 }
@@ -245,7 +248,7 @@ fn comparisons_distinguish_unordered_values_from_absent_pairs() {
     let left = Column::f64_with(vec![f64::NAN, 0.0], mask(&[true, false])).unwrap();
     let right = Column::f64(vec![0.0, f64::NAN]);
     for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
-        assert_eq!(scalars(&left.compare(&right, op).unwrap()),
+        assert_eq!(scalars(&left.compare_in_budget((&right).into(), op, &mut MemoryBudget::tracked()).unwrap()),
             [Scalar::Bool(op == CmpOp::Ne), Scalar::NA(DType::Bool)]);
     }
     assert_eq!(compare_numeric(Scalar::I64(9_007_199_254_740_993), Scalar::F64(9_007_199_254_740_992.0), CmpOp::Gt).unwrap(), Some(true));
@@ -256,11 +259,11 @@ fn comparisons_distinguish_unordered_values_from_absent_pairs() {
 fn kleene_and_selection_observe_only_selected_cells() {
     let condition = Column::bool_from_options([Some(false), None, Some(true)]);
     let rhs = Column::bool_from_options([None, Some(true), None]);
-    assert_eq!(scalars(&condition.logical(&rhs, BoolOp::And).unwrap()),
+    let mut budget = MemoryBudget::tracked();
+    assert_eq!(scalars(&condition.logical_in_budget((&rhs).into(), BoolOp::And, &mut budget).unwrap()),
         [Scalar::Bool(false), Scalar::NA(DType::Bool), Scalar::NA(DType::Bool)]);
     assert_eq!(kleene(None, Some(true), BoolOp::Or), Some(true));
-    assert!(condition.logical(&Column::i64(vec![1; 3]), BoolOp::And).is_err());
-    let mut budget = MemoryBudget::tracked();
+    assert!(condition.logical_in_budget((&Column::i64(vec![1; 3])).into(), BoolOp::And, &mut budget).is_err());
     assert_eq!(condition.true_positions(&mut budget).unwrap(), [2]);
 
     let source = Column::bool(vec![false, false, true]);
@@ -301,10 +304,11 @@ fn diff_xors_booleans_and_only_integral_native_epochs_cast() {
 
 #[test]
 fn datetime_ingest_applies_parse_policy_per_text_cell() {
-    let source = Column::str_from_options(
+    let source = Column::str_from_options_in_budget(
         [Some("1970/01/02"), Some("bad date"), None, Some("NaT"), Some(" "), Some("1970/01/03")]
             .map(|value| value.map(str::to_owned)),
-    );
+        &mut MemoryBudget::tracked(),
+    ).unwrap();
     let target = |errors| CastTarget::Ingest {
         unit: volas_core::datetime::EpochUnit::Nanoseconds, format: Some("%Y/%m/%d"), tz: &Tz::Utc, errors, nan_to_na: FloatNaNMode::Preserve,
     };
@@ -337,8 +341,8 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
         assert_eq!(budget_h.committed(), 0);
 
         for cast in [target(Coerce, Preserve), target(Raise, AsNA)] {
-            use volas_core::materialization::{buffer_bytes, validity_bytes};
-            let peak = buffer_bytes::<i64>(rows) + validity_bytes(rows);
+            use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout};
+            let peak = BufferLayout::<i64>::new(rows).exact_bytes().unwrap() + ValidityLayout::new(rows).exact_bytes().unwrap();
             let tight_h = BudgetLedgerHandle::with_cap(values_bytes);
             let mut tight = tight_h.open_budget();
             assert!(matches!(source.astype_in_budget(cast, &mut tight), Err(VolasError::Memory(_))));
@@ -387,7 +391,7 @@ fn keys_normalize_nan_and_zero_independently_of_na() {
     assert_eq!(source.cell_key(4), None);
     assert_eq!(source.group_records_in_budget(&mut MemoryBudget::tracked()).unwrap(),
         [(0, 2, false), (2, 2, false), (4, 1, true)]);
-    let unique = source.take(&source.unique_indices().unwrap()).unwrap();
+    let unique = source.take(&source.unique_indices_in_budget(&mut MemoryBudget::tracked()).unwrap()).unwrap();
     assert_eq!(unique.as_f64().unwrap()[0].to_bits(), first_nan.to_bits());
     assert_eq!(unique.as_f64().unwrap()[1].to_bits(), (-0.0_f64).to_bits());
 }
@@ -431,7 +435,8 @@ fn membership_matches_exact_numeric_values_and_preserves_na_and_nan() {
 fn sort_placement_top_and_rank_keep_special_slots_distinct() {
     use Placement::{First, Last};
     let sample = Column::f64_with(vec![3.0, 2.0, f64::NAN, 1.0], mask(&[true, false, true, true])).unwrap();
-    assert_eq!(sample.argsort(SortOptions::default()).unwrap(), [3, 0, 2, 1]);
+    let mut budget = MemoryBudget::tracked();
+    assert_eq!(sample.argsort_in_budget(SortOptions::default(), &mut budget).unwrap(), [3, 0, 2, 1]);
     assert_eq!(sample.top_positions(2, false).unwrap(), [0, 3]);
     let source = Column::f64_with(vec![2.0, f64::NAN, 2.0, 0.0, 1.0, f64::NAN], mask(&[true, true, true, false, true, true])).unwrap();
     for (na_position, nan_position, expected) in [
@@ -441,7 +446,7 @@ fn sort_placement_top_and_rank_keep_special_slots_distinct() {
         (First, First, [3, 1, 5, 0, 2, 4]),
     ] {
         let options = SortOptions { ascending: false, na_position, nan_position };
-        assert_eq!(source.argsort(options).unwrap(), expected);
+        assert_eq!(source.argsort_in_budget(options, &mut budget).unwrap(), expected);
     }
     assert_eq!(source.top_positions(100, true).unwrap(), [4, 0, 2]);
     let rank = source.rank(RankMethod::Dense, true, true).unwrap();

@@ -8,12 +8,13 @@ use super::{Column, DataFrame, Index, SliceMode, VolasError, frame};
 
 #[test]
 fn a_projection_keeps_the_rows_and_the_listed_columns() {
-    let tail = frame(10).slice_rows_in_budget(7, 10, SliceMode::ReadOnly, &mut crate::MemoryBudget::tracked()).unwrap();
-    let p = tail.select(&["ema".to_string(), "close".to_string()]).unwrap();
+    let mut budget = crate::MemoryBudget::tracked();
+    let tail = frame(10).slice_rows_in_budget(7, 10, SliceMode::ReadOnly, &mut budget).unwrap();
+    let p = tail.project_in_budget(&["ema".to_string(), "close".to_string()], 0, tail.height(), &mut budget).unwrap();
     assert!(!p.has_column("ma"));
     assert!(p.column("ema").unwrap().equals(tail.column("ema").unwrap()));
-    assert!(tail.select(&["nope".to_string()]).is_err());
-    let twice = tail.select(&["close".to_string(), "close".to_string()]).unwrap_err();
+    assert!(tail.project_in_budget(&["nope".to_string()], 0, tail.height(), &mut budget).is_err());
+    let twice = tail.project_in_budget(&["close".to_string(), "close".to_string()], 0, tail.height(), &mut budget).unwrap_err();
     assert!(twice.to_string().contains("duplicate column name \"close\""));
 }
 
@@ -98,23 +99,36 @@ fn a_frame_is_labelled_by_unique_labels() {
     assert!(df.with_labels(&Column::i64(vec![1, 1, 2, 3]), Tz::Naive, None).is_err());
     assert_eq!(df.with_labels(&Column::i64(vec![4, 3, 2, 1]), Tz::Naive, None).unwrap().height(), 4);
     let mut with_t = df.clone();
-    with_t.set_column("t", ts(vec![10, 10, 20, 30])).unwrap();
+    with_t
+        .set_column_in_budget("t", ts(vec![10, 10, 20, 30]), &mut crate::MemoryBudget::tracked())
+        .unwrap();
     assert!(with_t.set_index_in_budget("t", &mut crate::MemoryBudget::tracked()).is_err());
 }
 
 #[test]
 fn project_slices_columns_and_rows() {
-    let tail = frame(10).slice_rows_in_budget(7, 10, SliceMode::ReadOnly, &mut crate::MemoryBudget::tracked()).unwrap();
+    let mut budget = crate::MemoryBudget::tracked();
+    let tail = frame(10).slice_rows_in_budget(7, 10, SliceMode::ReadOnly, &mut budget).unwrap();
     let names = ["ema".to_string(), "close".to_string()];
-    let public = tail.project_in_budget(&names, 1, 3, &mut crate::MemoryBudget::tracked()).unwrap();
+    let public = tail.project_in_budget(&names, 1, 3, &mut budget).unwrap();
     assert_eq!(public.index().label_at(0), tail.index().label_at(1));
-    assert!(public.column("ema").unwrap().equals(&tail.column("ema").unwrap().slice(1, 3).unwrap()));
-    assert_eq!(tail.project_in_budget(&names, 20, 1, &mut crate::MemoryBudget::tracked()).unwrap().height(), 0);
-    assert!(tail.project_in_budget(&["absent".into()], 0, 3, &mut crate::MemoryBudget::tracked()).is_err());
+    assert!(public.column("ema").unwrap().equals(&tail.column("ema").unwrap().slice_in_budget(1, 3, &mut budget).unwrap()));
+    assert_eq!(tail.project_in_budget(&names, 20, 1, &mut budget).unwrap().height(), 0);
+    assert!(tail.project_in_budget(&["absent".into()], 0, 3, &mut budget).is_err());
 }
 
 #[test]
 fn cast_and_set_index_keep_schema_and_labels_on_one_ledger() {
+    let i64_labels = |idx: &Index| {
+        let mut b = crate::MemoryBudget::tracked();
+        let mut scope = b.scope();
+        let out = {
+            let mut sink = scope.sink("labels");
+            idx.to_i64_labels_in(&mut sink).unwrap()
+        };
+        scope.commit();
+        out.as_slice().to_vec()
+    };
     let frame = DataFrame::new(
         vec!["key".into(), "x".into()],
         vec![Column::i32(vec![21, 5, 13]), Column::i64(vec![2, 7, 9])],
@@ -128,7 +142,7 @@ fn cast_and_set_index_keep_schema_and_labels_on_one_ledger() {
         frame.cast_columns(&[(1, crate::CastTarget::DType(crate::DType::F32))], &mut short),
         Err(crate::VolasError::Memory(_))
     ));
-    assert_eq!(short.shared_handle().unwrap().committed(), 0);
+    assert_eq!(short.ledger().committed(), 0);
     assert_eq!(frame.names(), ["key", "x"]);
     assert_eq!(frame.columns()[1].storage_identity(), old);
 
@@ -136,21 +150,21 @@ fn cast_and_set_index_keep_schema_and_labels_on_one_ledger() {
     let indexed = frame.set_index_in_budget("key", &mut budget).unwrap();
     assert_eq!(indexed.names(), ["x"]);
     assert_eq!(indexed.index().name(), Some("key"));
-    assert_eq!(indexed.index().to_i64_labels().unwrap(), [21, 5, 13]);
+    assert_eq!(i64_labels(indexed.index()), [21, 5, 13]);
     assert_eq!(indexed.columns()[0].storage_identity(), old);
-    let before = budget.shared_handle().unwrap().committed();
+    let before = budget.ledger().committed();
     let cast = indexed.cast_columns(&[(0, crate::CastTarget::DType(crate::DType::F32))], &mut budget).unwrap();
     assert_eq!(cast.names(), ["x"]);
-    assert_eq!(cast.index().to_i64_labels().unwrap(), [21, 5, 13]);
+    assert_eq!(i64_labels(cast.index()), [21, 5, 13]);
     match cast.columns()[0].view() {
         crate::ColumnView::F32(values, _) => assert_eq!(values.as_slice(), [2., 7., 9.]),
         _ => panic!("expected a Float32 cast"),
     }
-    assert!(budget.shared_handle().unwrap().committed() > before);
-    let before = budget.shared_handle().unwrap().committed();
+    assert!(budget.ledger().committed() > before);
+    let before = budget.ledger().committed();
     assert!(matches!(
         cast.project_in_budget(&["x".into(), "x".into()], 0, 3, &mut budget),
         Err(crate::VolasError::Value(message)) if message.contains("duplicate")
     ));
-    assert_eq!(budget.shared_handle().unwrap().committed(), before);
+    assert_eq!(budget.ledger().committed(), before);
 }

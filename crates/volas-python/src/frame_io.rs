@@ -343,7 +343,7 @@ impl PyDataFrame {
         na_rep: &str,
         columns: Option<&Bound<'_, PyAny>>,
         float_format: Option<&str>,
-    ) -> PyResult<Option<String>> {
+    ) -> PyResult<Option<Py<pyo3::types::PyString>>> {
         let mut budget = MemoryBudget::tracked();
         let (view, positions, ff, sep_byte) = {
             let columns = columns.map(|cols| {
@@ -377,16 +377,21 @@ impl PyDataFrame {
             index,
             columns: positions.as_ref().map(|p| p.as_slice()),
         };
-        py.detach(|| match path {
-            Some(p) => {
-                volas_io::write_csv_path_in(df, &p, &opts, &mut budget).map_err(crate::errors::io_pyerr)?;
-                Ok(None)
+        let csv = py.detach(|| -> PyResult<_> {
+            match path {
+                Some(p) => {
+                    volas_io::write_csv_path_in(df, &p, &opts, &mut budget)
+                        .map_err(crate::errors::io_pyerr)?;
+                    Ok(None)
+                }
+                None => {
+                    let out =
+                        volas_io::frame_to_csv_string(df, &opts, &mut budget).map_err(pyerr)?;
+                    Ok(Some(out))
+                }
             }
-            None => {
-                let out = volas_io::frame_to_csv_string(df, &opts, &mut budget).map_err(pyerr)?;
-                Ok(Some(out.into_parts().0))
-            }
-        })
+        })?;
+        Ok(csv.map(|out| pyo3::types::PyString::new(py, out.as_str()).unbind()))
     }
 
     /// Arrow PyCapsule stream protocol — exposes the whole frame to Arrow consumers
@@ -731,7 +736,7 @@ mod static_export_tests {
                 IndicatorOptions::default(),
             ).unwrap();
             let live = volas_directive::live::LiveFrame::new(data).unwrap()
-                .into_bounded(options, None, &mut MemoryBudget::tracked()).unwrap();
+                .into_bounded_in_budget(options, &mut MemoryBudget::tracked()).unwrap();
             let frame = PyDataFrame::from_live(live);
             let descrs = [("U", 42i64.into_pyobject(py).unwrap().into_any()),
                           ("float64", PyString::new(py, "invalid").into_any())];

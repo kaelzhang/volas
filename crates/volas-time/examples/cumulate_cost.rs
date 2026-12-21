@@ -70,10 +70,10 @@ fn main() {
     }
     for n in [10, 100, 1_000, 10_000] {
         let fine = bars(n, 1_000_000_000);
-        let bar = fine.slice_rows_in_budget(n - 1, n, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::unbounded()).unwrap();
+        let bar = fine.slice_rows_in_budget(n - 1, n, volas_core::SliceMode::ReadOnly, &mut MemoryBudget::tracked()).unwrap();
         let mut live = Cumulator::new(TimeFrame::Day1, AggSpec::ohlcv());
-        live.append(&fine, &mut MemoryBudget::unbounded()).unwrap();
-        measure("resend", n, 100, || live.append(&bar, &mut MemoryBudget::unbounded()).unwrap());
-        measure("last", n, 100, || live.last(&mut MemoryBudget::unbounded()).unwrap());
+        live.append(&fine, &mut MemoryBudget::tracked()).unwrap();
+        measure("resend", n, 100, || live.append(&bar, &mut MemoryBudget::tracked()).unwrap());
+        measure("last", n, 100, || live.last(&mut MemoryBudget::tracked()).unwrap());
     }
 }

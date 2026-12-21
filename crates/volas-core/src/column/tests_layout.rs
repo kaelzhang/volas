@@ -36,7 +36,7 @@ fn a_frame_rejects_a_column_whose_mask_does_not_cover_it() {
     // nor through set_column, which leaves the frame unchanged
     let mut df = crate::DataFrame::new(vec!["a".into()], vec![Column::f64(vec![1.0, 2.0, 3.0])], None).unwrap();
     let forged = Column { data: ColumnValues::I64(Buffer::from_vec(vec![1, 2, 3])), validity: na(2, &[1]) };
-    assert!(matches!(df.set_column("x", forged), Err(VolasError::Shape(_))));
+    assert!(matches!(df.set_column_in_budget("x", forged, &mut crate::MemoryBudget::tracked()), Err(VolasError::Shape(_))));
     assert_eq!(df.width(), 1);
 }
 
@@ -58,7 +58,7 @@ fn optional_cells_build_a_column_whose_layout_holds() {
     assert_eq!((c.len(), c.null_count(), c.get_i64(2)), (3, 1, 6));
     let b = Column::bool_from_options(vec![None, Some(true)]);
     assert_eq!((b.null_count(), b.truth_at(1)), (1, Some(true)));
-    let s = Column::str_from_options([Some("a".to_string()), None]);
+    let s = Column::str_from_options_in_budget([Some("a".to_string()), None], &mut MemoryBudget::tracked()).unwrap();
     assert_eq!((s.str_at(0), s.is_valid(1)), (Some("a"), false));
     for col in [c, b, s] {
         col.check_layout().unwrap();
@@ -82,7 +82,7 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
         assert_eq!((out.dtype(), out.is_valid(0), out.is_valid(1)), (col.dtype(), true, false));
         assert_eq!(out.validity_mask(false).unwrap(), mask);
         assert_eq!(out.validity_mask(true).unwrap(), [true, false]);
-        assert_eq!(out.slice(1, 2).unwrap().validity_mask(false).unwrap(), [true]);
+        assert_eq!(out.slice_in_budget(1, 2, &mut MemoryBudget::tracked()).unwrap().validity_mask(false).unwrap(), [true]);
         let err = col.with_missing_mask(&[false; 3]).unwrap_err();
         assert_eq!(err, VolasError::Shape("missing mask has 3 entries but the column has 2".into()));
     }
@@ -144,12 +144,13 @@ fn row_order_is_exact_and_missing_aware() {
     let big = (1i64 << 53) + 1;
     let a = Column::i64_masked(vec![big, 1, 5], na(3, &[1]));
     let b = Column::f64(vec![9007199254740992.0, 1.0, f64::NAN]);
-    assert_eq!(a.order_rows(&b).unwrap(), vec![Some(Greater), None, None]);
-    assert_eq!(b.order_rows(&a).unwrap(), vec![Some(Less), None, None]);
+    let mut budget = MemoryBudget::tracked();
+    assert_eq!(a.order_rows_in_budget(&b, &mut budget).unwrap().as_slice(), &[Some(Greater), None, None]);
+    assert_eq!(b.order_rows_in_budget(&a, &mut budget).unwrap().as_slice(), &[Some(Less), None, None]);
     let s = Column::str(vec!["b".into()]);
-    assert_eq!(s.order_rows(&Column::str(vec!["a".into()])).unwrap(), vec![Some(Greater)]);
-    assert!(matches!(s.order_rows(&a), Err(VolasError::Shape(_))));
-    assert!(matches!(s.order_rows(&Column::f64(vec![1.0])), Err(VolasError::DType(_))));
+    assert_eq!(s.order_rows_in_budget(&Column::str(vec!["a".into()]), &mut budget).unwrap().as_slice(), &[Some(Greater)]);
+    assert!(matches!(s.order_rows_in_budget(&a, &mut budget), Err(VolasError::Shape(_))));
+    assert!(matches!(s.order_rows_in_budget(&Column::f64(vec![1.0]), &mut budget), Err(VolasError::DType(_))));
 }
 
 #[test]
@@ -165,7 +166,7 @@ fn reduction_scalars_keep_bool_and_missing() {
 
 #[test]
 fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
-    let mut budget = crate::MemoryBudget::unbounded();
+    let mut budget = crate::MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut sink = scope.sink("test joined column bytes");
     let bools = Column::bool(vec![true])
@@ -179,7 +180,7 @@ fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
     drop(sink);
     scope.commit();
     let segments = [];
-    let mut join_budget = MemoryBudget::unbounded();
+    let mut join_budget = MemoryBudget::tracked();
     let none = Column::join_segments_in_budget(&segments, &mut join_budget).unwrap();
     assert_eq!((none.dtype(), none.len()), (DType::F64, 0));
 }
@@ -406,15 +407,17 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     }
     {
         let _g = fail_next_alloc_vec(0);
-        assert!(matches!(f64_col.compare(&f64_col, CmpOp::Lt), Err(VolasError::Memory(_))), "ops compare_floats");
+        let mut b = MemoryBudget::tracked();
+        assert!(matches!(f64_col.compare_in_budget(Operand::Column(&f64_col), CmpOp::Lt, &mut b), Err(VolasError::Memory(_))), "ops compare_floats");
     }
     {
         let _g = fail_next_alloc_vec(0);
-        assert!(matches!(str_col.compare_str_scalar("1", CmpOp::Eq), Err(VolasError::Memory(_))), "ops compare_str_scalar");
+        let mut b = MemoryBudget::tracked();
+        assert!(matches!(str_col.compare_str_scalar_in_budget("1", CmpOp::Eq, &mut b), Err(VolasError::Memory(_))), "ops compare_str_scalar");
     }
     {
         let _g = fail_next_alloc_vec(0);
-        let mut budget = crate::MemoryBudget::unbounded();
+        let mut budget = crate::MemoryBudget::tracked();
         let mut scope = budget.scope();
         let mut sink = scope.sink("joined column bytes");
         assert!(matches!(i64_col.clone().join_lossless_in(&i64_col, &mut sink, 0), Err(VolasError::Memory(_))), "lossless join");

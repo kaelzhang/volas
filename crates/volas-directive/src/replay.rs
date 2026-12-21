@@ -98,7 +98,7 @@ impl ReplayHistory<'_> {
         if !states::can_carry(self.node, rows.options()) {
             let prior = self
                 .kept
-                .map(std::sync::Arc::as_ref)
+                .map(|cp| &**cp)
                 .filter(|cp| !cp.raw.is_empty() && cp.binding().covered.end <= end);
             return Ok(history::checkpoint_raw(
                 rows,
@@ -135,7 +135,15 @@ impl ReplayHistory<'_> {
 
         if let Some(cp) = from_cp {
             if let Some((_, point, anchors)) =
-                history::replay_state_to(rows, self.node, cp, end, self.since, &marks, budget)?
+                history::replay_state_to(
+                    rows,
+                    self.node,
+                    cp,
+                    end,
+                    self.since,
+                    marks.as_slice(),
+                    budget,
+                )?
             {
                 return Ok(Some(StagedCheckpoint { point, anchors }));
             }
@@ -143,7 +151,7 @@ impl ReplayHistory<'_> {
         }
 
         let captured =
-            states::capture_directive(rows, self.node, start..end, &marks, None, budget)?;
+            states::capture_directive(rows, self.node, start..end, marks.as_slice(), None, budget)?;
         let Some(end_state) = captured.state else {
             return Ok(None);
         };
@@ -210,7 +218,7 @@ mod tests {
     fn a_slice_start_past_the_frame_carries_no_checkpoint() {
         let base = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None).unwrap();
         let mut frame = LiveFrame::new(base).unwrap();
-        let mut budget = MemoryBudget::unbounded();
+        let mut budget = MemoryBudget::tracked();
         let node = crate::bind_live_frame(&frame, &crate::parse("ema:5").unwrap()).unwrap();
         frame
             .install_computed("ema:5", node, Default::default(), &mut budget)

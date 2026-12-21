@@ -6,7 +6,7 @@ use volas_core::{Column, MemoryBudget, PhysicalRow, Result, VolasError};
 use crate::IndicatorOptions;
 
 pub(crate) fn with_sink<R>(f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut scope = budget.scope();
     let mut sink = scope.sink("indicator codec test");
     f(&mut sink)
@@ -29,7 +29,7 @@ pub(crate) fn column_values_with(
     let codec = IndicatorCodec::new(kernel, options)?;
     let cols = to_columns(inputs);
     let refs: Vec<&Column> = cols.iter().collect();
-    let out = codec.column(&refs, PhysicalRow(origin), &mut MemoryBudget::unbounded())?;
+    let out = codec.column(&refs, PhysicalRow(origin), &mut MemoryBudget::tracked())?;
     Ok(col_to_vec(&out))
 }
 

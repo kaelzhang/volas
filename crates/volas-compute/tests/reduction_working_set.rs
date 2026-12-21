@@ -52,8 +52,11 @@ fn extreme_variance_reads_fixed_moments_at_the_resident_tail_budget() {
         let price = 2.0_f64.powi(1000 - 60 * i as i32);
         codec.advance_row(&mut state, i, &[Some(price)], codec.clock(), &mut ample).unwrap();
     }
-    let resident = volas_core::materialization::vec_bytes::<usize>(33)
-        + volas_core::materialization::vec_bytes::<Option<f64>>(33);
+    let resident = {
+        use volas_core::materialization::{AllocLayout, VecLayout};
+        VecLayout::<usize>::new(33).exact_bytes().unwrap()
+            + VecLayout::<Option<f64>>::new(33).exact_bytes().unwrap()
+    };
     let (bound_h, mut bound) = volas_core::test_support::capped_budget(resident as u64);
     let maximum = 2.0_f64.powi(1000);
     // One term is of order 2^1000, and the remaining terms do not affect

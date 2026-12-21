@@ -8,11 +8,19 @@ use replacement_row::append_replacement;
 #[path = "support/allocation.rs"]
 mod allocation;
 
-use volas_core::materialization::buffer_bytes;
+use volas_core::materialization::{AllocLayout, BufferLayout, VecLayout};
 use volas_core::{
     Column, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, Label,
     MemoryBudget, ReductionOptions, RowGroups, Tz, VolasError, MAX_ROWS,
 };
+
+fn buf_bytes<T: volas_core::Element>(n: usize) -> u128 {
+    BufferLayout::<T>::new(n).exact_bytes().unwrap()
+}
+
+fn vec_bytes_of<T>(n: usize) -> u128 {
+    VecLayout::<T>::new(n).exact_bytes().unwrap()
+}
 
 fn frame(values: Vec<f64>) -> DataFrame {
     let n = values.len();
@@ -91,7 +99,7 @@ fn range_step_rejects_capacity_before_publishing_the_index() {
         let rows = DataFrame::new(vec![], vec![], Some(Index::positional(added).unwrap())).unwrap();
         let index = target.index().clone();
         assert!(target
-            .append(&rows)
+            .append_in_window(&rows, 0, 0, &mut MemoryBudget::tracked())
             .unwrap_err()
             .to_string()
             .contains(message));
@@ -132,7 +140,9 @@ fn virtual_range_replacement_needs_no_label_materialization() {
     )
     .unwrap();
     let index = target.index().clone();
-    target.append(&row).unwrap();
+    target
+        .append_in_window(&row, 0, 0, &mut MemoryBudget::tracked())
+        .unwrap();
     assert_eq!(target.height(), held);
     assert!(target.index().ptr_eq(&index));
 }
@@ -197,14 +207,15 @@ fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
 fn standalone_last_cell_admission_keeps_prefix_and_na_bits() {
     let mut target = Column::i64(vec![1, 2]);
     let source = Column::i64(vec![9]);
-    target.set_last_from(&source, 0).unwrap();
+    let mut budget = MemoryBudget::tracked();
+    target.set_last_from_in_budget(&source, 0, &mut budget).unwrap();
     assert_eq!(target.as_i64().unwrap(), &[1, 9]);
     let before = target.clone();
-    assert!(target.set_last_from(&source, 1).is_err());
+    assert!(target.set_last_from_in_budget(&source, 1, &mut budget).is_err());
     assert_eq!(target, before);
-    assert!(Column::i64(vec![]).set_last_from(&source, 0).is_err());
-    let missing = Column::na_of(DType::I64, 1).unwrap();
-    target.set_last_from(&missing, 0).unwrap();
+    assert!(Column::i64(vec![]).set_last_from_in_budget(&source, 0, &mut budget).is_err());
+    let missing = Column::na_of_in_budget(DType::I64, 1, &mut budget).unwrap();
+    target.set_last_from_in_budget(&missing, 0, &mut budget).unwrap();
     assert!(target.is_valid(0));
     assert!(!target.is_valid(1));
     assert_eq!(target.as_i64().unwrap()[0], 1);
@@ -214,12 +225,13 @@ fn standalone_last_cell_admission_keeps_prefix_and_na_bits() {
 #[test]
 fn single_selection_keeps_its_empty_and_out_of_bounds_errors() {
     let column = Column::i64(vec![1]);
+    let mut budget = MemoryBudget::tracked();
     let empty = column
-        .reduce_selection(CombineOp::Keep, &[], Default::default())
+        .reduce_selection_in_budget(CombineOp::Keep, &[], Default::default(), &mut budget)
         .unwrap();
     assert_eq!(empty, Column::i64_from_options([None]));
     assert!(matches!(
-        column.reduce_selection(CombineOp::Keep, &[1], Default::default()),
+        column.reduce_selection_in_budget(CombineOp::Keep, &[1], Default::default(), &mut budget),
         Err(VolasError::Index(error)) if error.contains("out of bounds")
     ));
 }
@@ -228,7 +240,8 @@ fn single_selection_keeps_its_empty_and_out_of_bounds_errors() {
 fn missing_string_fold_fits_only_offsets_and_validity() {
     // The "last" endpoint is missing whenever any input is absent. Its two
     // offsets and one bitmap word are the entire allocation.
-    let col = Column::str_from_options([Some("masked payload".into()), None]);
+    let mut budget = MemoryBudget::tracked();
+    let col = Column::str_from_options_in_budget([Some("masked payload".into()), None], &mut budget).unwrap();
     let groups = RowGroups::single(&[0, 1], 2).unwrap();
     assert!(groups
         .prefix(0)
@@ -248,7 +261,6 @@ fn missing_string_fold_fits_only_offsets_and_validity() {
             0,
         )
         .unwrap();
-    let mut budget = MemoryBudget::tracked();
     let output = fold.execute(&mut budget).unwrap();
     let ColumnView::Str(buf, _) = output.view() else {
         unreachable!()
@@ -259,19 +271,24 @@ fn missing_string_fold_fits_only_offsets_and_validity() {
 
 #[test]
 fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
-    let col =
-        Column::str_from_options([Some("TOP_SECRET_PAYLOAD".into()), None, Some("ok".into())]);
+    let mut budget = MemoryBudget::tracked();
+    let col = Column::str_from_options_in_budget(
+        [Some("TOP_SECRET_PAYLOAD".into()), None, Some("ok".into())],
+        &mut budget,
+    )
+    .unwrap();
 
     // Single-selection endpoint reduction (first & last)
     for op in [CombineOp::Keep, CombineOp::Replace] {
         let reduced = col
-            .reduce_selection(
+            .reduce_selection_in_budget(
                 op,
                 &[0, 1],
                 ReductionOptions {
                     skipna: false,
                     ..Default::default()
                 },
+                &mut budget,
             )
             .unwrap();
         assert!(!reduced.is_valid(0));
@@ -351,25 +368,32 @@ fn a_shared_timed_append_admits_index_and_values_against_one_budget() {
     let snapshot = target.clone();
     let incoming = make(20, 5.0);
     // Each shared buffer copies to a capacity of four eight-byte words plus its buffer owner.
-    let needed = buffer_bytes::<i64>(4) + buffer_bytes::<f64>(4);
+    let needed = buf_bytes::<i64>(4) + buf_bytes::<f64>(4);
+    let staged_dir = vec_bytes_of::<(usize, Column)>(1);
+    let shared_index = volas_core::index::SharedIndex::BYTES;
+    let peak = needed + staged_dir + shared_index;
+    let committed = needed + shared_index;
+
     let cap = needed - 1;
     let tight_h = volas_core::BudgetLedgerHandle::with_cap(cap as u64);
     let mut tight = tight_h.open_budget();
     let rejected = target.append_new_with_budget(&incoming, &mut tight);
-    let expected = format!(
-        "cannot reserve 2 column growth: {needed} bytes exceed the memory budget of {cap} bytes"
+    let expected_msg = format!(
+        "cannot reserve 2 column growth: {peak} bytes exceed the memory budget of {cap} bytes"
     );
-    assert!(matches!(
-        rejected,
-        Err(VolasError::Memory(ref m)) if m.message == expected
-    ));
+    assert!(
+        matches!(
+            &rejected,
+            Err(VolasError::Memory(f))
+                if f.explicit_cap
+                    && f.limit_bytes == cap
+                    && f.requested_bytes == peak
+                    && f.message == expected_msg
+        ) && tight_h.is_explicit_cap_refusal(rejected.as_ref().unwrap_err()),
+        "got {rejected:?}"
+    );
     assert!(target.equals(&snapshot));
     assert_eq!(tight_h.committed(), 0);
-
-    let staged_dir = volas_core::materialization::vec_bytes::<(usize, Column)>(1);
-    let shared_index = volas_core::index::SharedIndex::BYTES;
-    let peak = needed + staged_dir + shared_index;
-    let committed = needed + shared_index;
 
     let mut short_target = snapshot.clone();
     let just_short_h = volas_core::BudgetLedgerHandle::with_cap(u64::try_from(peak - 1).unwrap());
@@ -442,8 +466,10 @@ fn timed_append_releases_its_budget_when_column_growth_is_refused() {
     let mut target = make(10, 3.0);
     let snapshot = target.clone();
     let incoming = make(20, 5.0);
-    let needed = buffer_bytes::<i64>(4) + buffer_bytes::<f64>(4);
-    let budget_h = volas_core::BudgetLedgerHandle::with_cap(needed as u64);
+    let needed = buf_bytes::<i64>(4) + buf_bytes::<f64>(4);
+    let staged_dir = vec_bytes_of::<(usize, Column)>(1);
+    let shared_index = volas_core::index::SharedIndex::BYTES;
+    let budget_h = volas_core::BudgetLedgerHandle::with_cap((needed + staged_dir + shared_index) as u64);
     let mut budget = budget_h.open_budget();
     // The first four-word reservation belongs to the shared value column.
     let (result, fired) = allocation::refuse_next_layout(32, 8, || {
@@ -453,8 +479,10 @@ fn timed_append_releases_its_budget_when_column_growth_is_refused() {
     assert!(
         matches!(
             &result,
-            Err(VolasError::Memory(message))
-                if message.message.contains("cannot reserve") && message.message.contains("column growth")
+            Err(VolasError::Memory(f))
+                if !f.explicit_cap
+                    && f.message.contains("cannot reserve")
+                    && f.message.contains("column growth")
         ),
         "got {result:?}"
     );
@@ -469,20 +497,29 @@ fn count_uses_validity_for_native_values_in_batch_and_incremental_folds() {
     use volas_core::{NanPolicy, Scalar};
 
     let options = ReductionOptions { skipna: false, min_count: 4, nan_policy: NanPolicy::Raise };
+    let mut build_budget = MemoryBudget::tracked();
     let sources = [
         Column::f64_with(
             vec![f64::NAN, 0.0, f64::INFINITY, -0.0],
             volas_core::Validity::from_valid_iter(4, [true, false, true, true]).unwrap(),
         ).unwrap(),
         Column::bool_from_options([Some(false), None, Some(true), Some(false)]),
-        Column::str_from_options([Some("".into()), None, Some("abc".into()), Some("".into())]),
+        Column::str_from_options_in_budget(
+            [Some("".into()), None, Some("abc".into()), Some("".into())],
+            &mut build_budget,
+        )
+        .unwrap(),
     ];
     let budget_h = volas_core::BudgetLedgerHandle::with_cap(0);
     let mut budget = budget_h.open_budget();
     for source in sources {
-        let result = source.reduce_selection(CombineOp::Count, &[0, 1, 2, 3], options).unwrap();
+        let result = source
+            .reduce_selection_in_budget(CombineOp::Count, &[0, 1, 2, 3], options, &mut build_budget)
+            .unwrap();
         assert_eq!(result.as_i64().unwrap(), [3]);
-        let empty = source.reduce_selection(CombineOp::Count, &[], options).unwrap();
+        let empty = source
+            .reduce_selection_in_budget(CombineOp::Count, &[], options, &mut build_budget)
+            .unwrap();
         assert_eq!(empty.as_i64().unwrap(), [0]);
         let mut fold = ColumnFold::<&str>::new(source.dtype(), CombineOp::Count, options, &mut budget).unwrap();
         for (row, expected) in [1, 1, 2, 3].into_iter().enumerate() {
@@ -533,8 +570,18 @@ fn fold_plan_execute_in_funds_from_passed_sink_and_reclaims_on_drop() {
     }
     assert_eq!(cap_h.committed(), 0);
 
-    // Tracked pre-reserved sink funds both plans from credit and reclaims on drop.
-    let track_h = volas_core::BudgetLedgerHandle::tracked();
+    // Bounded sink funds both sequential plans from exact independently derived layouts
+    // and reclaims on drop.
+    use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout};
+    let f64_out_bytes = BufferLayout::<f64>::new(2).exact_bytes().unwrap();
+    let str_out_bytes = Utf8BufferLayout::new(2, "beta".len() + "delta".len())
+        .exact_bytes()
+        .unwrap();
+    let f64_heap = ColumnFold::<&str>::heap_bytes(DType::F64, CombineOp::Sum);
+    let expected_retained = f64_out_bytes + str_out_bytes;
+    // Sequential execution: f64_heap drops before str_out allocates.
+    let expected_peak = (f64_out_bytes + f64_heap).max(expected_retained);
+    let track_h = volas_core::BudgetLedgerHandle::with_cap(expected_peak as u64);
     let mut track_budget = track_h.open_budget();
     let f64_plan = groups
         .plan_fold(&f64_col, CombineOp::Sum, ReductionOptions::default(), 0, 0)
@@ -542,19 +589,14 @@ fn fold_plan_execute_in_funds_from_passed_sink_and_reclaims_on_drop() {
     let str_plan = groups
         .plan_fold(&str_col, CombineOp::Replace, ReductionOptions::default(), 0, 0)
         .unwrap();
-    let reserved = f64_plan
-        .output_bytes()
-        .saturating_add(ColumnFold::<&str>::heap_bytes(DType::F64, CombineOp::Sum))
-        .saturating_add(str_plan.output_bytes())
-        .saturating_add(256);
     let (f64_out, str_out) = {
         let mut scope = track_budget.scope();
         let out = {
-            let mut sink = scope.pre_reserve("fold execute_in tracked", 2, reserved).unwrap();
-            let before = sink.remaining_credit().unwrap();
+            let mut sink = scope.sink("fold execute_in bounded");
             let f64_out = f64_plan.execute_in(&mut sink).unwrap();
+            assert_eq!(track_h.committed(), f64_out_bytes);
             let str_out = str_plan.execute_in(&mut sink).unwrap();
-            assert!(sink.remaining_credit().unwrap() < before);
+            assert_eq!(track_h.committed(), expected_retained);
             (f64_out, str_out)
         };
         scope.commit();
@@ -563,8 +605,8 @@ fn fold_plan_execute_in_funds_from_passed_sink_and_reclaims_on_drop() {
     assert_eq!(f64_out.as_f64().unwrap(), &[4.0, 7.0]);
     assert_eq!(str_out.str_at(0), Some("beta"));
     assert_eq!(str_out.str_at(1), Some("delta"));
-    assert!(track_h.committed() > 0);
-    assert!(track_h.report().peak_committed_bytes > 0);
+    assert_eq!(track_h.committed(), expected_retained);
+    assert_eq!(track_h.report().peak_committed_bytes, expected_peak);
     drop((f64_out, str_out));
     assert_eq!(track_h.committed(), 0);
 }
@@ -645,17 +687,14 @@ fn column_fold_sink_helpers_fund_from_passed_sink_and_reclaim_on_drop() {
     }
     assert_eq!(cap_push_h.committed(), 0);
 
-    // 4. Tracked pre-reserved sink funds new_in, push_in, try_clone_in_sink, and finish_in,
-    //    and reclaims all committed bytes when the folds drop.
-    let track_h = volas_core::BudgetLedgerHandle::tracked();
+    // 4. Bounded exact-cap sink funds new_in, push_in, try_clone_in_sink, and finish_in,
+    //    consumes exactly heap * 2 bytes, and reclaims all committed bytes on drop.
+    let track_h = volas_core::BudgetLedgerHandle::with_cap((heap * 2) as u64);
     let mut track_b = track_h.open_budget();
     let (fold, cloned, orig_val, cloned_val) = {
         let mut scope = track_b.scope();
         let res = {
-            let mut sink = scope
-                .pre_reserve("fold helpers tracked", 2, heap * 2 + 64)
-                .unwrap();
-            let before = sink.remaining_credit().unwrap();
+            let mut sink = scope.sink("fold helpers bounded");
             let mut fold = ColumnFold::<String>::new_in(
                 DType::F64,
                 CombineOp::Sum,
@@ -663,6 +702,7 @@ fn column_fold_sink_helpers_fund_from_passed_sink_and_reclaim_on_drop() {
                 &mut sink,
             )
             .unwrap();
+            assert_eq!(track_h.committed(), heap);
             fold.push_in(
                 FoldCellValue::Number(Scalar::F64(1.25)),
                 &mut sink,
@@ -670,6 +710,7 @@ fn column_fold_sink_helpers_fund_from_passed_sink_and_reclaim_on_drop() {
             )
             .unwrap();
             let mut cloned = fold.try_clone_in_sink(&mut sink).unwrap();
+            assert_eq!(track_h.committed(), heap * 2);
             cloned
                 .push_in(
                     FoldCellValue::Number(Scalar::F64(2.75)),
@@ -679,7 +720,6 @@ fn column_fold_sink_helpers_fund_from_passed_sink_and_reclaim_on_drop() {
                 .unwrap();
             let orig_val = fold.finish_in(&mut sink).unwrap();
             let cloned_val = cloned.finish_in(&mut sink).unwrap();
-            assert!(sink.remaining_credit().unwrap() < before);
             (fold, cloned, orig_val, cloned_val)
         };
         scope.commit();
@@ -687,8 +727,8 @@ fn column_fold_sink_helpers_fund_from_passed_sink_and_reclaim_on_drop() {
     };
     assert!(matches!(orig_val, FoldCellValue::Number(Scalar::F64(v)) if v == 1.25));
     assert!(matches!(cloned_val, FoldCellValue::Number(Scalar::F64(v)) if v == 4.0));
-    assert!(track_h.committed() >= heap * 2);
+    assert_eq!(track_h.committed(), heap * 2);
     drop((fold, cloned));
     assert_eq!(track_h.committed(), 0);
-    assert!(track_h.report().peak_committed_bytes >= heap * 2);
+    assert_eq!(track_h.report().peak_committed_bytes, heap * 2);
 }

@@ -82,34 +82,46 @@ impl DataFrame {
             return Ok(admitted.rows);
         }
         let rows = admitted.rows.as_ref();
-        use crate::materialization::{utf8_buffer_bytes, vec_bytes};
-        let pad_bytes = self
-            .names
-            .iter()
-            .zip(&self.columns)
-            .filter(|(name, _)| rows.column_pos(name).is_none())
-            .fold(vec_bytes::<Column>(self.width()), |acc, (_, target)| {
+        use crate::materialization::{AllocLayout, AllocPlan, Utf8BufferLayout, VecLayout};
+        let mut pad_bytes = VecLayout::<Column>::new(self.width()).exact_bytes()?;
+        for (name, target) in self.names.iter().zip(&self.columns) {
+            if rows.column_pos(name).is_none() {
                 let col_bytes = match target.dtype() {
-                    crate::DType::Utf8 => utf8_buffer_bytes(rows.height, 0),
+                    crate::DType::Utf8 => Utf8BufferLayout::new(rows.height, 0).exact_bytes()?,
                     dtype => crate::column::capacity::fixed_buffer_bytes(dtype, rows.height),
                 };
-                acc.saturating_add(col_bytes)
-            });
-        let columns = {
-            let mut sink = scope.pre_reserve("padded frame bytes", rows.height, pad_bytes)?;
-            let mut columns = sink.with_role("padded frame columns").vec(self.width())?;
-            for (name, target) in self.names.iter().zip(&self.columns) {
-                let column = match rows.column_pos(name) {
-                    Some(pos) => rows.columns[pos].clone(),
-                    None => Column::na_of_in(target.dtype(), rows.height, &mut sink)?,
-                };
-                columns.push_reserved(column);
+                pad_bytes = pad_bytes.saturating_add(col_bytes);
             }
-            columns
-        };
-        let mut out = self.same_schema_admitted(columns, rows.index.clone())?;
-        out.admit_storage_in(&mut scope)?;
-        out.serving_leases = scope.commit_leased();
+        }
+        struct PadLayout<'a> {
+            frame: &'a DataFrame,
+            rows: &'a DataFrame,
+            pad_bytes: u128,
+        }
+        impl AllocLayout for PadLayout<'_> {
+            type Output = crate::AdmittedVec<Column>;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.pad_bytes)
+            }
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<crate::AdmittedVec<Column>> {
+                let mut columns = sink.with_role("padded frame columns").vec(self.frame.width())?;
+                for (name, target) in self.frame.names.iter().zip(&self.frame.columns) {
+                    let column = match self.rows.column_pos(name) {
+                        Some(pos) => self.rows.columns[pos].clone(),
+                        None => Column::na_of_in(target.dtype(), self.rows.height, sink)?,
+                    };
+                    columns.push_reserved(column);
+                }
+                Ok(columns)
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(PadLayout { frame: self, rows, pad_bytes })?;
+        let funded = plan.fund(&mut scope, "padded frame bytes", rows.height)?;
+        let columns = funded.alloc(tok)?;
+        drop(funded);
+        let mut out = self.same_schema_admitted(columns, rows.index.clone(), &mut scope)?;
+        out.serving_leases.merge(scope.commit_leased()?)?;
         Ok(Cow::Owned(out))
     }
 
@@ -152,57 +164,54 @@ impl DataFrame {
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
         let mut scope = budget.scope();
-        use crate::materialization::{utf8_buffer_bytes, validity_bytes, vec_bytes};
-        let convert_bytes = rows.names.iter().zip(&rows.columns).fold(
-            vec_bytes::<Column>(rows.width()),
-            |acc, (name, col)| {
-                let target_dtype = self.columns[self.name_to_idx[name]].dtype();
-                if col.dtype() == target_dtype {
-                    return acc;
-                }
-                let val_bytes = match target_dtype {
-                    crate::DType::Utf8 => utf8_buffer_bytes(rows.height, 0),
-                    dtype => crate::column::capacity::fixed_buffer_bytes(dtype, rows.height),
-                };
-                let mask_bytes = if col.has_missing() && !col.validity().has_inline_missing_prefix() {
-                    validity_bytes(rows.height)
-                } else {
-                    0
-                };
-                acc.saturating_add(val_bytes).saturating_add(mask_bytes)
-            },
-        );
-        let columns = {
-            let mut sink = scope.pre_reserve("converted row columns", rows.height, convert_bytes)?;
-            let mut columns = sink.vec(rows.width())?;
-            for (name, col) in rows.names.iter().zip(&rows.columns) {
-                let dtype = self.columns[self.name_to_idx[name]].dtype();
-                let out = col
-                    .convert_for_write_in(dtype, &mut sink)
-                    .map_err(|e| e.with_column(name))?;
-                columns.push_reserved(out);
+        use crate::materialization::{AllocLayout, AllocPlan, Utf8BufferLayout, ValidityLayout, VecLayout};
+        let mut convert_bytes = VecLayout::<Column>::new(rows.width()).exact_bytes()?;
+        for (name, col) in rows.names.iter().zip(&rows.columns) {
+            let target_dtype = self.columns[self.name_to_idx[name]].dtype();
+            if col.dtype() == target_dtype {
+                continue;
             }
-            columns
-        };
-        let converted = rows.same_schema_admitted(columns, rows.index.clone())?;
-        scope.commit();
+            let val_bytes = match target_dtype {
+                crate::DType::Utf8 => Utf8BufferLayout::new(rows.height, 0).exact_bytes()?,
+                dtype => crate::column::capacity::fixed_buffer_bytes(dtype, rows.height),
+            };
+            let mask_bytes = if col.has_missing() && !col.validity().has_inline_missing_prefix() {
+                ValidityLayout::new(rows.height).exact_bytes()?
+            } else {
+                0
+            };
+            convert_bytes = convert_bytes.saturating_add(val_bytes).saturating_add(mask_bytes);
+        }
+        struct ConvertRowsLayout<'a> {
+            frame: &'a DataFrame,
+            rows: &'a DataFrame,
+            convert_bytes: u128,
+        }
+        impl AllocLayout for ConvertRowsLayout<'_> {
+            type Output = crate::AdmittedVec<Column>;
+            fn exact_bytes(&self) -> Result<u128> {
+                Ok(self.convert_bytes)
+            }
+            fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<crate::AdmittedVec<Column>> {
+                let mut columns = sink.vec(self.rows.width())?;
+                for (name, col) in self.rows.names.iter().zip(&self.rows.columns) {
+                    let dtype = self.frame.columns[self.frame.name_to_idx[name]].dtype();
+                    let out = col
+                        .convert_for_write_in(dtype, sink)
+                        .map_err(|e| e.with_column(name))?;
+                    columns.push_reserved(out);
+                }
+                Ok(columns)
+            }
+        }
+        let mut plan = AllocPlan::empty();
+        let tok = plan.output(ConvertRowsLayout { frame: self, rows, convert_bytes })?;
+        let funded = plan.fund(&mut scope, "converted row columns", rows.height)?;
+        let columns = funded.alloc(tok)?;
+        drop(funded);
+        let mut converted = rows.same_schema_admitted(columns, rows.index.clone(), &mut scope)?;
+        converted.serving_leases.merge(scope.commit_leased()?)?;
         Ok(Admitted { rows: Cow::Owned(converted), leads: prefix, index })
-    }
-
-    /// Append `other`'s rows in place, keyed by their labels: a row labelled like the
-    /// current last row replaces it whole; any other row is appended, except that a
-    /// datetime index only ever increases (a row labelled before the last is an error)
-    /// and an integer / string index stays unique (a row labelled like an earlier row
-    /// is an error). Rows without explicit labels (a `RangeIndex`) take the next labels.
-    /// Columns `other` lacks are padded with missing values. All rows and labels are
-    /// validated before the first write, so on an error the frame is unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if schemas, dtypes, or index ordering/uniqueness are incompatible,
-    /// or if growing the frame exceeds host physical memory.
-    pub fn append(&mut self, other: &DataFrame) -> Result<()> {
-        self.append_in_window(other, 0, 0, &mut MemoryBudget::unbounded())
     }
 
     /// Admit `other` for an in-place append with bounded-window retention bounds

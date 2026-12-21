@@ -23,15 +23,6 @@ pub(crate) fn masked_plan(
     Ok(plan)
 }
 
-pub(crate) fn to_masked<'py>(
-    py: Python<'py>,
-    cols: &[Column],
-    height: usize,
-    frame: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    to_masked_in(py, cols, height, frame, &volas_core::MemoryBudget::tracked())
-}
-
 pub(crate) fn to_masked_in<'py>(
     py: Python<'py>,
     cols: &[Column],

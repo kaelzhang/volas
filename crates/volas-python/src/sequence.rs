@@ -14,7 +14,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::string::PyStringData;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple};
 use pyo3::PyTypeInfo;
-use volas_core::{Column, DType, StrBufferBuilder, Validity};
+use volas_core::{Column, StrBufferBuilder, Validity};
 
 use crate::frame_input::Planned;
 
@@ -32,10 +32,6 @@ pub(crate) struct SequenceSnapshot<'py> {
 
 impl<'py> SequenceSnapshot<'py> {
     /// Snapshot an exact `PyList` under the GIL (no Python callbacks run during copy).
-    pub(crate) fn from_list(list: &Bound<'py, PyList>, source: &'static str) -> PyResult<Self> {
-        Self::from_list_in(list, source, &volas_core::MemoryBudget::tracked())
-    }
-
     pub(crate) fn from_list_in(
         list: &Bound<'py, PyList>,
         source: &'static str,
@@ -45,11 +41,11 @@ impl<'py> SequenceSnapshot<'py> {
         let reservation = admit_cells(
             Some(len),
             std::mem::size_of::<Bound<'py, PyAny>>(),
-            "sequence snapshot",
+            source,
             budget,
         )?;
         let mut items = Vec::new();
-        crate::errors::reserve_exact_vec(&mut items, len, "sequence snapshot")?;
+        crate::errors::reserve_exact_vec(&mut items, len, source)?;
         items.extend(list.iter());
         if items.len() != len {
             return Err(crate::errors::val_err(format!(
@@ -65,10 +61,6 @@ impl<'py> SequenceSnapshot<'py> {
     }
 
     /// Snapshot an exact `PyTuple` under the GIL.
-    pub(crate) fn from_tuple(tuple: &Bound<'py, PyTuple>) -> PyResult<Self> {
-        Self::from_tuple_in(tuple, &volas_core::MemoryBudget::tracked())
-    }
-
     pub(crate) fn from_tuple_in(
         tuple: &Bound<'py, PyTuple>,
         budget: &volas_core::MemoryBudget,
@@ -97,10 +89,6 @@ impl<'py> SequenceSnapshot<'py> {
     }
 
     /// Snapshot `obj` if it is an exact `PyList` or `PyTuple`.
-    pub(crate) fn try_from_container(obj: &Bound<'py, PyAny>, source: &'static str) -> PyResult<Option<Self>> {
-        Self::try_from_container_in(obj, source, &volas_core::MemoryBudget::tracked())
-    }
-
     pub(crate) fn try_from_container_in(
         obj: &Bound<'py, PyAny>,
         source: &'static str,
@@ -119,8 +107,8 @@ impl<'py> SequenceSnapshot<'py> {
         &self.items
     }
 
-    pub(crate) fn into_vec(self) -> Vec<Bound<'py, PyAny>> {
-        self.items
+    pub(crate) fn into_parts(self) -> (Vec<Bound<'py, PyAny>>, volas_core::MemoryReservation) {
+        (self.items, self._reservation)
     }
 
     /// Verify a snapshotted mutable `PyList` still has the exact snapshot length.
@@ -236,10 +224,9 @@ pub(crate) fn held_rows_with_layout<'py>(
     rows: usize,
     source: &str,
     mode: volas_core::FloatNaNMode,
-    budget: &volas_core::MemoryBudget,
+    _budget: &volas_core::MemoryBudget,
     mut reserve: impl FnMut(u128, u128) -> PyResult<volas_core::MemoryReservation>,
 ) -> PyResult<(Bound<'py, PyList>, CellLayout<'py>, u128)> {
-    let _admitted = admit_cells(Some(rows), LIST_SLOT, "column values", budget)?;
     let mut held = (rows as u128).saturating_mul(LIST_SLOT as u128);
     let mut min_payload = 0u128;
     let mut peak_guard = Some(reserve(held, min_payload)?);
@@ -301,7 +288,7 @@ pub(crate) fn sequence_items<'py, T: FromPyObjectOwned<'py> + Copy>(
     storage: &'static str,
 ) -> PyResult<Vec<T>> {
     let read = |item: Bound<'py, PyAny>| Ok(ControlFlow::Continue(Some(item.extract::<T>().map_err(Into::into)?)));
-    sequence_with(obj, storage, read).map(Option::unwrap_or_default)
+    sequence_with_in(obj, storage, &volas_core::MemoryBudget::tracked(), read).map(Option::unwrap_or_default)
 }
 
 /// Whether `obj` is a binary buffer object (`bytes`, `bytearray`, or `memoryview`).
@@ -378,14 +365,7 @@ pub(crate) fn sequence_iter<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py,
 ///   memory is refused with `MemoryError` before anything is reserved;
 /// - stable snapshots have an exact size; other sequences start with at most
 ///   [`INITIAL_ITEMS`] and grow fallibly within the remaining budget.
-pub(crate) fn sequence_with<'py, T: Copy>(
-    obj: &Bound<'py, PyAny>,
-    storage: &'static str,
-    read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
-) -> PyResult<Option<Vec<T>>> {
-    sequence_with_in(obj, storage, &volas_core::MemoryBudget::tracked(), read)
-}
-
+///
 /// Read the sequence while admitting its snapshot and output against the caller's
 /// remaining budget. The result's capacity belongs to the caller after the snapshot drops.
 pub(crate) fn sequence_with_in<'py, T: Copy>(
@@ -395,19 +375,7 @@ pub(crate) fn sequence_with_in<'py, T: Copy>(
     read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
 ) -> PyResult<Option<Vec<T>>> {
     sequence_check(obj)?;
-    let snapshot_len = obj.cast_exact::<PyList>().ok().map(|list| list.len())
-        .or_else(|| obj.cast_exact::<PyTuple>().ok().map(|tuple| tuple.len()));
-    let _snapshot_guard = snapshot_len
-        .map(|len| {
-            crate::frame_budget::reserve_shared(
-                budget,
-                len,
-                len as u128 * size_of::<Bound<'py, PyAny>>() as u128,
-                "sequence snapshot",
-            )
-        })
-        .transpose()?;
-    if let Some(snapshot) = SequenceSnapshot::try_from_container(obj, "list")? {
+    if let Some(snapshot) = SequenceSnapshot::try_from_container_in(obj, "list", budget)? {
         let result = sequence_values_in(
             snapshot.items.iter().cloned().map(Ok), snapshot.items.len(), true,
             storage, budget, read,

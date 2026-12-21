@@ -54,11 +54,12 @@ fn a_held_series_does_not_copy_the_labels_on_append() {
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
         let mut df = frame((0..128).collect());
-        df.append(&frame(vec![128])).unwrap(); // the one growth leaves spare
+        let mut budget = crate::MemoryBudget::tracked();
+        df.append_in_window(&frame(vec![128]), 0, 0, &mut budget).unwrap(); // the one growth leaves spare
         let at = labels(df.index()).0;
         let held = df.series("x").unwrap();
         for next in 129..140 {
-            df.append(&frame(vec![next])).unwrap();
+            df.append_in_window(&frame(vec![next]), 0, 0, &mut budget).unwrap();
         }
         assert_eq!(labels(df.index()), (at, (0..140).collect()), "the held Series forced a label copy");
         assert_eq!(labels(held.index()), (at, (0..129).collect()));
@@ -84,13 +85,14 @@ fn a_held_series_does_not_copy_the_string_labels_on_append() {
         DataFrame::new(vec!["x".into()], vec![values], Some(Index::new(None, IndexKind::Str(labels.into())).unwrap())).unwrap()
     };
     let mut df = frame((0..128).map(label).collect(), 0.0);
-    df.append(&frame(vec![label(128)], 0.0)).unwrap(); // the one growth leaves spare
+    let mut budget = crate::MemoryBudget::tracked();
+    df.append_in_window(&frame(vec![label(128)], 0.0), 0, 0, &mut budget).unwrap(); // the one growth leaves spare
     let at = string_labels(df.index()).0;
     let mut held = Vec::new();
     for next in 129..140 {
         held.push(df.series("x").unwrap());
-        df.append(&frame(vec![label(next)], 0.0)).unwrap();
-        df.append(&frame(vec![label(next)], 1.0)).unwrap(); // the forming row, replaced
+        df.append_in_window(&frame(vec![label(next)], 0.0), 0, 0, &mut budget).unwrap();
+        df.append_in_window(&frame(vec![label(next)], 1.0), 0, 0, &mut budget).unwrap(); // the forming row, replaced
     }
     assert_eq!(string_labels(df.index()), (at, (0..140).map(label).collect()), "a held Series forced a label copy");
     for (k, series) in held.iter().enumerate() {
@@ -122,9 +124,10 @@ fn string_index_snapshots_stay_fixed_under_a_concurrent_writer() {
         });
         (send, handle)
     }).collect();
+    let mut budget = crate::MemoryBudget::tracked();
     for i in 1..ROWS {
-        df.append(&frame(i)).unwrap();
-        df.append(&frame(i)).unwrap(); // the forming row, revised under its label
+        df.append_in_window(&frame(i), 0, 0, &mut budget).unwrap();
+        df.append_in_window(&frame(i), 0, 0, &mut budget).unwrap(); // the forming row, revised under its label
         if i % 97 == 0 {
             for (send, _) in &readers { send.send(df.series("x").unwrap().index().clone()).unwrap(); }
         }
@@ -140,17 +143,27 @@ fn string_index_snapshots_stay_fixed_under_a_concurrent_writer() {
 fn to_i64_labels_uses_fallible_reservation_for_int64_and_datetime() {
     use crate::materialization::fail_next_alloc_vec;
 
+    let labels = |idx: &Index| {
+        let mut budget = crate::MemoryBudget::tracked();
+        let mut scope = budget.scope();
+        let out = {
+            let mut sink = scope.sink("labels");
+            idx.to_i64_labels_in(&mut sink)
+        };
+        if out.is_ok() { scope.commit(); }
+        out.map(|v| v.as_slice().to_vec())
+    };
     let int_idx = Index::new(None, IndexKind::Int64(vec![1, 2, 3].into())).unwrap();
     {
         let _guard = fail_next_alloc_vec(0);
-        assert!(matches!(int_idx.to_i64_labels(), Err(VolasError::Memory(_))));
+        assert!(matches!(labels(&int_idx), Err(VolasError::Memory(_))));
     }
-    assert_eq!(int_idx.to_i64_labels().unwrap(), vec![1, 2, 3]);
+    assert_eq!(labels(&int_idx).unwrap(), vec![1, 2, 3]);
 
     let dt_idx = Index::new(None, IndexKind::Datetime(vec![10, 20, 30].into(), Tz::Utc)).unwrap();
     {
         let _guard = fail_next_alloc_vec(0);
-        assert!(matches!(dt_idx.to_i64_labels(), Err(VolasError::Memory(_))));
+        assert!(matches!(labels(&dt_idx), Err(VolasError::Memory(_))));
     }
-    assert_eq!(dt_idx.to_i64_labels().unwrap(), vec![10, 20, 30]);
+    assert_eq!(labels(&dt_idx).unwrap(), vec![10, 20, 30]);
 }

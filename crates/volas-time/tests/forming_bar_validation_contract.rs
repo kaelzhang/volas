@@ -24,7 +24,7 @@ fn close_frame(minutes: &[i64], tz: Tz) -> DataFrame {
 
 #[test]
 fn validate_against_accepts_matching_display_and_rejects_column_grid_and_period_mismatches() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let fine = close_frame(&[0, 1, 2], Tz::Utc);
     let spec = AggSpec::ohlcv();
     let display = cumulate(&fine, TimeFrame::Min5, &spec).expect("cumulate");
@@ -92,7 +92,7 @@ fn validate_against_accepts_matching_display_and_rejects_column_grid_and_period_
 
 #[test]
 fn check_coarsen_rejects_day3_to_month1_and_accepts_compatible_targets() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let fine = close_frame(&[0], Tz::Utc);
     let forming = FormingBar::from_bars(fine, TimeFrame::Day3, AggSpec::ohlcv(), &mut budget)
         .expect("Day3 forming");
@@ -136,7 +136,7 @@ fn check_coarsen_rejects_day3_to_month1_and_accepts_compatible_targets() {
 
 #[test]
 fn missing_override_column_is_preserved_as_time_error_not_erased() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let input = close_frame(&[0, 1], Tz::Utc);
     let mut spec = AggSpec::ohlcv();
     spec.set("volume", CombineOp::Sum);

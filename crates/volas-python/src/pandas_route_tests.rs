@@ -37,16 +37,17 @@ def make(dtype, rows, missing):
                 let array = samples.call_method1("make", (name, rows, missing)).unwrap();
                 let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None, &MemoryBudget::tracked()).unwrap();
                 let rows_usize = rows as usize;
+                use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout};
                 let value_bytes = match dtype {
-                    DType::I32 => volas_core::materialization::buffer_bytes::<i32>(rows_usize),
-                    DType::I64 => volas_core::materialization::buffer_bytes::<i64>(rows_usize),
-                    DType::F32 => volas_core::materialization::buffer_bytes::<f32>(rows_usize),
-                    DType::F64 => volas_core::materialization::buffer_bytes::<f64>(rows_usize),
-                    DType::Bool => volas_core::materialization::buffer_bytes::<bool>(rows_usize),
+                    DType::I32 => BufferLayout::<i32>::new(rows_usize).exact_bytes().unwrap(),
+                    DType::I64 => BufferLayout::<i64>::new(rows_usize).exact_bytes().unwrap(),
+                    DType::F32 => BufferLayout::<f32>::new(rows_usize).exact_bytes().unwrap(),
+                    DType::F64 => BufferLayout::<f64>::new(rows_usize).exact_bytes().unwrap(),
+                    DType::Bool => BufferLayout::<bool>::new(rows_usize).exact_bytes().unwrap(),
                     _ => unreachable!(),
                 };
                 let validity_bytes = if missing {
-                    volas_core::materialization::validity_bytes(rows_usize)
+                    ValidityLayout::new(rows_usize).exact_bytes().unwrap()
                 } else {
                     0
                 };
@@ -134,9 +135,10 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
         let array = module.getattr("source").unwrap();
         let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode, &MemoryBudget::tracked()).unwrap();
 
-        let dense_cap = volas_core::materialization::buffer_bytes::<f32>(2) as u64;
-        let masked_cap = (volas_core::materialization::buffer_bytes::<f32>(2)
-            + volas_core::materialization::validity_bytes(2)) as u64;
+        use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout};
+        let dense_cap = BufferLayout::<f32>::new(2).exact_bytes().unwrap() as u64;
+        let masked_cap = (BufferLayout::<f32>::new(2).exact_bytes().unwrap()
+            + ValidityLayout::new(2).exact_bytes().unwrap()) as u64;
         let dense = inspect(None).materialize(&mut volas_core::MemoryBudget::with_cap(dense_cap), None).unwrap();
         assert_eq!(dense.null_count(), 0);
         assert_eq!(dense.nan_count(), 1);

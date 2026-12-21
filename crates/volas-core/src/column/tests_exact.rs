@@ -16,16 +16,17 @@ fn precision_err<T: std::fmt::Debug>(r: Result<T>) -> bool {
 
 #[test]
 fn numeric_compare_is_exact() {
+    let mut budget = crate::MemoryBudget::tracked();
     let b = Column::i64(vec![B, 1]);
-    assert_eq!(bools(b.compare(&Column::i64(vec![T, 1]), CmpOp::Gt).unwrap()), [true, false]);
-    assert_eq!(bools(b.compare(&Column::f64(vec![T as f64, f64::NAN]), CmpOp::Ne).unwrap()), [true, true]);
-    assert_eq!(bools(Column::f64(vec![T as f64, 0.5]).compare(&b, CmpOp::Lt).unwrap()), [true, true]);
+    assert_eq!(bools(b.compare_in_budget(Operand::Column(&Column::i64(vec![T, 1])), CmpOp::Gt, &mut budget).unwrap()), [true, false]);
+    assert_eq!(bools(b.compare_in_budget(Operand::Column(&Column::f64(vec![T as f64, f64::NAN])), CmpOp::Ne, &mut budget).unwrap()), [true, true]);
+    assert_eq!(bools(Column::f64(vec![T as f64, 0.5]).compare_in_budget(Operand::Column(&b), CmpOp::Lt, &mut budget).unwrap()), [true, true]);
     // a missing int side: only `!=` holds
     let na = Column::i64_masked(vec![0, 1], Validity::from_valid_iter(2, [false, true]).unwrap());
-    assert_eq!(bools(na.compare(&Column::f64(vec![0.0, 1.0]), CmpOp::Eq).unwrap()), [false, true]);
-    assert_eq!(bools(Column::f64(vec![0.0, 1.0]).compare(&na, CmpOp::Ne).unwrap()), [true, false]);
-    assert_eq!(bools(Column::i32(vec![1]).compare(&Column::bool(vec![true]), CmpOp::Eq).unwrap()), [true]);
-    assert_eq!(bools(Column::f32(vec![1.5]).compare(&Column::f64(vec![1.5]), CmpOp::Eq).unwrap()), [true]);
+    assert_eq!(bools(na.compare_in_budget(Operand::Column(&Column::f64(vec![0.0, 1.0])), CmpOp::Eq, &mut budget).unwrap()), [false, true]);
+    assert_eq!(bools(Column::f64(vec![0.0, 1.0]).compare_in_budget(Operand::Column(&na), CmpOp::Ne, &mut budget).unwrap()), [true, false]);
+    assert_eq!(bools(Column::i32(vec![1]).compare_in_budget(Operand::Column(&Column::bool(vec![true])), CmpOp::Eq, &mut budget).unwrap()), [true]);
+    assert_eq!(bools(Column::f32(vec![1.5]).compare_in_budget(Operand::Column(&Column::f64(vec![1.5])), CmpOp::Eq, &mut budget).unwrap()), [true]);
 }
 
 #[test]
@@ -62,8 +63,9 @@ fn float64_math_guard() {
     let hidden = Column::i64_masked(vec![B, 1], Validity::from_valid_iter(2, [false, true]).unwrap());
     assert!(hidden.to_f64_domain("mean").is_ok()); // a missing payload is not a value
     assert_eq!(Column::i64(vec![T, -T]).to_f64_domain("mean").unwrap(), vec![T as f64, -T as f64]);
-    assert!(precision_err(big.div(&Column::i64(vec![1, 1]))));
-    assert!(precision_err(big.floordiv(&Column::i64(vec![0, 1]))));
+    let mut budget = crate::MemoryBudget::tracked();
+    assert!(precision_err(big.arith_in_budget(Operand::Column(&Column::i64(vec![1, 1])), ArithOp::Div, &mut budget)));
+    assert!(precision_err(big.arith_in_budget(Operand::Column(&Column::i64(vec![0, 1])), ArithOp::FloorDiv, &mut budget)));
     assert!(precision_err(big.binary(&Column::f64(vec![0.5, 0.5]), BinOp::Add)));
     assert!(precision_err(big.clip(Some(ClipBound::Float(0.5)), None)));
 }
@@ -114,7 +116,7 @@ fn change_detection_compares_present_bits_and_ignores_missing_payloads() {
     for (a, b) in pairs {
         assert_eq!(a.equals_exact(&b), a.dtype() == DType::I64);
         assert_eq!(b.equals_exact(&a), a.dtype() == DType::I64);
-        assert!(!a.equals_exact(&b.slice(0, 1).unwrap()));
+        assert!(!a.equals_exact(&b.slice_in_budget(0, 1, &mut crate::MemoryBudget::tracked()).unwrap()));
     }
     for (a, b) in [
         (Column::f64(vec![f64::NAN]), Column::f64(vec![0.0])),

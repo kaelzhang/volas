@@ -90,7 +90,7 @@ pub fn output_diff(got: &Column, want: &Column, rows: std::ops::Range<usize>) ->
 #[test]
 fn tail_comparison_distinguishes_missing_values_from_valid_nan_and_checks_lengths() {
     let valid_nan = Column::f64(vec![f64::NAN]);
-    let missing = Column::na_of(volas_core::DType::F64, 1).unwrap();
+    let missing = Column::na_of_in_budget(volas_core::DType::F64, 1, &mut volas_core::MemoryBudget::tracked()).unwrap();
     assert!(output_diff(&missing, &valid_nan, 0..1).is_some());
     assert!(output_diff(&Column::f64(Vec::new()), &valid_nan, 0..1).is_some());
     let other_nan = Column::f64(vec![f64::from_bits(0x7ff8_0000_0000_0001)]);

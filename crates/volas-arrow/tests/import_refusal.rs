@@ -212,7 +212,7 @@ fn a_wide_stream_refused_under_a_small_cap_can_be_retried() {
     assert!(matches!(error, volas_core::VolasError::Memory(_)));
     assert_eq!(handle.committed(), 0);
     let frame = unsafe { volas_arrow::import_frame_stream_in(
-        stream(), options, &mut volas_core::MemoryBudget::unbounded(),
+        stream(), options, &mut volas_core::MemoryBudget::tracked(),
     ) }.unwrap();
     assert_eq!((frame.width(), frame.height()), (10, 1));
 }

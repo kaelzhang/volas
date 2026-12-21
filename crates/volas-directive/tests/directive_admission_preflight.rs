@@ -5,13 +5,13 @@
 mod support;
 
 use volas_compute::IndicatorOptions;
-use volas_core::materialization::{buffer_bytes, utf8_buffer_bytes, vec_bytes};
-use volas_core::{Buffer, CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError};
+use volas_core::materialization::{AllocLayout, BufferLayout, Utf8BufferLayout, VecLayout};
+use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError};
 use volas_directive::live::{FrameEdit, LiveFrame};
 use volas_directive::{bind_live_frame, execute_in, parse, ServiceError};
 
 fn str_col(rows: &[&str]) -> Column {
-    Column::str_from_options(rows.iter().map(|s| Some((*s).to_string())))
+    Column::str(rows.iter().map(|s| (*s).to_string()).collect())
 }
 
 fn shared_string_frame(nrows: usize, ncols: usize, string_col: Column) -> LiveFrame {
@@ -42,7 +42,7 @@ fn lead_before_shared_strings_refused_before_allocating() {
     rows.push("");
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     install(&mut live, "ma:4", &mut setup).unwrap();
 
     // 3 lead rows * 8192 bytes * 32 cols = 786_432 bytes (+ offsets).
@@ -69,7 +69,7 @@ fn copied_rows_slice_plus_lead_refused_before_allocating() {
     let ncols = 16;
     let s = str_col(&vec![cell.as_str(); nrows]);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     install(&mut live, "ma:4", &mut setup).unwrap();
 
     // Visible 4-row slice: ~524 KiB; 3-row lead: ~393 KiB; combined: ~917 KiB.
@@ -97,7 +97,7 @@ fn compact_tail_lead_before_bytes_refused_atomically_before_allocating() {
     rows[5] = big.as_str();
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     install(&mut live, "ma:5@close", &mut setup).unwrap();
 
     // Kept tail [6..12] holds empty strings; 4-row lead [2..6] includes row 5's
@@ -131,7 +131,7 @@ fn lead_trimmed_drop_and_writes_refused_atomically_before_allocating() {
     rows.push("");
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     install(&mut live, "ma:4", &mut setup).unwrap();
     install(&mut live, "ma:7", &mut setup).unwrap();
 
@@ -139,8 +139,10 @@ fn lead_trimmed_drop_and_writes_refused_atomically_before_allocating() {
     let mut sub = live.slice_rows(nrows - 1, nrows, &mut setup).unwrap();
     let before = sub.frame().column("ma:7").unwrap().get_f64(0);
     let ma_pos = sub.frame().column_pos("ma:7").unwrap();
-    let shared_lead_bytes =
-        buffer_bytes::<f64>(nrows) + utf8_buffer_bytes(nrows, (nrows - 1) * 8192);
+    let shared_lead_bytes = BufferLayout::<f64>::new(nrows).exact_bytes().unwrap()
+        + Utf8BufferLayout::new(nrows, (nrows - 1) * 8192)
+            .exact_bytes()
+            .unwrap();
     let base_bytes = (sub.frame().admit_storage_bytes() + shared_lead_bytes) as u64;
 
     // 1. drop(["ma:7"]) trims lead from 6 -> 3 rows (~768 KiB). Cap allows ~128 KiB extra.
@@ -188,7 +190,7 @@ fn lead_export_and_joined_refresh_refused_before_allocating() {
     rows.push("");
     let s = str_col(&rows);
     let mut live = shared_string_frame(nrows, ncols, s);
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     install(&mut live, "ma:7", &mut setup).unwrap();
 
     // Tail slice shares 6 lead rows zero-copy.
@@ -269,7 +271,7 @@ fn combined_half_cap_cached_and_exec_refused_before_allocating() {
     let mut live = LiveFrame::new(df.clone()).unwrap();
 
     // Fits one f64 column buffer with room to spare, but NOT two.
-    let cap = (2 * buffer_bytes::<f64>(n) - 1) as u64;
+    let cap = (2 * BufferLayout::<f64>::new(n).exact_bytes().unwrap() - 1) as u64;
     for expr in [
         "ema:5@(1)",
         "ma:5@(1)",
@@ -313,7 +315,7 @@ fn distinct_scalar_operands_mavp_refused_before_materializing_literals() {
     let index = Index::new(None, IndexKind::Range { start: 0, len: n }).unwrap();
     let df = DataFrame::new(vec![], vec![], Some(index)).unwrap();
     // Fits 2 f64 column buffers, does NOT fit 2 distinct literals + 1 output.
-    let cap = (3 * buffer_bytes::<f64>(n) - 1) as u64;
+    let cap = (3 * BufferLayout::<f64>::new(n).exact_bytes().unwrap() - 1) as u64;
     let (handle, mut budget) = support::capped_budget(cap);
     let ast = parse("mavp:2,3,1@(1),(2)").unwrap();
     let err = execute_in(&df, &ast, IndicatorOptions::default(), &mut budget).unwrap_err();
@@ -339,7 +341,7 @@ fn multi_column_lead_join_counts_owner_headers_upfront() {
     }
     let df = DataFrame::new(names, cols, None).unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    let mut setup = MemoryBudget::unbounded();
+    let mut setup = MemoryBudget::tracked();
     install(&mut live, "ma:5", &mut setup).unwrap();
 
     // Slicing the last row [19..20] needs 4 lead rows [15..19] across 33 data columns
@@ -352,12 +354,14 @@ fn multi_column_lead_join_counts_owner_headers_upfront() {
         .iter()
         .map(|col| col.slice_with_spare_bytes(nrows - 1, nrows, 0))
         .sum();
-    let lead_payload_only = (data_cols as u128) * vec_bytes::<f64>(lead_rows);
-    let lead_exact = (data_cols as u128) * buffer_bytes::<f64>(lead_rows);
-    assert_eq!(
-        lead_exact - lead_payload_only,
-        (data_cols as u128) * (Buffer::<f64>::VEC_OWNER_BYTES as u128)
-    );
+    let owner_header = BufferLayout::<f64>::new(1).exact_bytes().unwrap()
+        - VecLayout::<f64>::new(1).exact_bytes().unwrap();
+    assert!(owner_header > 0);
+    let lead_payload_only =
+        (data_cols as u128) * VecLayout::<f64>::new(lead_rows).exact_bytes().unwrap();
+    let lead_exact =
+        (data_cols as u128) * BufferLayout::<f64>::new(lead_rows).exact_bytes().unwrap();
+    assert_eq!(lead_exact - lead_payload_only, (data_cols as u128) * owner_header);
 
     // Cap = slice_bytes + lead payload only (short by data_cols * VEC_OWNER_BYTES):
     // must be refused upfront before slicing or materializing any column.

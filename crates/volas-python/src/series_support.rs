@@ -294,9 +294,10 @@ pub(crate) fn require_comparable_indexes(a: &Index, b: &Index) -> PyResult<()> {
     if !std::ptr::eq(a, b)
         && matches!((a.kind(), b.kind()), (volas_core::IndexKind::Datetime(..), volas_core::IndexKind::Datetime(..)))
     {
-        a.try_slice(0, 0)
+        let mut budget = MemoryBudget::tracked();
+        a.try_slice_in_budget(0, 0, &mut budget)
             .map_err(pyerr)?
-            .require_aligned(&b.try_slice(0, 0).map_err(pyerr)?)
+            .require_aligned(&b.try_slice_in_budget(0, 0, &mut budget).map_err(pyerr)?)
             .map_err(pyerr)?;
     }
     Ok(())
@@ -380,7 +381,7 @@ pub(crate) fn compare_datetime_text(
     col: &Column, text: &str, op: CmpOp, budget: &mut MemoryBudget,
 ) -> PyResult<Column> {
     let Some(instant) = crate::cell_scalar::locate_datetime_operand(text)? else {
-        let cell = Column::na_of(DType::Datetime, 1).map_err(pyerr)?;
+        let cell = crate::cell_scalar::na_column(DType::Datetime, 1)?;
         return col
             .compare_in_budget(Operand::Cell { cell: &cell, reflected: false }, op, budget)
             .map_err(pyerr);
@@ -461,17 +462,22 @@ impl BoolMask {
         let bits = self.write_values()?;
         let scratch = self.scratch_bytes();
         let hits = bits.iter().filter(|&&bit| bit).count();
-        let bytes = (hits as u128)
-            .checked_mul(size_of::<usize>() as u128)
-            .and_then(|pos_bytes| pos_bytes.checked_add(scratch))
-            .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow(ROLE)))?;
+        use volas_core::materialization::{AllocPlan, ExternalLayout, VecLayout};
+        let mut plan = AllocPlan::empty();
+        let scratch_tok = plan
+            .scratch(ExternalLayout::new(hits, scratch))
+            .map_err(pyerr)?;
+        let pos_tok = plan
+            .output(VecLayout::<usize>::new(hits))
+            .map_err(pyerr)?;
         let mut scope = budget.scope();
         let positions = {
-            let mut sink = scope.pre_reserve(ROLE, hits, bytes).map_err(pyerr)?;
-            let mut positions = sink.vec::<usize>(hits).map_err(pyerr)?;
+            let funded = plan.fund(&mut scope, ROLE, hits).map_err(pyerr)?;
+            let _scratch = funded.alloc_scratch(scratch_tok).map_err(pyerr)?;
+            let mut positions = funded.alloc(pos_tok).map_err(pyerr)?;
             for (i, &bit) in bits.iter().enumerate() {
                 if bit {
-                    positions.try_push(i, &mut sink).map_err(pyerr)?;
+                    positions.push_reserved(i);
                 }
             }
             positions

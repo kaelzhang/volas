@@ -697,13 +697,23 @@ impl<'a> ParseTokens<'a> {
     fn compile(fmt: &'a str, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self> {
         let mut inline = [Token::Literal(""); INLINE_TOKENS];
         let mut len = 0;
+        let mut has_z_name = false;
         if format::tokenize(fmt, &mut |token| {
+            if matches!(token, Token::Field(Spec { code: 'Z', .. })) {
+                has_z_name = true;
+            }
             if let Some(slot) = inline.get_mut(len) {
                 *slot = token;
             }
             len += 1;
         }).is_none() {
             return Err(VolasError::Value(format!("invalid strptime format {fmt:?}")));
+        }
+        if has_z_name {
+            let (format, format_suffix) = super::text_preview(fmt);
+            return Err(VolasError::Value(format!(
+                "format \"{format}{format_suffix}\": %Z (a time-zone name) is not supported — use a numeric offset (%z / %:z), or parse without format= and localize"
+            )));
         }
         let heap = if len > INLINE_TOKENS {
             let mut token_sink = sink.with_role("strptime format tokens");
@@ -724,6 +734,23 @@ impl<'a> ParseTokens<'a> {
     }
 }
 
+/// [`crate::materialization::AllocLayout`] for compiling a [`Strptime`] format
+/// inside an [`crate::materialization::AllocPlan`] / [`crate::materialization::FundedPlan`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StrptimeLayout<'a>(pub(crate) &'a str);
+
+impl<'a> crate::materialization::AllocLayout for StrptimeLayout<'a> {
+    type Output = Strptime<'a>;
+
+    fn exact_bytes(&self) -> Result<u128> {
+        Strptime::token_layout(self.0)?.exact_bytes()
+    }
+
+    fn allocate(self, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self::Output> {
+        Strptime::new_in(self.0, sink)
+    }
+}
+
 /// An explicit format compiled once for a scalar or a batch of text values.
 pub struct Strptime<'a> {
     fmt: &'a str,
@@ -731,20 +758,32 @@ pub struct Strptime<'a> {
 }
 
 impl<'a> Strptime<'a> {
+    /// Exact byte layout of the heap token storage required by [`Self::new_in`],
+    /// without allocating. Invalid formats and `%Z` are rejected by [`Self::new_in`]
+    /// before any heap token allocation, so their layout is zero bytes (deferring
+    /// format errors until a parseable cell is actually encountered).
+    pub(crate) fn token_layout(fmt: &str) -> Result<crate::materialization::VecLayout<u8>> {
+        let mut count = 0usize;
+        let mut has_z_name = false;
+        let ok = format::tokenize(fmt, &mut |token| {
+            count += 1;
+            if matches!(token, Token::Field(Spec { code: 'Z', .. })) {
+                has_z_name = true;
+            }
+        });
+        if ok.is_none() || has_z_name || count <= INLINE_TOKENS {
+            return Ok(crate::materialization::VecLayout::new(0));
+        }
+        let bytes = count
+            .checked_mul(std::mem::size_of::<Token<'static>>())
+            .ok_or_else(|| crate::materialization::capacity_overflow("strptime format tokens"))?;
+        Ok(crate::materialization::VecLayout::new(bytes))
+    }
+
     /// Compile and validate an explicit format against `sink` at construction time.
     /// Rejects invalid format strings and `%Z` immediately so `Coerce` never swallows format errors.
     pub fn new_in(fmt: &'a str, sink: &mut crate::AllocSink<'_, '_>) -> Result<Self> {
         let tokens = ParseTokens::compile(fmt, sink)?;
-        if tokens
-            .as_slice()
-            .iter()
-            .any(|t| matches!(t, Token::Field(Spec { code: 'Z', .. })))
-        {
-            let (format, format_suffix) = super::text_preview(fmt);
-            return Err(VolasError::Value(format!(
-                "format \"{format}{format_suffix}\": %Z (a time-zone name) is not supported — use a numeric offset (%z / %:z), or parse without format= and localize"
-            )));
-        }
         Ok(Self { fmt, tokens })
     }
 

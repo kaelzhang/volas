@@ -28,7 +28,7 @@ fn assert_present_tail(live: &LiveFrame, name: &str, from: usize, average: bool)
 
 #[test]
 fn bounded_identity_compaction_keeps_every_value_present() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let live = LiveFrame::bounded(prices(512), 128, &["close + 0"], Default::default(), &mut budget)
         .unwrap();
     assert!(live.origin() > 0);
@@ -39,7 +39,7 @@ fn bounded_identity_compaction_keeps_every_value_present() {
 
 #[test]
 fn second_compaction_keeps_full_words_of_a_previously_nullable_cache() {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let mut live = LiveFrame::new(prices(100)).unwrap();
     live.install_computed("average", (*parse("ma:2").unwrap()).clone(), Default::default(), &mut budget)
         .unwrap();

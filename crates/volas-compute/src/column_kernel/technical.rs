@@ -7,7 +7,7 @@ use crate::coords::{ObsCount, RowSpan, WindowSpan};
 use crate::missing::{KernelClock, KernelRow};
 use crate::window::{WindowMetric, WindowRequest};
 
-use super::{output, run};
+use super::{output, run_scoped};
 
 #[allow(clippy::too_many_arguments)]
 fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
@@ -27,53 +27,56 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
         min_count: 0,
         nan_policy: options.nan_policy,
     };
-    run(
+    run_scoped(
         &inputs,
         origin,
         KernelClock::Window { span },
         options,
         budget,
-        |rows, sink| {
+        |rows, scope| {
             let count = rows.observed_before(len);
             let gather = options.window_clock == Clock::Observations && count != len;
             let joint_mask = INPUTS > 1 && !gather && count != len;
-            let mask = if joint_mask {
-                let mut valid = sink.validity(len)?;
-                for row in 0..len {
-                    valid.push(rows.row(row) != KernelRow::Gap)?;
-                }
-                valid.finish()?
-            } else {
-                Validity::dense()
-            };
             let mut compact = inputs.map(Clone::clone);
-            if gather || joint_mask {
-                for (column, input) in compact.iter_mut().zip(inputs) {
-                    let capacity = if gather { count } else { len };
-                    let values = if gather {
-                        let mut values = sink.vec(capacity)?;
-                        match rows.observations() {
-                            crate::missing::ObservationRows::Dense(range) => {
-                                for row in range {
-                                    values.try_push(input.get_f64(row), sink)?;
+            {
+                let mut sink = scope.sink("indicator column bytes");
+                let mask = if joint_mask {
+                    let mut valid = sink.validity(len)?;
+                    for row in 0..len {
+                        valid.push(rows.row(row) != KernelRow::Gap)?;
+                    }
+                    valid.finish()?
+                } else {
+                    Validity::dense()
+                };
+                if gather || joint_mask {
+                    for (column, input) in compact.iter_mut().zip(inputs) {
+                        let capacity = if gather { count } else { len };
+                        let values = if gather {
+                            let mut values = sink.vec(capacity)?;
+                            match rows.observations() {
+                                crate::missing::ObservationRows::Dense(range) => {
+                                    for row in range {
+                                        values.try_push(input.get_f64(row), &mut sink)?;
+                                    }
+                                }
+                                crate::missing::ObservationRows::Selected(indices) => {
+                                    for &row in indices {
+                                        values.try_push(input.get_f64(row), &mut sink)?;
+                                    }
                                 }
                             }
-                            crate::missing::ObservationRows::Selected(indices) => {
-                                for &row in indices {
-                                    values.try_push(input.get_f64(row), sink)?;
-                                }
+                            values
+                        } else {
+                            let mut values = sink.vec(capacity)?;
+                            for row in 0..len {
+                                let val = if mask.is_valid(row) { input.get_f64(row) } else { 0.0 };
+                                values.try_push(val, &mut sink)?;
                             }
-                        }
-                        values
-                    } else {
-                        let mut values = sink.vec(capacity)?;
-                        for row in 0..len {
-                            let val = if mask.is_valid(row) { input.get_f64(row) } else { 0.0 };
-                            values.try_push(val, sink)?;
-                        }
-                        values
-                    };
-                    *column = crate::buf::f64_column_from_admitted(values, mask.clone(), sink)?;
+                            values
+                        };
+                        *column = crate::buf::f64_column_from_admitted(values, mask.clone(), &mut sink)?;
+                    }
                 }
             }
             let mut results: [Option<Column>; STATISTICS] = std::array::from_fn(|_| None);
@@ -87,14 +90,15 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                 };
                 request.validate_operands(&compact[input], None, 0)?;
                 let plan = crate::window::WindowPlan::build(&request, &compact[input], None)?;
-                *slot = Some(plan.execute_in(sink)?);
+                *slot = Some(plan.execute_in(scope)?);
             }
             let results = results.map(|result| result.expect("each statistic ran"));
+            let mut sink = scope.sink("indicator column bytes");
             let mut outputs: [Option<Column>; OUTPUTS] = std::array::from_fn(|_| None);
             for (index, result) in outputs.iter_mut().enumerate() {
                 let mut observed = 0;
                 *result = Some(output(
-                    sink,
+                    &mut sink,
                     len,
                     (0..len).map(|row| {
                         if rows.row(row) == KernelRow::Gap {

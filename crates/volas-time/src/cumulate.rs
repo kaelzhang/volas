@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use volas_core::column::join::ColumnSegment;
-use volas_core::materialization::{capacity_overflow, AdmittedVec, AllocSink};
+use volas_core::materialization::{capacity_overflow, AdmittedVec, AllocPlan, AllocSink};
 use volas_core::{
     DataFrame, IndexKind, InstantNs, MemoryBudget, Result, RowGroups, Tz, VolasError,
 };
@@ -11,8 +11,7 @@ use volas_core::{
 use crate::agg::AggSpec;
 use crate::error::TimeError;
 use crate::fold_plan::{
-    defer_overflow, own_slice_bytes, own_slice_parts_in, row_positions, FrameFold, GridLabels,
-    OpenSpare, ROLE,
+    defer_overflow, row_positions, FrameFold, GridLabels, OpenSpare, OwnSliceLayout, ROLE,
 };
 use crate::forming_bar::{FormingBar, FormingEdit, FormingState, RunningAggregate, RunningAggregatePlan};
 use crate::time_frame::{period_key, TimeFrame};
@@ -38,7 +37,7 @@ impl Cumulator {
         tf: TimeFrame,
         spec: AggSpec,
     ) -> std::result::Result<Self, TimeError> {
-        Self::from_frame_in_budget(fine, tf, spec, &mut MemoryBudget::unbounded())
+        Self::from_frame_in_budget(fine, tf, spec, &mut MemoryBudget::tracked())
     }
 
     /// Ingest an initial batch. A representability error in the open period
@@ -97,7 +96,7 @@ impl Cumulator {
             if let Some(forming) = &self.forming {
                 forming.admit_in(&mut scope)?;
             }
-            scope.commit_leased()
+            scope.commit_leased()?
         };
 
         if let Some(forming) = &mut self.forming {
@@ -210,7 +209,7 @@ impl Cumulator {
             if let Some(closed) = &self.closed {
                 closed.admit_storage_in(&mut scope)?;
             }
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         let open = self.last(budget)?;
         match (&self.closed, open) {
@@ -249,7 +248,7 @@ impl Cumulator {
             if let Some(closed) = &self.closed {
                 closed.admit_storage_in(&mut scope)?;
             }
-            scope.commit_leased()
+            scope.commit_leased()?
         };
         land_closed(&mut self.closed, open, budget)?;
         let frame = match self.closed {
@@ -363,7 +362,7 @@ pub fn cumulate(
     tf: TimeFrame,
     spec: &AggSpec,
 ) -> std::result::Result<DataFrame, TimeError> {
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     Cumulator::from_frame_in_budget(df, tf, spec.clone(), &mut budget)?
         .into_frame(&mut budget)
         .map_err(Into::into)
@@ -478,18 +477,6 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         spec: &AggSpec,
         tz: &Tz,
     ) -> Result<(Option<DataFrame>, DataFrame, Option<RunningAggregate>)> {
-        let closing_bytes = self.closing.as_ref().map_or(0, |(fold, labels)| {
-            labels.bytes().saturating_add(fold.execute_bytes())
-        });
-        let open_bytes = own_slice_bytes(
-            self.source,
-            self.open_start..self.source.height(),
-            self.open_ts,
-        );
-        let agg_bytes = self.aggregate.output_bytes(spec);
-        let total_bytes = closing_bytes
-            .saturating_add(open_bytes)
-            .saturating_add(agg_bytes);
         let name = self.source.index().name();
         let width = self.source.width();
         let mut scope = budget.scope();
@@ -498,26 +485,33 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         }
         self.aggregate.admit_shared(&mut scope)?;
         let (closing_parts, open_parts, agg_parts) = {
-            let mut sink = scope.pre_reserve(ROLE, width, total_bytes)?;
-            let closing_parts = match self.closing {
-                Some((fold, labels)) => {
-                    let index = labels.execute_in(name, tz, &mut sink)?;
-                    let (names, columns) = fold.execute_parts_in(&mut sink, None, None)?;
-                    Some((names, columns, index))
-                }
+            let mut plan = AllocPlan::empty();
+            let closing_toks = match self.closing {
+                Some((fold, labels)) => Some((
+                    plan.output(labels.into_layout(name, tz))?,
+                    plan.output(fold.into_layout(None))?,
+                )),
                 None => None,
             };
-            let open_parts = own_slice_parts_in(
+            let open_tok = plan.output(OwnSliceLayout::new(
                 self.source,
                 self.open_start..self.source.height(),
                 self.open_ts,
                 name,
                 tz,
-                &mut sink,
-            )?;
-            let agg_parts = defer_overflow(
-                self.aggregate.execute_parts_in(spec, name, tz, None, None, &mut sink),
-            )?;
+            ))?;
+            let agg_tok = plan.output(self.aggregate.into_layout(spec, name, tz, None))?;
+            let funded = plan.fund(&mut scope, ROLE, width)?;
+            let closing_parts = match closing_toks {
+                Some((labels_tok, fold_tok)) => {
+                    let index = funded.alloc(labels_tok)?;
+                    let (names, columns) = funded.alloc(fold_tok)?.map_err(VolasError::from)?;
+                    Some((names, columns, index))
+                }
+                None => None,
+            };
+            let open_parts = funded.alloc(open_tok)?;
+            let agg_parts = defer_overflow(funded.alloc(agg_tok)?)?;
             (closing_parts, open_parts, agg_parts)
         };
         let closing = match closing_parts {
@@ -561,7 +555,7 @@ pub fn aggregate_period(
         tf,
         tz,
         period.index().name(),
-        &mut MemoryBudget::unbounded(),
+        &mut MemoryBudget::tracked(),
     )
 }
 

@@ -46,7 +46,14 @@ pub(crate) fn declared_column<'py>(
         held,
     };
     let _admitted = planned
-        .map(|planned| planned.admit_cells(rows, layout.column_bytes(), layout.held_bytes()))
+        .map(|planned| {
+            planned.admit_cells(
+                rows,
+                layout.column_bytes(),
+                layout.held_bytes(),
+                dtype == DType::Utf8,
+            )
+        })
         .transpose()?;
     match dtype {
         DType::Utf8

@@ -8,7 +8,7 @@ use crate::IndicatorOptions;
 #[test]
 fn channel_midpoints_stay_finite_at_both_price_extremes() {
     let opts = IndicatorOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     for sign in [1.0, -1.0] {
         let high = [sign * f64::MAX; 6];
         let low = high;
@@ -27,7 +27,7 @@ fn channel_midpoints_stay_finite_at_both_price_extremes() {
 #[test]
 fn midprice_rejects_unequal_high_and_low_extents() {
     let opts = IndicatorOptions::default();
-    let mut budget = MemoryBudget::unbounded();
+    let mut budget = MemoryBudget::tracked();
     let high = [2.0, 4.0, 3.0, 8.0];
     let low = [1.0, 3.0];
     let h_col = Column::f64(high.to_vec());
@@ -46,13 +46,13 @@ fn ichimoku_displaces_finite_midpoints_near_max() {
     let hi = f64::MAX;
     let lo = hi * 0.75;
     let mid = hi * 0.5 + lo * 0.5;
-    let mut _ws_budget = volas_core::MemoryBudget::unbounded();
+    let mut _ws_budget = volas_core::MemoryBudget::tracked();
     let mut _ws_scope = _ws_budget.scope();
     let mut ws = _ws_scope.sink("indicator codec test");
     let out = [(Tenkan, 1), (Kijun, 2), (SenkouA, 5), (SenkouB, 6)].map(|(line, start)| {
         let out = ind::ichimoku_in(&[hi; 8], &[lo; 8], &[mid; 8], 2, 3, 4, line, false, &mut ws).unwrap();
-        assert!(out[..start].iter().all(|x| x.is_nan()));
-        out[start..].to_vec()
+        assert!(out.as_slice()[..start].iter().all(|x| x.is_nan()));
+        out.as_slice()[start..].to_vec()
     });
     assert_eq!(out, [vec![mid; 7], vec![mid; 6], vec![mid; 3], vec![mid; 2]]);
 }
@@ -72,7 +72,7 @@ fn supertrend_preserves_finite_near_max_centers_on_append() {
     let price = f64::MAX * 0.75;
     let values = [price; 8];
     let vc = Column::f64(values.to_vec());
-    let out = super::col_to_f64(prod::supertrend(&vc, &vc, &vc, 2, 3.0, false, IndicatorOptions::default(), &mut MemoryBudget::unbounded()).unwrap());
+    let out = super::col_to_f64(prod::supertrend(&vc, &vc, &vc, 2, 3.0, false, IndicatorOptions::default(), &mut MemoryBudget::tracked()).unwrap());
     let head = &values[..4];
     let kernel = IndicatorKernel::Volatility(ind::VolatilityCodec::supertrend(2, 3.0, false));
     let state = capture_words(kernel.clone(), &[head, head, head], 0).unwrap();

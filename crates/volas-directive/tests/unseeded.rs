@@ -18,13 +18,13 @@ fn missing_history_carries_a_bounded_seed_through_completion() {
         .unwrap();
         let node = parse(d).unwrap();
         let full = execute(&df, &node, Default::default()).unwrap();
-        let mut budget = MemoryBudget::unbounded();
-        let mut live = LiveFrame::new(df.slice_data(0, 100).unwrap()).unwrap();
+        let mut budget = MemoryBudget::tracked();
+        let mut live = LiveFrame::new(df.slice_rows_in_budget(0, 100, volas_core::SliceMode::ReadOnly, &mut budget).unwrap()).unwrap();
         let bound = bind_live_frame(&live, &node).unwrap();
         live.install_computed(d, bound, Default::default(), &mut budget).unwrap();
         for row in 100..full.len() {
             live = live.slice_rows(live.height() - 2, live.height(), &mut budget).unwrap();
-            live.append_rows(&df.slice_data(row, row + 1).unwrap(), &mut budget).unwrap();
+            live.append_rows(&df.slice_rows_in_budget(row, row + 1, volas_core::SliceMode::ReadOnly, &mut budget).unwrap(), &mut budget).unwrap();
             let outcome = live.refresh_cached(Some(d), &mut budget).unwrap();
             assert!(outcome.changed, "{d}: row {row}");
             let out = live.frame().column(d).unwrap();

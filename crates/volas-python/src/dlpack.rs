@@ -112,17 +112,6 @@ fn unsupported(dtype: &str) -> PyErr {
 ///
 /// `max_version` selects the flavour (≥ 1.0 → versioned, read-only unless `copy`);
 /// `dl_device` other than CPU, or a non-`None` `stream`, is refused (`BufferError`).
-pub(crate) fn column_to_dlpack<'py>(
-    py: Python<'py>,
-    col: &Column,
-    max_version: Option<(i32, i32)>,
-    dl_device: Option<(i32, i32)>,
-    copy: Option<bool>,
-    stream: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    column_to_dlpack_in(py, col, max_version, dl_device, copy, stream, &MemoryBudget::tracked())
-}
-
 pub(crate) fn column_to_dlpack_in<'py>(
     py: Python<'py>,
     col: &Column,
