@@ -11,6 +11,28 @@ pub use ledger::{
     HeldString, MemoryBudget, MemoryHold, MemoryReport, MemoryReservation, DEFAULT_QUANTUM_BYTES,
 };
 
+/// Temporary M26 Expand–Migrate bridge allowing migrated crate boundaries to
+/// accept both `&mut volas_core::budget::MemoryBudget` and unmigrated
+/// `&mut volas_core::materialization::MemoryBudget` until Step 10 Contract.
+#[doc(hidden)]
+pub trait BudgetArg {
+    fn ar7_budget(&self) -> MemoryBudget;
+}
+
+impl BudgetArg for MemoryBudget {
+    #[inline]
+    fn ar7_budget(&self) -> MemoryBudget {
+        self.clone()
+    }
+}
+
+impl BudgetArg for crate::materialization::MemoryBudget {
+    #[inline]
+    fn ar7_budget(&self) -> MemoryBudget {
+        self.ar7_mirror()
+    }
+}
+
 #[doc(hidden)]
 pub use containers::{
     try_alloc_exact_deque, try_alloc_exact_string, try_alloc_exact_vec, try_extend_exact_vec,

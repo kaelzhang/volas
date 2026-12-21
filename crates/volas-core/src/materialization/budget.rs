@@ -310,6 +310,19 @@ impl MemoryBudget {
         BudgetLedgerHandle::tracked().open_budget()
     }
 
+    /// Temporary M26 migration helper creating an AR7 budget with the same cap
+    /// for unmigrated downstream callers during Steps 3–9 (deleted in Step 10 Contract).
+    #[doc(hidden)]
+    #[inline]
+    pub fn ar7_mirror(&self) -> crate::budget::MemoryBudget {
+        if matches!(self.cap_source, CapSource::ExplicitCap { .. }) {
+            let cap = self.limit.min(u128::from(u64::MAX)) as u64;
+            crate::budget::MemoryBudget::with_cap(cap)
+        } else {
+            crate::budget::MemoryBudget::tracked()
+        }
+    }
+
     #[inline]
     pub(crate) fn try_tracked() -> Result<Self> {
         Ok(BudgetLedgerHandle::try_tracked()?.open_budget())
