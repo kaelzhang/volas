@@ -95,14 +95,12 @@ fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<
 /// Single mapping point from arrow-rs errors to `volas_core::VolasError`.
 pub(crate) fn arrow_error(error: arrow_schema::ArrowError) -> volas_core::VolasError {
     match error {
-        arrow_schema::ArrowError::MemoryError(message) => {
-            volas_core::VolasError::Memory(Box::new(volas_core::MemoryFailure {
-                message,
-                explicit_cap: false,
-                limit_bytes: u128::from(volas_core::host_memory()),
-                requested_bytes: 0,
-            }))
-        }
+        arrow_schema::ArrowError::MemoryError(message) => volas_core::VolasError::memory_failure(
+            message,
+            false,
+            u128::from(volas_core::host_memory()),
+            0,
+        ),
         other => volas_core::VolasError::Value(format!("Arrow C-Data interface error: {other}")),
     }
 }
