@@ -525,7 +525,7 @@ impl MemoryReservation {
     /// Grow logical demand by `delta` bytes before allocating.
     ///
     /// Absorbed lock-free when `logical + delta <= held`; otherwise reserves
-    /// only the quantized delta `Q(logical + delta) - held`.
+    /// only the quantized shortfall `Q(logical + delta - held)`.
     pub fn try_grow(&mut self, delta: u128, role: &'static str) -> Result<()> {
         if delta == 0 {
             return Ok(());
@@ -545,8 +545,9 @@ impl MemoryReservation {
         if new_logical > u128::from(limit) {
             return Err(inner.record_early_refusal(role, delta));
         }
-        let target_held = quantize(new_logical, inner.quantum(), limit);
-        let inc = target_held.saturating_sub(self.held);
+        let need = new_logical - u128::from(self.held);
+        let inc = quantize(need, inner.quantum(), limit).min(limit.saturating_sub(self.held));
+        let target_held = self.held.saturating_add(inc);
         inner.try_debit(delta, inc, role)?;
         self.logical = new_logical as u64;
         self.held = target_held;

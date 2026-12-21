@@ -535,15 +535,21 @@ fn select_2d(
         (RowAxis::One(i), ColumnAxis::Projection(c)) => {
             let row = view.resolve_row(i).ok_or_else(|| crate::errors::index_err("index out of range"))?;
             let (names, mut names_res) = projection_names(df, c.as_slice(), budget)?.into_vec(budget)?;
-            let mut cols_res = budget.try_reserve(0, "selected columns").map_err(pyerr)?;
             let mut cols =
-                try_alloc_exact_vec::<Column>(c.len(), &mut cols_res, "selected columns")
+                try_alloc_exact_vec::<Column>(c.len(), &mut names_res, "selected columns")
                     .map_err(pyerr)?;
             for &j in c.as_slice() {
                 cols.push(df.columns()[j].clone());
             }
-            let cols_hold = cols_res.into_hold().map_err(pyerr)?;
-            let projection = DataFrame::try_from_funded_parts(
+            let cols_bytes = (cols.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<Column>() as u128)
+                .min(u64::MAX as u128) as u64;
+            let cols_hold = names_res
+                .carve_retained(cols_bytes, "selected columns")
+                .map_err(pyerr)?
+                .into_hold()
+                .map_err(pyerr)?;
+            let projection = DataFrame::try_from_funded_parts_with_funded_names(
                 names,
                 cols,
                 cols_hold,

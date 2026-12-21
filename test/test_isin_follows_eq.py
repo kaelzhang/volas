@@ -443,15 +443,15 @@ def test_isin_refuses_utf8_capacity_before_encoding_or_parsing(host_cap_library)
     result = run_capped("""
         import sys
         from volas import DataFrame, to_datetime
-        assert cap == 98_304
+        assert cap == 524_288
         text_frame = DataFrame({"x": ["other", None]})
         date_frame = DataFrame({"x": to_datetime(["2024-01-01", None])})
         for target in (text_frame, text_frame["x"], date_frame, date_frame["x"]):
-            valid_utf8 = "é" * 100_000
+            valid_utf8 = "é" * 525_000
             # The Latin-1 Python object has no UTF-8 cache yet. An attempted
-            # UTF-8 view would add 200,001 bytes to it before a refusal.
+            # UTF-8 view would add 1_050_001 bytes to it before a refusal.
             before = sys.getsizeof(valid_utf8)
-            assert before < 200_001
+            assert before < 1_050_001
             for value in (valid_utf8, valid_utf8 + chr(0xD800)):
                 size = sys.getsizeof(value)
                 try:
@@ -468,7 +468,7 @@ def test_isin_refuses_utf8_capacity_before_encoding_or_parsing(host_cap_library)
             pass
         else:
             raise AssertionError("invalid datetime text was accepted")
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=524_288 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 
@@ -481,8 +481,8 @@ def test_isin_uses_its_admission_role_for_numpy_and_arrow_inputs(host_cap_librar
         import numpy as np
         import pyarrow as pa
         from volas import DataFrame
-        data = np.arange(12_289, dtype=np.int64)
-        assert data.nbytes == 98_312 and cap == 98_304
+        data = np.arange(cap // 8 + 1, dtype=np.int64)
+        assert data.nbytes == cap + 8 and cap == 524_288
         frame = DataFrame({"x": [0, 1]})
         for probe in (data, pa.array(data)):
             for target in (frame, frame["x"]):
@@ -492,7 +492,7 @@ def test_isin_uses_its_admission_role_for_numpy_and_arrow_inputs(host_cap_librar
                     assert "isin values" in str(error) and str(cap) in str(error), error
                 else:
                     raise AssertionError("probe layout exceeded the host ceiling")
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=524_288 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 
@@ -504,11 +504,11 @@ def test_large_unicode_probe_pricing_has_bounded_reuse_storage(host_cap_library)
     result = run_capped("""
         from volas import DataFrame, to_datetime
 
-        assert cap == 98_304
+        assert cap == 524_288
         frame = DataFrame({"x": to_datetime(["2024-01-01", None])})
-        distinct = ["é" * 257 + str(i) for i in range(10_000)]
+        distinct = ["é" * 257 + str(i) for i in range(66_000)]
         repeated = [distinct[0]] * len(distinct)
-        distinct[-1] = repeated[-1] = "é" * 10_000
+        distinct[-1] = repeated[-1] = "é" * 66_000
         for target in (frame["x"], frame):
             for values in (distinct, repeated):
                 before = [value.__sizeof__() for value in values]
@@ -520,7 +520,7 @@ def test_large_unicode_probe_pricing_has_bounded_reuse_storage(host_cap_library)
                     raise AssertionError("oversized malformed dates were admitted")
                 assert [value.__sizeof__() for value in values] == before
         assert frame["x"].isin(["2024-01-01", "NaT"]).to_list() == [True, True]
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=524_288 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 

@@ -95,8 +95,11 @@ def test_a_zero_column_table_at_the_row_capacity_is_admitted_and_never_crashes(c
     # Exporting all labels needs storage, past the host's memory: refused before any
     # reservation. The repr selects just the head and tail.
     host = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
-    assert lines[6] == (f'MemoryError: cannot reserve {MAX_ROWS} integer index labels: '
-                        f"{MAX_ROWS * 8} bytes exceed the host's physical memory of {host} bytes"), lines
+    assert lines[6] == (
+        f"MemoryError: cannot reserve integer index labels: {MAX_ROWS * 8} bytes requested "
+        f"({MAX_ROWS * 8} additional reserved bytes needed, {host} available under "
+        f"the host's physical memory of {host} bytes)"
+    ), lines
     assert lines[7].startswith("ok 'Empty DataFrame\\nColumns: []\\nIndex: [0, 1, 2, 3, 4, ...,"), lines
     # a 16-byte cell per row is more than NumPy shapes: NumPy's own refusal
     assert lines[8].startswith('ValueError: array is too big'), lines

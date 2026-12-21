@@ -32,14 +32,20 @@ def budget(setup):
         _host_memory_bytes() - 8 * rows
 
 
-def assert_string_budget_refusal(refused):
+def assert_string_budget_refusal(refused, expected_bytes=N * 20_000):
     import re
     host = _host_memory_bytes()
     match = re.fullmatch(
-        rf"MemoryError: cannot reserve {N} str values: (\d+) bytes exceed the host's physical memory of {host} bytes",
+        rf"MemoryError: cannot reserve string bytes: (\d+) bytes requested "
+        rf"\((\d+) additional reserved bytes needed, (\d+) available under "
+        rf"the host's physical memory of {host} bytes\)",
         refused,
     )
-    assert match is not None and int(match.group(1)) > host, refused
+    assert (
+        match is not None
+        and int(match.group(1)) == expected_bytes
+        and int(match.group(2)) > int(match.group(3))
+    ), refused
 
 
 # -- an input that grows another route after it was planned --------------------------------
@@ -78,11 +84,11 @@ def test_an_array_like_growing_an_arrow_array_stays_within_the_frame_budget():
     # the planned route reads the items: their text is held to what the frame leaves it.
     # The declared dtype decides the column, so the long strings are declared text (a
     # one-character width, which bounds nothing the items hold)
-    setup, left = budget(GROWS_ARROW + 'col = Grows(["y" * 10_000] * n, n, "U1")')
+    setup, left = budget(GROWS_ARROW + 'col = Grows(["y" * 20_000] * n, n, "U1")')
     setup += 'def change(): col.grown = True\n'
     refused, arrow = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                              after='print("arrow", arrow_calls)').splitlines()
-    assert N * 10_000 > left
+    assert N * 20_000 > left
     assert_string_budget_refusal(refused)
     assert arrow == 'arrow 0'
 
@@ -100,13 +106,13 @@ class Turns:
     def __getitem__(self, i):
         if i >= n:
             raise IndexError(i)
-        return "y" * 10_000
+        return "y" * 20_000
     def isna(self):
         global isna_calls
         isna_calls += 1
         return np.zeros(n, bool)
     def tolist(self):
-        return ["y" * 10_000] * n
+        return ["y" * 20_000] * n
     @property
     def __class__(self):
         return pd.Series if self.turned else Turns
@@ -119,7 +125,7 @@ def test_an_array_like_turning_into_a_pandas_series_stays_within_the_frame_budge
     setup += 'def change(): Turns.turned = True\n'
     refused, isna = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                             after='print("isna", isna_calls)').splitlines()
-    assert N * 10_000 > left
+    assert N * 20_000 > left
     assert_string_budget_refusal(refused)
     assert isna == 'isna 0'
 
@@ -201,7 +207,7 @@ def test_a_categorical_build_uses_codes_and_categories():
 
 UTF8 = '''
 import sys
-cells = ["é" * 1000 + str(i) for i in range(n - 2)] + ["中" * 1000, "😀" * 1000]
+cells = ["é" * 10_000 + str(i) for i in range(n - 2)] + ["中" * 10_000, "😀" * 10_000]
 sizes = [sys.getsizeof(cell) for cell in cells]
 '''
 
@@ -327,7 +333,7 @@ def test_projection_admits_the_visible_copy_beside_the_staged_frame(host_cap_lib
     result = run_capped("""
         import numpy as np
         from volas import DataFrame
-        assert cap == 98_304
+        assert cap == 917_504
 
         def max_fitting_window(raw_len, make_project):
             raw = np.arange(raw_len, dtype=np.float64)
@@ -343,26 +349,27 @@ def test_projection_admits_the_visible_copy_beside_the_staged_frame(host_cap_lib
                     lo = mid
             return lo
 
-        raw = np.arange(8_000, dtype=np.float64)
-        assert raw.nbytes == 64_000
+        raw = np.arange(40_960, dtype=np.float64)
+        assert raw.nbytes == 327_680
         for make_project in (
             lambda f: (lambda: f[["x"]]),
             lambda f: (lambda: DataFrame(f, columns=["x"])),
         ):
-            # Derive the exact O(1) bookkeeping headroom across two staged frame sizes
-            # (6,500 vs 8,000 rows): the fitting window shifts by the exact 1,500-row delta.
-            w_8000 = max_fitting_window(8_000, make_project)
-            w_6500 = max_fitting_window(6_500, make_project)
-            assert w_6500 - w_8000 == 1_500, (w_8000, w_6500)
-            for window, fits in ((w_8000, True), (w_8000 + 1, False), (4_500, False)):
-                lookback = 8_000 - window
+            # Derive the exact O(1) bookkeeping headroom across two quantum-aligned
+            # staged frame sizes (32,768 vs 40,960 rows): the fitting window shifts
+            # by the exact 8,192-row (1-quantum) delta.
+            w_40960 = max_fitting_window(40_960, make_project)
+            w_32768 = max_fitting_window(32_768, make_project)
+            assert w_32768 - w_40960 == 8_192, (w_40960, w_32768)
+            for window, fits in ((w_40960, True), (w_40960 + 1, False), (32_768, False)):
+                lookback = 40_960 - window
                 frame = DataFrame({"x": raw}, window=window, max_lookback=lookback)
                 project = make_project(frame)
                 if fits:
                     out = project()
                     assert out.shape == (window, 1)
-                    assert out.iat[0, 0] == 8_000 - window
-                    assert out.iat[-1, 0] == 7_999
+                    assert out.iat[0, 0] == 40_960 - window
+                    assert out.iat[-1, 0] == 40_959
                 else:
                     try:
                         project()
@@ -371,8 +378,8 @@ def test_projection_admits_the_visible_copy_beside_the_staged_frame(host_cap_lib
                     else:
                         raise AssertionError("a live copy and its staged frame exceeded the cap")
                 assert frame.shape == (window, 1)
-                assert frame.iat[-1, 0] == 7_999
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+                assert frame.iat[-1, 0] == 40_959
+    """, host_cap_library, pages=917_504 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]
 
 
@@ -410,25 +417,25 @@ def test_label_uniqueness_uses_the_frame_build_ceiling_for_dict_and_pandas(host_
         import numpy as np
         import pandas as pd
         from volas import DataFrame
-        n = 5_000
+        n = 30_000
         values = np.arange(n, dtype=np.int64)
         labels = values * 2
-        assert values.nbytes + labels.nbytes == 80_000 < cap == 98_304
+        assert values.nbytes + labels.nbytes == 480_000 < cap == 786_432
         for build in (lambda index: DataFrame({"x": values}, index=index),
                       lambda index: DataFrame.from_pandas(pd.DataFrame({"x": values}, index=index))):
             frame = build(labels)
             assert frame.at[2, "x"] == 1
-            assert frame.at[9_998, "x"] == 4_999
-            # Interior inversion forces a uniqueness table. Its int64 keys
-            # alone require at least 40,000 bytes beside the 80,000 live bytes.
+            assert frame.at[59_998, "x"] == 29_999
+            # Interior inversion forces a uniqueness table. Its hash table
+            # exceeds the remaining budget beside the 480,000 live bytes.
             unordered = labels.copy()
             unordered[10:12] = unordered[10:12][::-1]
-            assert 2 * values.nbytes + n * 8 > cap
+            assert 2 * values.nbytes + n * 8 < cap < 2 * values.nbytes + 65_536 * 9
             try:
                 build(unordered)
             except MemoryError as error:
                 assert str(cap) in str(error), error
             else:
                 raise AssertionError("index construction escaped the admission ceiling")
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=786_432 // os.sysconf("SC_PAGE_SIZE"))
     assert result[0] == 0 and not result[-1], result[2]

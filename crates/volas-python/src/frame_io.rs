@@ -685,13 +685,15 @@ impl PyDataFrame {
         present: impl FnOnce(Column, &mut MemoryBudget) -> PyResult<T>,
     ) -> PyResult<T> {
         let inner = &self.inner;
-        let _leases = {
+        let leases = {
             let mut owners = Vec::new();
             inner.collect_owners(&mut owners).map_err(pyerr)?;
             LeaseBag::admit_owners(owners, budget, "live frame storage").map_err(pyerr)?
         };
-        let col = py.detach(|| inner.evaluate_visible_in_budget(directive, bound, options, budget))
+        let mut col = py.detach(|| inner.evaluate_visible_in_budget(directive, bound, options, budget))
             .map_err(crate::errors::service_pyerr)?;
+        drop(leases);
+        col.admit_on(budget, "exported column").map_err(pyerr)?;
         present(col, budget)
     }
 }

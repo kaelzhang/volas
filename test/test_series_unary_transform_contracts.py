@@ -149,19 +149,19 @@ def test_index_order_and_gather_share_one_peak(host_cap_library):
     import os
     from test.host_cap import run_capped
 
-    pages = 131_072 // os.sysconf("SC_PAGE_SIZE")
+    pages = 1_048_576 // os.sysconf("SC_PAGE_SIZE")
     rc, _, stderr, _, killed = run_capped("""
         import numpy as np
         import pytest
 
-        values = np.arange(8000, dtype="int64")
+        values = np.arange(45_000, dtype="int64")
         labels = 17 + 3 * values + values % 2
         series = volas.DataFrame({"x": values}, index=labels)["x"]
         assert 2 * values.nbytes < cap < 3 * values.nbytes
         with pytest.raises(MemoryError):
             series.sort_index(ascending=False)
-        assert series.iat[0] == 0 and series.iat[-1] == 7999
-        assert series.index[[0, -1]].tolist() == [17, 24015]
+        assert series.iat[0] == 0 and series.iat[-1] == 44_999
+        assert series.index[[0, -1]].tolist() == [17, 135_015]
     """, host_cap_library, pages=pages)
     assert rc == 0 and not killed, stderr
 
@@ -170,12 +170,12 @@ def test_value_counts_checks_unordered_labels_while_counts_are_live(host_cap_lib
     import os
     from test.host_cap import run_capped
 
-    pages = 262_144 // os.sysconf("SC_PAGE_SIZE")
+    pages = 1_572_864 // os.sysconf("SC_PAGE_SIZE")
     rc, _, stderr, _, killed = run_capped("""
         import numpy as np
         import pytest
 
-        rows, width = 113, 2270
+        rows, width = 8_000, 147
         order = np.random.default_rng(7).permutation(rows)
         labels = [f"{i:05}" + "u" * (width - 5) for i in order]
         series = volas.DataFrame({"x": labels})["x"]

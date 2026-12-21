@@ -138,17 +138,6 @@ pub(super) fn row_at_in(df: &DataFrame, i: usize, budget: &mut MemoryBudget) -> 
     if df.height() == 1 && i == 0 {
         let index = df.index().take_funded(&[0], budget).map_err(pyerr)?;
         let shared_index = volas_core::index::SharedIndex::try_new_funded(index).map_err(pyerr)?;
-        let mut names_res = budget.try_reserve(0, "row frame parts").map_err(pyerr)?;
-        let mut names =
-            try_alloc_exact_vec::<String>(df.width(), &mut names_res, "row frame parts")
-                .map_err(pyerr)?;
-        for name in df.names() {
-            let mut owned =
-                try_alloc_exact_string(name.len(), &mut names_res, "row frame parts")
-                    .map_err(pyerr)?;
-            owned.push_str(name);
-            names.push(owned);
-        }
         let mut cols_res = budget.try_reserve(0, "row frame parts").map_err(pyerr)?;
         let mut columns =
             try_alloc_exact_vec::<Column>(df.width(), &mut cols_res, "row frame parts")
@@ -156,18 +145,18 @@ pub(super) fn row_at_in(df: &DataFrame, i: usize, budget: &mut MemoryBudget) -> 
         for col in df.columns() {
             columns.push(col.clone());
         }
-        let cols_hold = cols_res.into_hold().map_err(pyerr)?;
-        let inner = DataFrame::try_from_funded_parts(
-            names,
-            columns,
-            cols_hold,
-            shared_index,
-            Some(1),
-            &mut names_res,
-            budget,
-        )
-        .map_err(pyerr)?;
-        drop(names_res);
+        let cols_bytes = (columns.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Column>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let cols_hold = cols_res
+            .carve_retained(cols_bytes, "row frame parts")
+            .map_err(pyerr)?
+            .into_hold()
+            .map_err(pyerr)?;
+        drop(cols_res);
+        let inner = df
+            .same_schema_funded(columns, cols_hold, shared_index, budget)
+            .map_err(pyerr)?;
         return Ok(PyRow { inner });
     }
     // Upfront O(1)-per-column aggregate floor for 1-row gather across all columns

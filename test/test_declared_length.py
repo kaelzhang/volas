@@ -8,6 +8,7 @@ Every probe runs in a fresh interpreter killed past 2 GiB resident, so a regress
 ends that child, never the host; the child must exit normally."""
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -103,40 +104,49 @@ def _outcome(code, timeout=120):
 _HOST = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
 
-def _refused(code, count, size, storage, held=0):
+def _refused(code, count, size, storage, held=0, *, used=0):
     """`code` raised `MemoryError` for `count` items of `size` bytes, plus `held` bytes
     the items read so far hold past their slots, past the host."""
     out = _outcome(code)
     charged = count * size + held
     assert charged > _HOST
-    expected = f"MemoryError: cannot reserve {count} {storage}: {charged} bytes exceed the host's physical memory of {_HOST} bytes"
+    avail = _HOST - used
+    expected = (
+        f"MemoryError: cannot reserve {storage}: {charged} bytes requested "
+        f"({charged} additional reserved bytes needed, {avail} available under "
+        f"the host's physical memory of {_HOST} bytes)"
+    )
     assert out == expected, out
 
 
-def _parse_refused(line, count, storage):
-    prefix = f"MemoryError: cannot reserve {count} {storage}: "
-    suffix = f" bytes exceed the host's physical memory of {_HOST} bytes"
-    assert line.startswith(prefix) and line.endswith(suffix), line
-    charged = int(line[len(prefix):-len(suffix)])
-    assert charged > _HOST, line
+def _parse_refused(line, storage):
+    match = re.fullmatch(
+        rf"MemoryError: cannot reserve {re.escape(storage)}: (\d+) bytes requested "
+        rf"\((\d+) additional reserved bytes needed, (\d+) available under "
+        rf"the host's physical memory of {_HOST} bytes\)",
+        line,
+    )
+    assert match is not None, line
+    charged, additional, available = map(int, match.groups())
+    assert charged == additional > _HOST, line
+    assert available == _HOST, line
     return charged
 
 
 def _refused_scaled(code, count_1, count_2, size, storage, rescale, bitmap_1=0, bitmap_2=0):
     """`code` raised `MemoryError` at both `count_1` and `count_2` (after `rescale` in the
-    same child): private owner headers cancel across the two sizes, leaving the exact
-    payload delta."""
+    same child): M20 excludes O(1) owner headers, leaving the exact payload delta."""
     lines = _outcome(f"{code}\n{rescale}\n{code}").splitlines()
     assert len(lines) == 2, lines
-    charged_1 = _parse_refused(lines[0], count_1, storage)
-    charged_2 = _parse_refused(lines[1], count_2, storage)
+    charged_1 = _parse_refused(lines[0], storage)
+    charged_2 = _parse_refused(lines[1], storage)
     payload_1 = count_1 * size + bitmap_1
     payload_2 = count_2 * size + bitmap_2
     assert charged_2 - charged_1 == payload_2 - payload_1, (charged_1, charged_2)
     header_1 = charged_1 - payload_1
     header_2 = charged_2 - payload_2
     assert header_1 == header_2, (header_1, header_2)
-    assert header_1 > 0, header_1
+    assert header_1 == 0, header_1
 
 
 # A sequence whose first item is of the kind read, declaring 2**50 items: refused by
@@ -173,7 +183,10 @@ def _refused_scaled(code, count_1, count_2, size, storage, rescale, bitmap_1=0, 
      "outcome(lambda: DataFrame.from_pandas(_P()))", 1, "missing-value flags", 0),
 ])
 def test_a_declared_sequence_past_the_host_is_refused_before_any_reservation(code, size, storage, held):
-    _refused(code, 2**50, size, storage, held)
+    # `df.drop(..., axis=1)` allocates the 2-column flag vector (1 AR7 64 KiB quantum)
+    # on the shared ledger before reading `labels`.
+    used = 65_536 if "axis=1" in code else 0
+    _refused(code, 2**50, size, storage, held, used=used)
 
 
 def test_text_is_charged_with_the_bytes_it_holds():
@@ -420,8 +433,8 @@ def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit()
         f"outcome(lambda: DataFrame({{'a': zero_stride('f8', {count_2})}}))"
     ).splitlines()
     assert len(lines) == 2, lines
-    charged_1 = _parse_refused(lines[0], count_1, "NumPy values")
-    charged_2 = _parse_refused(lines[1], count_2, "NumPy values")
+    charged_1 = _parse_refused(lines[0], "NumPy values")
+    charged_2 = _parse_refused(lines[1], "NumPy values")
     assert charged_2 - charged_1 == (count_2 - count_1) * 8, (charged_1, charged_2)
     assert charged_1 - count_1 * 8 == charged_2 - count_2 * 8
 
@@ -431,11 +444,26 @@ def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit()
 @pytest.mark.parametrize(("edit", "expected"), [
     ("st['index'] = dict(st['index'], labels=R)", "TypeError"),
     ("st['columns'] = R", "TypeError"),
-    ("st['index'] = dict(st['index'], labels=Lying('x'))", "MemoryError: cannot reserve 1125899906842624 index labels"),
-    ("st['columns'] = Lying(('a', ('float64', np.array([1., 2.]), None)))", "MemoryError: cannot reserve 1125899906842624 column labels"),
-    ("st['columns'] = [('a', ('float64', F, None))]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
-    ("st['columns'] = [('a', ('int64', B, M))]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
-    ("st['columns'] = [('a', ('str', Lying('a'), None))]", "MemoryError: cannot reserve 1125899906842624 pickle strings"),
+    ("st['index'] = dict(st['index'], labels=Lying('x'))",
+     f"MemoryError: cannot reserve index labels: {N * 8} bytes requested "
+     f"({N * 8} additional reserved bytes needed, {_HOST} available under "
+     f"the host's physical memory of {_HOST} bytes)"),
+    ("st['columns'] = Lying(('a', ('float64', np.array([1., 2.]), None)))",
+     f"MemoryError: cannot reserve column labels: {N * 8} bytes requested "
+     f"({N * 8} additional reserved bytes needed, {_HOST} available under "
+     f"the host's physical memory of {_HOST} bytes)"),
+    ("st['columns'] = [('a', ('float64', F, None))]",
+     f"MemoryError: cannot reserve NumPy values: {2**45 * 8} bytes requested "
+     f"({2**45 * 8} additional reserved bytes needed, {_HOST - 65_536} available under "
+     f"the host's physical memory of {_HOST} bytes)"),
+    ("st['columns'] = [('a', ('int64', B, M))]",
+     f"MemoryError: cannot reserve NumPy values: {2**45 * 8} bytes requested "
+     f"({2**45 * 8} additional reserved bytes needed, {_HOST - 65_536} available under "
+     f"the host's physical memory of {_HOST} bytes)"),
+    ("st['columns'] = [('a', ('str', Lying('a'), None))]",
+     f"MemoryError: cannot reserve pickle strings: {N * 8} bytes requested "
+     f"({N * 8} additional reserved bytes needed, {_HOST} available under "
+     f"the host's physical memory of {_HOST} bytes)"),
 ])
 def test_a_pickle_state_declaring_lengths_without_memory_is_refused(edit, expected):
     code = f"{edit}\noutcome(lambda: unpickle(st))"

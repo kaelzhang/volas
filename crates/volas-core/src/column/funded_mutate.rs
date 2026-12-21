@@ -105,22 +105,23 @@ impl Column {
         self.scatter_funded(rows, source, budget)
     }
 
-    /// Whether this column has a fixed-width (non-Str) buffer that is uniquely owned
-    /// (refcount == 1, non-borrowed, non-slab) so cells can be mutated in place.
+    /// Whether this column has a fixed-width (non-Str) buffer where rows `[from, len)`
+    /// are exclusive to this handle (sole owner or `from >= published`), so cells at or
+    /// past `from` can be mutated in place without copying.
     #[inline]
-    pub(crate) fn is_sole_fixed_owner(&self) -> bool {
+    pub(crate) fn can_scatter_fixed_in_place(&self, from: usize) -> bool {
         match &self.data {
-            ColumnValues::F64(b) => b.is_sole_owner(),
-            ColumnValues::F32(b) => b.is_sole_owner(),
-            ColumnValues::I64(b) | ColumnValues::Datetime(b) => b.is_sole_owner(),
-            ColumnValues::I32(b) => b.is_sole_owner(),
-            ColumnValues::Bool(b) => b.is_sole_owner(),
+            ColumnValues::F64(b) => b.is_exclusive_from(from),
+            ColumnValues::F32(b) => b.is_exclusive_from(from),
+            ColumnValues::I64(b) | ColumnValues::Datetime(b) => b.is_exclusive_from(from),
+            ColumnValues::I32(b) => b.is_exclusive_from(from),
+            ColumnValues::Bool(b) => b.is_exclusive_from(from),
             ColumnValues::Str(_) => false,
         }
     }
 
     /// Overwrite fixed-width cells at `positions` from same-dtype `src` in place
-    /// (caller must ensure `self.is_sole_fixed_owner()`, bounds, and matching dtype).
+    /// (caller must ensure `self.can_scatter_fixed_in_place(min_row)`, bounds, and matching dtype).
     pub(crate) fn scatter_data_in_place(&mut self, positions: &[usize], src: &Column) {
         let broadcast = src.len() == 1;
         let pick = |k: usize| if broadcast { 0 } else { k };
@@ -404,7 +405,8 @@ impl Column {
             *self = self.scatter_str_batch_funded(&[(positions, src)], budget)?;
             return Ok(());
         }
-        if self.is_sole_fixed_owner() {
+        let min_row = positions.iter().copied().min().unwrap_or(len);
+        if self.can_scatter_fixed_in_place(min_row) {
             if !self.has_missing() && !src.has_missing() {
                 self.scatter_data_in_place(positions, src);
                 return Ok(());

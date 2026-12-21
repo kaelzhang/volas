@@ -133,7 +133,7 @@ pub fn write_csv_path_in(
     // BEFORE calling `File::create(path)` so destinations remain untouched on
     // both cap refusal and OS allocator OOM.
     let mut workspace = CsvWorkspace::prepare(frame, opts, &mut res, false)?;
-    let prepared_buf = PreparedFileBuffer::try_new(&mut res)?;
+    let prepared_buf = PreparedFileBuffer::try_new(budget)?;
     let file =
         File::create(path).map_err(|error| IoError::io(error, Some(path.to_path_buf())))?;
     let mut writer = CsvFileWriter {
@@ -215,14 +215,13 @@ struct PreparedFileBuffer {
 }
 
 impl PreparedFileBuffer {
-    fn try_new(res: &mut MemoryReservation) -> Result<Self> {
-        let buffer = try_alloc_exact_vec::<u8>(FILE_BUFFER_BYTES, res, "CSV writer buffer")?;
-        let bytes = buffer.capacity() as u64;
-        let hold = match res.carve_retained(bytes, "CSV writer buffer") {
-            Ok(carved) => carved.into_hold()?,
+    fn try_new(budget: &MemoryBudget) -> Result<Self> {
+        let mut res = budget.try_reserve(0, "CSV writer buffer")?;
+        let buffer = try_alloc_exact_vec::<u8>(FILE_BUFFER_BYTES, &mut res, "CSV writer buffer")?;
+        let hold = match res.into_hold() {
+            Ok(hold) => hold,
             Err(err) => {
                 drop(buffer);
-                res.shrink(bytes);
                 return Err(err);
             }
         };

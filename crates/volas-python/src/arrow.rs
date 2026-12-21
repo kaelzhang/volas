@@ -169,8 +169,8 @@ fn column_import_with_cap(
     standalone: bool,
     require_pyarrow_chunked: bool,
 ) -> PyResult<(ArrowColumnImport, Option<DType>)> {
-    let mut import = ArrowColumnImport::new_funded(options, budget);
     if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
+        let mut import = ArrowColumnImport::new_funded(options, budget);
         let input = arrow_input(&method)?;
         if !require_pyarrow_chunked && input.rows() != obj.len()? {
             return Err(crate::errors::val_err("Arrow array length differs from its capsule"));
@@ -188,6 +188,12 @@ fn column_import_with_cap(
         ));
     }
     let count: usize = obj.getattr("num_chunks")?.extract()?;
+    let mut import = if standalone {
+        ArrowColumnImport::with_capacity_standalone_funded(options, count, budget)
+    } else {
+        ArrowColumnImport::with_capacity_funded(options, count, budget)
+    }
+    .map_err(pyerr)?;
     let mut rows = 0usize;
     for i in 0..count {
         let chunk = obj.call_method1("chunk", (i,))?;

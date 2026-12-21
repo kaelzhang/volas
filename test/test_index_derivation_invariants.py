@@ -105,7 +105,7 @@ def test_readme_grouped_reductions_describe_rowgroups():
     "cached, exc, message",
     [
         pytest.param(True, OverflowError, r"exceed the float64-exact absolute row limit \(2\^53\)", id="cached"),
-        pytest.param(False, MemoryError, r"cannot reserve .* column growth: .* physical memory", id="cache-free"),
+        pytest.param(False, MemoryError, r"cannot reserve column growth: .* physical memory", id="cache-free"),
     ],
 )
 def test_range_append_refusal_keeps_index_columns_and_cache(cached, exc, message):

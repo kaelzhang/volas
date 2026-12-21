@@ -1,6 +1,7 @@
 """Admission and callbacks at the public pandas input entry points."""
 
 import math
+import os
 import textwrap
 
 import numpy as np
@@ -46,7 +47,7 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
             flags = np.zeros(2 * rows, dtype=bool)[::2]
             if rows:
                 values[::2] = 0
-                if missing:
+                if missing and rows > 1:
                     flags[1] = True
             classes = {"Int32": pd.arrays.IntegerArray, "Int64": pd.arrays.IntegerArray,
                        "Float32": pd.arrays.FloatingArray, "Float64": pd.arrays.FloatingArray,
@@ -108,7 +109,7 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
     # probes stay well inside `run_capped`'s 30 s timeout while still exercising
     # tens of thousands of rows.
     block_bytes = 64 * width + (8 if bitmap and missing else 0)
-    base_pages = max(8, 4 * width)
+    base_pages = max(524_288 // os.sysconf("SC_PAGE_SIZE"), 4 * width)
     step_pages = block_bytes // math.gcd(block_bytes, 64)
     delta_pages = step_pages
     if delta_pages < base_pages:

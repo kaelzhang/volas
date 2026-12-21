@@ -287,7 +287,7 @@ def test_render_keeps_the_visible_slice_funded_through_presentation(host_cap_lib
 
     from test.host_cap import run_capped
 
-    pages = 131_072 // os.sysconf("SC_PAGE_SIZE")
+    pages = 1_048_576 // os.sysconf("SC_PAGE_SIZE")
     rc, _, stderr, _, killed = run_capped(rf"""
         import pytest
 
@@ -301,7 +301,7 @@ def test_render_keeps_the_visible_slice_funded_through_presentation(host_cap_lib
                 return frame.to_string(columns=["x"])
             return frame._repr_html_()
 
-        fill = "a" * 7200
+        fill = "a" * 54_000
         source = volas.DataFrame({{"x": ["hidden", *([fill] * 10)]}}, window=10, max_lookback=1)
         assert 10 * len(fill) < cap < 20 * len(fill)
         with pytest.raises(MemoryError):
@@ -329,11 +329,11 @@ def test_empty_text_render_admits_the_whole_output_before_concatenating_names(ho
 
     from test.host_cap import run_capped
 
-    pages = 131_072 // os.sysconf("SC_PAGE_SIZE")
+    pages = 524_288 // os.sysconf("SC_PAGE_SIZE")
     rc, _, stderr, _, killed = run_capped(r"""
         import pytest
 
-        name = "x" * 14_000
+        name = "x" * 44_000
         names = [name + str(i) for i in range(4)]
         frame = volas.DataFrame(dict.fromkeys(names, []))
         expected = "Empty DataFrame\nColumns: [" + ", ".join(names) + "]\nIndex: []"
@@ -344,7 +344,7 @@ def test_empty_text_render_admits_the_whole_output_before_concatenating_names(ho
         assert frame.to_string(columns=[names[0]]) == (
             "Empty DataFrame\nColumns: [" + names[0] + "]\nIndex: []"
         )
-        repeated = [names[0]] * 9
+        repeated = [names[0]] * 11
         assert sum(len(label) for label in repeated) + len(repeated) * 24 < cap
         with pytest.raises(MemoryError):
             frame.to_string(columns=repeated + [names[0]])

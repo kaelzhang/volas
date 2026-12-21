@@ -884,10 +884,11 @@ impl PyDataFrame {
             let phys = view.phys_range();
             let rows = view.rows();
             let cols = view.view().physical_frame().columns();
+            if cols.is_empty() {
+                let selection = crate::frame_derive::RowSel::range(0, rows);
+                return self.derive_rows_in(&view, &selection, &mut budget);
+            }
             let keep = |row| {
-                if cols.is_empty() {
-                    return true;
-                }
                 let phys_row = phys.start + row;
                 if how == "all" { cols.iter().any(|c| !special(c, phys_row)) }
                 else { cols.iter().all(|c| !special(c, phys_row)) }

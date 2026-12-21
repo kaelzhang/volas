@@ -116,8 +116,12 @@ def test_a_duplicate_pandas_column_declaration_names_the_stringified_label():
 
 
 def test_numeric_ingest_admits_the_exact_column_layout(host_cap_library):
+    import os
+
+    page = os.sysconf("SC_PAGE_SIZE")
     measured = []
-    for pages in (1, 2):
+    for cap_bytes in (524_288, 1_048_576):
+        pages = cap_bytes // page
         code, stdout, stderr, peak, killed = run_capped(r"""
             import numpy as np
             import pytest

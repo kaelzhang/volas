@@ -366,28 +366,8 @@ struct BuildSpec<'a, 'py> {
             volas_core::Index::positional(height).map_err(pyerr)?
         };
         drop(credits);
-        let frame = {
-            let shared_index = volas_core::index::SharedIndex::try_new_funded(index).map_err(pyerr)?;
-            let mut cols_res = budget.try_reserve(0, "frame columns").map_err(pyerr)?;
-            let mut cols =
-                try_alloc_exact_vec::<volas_core::Column>(columns.len(), &mut cols_res, "frame columns")
-                    .map_err(pyerr)?;
-            for col in columns {
-                cols.push(col);
-            }
-            let cols_hold = cols_res.into_hold().map_err(pyerr)?;
-            let mut schema_res = budget.try_reserve(0, "frame schema").map_err(pyerr)?;
-            DataFrame::try_from_funded_parts(
-                names,
-                cols,
-                cols_hold,
-                shared_index,
-                None,
-                &mut schema_res,
-                &budget,
-            )
-            .map_err(pyerr)?
-        };
+        let frame = DataFrame::try_new_funded(names, columns, Some(index), None, &budget)
+            .map_err(pyerr)?;
         let live = LiveFrame::new_in_budget(frame, &mut budget).map_err(service_pyerr)?;
         Self::assemble(live, spec, cast_target, &mut budget)
     }

@@ -381,12 +381,12 @@ def test_csv_write_positions_and_names_coexist_with_the_visible_view(host_cap_li
         import pytest
         from pathlib import Path
 
-        frame = volas.DataFrame({{"close": np.arange(8000, dtype=np.float64)}},
-                                window=4079, max_lookback=3921)
-        names = ["close"] * 1800
-        positions_bytes = 1800 * np.dtype(np.intp).itemsize
-        name_bytes = 1800 * (3 * np.dtype(np.intp).itemsize + len("close"))
-        assert name_bytes + positions_bytes < cap < name_bytes + positions_bytes + 4079 * 8
+        frame = volas.DataFrame({{"close": np.arange(48_000, dtype=np.float64)}},
+                                window=40_000, max_lookback=8_000)
+        names = ["close"] * 20_000
+        positions_bytes = 20_000 * np.dtype(np.intp).itemsize
+        name_bytes = 20_000 * (3 * np.dtype(np.intp).itemsize + len("close"))
+        assert name_bytes + positions_bytes < cap < name_bytes + positions_bytes + 40_000 * 8
         path = Path({str(path)!r})
         path.write_bytes(b"unchanged")
         for dest in (None, path):
@@ -398,7 +398,7 @@ def test_csv_write_positions_and_names_coexist_with_the_visible_view(host_cap_li
         assert control.to_csv(columns=["flag", "close"], na_rep="missing").encode() == expected
         assert control.to_csv(path, columns=["flag", "close"], na_rep="missing") is None
         assert path.read_bytes() == expected
-    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    """, host_cap_library, pages=1_048_576 // os.sysconf("SC_PAGE_SIZE"))
     assert status == 0 and not killed, errors
 
 
@@ -414,27 +414,22 @@ def test_csv_path_requires_writer_workspace_before_touching_destination(host_cap
     missing = tmp_path / "missing.csv"
     invalid = path / "child.csv"
     script = f"""
-        import numpy as np
         import pytest
         from pathlib import Path
-        labels = np.arange(cap // 8 - 512, dtype=np.int64).view("datetime64[ns]")
-        frame = volas.DataFrame({{}})
-        if cap >= 8192:
-            frame = volas.DataFrame({{}}, index=np.concatenate((labels, labels[-1:] + np.timedelta64(1, "ns"))),
-                                    window=len(labels), max_lookback=1)
+        frame = volas.DataFrame({{"a": [1.0, 2.0]}}, window=1, max_lookback=1)
         existing, absent, invalid = map(Path, {[str(path), str(missing), str(invalid)]!r})
         for target in (existing, absent, invalid):
             with pytest.raises(MemoryError, match="CSV writer buffer"):
-                frame.to_csv(target)
+                frame.to_csv(target, columns=["a"])
         assert existing.read_bytes() == b"before"
         assert not absent.exists()
     """
-    status, _, stderr, _, killed = run_capped(script, host_cap_library, pages=1)
+    status, _, stderr, _, killed = run_capped(script, host_cap_library, pages=278_528 // page)
     assert status == 0 and not killed, stderr
     assert path.read_bytes() == b"before"
     status, _, stderr, _, killed = run_capped(f"""
         import pytest
         with pytest.raises(OSError):
             volas.DataFrame({{}}).to_csv({str(invalid)!r})
-    """, host_cap_library, pages=max(1, 16384 // page))
+    """, host_cap_library, pages=max(1, 131_072 // page))
     assert status == 0 and not killed, stderr

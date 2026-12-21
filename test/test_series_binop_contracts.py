@@ -187,12 +187,12 @@ def test_array_operators_admit_rhs_and_result_at_the_same_peak(host_cap_library)
     from test.host_cap import run_capped
     import os
 
-    pages = 131_072 // os.sysconf("SC_PAGE_SIZE")
+    pages = 2_686_976 // os.sysconf("SC_PAGE_SIZE")
     rc, _, stderr, _, killed = run_capped("""
         import numpy as np
         import pytest
 
-        n = 15000
+        n = 300_000
         array = np.arange(n, dtype="int64")
         series = volas.DataFrame({"value": array})["value"]
         assert array.nbytes < cap < array.nbytes + n
@@ -205,7 +205,7 @@ def test_array_operators_admit_rhs_and_result_at_the_same_peak(host_cap_library)
         ):
             with pytest.raises(MemoryError):
                 apply()
-        assert series.iat[0] == 0 and series.iat[-1] == 14999
+        assert series.iat[0] == 0 and series.iat[-1] == 299_999
     """, host_cap_library, pages=pages)
     assert rc == 0 and not killed, stderr
 
@@ -214,12 +214,12 @@ def test_between_keeps_the_lower_comparison_during_the_upper_comparison(host_cap
     from test.host_cap import run_capped
     import os
 
-    pages = 114_688 // os.sysconf("SC_PAGE_SIZE")
+    pages = 2_424_832 // os.sysconf("SC_PAGE_SIZE")
     rc, _, stderr, _, killed = run_capped("""
         import numpy as np
         import pytest
 
-        n = 12000
+        n = 250_000
         left = np.full(n, 2., dtype="float64")
         right = np.full(n, 4., dtype="float64")
         series = volas.DataFrame({"value": np.arange(n, dtype="float64")})["value"]

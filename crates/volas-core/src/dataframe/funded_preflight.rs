@@ -507,7 +507,7 @@ impl DataFrame {
         let (first, len, step) = rows.parts();
         if let Some(mut index) = self.strided_index_without_label_storage(rows)? {
             let name_bytes = index.name().map_or(0, |s| s.len() as u128);
-            if step == 1 || len <= 1 {
+            if step == 1 || len <= 1 || self.columns.is_empty() {
                 let end = first.saturating_add(len);
                 let floor = col_vec_bytes(self.width())
                     .saturating_add(slice_columns_floor(&self.columns, first, end, 0)?)

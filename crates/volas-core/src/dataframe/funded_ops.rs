@@ -423,34 +423,68 @@ impl DataFrame {
         let mut scratch = budget.try_reserve(0, "whole-frame reduction input")?;
         let mut values = try_alloc_exact_vec::<Scalar>(count, &mut scratch, "whole-frame reduction input")?;
         let (mut source, mut empty_source, mut has_i64) = (None, None, false);
+        let (mut participating, mut has_na, mut has_nan) = (0usize, false, false);
         let promote = |slot: &mut Option<DType>, d: DType| {
             *slot = Some(slot.map_or(d, |p| if p != d { binary_supertype(p, d) } else { d }));
         };
         for col in numeric_cols {
             for row in 0..col.len() {
                 let s = col.numeric_scalar_at(row)?;
-                let fact = joint_cell_fact([CellFact::of_scalar(s)]);
-                let skipped = matches!(fact, JointCellFact::Na)
-                    || (matches!(fact, JointCellFact::Nan) && options.nan_policy == NanPolicy::Omit);
                 let dtype = s.dtype();
-                if skipped {
-                    if dtype.is_numeric() || dtype == DType::Bool { promote(&mut empty_source, dtype); }
-                } else {
-                    has_i64 |= matches!(s, Scalar::I64(_));
-                    promote(&mut source, dtype);
+                match joint_cell_fact([CellFact::of_scalar(s)]) {
+                    JointCellFact::Na => {
+                        has_na = true;
+                        if dtype.is_numeric() || dtype == DType::Bool { promote(&mut empty_source, dtype); }
+                    }
+                    JointCellFact::Nan if options.nan_policy == NanPolicy::Omit => {
+                        if dtype.is_numeric() || dtype == DType::Bool { promote(&mut empty_source, dtype); }
+                    }
+                    JointCellFact::Nan => {
+                        has_nan = true;
+                        participating += 1;
+                        promote(&mut source, dtype);
+                    }
+                    _ => {
+                        participating += 1;
+                        has_i64 |= matches!(s, Scalar::I64(_));
+                        promote(&mut source, dtype);
+                        values.push(s);
+                    }
                 }
-                values.push(s);
             }
         }
         let source = source.or(empty_source).unwrap_or(DType::F64);
+        let out_dtype = match operation {
+            Reduction::Sum | Reduction::Prod if matches!(source, DType::I32 | DType::Bool) => DType::I64,
+            Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max => source,
+            Reduction::Corr | Reduction::Cov { .. } => DType::F64,
+            _ if source == DType::F32 => DType::F32,
+            _ => DType::F64,
+        };
+        if let Some(special) = reduction_special(
+            out_dtype,
+            participating,
+            has_na,
+            has_nan,
+            options,
+            operation.minimum_observations(),
+        )? {
+            drop(values);
+            drop(scratch);
+            return Ok(special);
+        }
         if matches!(operation, Reduction::Min | Reduction::Max) && source == DType::F64 && has_i64 {
             let out = reduce_all_minmax_mixed_i64_f64(&values, operation == Reduction::Max, options);
             drop(values); drop(scratch);
             return out;
         }
-        let mut parts = try_alloc_exact_vec::<(DType, Scalar)>(count, &mut scratch, "whole-frame reduction input")?;
+        let mut parts = try_alloc_exact_vec::<(DType, Scalar)>(values.len(), &mut scratch, "whole-frame reduction input")?;
         for &s in &values { parts.push((source, s)); }
+        let values_bytes = (values.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<Scalar>() as u128)
+            .min(u64::MAX as u128) as u64;
         drop(values);
+        scratch.shrink(values_bytes);
         let flat = column_from_scalars_with_target_funded(source, &parts, budget)?;
         drop(parts); drop(scratch);
         flat.reduce_funded(operation, options, budget)
@@ -508,8 +542,7 @@ impl DataFrame {
             names.push(owned);
             sources.push(col);
         }
-        let mut cols_res = budget.try_reserve(0, "pairwise output")?;
-        let mut columns = try_alloc_exact_vec::<Column>(width, &mut cols_res, "pairwise output")?;
+        let mut columns = try_alloc_exact_vec::<Column>(width, &mut names_res, "pairwise output")?;
         for &right in &sources {
             let mut col_res = budget.try_reserve(0, "pairwise output")?;
             let mut values = try_alloc_exact_vec::<f64>(width, &mut col_res, "pairwise output")?;
@@ -527,8 +560,7 @@ impl DataFrame {
             columns.push(Column::from_f64_buffer(buf, validity)?);
         }
         let index = SharedIndex::try_new_funded(str_index_funded(names.iter().map(String::as_str), budget)?)?;
-        let cols_hold = carve_vec_cols_hold(&columns, &mut cols_res, "pairwise output")?;
-        drop(cols_res);
+        let cols_hold = carve_vec_cols_hold(&columns, &mut names_res, "pairwise output")?;
         let result = Self::assemble_schema_funded(names, columns, cols_hold, index, width, Some(&mut names_res), budget)?;
         drop(sources); drop(scratch);
         Ok(result)
@@ -756,10 +788,15 @@ impl DataFrame {
                         drop(batch_res);
                         total_floor = total_floor.saturating_add(col_floor);
                     } else {
+                        let min_row = write_indices
+                            .iter()
+                            .flat_map(|&w_idx| writes[w_idx].rows.iter().copied())
+                            .min()
+                            .unwrap_or(self.height);
                         let any_missing = write_indices
                             .iter()
                             .any(|&w_idx| writes[w_idx].values.has_missing());
-                        if !(target.is_sole_fixed_owner() && !target.has_missing() && !any_missing) {
+                        if !(target.can_scatter_fixed_in_place(min_row) && !target.has_missing() && !any_missing) {
                             let elem = match target_dtype {
                                 DType::F64 | DType::I64 | DType::Datetime => 8u128,
                                 DType::F32 | DType::I32 => 4u128,
@@ -791,6 +828,11 @@ impl DataFrame {
                         converted.push(None);
                     }
                 }
+                let min_row = write_indices
+                    .iter()
+                    .flat_map(|&w_idx| writes[w_idx].rows.iter().copied())
+                    .min()
+                    .unwrap_or(self.height);
                 if target_dtype == DType::Utf8 {
                     let mut batch = try_alloc_exact_vec::<(&[usize], &Column)>(write_indices.len(), &mut conv_res, "staged cell writes")?;
                     for (k, &w_idx) in write_indices.iter().enumerate() {
@@ -800,7 +842,7 @@ impl DataFrame {
                     let rebuilt = target.scatter_str_batch_funded(&batch, budget)?;
                     drop(batch); drop(converted); drop(conv_res);
                     try_push_exact_vec(&mut staged_columns, StagedColumn::Replace(*col_pos, rebuilt), &mut res, "staged cell writes")?;
-                } else if target.is_sole_fixed_owner() && !target.has_missing() && !any_write_missing {
+                } else if target.can_scatter_fixed_in_place(min_row) && !target.has_missing() && !any_write_missing {
                     let mut ops = try_alloc_exact_vec::<(Vec<usize>, Column)>(write_indices.len(), &mut res, "staged cell writes")?;
                     for (k, &w_idx) in write_indices.iter().enumerate() {
                         let src_rows = &writes[w_idx].rows;

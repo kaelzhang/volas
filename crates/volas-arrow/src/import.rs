@@ -272,6 +272,37 @@ impl ArrowColumnImport {
         }
     }
 
+    /// Create a staged column import bound directly to an AR7 [`MemoryBudget`],
+    /// pre-allocating exact capacity for `chunk_count` chunks to avoid geometric
+    /// reallocation peaks when the chunk count is known upfront.
+    pub fn with_capacity_funded(
+        options: BudgetImportOptions,
+        chunk_count: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self> {
+        let mut dir_res = budget.try_reserve(0, "Arrow chunk directory")?;
+        let inputs =
+            try_alloc_exact_vec::<ArrowInput>(chunk_count, &mut dir_res, "Arrow chunk directory")?;
+        Ok(Self {
+            options,
+            budget: budget.clone(),
+            inputs,
+            dir_res,
+            rows: 0,
+        })
+    }
+
+    /// Standalone counterpart to [`Self::with_capacity_funded`] that maps explicit
+    /// and host cap refusals to `VolasError::Value`.
+    pub fn with_capacity_standalone_funded(
+        options: BudgetImportOptions,
+        chunk_count: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self> {
+        Self::with_capacity_funded(options, chunk_count, budget)
+            .map_err(|err| map_standalone_cap(true, err))
+    }
+
     /// Create a staged column import bound to a [`MemoryBudget`].
     pub fn new_in(options: BudgetImportOptions, budget: &MemoryBudget) -> Self {
         Self::new_funded(options, budget)

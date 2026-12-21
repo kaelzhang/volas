@@ -364,9 +364,7 @@ quantized reservation rounding or prior usage within the same import, it reads `
 Arrow import requested R bytes (requiring D additional reserved bytes, only A available
 under max_bytes=L)` (or `under the host's physical memory of L bytes`). Arrow ingestion
 within another operation, such as DataFrame construction from a mapping of column
-inputs, uses that operation's shared budget and raises `MemoryError` on refusal. An OS
-allocator refusal (`Allocator` OOM, including during keepalive creation) always raises
-`MemoryError`.
+inputs, uses that operation's shared budget and raises `MemoryError` on refusal. An allocation within the budget that the host still refuses raises `MemoryError`. This includes any OS allocator (`Allocator`) OOM, such as during keepalive creation.
 
 A stream import includes its Volas-owned schema and the allocated capacity of
 its batch and per-batch column directories in the same limit. A schema that

@@ -340,7 +340,7 @@ impl<T: Element> Buffer<T> {
 
     /// Read-only check whether no other view or export can read rows `[from, len)`.
     #[inline]
-    pub(super) fn is_exclusive_from(&self, from: usize) -> bool {
+    pub(crate) fn is_exclusive_from(&self, from: usize) -> bool {
         if self.owner.is_sole_vec_owner() {
             return true;
         }

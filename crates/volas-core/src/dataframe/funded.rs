@@ -126,7 +126,7 @@ impl DataFrame {
         let mut res = budget.try_reserve(cols_bytes.saturating_add(schema_est), "frame columns")?;
         let cols_hold = res.carve_retained(cols_bytes.min(u64::MAX as u128) as u64, "frame columns")?.into_hold()?;
         res.clear_logical_for_prepaid();
-        Self::assemble_schema_funded_with_res(names, columns, cols_hold, shared_index, height, &mut res, false, budget)
+        Self::assemble_schema_funded_with_res(names, cols_hold, columns, shared_index, height, &mut res, false, budget)
     }
 
     /// Assemble a `DataFrame` from already-funded `columns` + `columns_hold` and `index`.
@@ -144,7 +144,7 @@ impl DataFrame {
         if index.len() != height {
             return Err(VolasError::Shape(format!("index length {} != frame height {height}", index.len())));
         }
-        Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, res, false, budget)
+        Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, res, false, budget)
     }
 
     /// Assemble a `DataFrame` from already-funded `names` (on `res`), `columns` + `columns_hold`, and `index`.
@@ -162,7 +162,7 @@ impl DataFrame {
         if index.len() != height {
             return Err(VolasError::Shape(format!("index length {} != frame height {height}", index.len())));
         }
-        Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, res, true, budget)
+        Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, res, true, budget)
     }
 
     pub(crate) fn assemble_schema_funded(
@@ -170,17 +170,19 @@ impl DataFrame {
         height: usize, names_on_res: Option<&mut MemoryReservation>, budget: &Ar7Budget,
     ) -> Result<Self> {
         match names_on_res {
-            Some(res) => Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, res, true, budget),
+            Some(res) => Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, res, true, budget),
             None => {
                 let mut res = budget.try_reserve(0, "frame schema")?;
-                Self::assemble_schema_funded_with_res(names, columns, columns_hold, index, height, &mut res, false, budget)
+                Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, &mut res, false, budget)
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn assemble_schema_funded_with_res(
-        names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
+        // `columns_hold` is declared BEFORE `columns` so on any error path `columns` drops
+        // strictly before `columns_hold` refunds (AR7 drop-before-refund).
+        names: Vec<String>, columns_hold: MemoryHold, columns: Vec<Column>, index: SharedIndex,
         height: usize, res: &mut MemoryReservation, names_already_charged: bool, budget: &Ar7Budget,
     ) -> Result<Self> {
         if names.is_empty() && columns.is_empty() {

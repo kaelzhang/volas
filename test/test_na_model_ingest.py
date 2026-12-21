@@ -175,14 +175,13 @@ def test_arrow_float_borrow_and_repack_use_independent_validity(width):
     dtype = pa.float32() if width == 32 else pa.float64()
     dense = pa.array([1.0, np.nan], type=dtype)
     dense_large = pa.array([1.0] * 1000 + [np.nan], type=dtype)
-    # Borrowed producer payload stays outside max_bytes (M10); only the Volas-owned
-    # O(1) keepalive Arc metadata is charged (V-09), identical across row counts.
+    # Borrowed producer payload stays outside max_bytes (M10), and under M20 O(1)
+    # keepalive Arc metadata is excluded from max_bytes (0 bytes across row counts).
+    # weaken-guard: allow AR7-19 M20 excludes O(1) keepalive header from max_bytes
     borrow_cap = _find_exact_cap(lambda cap: volas.Series.from_arrow(dense, max_bytes=cap), 2048)
     borrow_cap_large = _find_exact_cap(lambda cap: volas.Series.from_arrow(dense_large, max_bytes=cap), 2048)
-    assert borrow_cap == borrow_cap_large > 0, (borrow_cap, borrow_cap_large)
-    with pytest.raises(ValueError, match=f"max_bytes={borrow_cap - 1}"):
-        volas.Series.from_arrow(dense, max_bytes=borrow_cap - 1)
-    borrowed = volas.Series.from_arrow(dense, max_bytes=borrow_cap)
+    assert borrow_cap == borrow_cap_large == 0, (borrow_cap, borrow_cap_large)
+    borrowed = volas.Series.from_arrow(dense, max_bytes=0)
     exported = borrowed.to_arrow()
     assert exported.type == dtype
     assert exported.buffers()[1].address == dense.buffers()[1].address
@@ -190,14 +189,15 @@ def test_arrow_float_borrow_and_repack_use_independent_validity(width):
     copied = volas.Series.from_arrow(dense, copy=True).to_arrow()
     assert copied.buffers()[1].address != dense.buffers()[1].address
 
-    # Remasked borrow charges keepalive + materialized Validity (bitmap words + O(1) owner header).
-    # Growing from 2 rows (1 u64 word = 8 B) to 1001 rows (16 u64 words = 128 B) adds exactly 120 B.
+    # Remasked borrow charges only the materialized Validity bitmap words (M20 excludes
+    # O(1) owner headers): 2 rows = 1 u64 word (8 B), 1001 rows = 16 u64 words (128 B).
     remask_cap = _find_exact_cap(
         lambda cap: volas.Series.from_arrow(dense, nan_to_na=True, max_bytes=cap), 2048
     )
     remask_cap_large = _find_exact_cap(
         lambda cap: volas.Series.from_arrow(dense_large, nan_to_na=True, max_bytes=cap), 2048
     )
+    assert remask_cap == 8 and remask_cap_large == 128, (remask_cap, remask_cap_large)
     assert remask_cap_large - remask_cap == 120, (remask_cap, remask_cap_large)
     with pytest.raises(ValueError, match=f"max_bytes={remask_cap - 1}"):
         volas.Series.from_arrow(dense, nan_to_na=True, max_bytes=remask_cap - 1)
