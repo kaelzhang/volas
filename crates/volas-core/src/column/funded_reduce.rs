@@ -446,32 +446,57 @@ impl FoldPlan<'_, '_> {
     /// Execute this grouped fold funded on an AR7 [`Ar7Budget`].
     #[doc(hidden)]
     pub fn execute_funded(&self, budget: &Ar7Budget) -> Result<Column> {
+        let mut res = budget.try_reserve(0, "fold output")?;
+        self.execute_funded_in(&mut res, budget)
+    }
+
+    /// Execute this grouped fold carving output holds from an operator [`MemoryReservation`],
+    /// avoiding per-column quantum amplification when folding multi-column frames.
+    #[doc(hidden)]
+    pub fn execute_funded_in(
+        &self,
+        res: &mut MemoryReservation,
+        budget: &Ar7Budget,
+    ) -> Result<Column> {
         let dtype = self.source.dtype();
         let out_dtype = self.op.result_dtype(dtype);
         let len = self.groups.len();
         let numeric_op = self.op.numeric_reduction().filter(|_| dtype.is_numeric());
-        let _acc_guard = if len > 0 {
+        let acc_bytes = if len > 0 {
             if let Some(operation) = numeric_op {
                 let bytes = sum_workspace(dtype, operation);
                 if bytes > 0 {
-                    Some(budget.try_reserve(bytes, "exact reduction accumulator")?)
-                } else {
-                    None
+                    res.try_grow(bytes, "exact reduction accumulator")?;
                 }
+                bytes
             } else {
-                None
+                0
             }
         } else {
-            None
+            0
         };
+        let acc_shrink = acc_bytes.min(u64::MAX as u128) as u64;
+        let result = self.execute_funded_body(out_dtype, len, res, budget);
+        if acc_shrink > 0 {
+            res.shrink(acc_shrink);
+        }
+        result
+    }
+
+    fn execute_funded_body(
+        &self,
+        out_dtype: DType,
+        len: usize,
+        res: &mut MemoryReservation,
+        budget: &Ar7Budget,
+    ) -> Result<Column> {
         let mut sum = SliceSum::default();
-        let mut res = budget.try_reserve(0, "fold output")?;
         let mut groups = self.groups.selections();
         macro_rules! write_fixed {
             ($ty:ty, $pattern:pat => $val:expr, $variant:ident) => {{
                 let mut values =
-                    try_alloc_exact_vec::<$ty>(self.capacity.rows, &mut res, "column values")?;
-                let mut vb = FundedValidityBuilder::new(len, &mut res);
+                    try_alloc_exact_vec::<$ty>(self.capacity.rows, res, "column values")?;
+                let mut vb = FundedValidityBuilder::new(len, res);
                 for _ in 0..len {
                     let rows = groups.next().expect("exact group count");
                     let cell = match reduce_rows_funded(
@@ -485,7 +510,7 @@ impl FoldPlan<'_, '_> {
                         Ok(c) => c,
                         Err(err) => {
                             drop(vb);
-                            drop_and_shrink_vec(values, &mut res);
+                            drop_and_shrink_vec(values, res);
                             return Err(err);
                         }
                     };
@@ -497,21 +522,21 @@ impl FoldPlan<'_, '_> {
                     values.push(v);
                     if let Err(err) = vb.push(valid) {
                         drop(vb);
-                        drop_and_shrink_vec(values, &mut res);
+                        drop_and_shrink_vec(values, res);
                         return Err(err);
                     }
                 }
                 let validity = match vb.finish() {
                     Ok(v) => v,
                     Err(err) => {
-                        drop_and_shrink_vec(values, &mut res);
+                        drop_and_shrink_vec(values, res);
                         return Err(err);
                     }
                 };
                 Column {
                     data: ColumnValues::$variant(finish_vec_buffer(
                         values,
-                        &mut res,
+                        res,
                         "column values",
                     )?),
                     validity,
@@ -539,13 +564,13 @@ impl FoldPlan<'_, '_> {
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(|| capacity_overflow("string bytes"))?;
                 let mut offsets =
-                    try_alloc_exact_vec::<i64>(total_rows, &mut res, "string offsets")?;
+                    try_alloc_exact_vec::<i64>(total_rows, res, "string offsets")?;
                 offsets.push(0);
-                let mut data = match try_alloc_exact_vec::<u8>(total_bytes, &mut res, "string bytes")
+                let mut data = match try_alloc_exact_vec::<u8>(total_bytes, res, "string bytes")
                 {
                     Ok(v) => v,
                     Err(err) => {
-                        drop_and_shrink_vec(offsets, &mut res);
+                        drop_and_shrink_vec(offsets, res);
                         return Err(err);
                     }
                 };
@@ -554,8 +579,8 @@ impl FoldPlan<'_, '_> {
                 let mut val_res = match budget.try_reserve(0, "validity words") {
                     Ok(r) => r,
                     Err(err) => {
-                        drop_and_shrink_vec(data, &mut res);
-                        drop_and_shrink_vec(offsets, &mut res);
+                        drop_and_shrink_vec(data, res);
+                        drop_and_shrink_vec(offsets, res);
                         return Err(err);
                     }
                 };
@@ -573,8 +598,8 @@ impl FoldPlan<'_, '_> {
                         Ok(v) => v,
                         Err(err) => {
                             drop(vb);
-                            drop_and_shrink_vec(data, &mut res);
-                            drop_and_shrink_vec(offsets, &mut res);
+                            drop_and_shrink_vec(data, res);
+                            drop_and_shrink_vec(offsets, res);
                             return Err(err);
                         }
                     };
@@ -584,46 +609,46 @@ impl FoldPlan<'_, '_> {
                         _ => unreachable!("string fold result has planned dtype"),
                     };
                     if let Err(err) =
-                        try_extend_exact_vec(&mut data, text.as_bytes(), &mut res, "string bytes")
+                        try_extend_exact_vec(&mut data, text.as_bytes(), res, "string bytes")
                     {
                         drop(vb);
-                        drop_and_shrink_vec(data, &mut res);
-                        drop_and_shrink_vec(offsets, &mut res);
+                        drop_and_shrink_vec(data, res);
+                        drop_and_shrink_vec(offsets, res);
                         return Err(err);
                     }
                     let off = match i64::try_from(data.len()) {
                         Ok(o) => o,
                         Err(_) => {
                             drop(vb);
-                            drop_and_shrink_vec(data, &mut res);
-                            drop_and_shrink_vec(offsets, &mut res);
+                            drop_and_shrink_vec(data, res);
+                            drop_and_shrink_vec(offsets, res);
                             return Err(capacity_overflow("string offsets"));
                         }
                     };
-                    if let Err(err) = try_push_exact_vec(&mut offsets, off, &mut res, "string offsets")
+                    if let Err(err) = try_push_exact_vec(&mut offsets, off, res, "string offsets")
                     {
                         drop(vb);
-                        drop_and_shrink_vec(data, &mut res);
-                        drop_and_shrink_vec(offsets, &mut res);
+                        drop_and_shrink_vec(data, res);
+                        drop_and_shrink_vec(offsets, res);
                         return Err(err);
                     }
                     if let Err(err) = vb.push(value.is_valid()) {
                         drop(vb);
-                        drop_and_shrink_vec(data, &mut res);
-                        drop_and_shrink_vec(offsets, &mut res);
+                        drop_and_shrink_vec(data, res);
+                        drop_and_shrink_vec(offsets, res);
                         return Err(err);
                     }
                 }
                 let validity = match vb.finish() {
                     Ok(v) => v,
                     Err(err) => {
-                        drop_and_shrink_vec(data, &mut res);
-                        drop_and_shrink_vec(offsets, &mut res);
+                        drop_and_shrink_vec(data, res);
+                        drop_and_shrink_vec(offsets, res);
                         return Err(err);
                     }
                 };
                 let strbuf =
-                    finish_str_vecs(offsets, data, &mut res, "string offsets", "string bytes")?;
+                    finish_str_vecs(offsets, data, res, "string offsets", "string bytes")?;
                 Column { data: ColumnValues::Str(strbuf), validity }
             }
         })

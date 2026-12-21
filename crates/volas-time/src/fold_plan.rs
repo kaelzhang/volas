@@ -392,7 +392,7 @@ impl<'g, 's> FrameFold<'g, 's> {
                     if let Some(pf) = preflight_ref.as_mut() {
                         pf.shrink(col_bytes.min(u64::MAX as u128) as u64);
                     }
-                    match plan.execute_funded(budget) {
+                    match plan.execute_funded_in(&mut col_res, budget) {
                         Ok(column) => {
                             if let Some(check) = check_i64.as_deref_mut() {
                                 if let Err(err) = check_column_i64(name, &column, check) {
