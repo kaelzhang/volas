@@ -13,6 +13,7 @@ output and mask together; and a Row's exports are catalogued and admitted.
 from __future__ import annotations
 
 import json
+import os
 import textwrap
 from pathlib import Path
 
@@ -117,8 +118,8 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
             s = volas.Series.from_arrow(pa.array(np.arange(rows) * 0.5), copy=False)
             report(name, lambda: s.to_numpy(dtype="float32"))
             del s
-        n_exec = (cap - 2048) // 12
-        for name, rows in (("exec float32 at cap", n_exec), ("exec float32 past cap", cap // 12 + 1)):
+        n_exec = (cap - 196_608) // 12
+        for name, rows in (("exec float32 at cap", n_exec), ("exec float32 past cap", n_exec + 1)):
             f = volas.DataFrame.from_arrow(pa.table({"x": pa.array(np.arange(rows) * 0.5)}), copy=False)
             report(name, lambda: f.exec("x", dtype="float32"))
             del f
@@ -133,7 +134,7 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
             t = volas.Series.from_arrow(pa.array(["a"] * rows, type=pa.large_string()))
             report(name, lambda: t.to_numpy(dtype=dtype))
             del t
-    """, host_cap_library, pages=24)
+    """, host_cap_library, pages=max(24, 393_216 // os.sysconf("SC_PAGE_SIZE")))
     by_name = {result["name"]: result for result in results}
     assert set(by_name) == {
         "float32 at cap", "float32 past cap",
