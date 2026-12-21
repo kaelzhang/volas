@@ -173,6 +173,29 @@ impl StrBuffer {
         Self::try_from_vecs_with_reservations(offsets, off_res, data, data_res)
     }
 
+    /// Prepare in-place geometric capacity for appending `rows` strings totaling
+    /// `bytes` net UTF-8 bytes (or replacing the last row) funded on `res`.
+    pub(crate) fn prepare_growth_ar7(
+        &mut self,
+        rows: usize,
+        bytes: usize,
+        replaces: bool,
+        res: &mut MemoryReservation,
+    ) -> Result<()> {
+        let cells = self.len();
+        let last = if replaces && cells > 0 { cells - 1 } else { cells };
+        self.offsets.try_reserve_from_funded(last + 1, rows, res)?;
+        if self.releases_empty_payload(rows, bytes, replaces) {
+            self.data = Buffer::empty();
+            return Ok(());
+        }
+        let start = self
+            .offsets
+            .get(last)
+            .map_or(self.data.len(), |&offset| offset as usize);
+        self.data.try_reserve_from_funded(start, bytes, res)
+    }
+
     /// Collect AR7 owner descriptors for `offsets` and `data`.
     #[doc(hidden)]
     pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {

@@ -442,6 +442,36 @@ impl Index {
         })
     }
 
+    /// Payload-only index append growth bytes (omits AR6 header bookkeeping under M20).
+    pub(crate) fn append_growth_payload_bytes(&self, plan: &AppendPlan<'_>) -> Result<u128> {
+        let added = plan.appended();
+        Ok(match (&self.kind, &plan.labels.labels) {
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => 0,
+            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
+                values.growth_payload_bytes_after_clone(values.len(), added)?
+            }
+            (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
+                values.growth_payload_bytes_after_clone(values.len(), added)?
+            }
+            (IndexKind::Str(values), Labels::Str(rows)) => {
+                if added == 0 {
+                    0
+                } else {
+                    let (offsets, data) = values.buffers();
+                    offsets
+                        .growth_payload_bytes_after_clone(offsets.len(), added)?
+                        .saturating_add(
+                            data.growth_payload_bytes_after_clone(data.len(), rows.byte_len())?,
+                        )
+                }
+            }
+            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
+                (self.materialized_range_capacity(added)? as u128).saturating_mul(8)
+            }
+            _ => unreachable!("kind admitted"),
+        })
+    }
+
     pub(crate) fn prepare_append_in(
         &mut self,
         plan: &AppendPlan<'_>,
@@ -482,6 +512,60 @@ impl Index {
                 }
                 let buf = idx_sink.buffer(labels)?;
                 drop(idx_sink);
+                Ok(PreparedIndex::Materialized(buf))
+            }
+            _ => unreachable!("kind admitted"),
+        }
+    }
+
+    pub(crate) fn prepare_append_funded(
+        &mut self,
+        plan: &AppendPlan<'_>,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> Result<PreparedIndex> {
+        let added = plan.appended();
+        match (&mut self.kind, &plan.labels.labels) {
+            (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => {
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Datetime(values, _), Labels::Datetime(_, _)) => {
+                let len = values.len();
+                values
+                    .try_reserve_from_funded(len, added, res)
+                    .map_err(|err| index_reservation_error(err, added, "datetime index labels"))?;
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
+                let len = values.len();
+                values
+                    .try_reserve_from_funded(len, added, res)
+                    .map_err(|err| index_reservation_error(err, added, "integer index labels"))?;
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Str(values), Labels::Str(rows)) => {
+                if added != 0 {
+                    values
+                        .prepare_growth_ar7(added, rows.byte_len(), false, res)
+                        .map_err(|err| index_reservation_error(err, added, "string index labels"))?;
+                }
+                Ok(PreparedIndex::InPlace)
+            }
+            (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
+                let held = self.range_labels().expect("range kind");
+                let capacity = self.materialized_range_capacity(added)?;
+                let mut labels = crate::budget::try_alloc_exact_vec::<i64>(
+                    capacity,
+                    res,
+                    "integer index labels",
+                )?;
+                for label in held.iter() {
+                    labels.push(label);
+                }
+                let bytes = (labels.capacity() as u128)
+                    .saturating_mul(8)
+                    .min(u64::MAX as u128) as u64;
+                let carved = res.carve_retained(bytes, "integer index labels")?;
+                let buf = crate::Buffer::try_from_vec_with_reservation(labels, carved)?;
                 Ok(PreparedIndex::Materialized(buf))
             }
             _ => unreachable!("kind admitted"),

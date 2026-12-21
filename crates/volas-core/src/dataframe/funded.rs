@@ -584,10 +584,17 @@ impl DataFrame {
     }
 
     /// Stage a row append/replacement transaction funded on `budget`.
+    /// Uses zero-allocation in-place landing when columns and index already
+    /// hold prepared unique spare capacity, and pre-reserves cumulative growth
+    /// across all columns + index upfront before allocating any single column.
     #[doc(hidden)]
-    pub fn prepare_row_append_funded<'frame>(
-        &'frame mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>, budget: &Ar7Budget,
-    ) -> Result<PreparedRowAppendFunded<'frame>> {
+    pub fn prepare_row_append_funded<'frame, 'rows>(
+        &'frame mut self,
+        rows: &'rows DataFrame,
+        leads: bool,
+        plan: RowPlan<'rows>,
+        budget: &Ar7Budget,
+    ) -> Result<PreparedRowAppendFunded<'frame, 'rows>> {
         plan.validate_target(&self.index, &rows.index)?;
         if leads != self.leads_with(rows)
             || rows.names.iter().zip(&rows.columns).enumerate().any(|(pos, (name, col))| {
@@ -597,38 +604,142 @@ impl DataFrame {
         {
             return Err(VolasError::Shape("row append plan does not match the frame schema".into()));
         }
-        let (added, replaces) = (plan.appended(), plan.replaces());
-        let mut res = budget.try_reserve(0, "staged frame columns")?;
-        let mut staged_columns = if added != 0 || replaces {
-            try_alloc_exact_vec::<Column>(self.width(), &mut res, "staged frame columns")?
-        } else {
-            Vec::new()
+        let added = plan.appended();
+        let replaces = plan.replaces();
+        let writes_columns = added != 0 || replaces;
+        let append = match &plan {
+            RowPlan::Append(tail) => Some(tail.as_plan()).filter(|p| self.index.append_mutates(p)),
+            _ => None,
         };
-        if added != 0 || replaces {
-            let start_row = usize::from(replaces);
-            for (pos, col) in self.columns.iter().enumerate() {
-                let mut next = col.clone();
-                let src = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-                if replaces {
-                    match src {
-                        Some(c) => next.set_last_from_funded(c, 0, budget)?,
-                        None => next.set_last_from_funded(&Column::na_of_funded(col.dtype(), 1, &mut res)?, 0, budget)?,
-                    }
+        let extends_range = matches!(&plan, RowPlan::Range(_)) && added != 0;
+        let stage_index = append.is_some_and(|p| !self.index.is_growth_prepared(p));
+        let shared_index = (append.is_some() || extends_range) && self.index.get_mut().is_none();
+        let cols_ready = !writes_columns
+            || self.columns.iter().enumerate().all(|(pos, col)| {
+                col.growth_is_prepared(added, replaces)
+                    && Self::source_of(&self.names[pos], pos, rows, leads)
+                        .is_some_and(|source| !rows.columns[source].has_missing())
+            });
+        if cols_ready && !stage_index && !shared_index {
+            let index = if append.is_some() {
+                super::admit_prepare::PreparedFrameIndex::InPlace(
+                    crate::index::PreparedIndex::InPlace,
+                )
+            } else if extends_range {
+                super::admit_prepare::PreparedFrameIndex::Range(None)
+            } else {
+                super::admit_prepare::PreparedFrameIndex::Unchanged
+            };
+            return Ok(PreparedRowAppendFunded {
+                frame: self,
+                rows,
+                leads,
+                plan,
+                staged_columns: None,
+                staged_index: index,
+            });
+        }
+
+        // Pre-reserve cumulative growth across ALL columns + index upfront
+        // before materializing any single column (prevents partial OOM blowup).
+        let mut peak = 0u128;
+        let mut staged_count = 0usize;
+        if !cols_ready {
+            for (pos, column) in self.columns.iter().enumerate() {
+                let source = Self::source_of(&self.names[pos], pos, rows, leads)
+                    .map(|idx| &rows.columns[idx]);
+                let (needs_stage, bytes) =
+                    column.row_growth_payload_bytes(added, source, replaces)?;
+                if needs_stage {
+                    staged_count += 1;
+                    peak = peak.saturating_add(bytes);
                 }
-                if added > 0 {
-                    match src {
-                        Some(c) if start_row == 0 => next.append_funded(c, budget)?,
-                        Some(c) => next.append_funded(&c.slice_funded(start_row, rows.height, 0, &mut res)?, budget)?,
-                        None => next.append_funded(&Column::na_of_funded(col.dtype(), added, &mut res)?, budget)?,
-                    }
-                }
-                staged_columns.push(next);
+            }
+            if staged_count > 0 {
+                peak = peak.saturating_add(
+                    (staged_count as u128)
+                        .saturating_mul(std::mem::size_of::<(usize, Column)>() as u128),
+                );
             }
         }
-        let staged_index = stage_index_append_funded(&self.index, &rows.index, plan, &mut res, budget)?;
-        let new_height = self.height + added;
+        if let Some(p) = append {
+            if stage_index || shared_index {
+                peak = peak.saturating_add(self.index.append_growth_payload_bytes(p)?);
+            }
+        }
+        let role = if self.columns.is_empty() {
+            self.index.growth_role()
+        } else {
+            "column growth"
+        };
+        let mut preflight = budget.try_reserve(peak, role)?;
+        let mut res = budget.try_reserve(0, role)?;
+        let mut staged_columns = None;
+        if !cols_ready {
+            for (pos, column) in self.columns.iter().enumerate() {
+                let source = Self::source_of(&self.names[pos], pos, rows, leads)
+                    .map(|idx| &rows.columns[idx]);
+                let (needs_stage, col_bytes) =
+                    column.row_growth_payload_bytes(added, source, replaces)?;
+                if needs_stage {
+                    preflight.shrink(col_bytes.min(u64::MAX as u128) as u64);
+                }
+                if let Some(candidate) =
+                    column.stage_row_growth_funded(added, source, replaces, &mut res)?
+                {
+                    if staged_columns.is_none() {
+                        let dir_bytes = (staged_count as u128)
+                            .saturating_mul(std::mem::size_of::<(usize, Column)>() as u128)
+                            .min(u64::MAX as u128) as u64;
+                        preflight.shrink(dir_bytes);
+                        staged_columns = Some(try_alloc_exact_vec::<(usize, Column)>(
+                            staged_count,
+                            &mut res,
+                            "staged frame columns",
+                        )?);
+                    }
+                    staged_columns
+                        .as_mut()
+                        .expect("staged directory")
+                        .push((pos, candidate));
+                }
+            }
+        }
+        let staged_index = if let Some(p) = append {
+            if stage_index || shared_index {
+                let idx_bytes =
+                    self.index.append_growth_payload_bytes(p)?.min(u64::MAX as u128) as u64;
+                preflight.shrink(idx_bytes);
+                let mut candidate = (*self.index).clone();
+                let prepared = candidate.prepare_append_funded(p, &mut res)?;
+                super::admit_prepare::PreparedFrameIndex::Staged(
+                    SharedIndex::try_new_funded(candidate)?,
+                    prepared,
+                )
+            } else {
+                super::admit_prepare::PreparedFrameIndex::InPlace(
+                    crate::index::PreparedIndex::InPlace,
+                )
+            }
+        } else if extends_range {
+            let candidate = if shared_index {
+                Some(SharedIndex::try_new_funded((*self.index).clone())?)
+            } else {
+                None
+            };
+            super::admit_prepare::PreparedFrameIndex::Range(candidate)
+        } else {
+            super::admit_prepare::PreparedFrameIndex::Unchanged
+        };
+        drop(preflight);
+        drop(res);
         Ok(PreparedRowAppendFunded {
-            frame: self, staged_columns, staged_index, new_height, _res: res,
+            frame: self,
+            rows,
+            leads,
+            plan,
+            staged_columns,
+            staged_index,
         })
     }
 }
@@ -641,88 +752,35 @@ struct AdmittedFunded<'a, 'target> {
 
 /// AR7 staged row append/replacement transaction. Dropping without `.land()` leaves `frame` unchanged.
 #[doc(hidden)]
-pub struct PreparedRowAppendFunded<'frame> {
+pub struct PreparedRowAppendFunded<'frame, 'rows> {
     frame: &'frame mut DataFrame,
-    staged_columns: Vec<Column>,
-    staged_index: Option<SharedIndex>,
-    new_height: usize,
-    _res: MemoryReservation,
+    rows: &'rows DataFrame,
+    leads: bool,
+    plan: RowPlan<'rows>,
+    staged_columns: Option<Vec<(usize, Column)>>,
+    staged_index: super::admit_prepare::PreparedFrameIndex,
 }
 
-impl PreparedRowAppendFunded<'_> {
+impl PreparedRowAppendFunded<'_, '_> {
     #[doc(hidden)]
     pub fn land(self) {
-        let Self { frame, staged_columns, staged_index, new_height, _res } = self;
-        for (dst, col) in frame.columns.iter_mut().zip(staged_columns) { *dst = col; }
-        if let Some(index) = staged_index { frame.index = index; }
-        frame.height = new_height;
-        drop(_res);
-        #[cfg(debug_assertions)]
-        frame.debug_check();
-    }
-}
-
-fn stage_index_append_funded(
-    target: &Index, rows: &Index, plan: RowPlan<'_>, res: &mut MemoryReservation, budget: &Ar7Budget,
-) -> Result<Option<SharedIndex>> {
-    match plan {
-        RowPlan::Replacement(_) => Ok(None),
-        RowPlan::Range(step) => {
-            let mut next = target.clone();
-            next.apply_range_step(step);
-            Ok(Some(SharedIndex::try_new_funded(next)?))
+        let Self {
+            frame,
+            rows,
+            leads,
+            plan,
+            staged_columns,
+            staged_index,
+        } = self;
+        if let Some(columns) = staged_columns {
+            frame.install_staged_columns(columns);
         }
-        RowPlan::Append(tail) => {
-            let append_plan = tail.as_plan();
-            if !target.append_mutates(append_plan) { return Ok(None); }
-            let (added, replaces) = (append_plan.appended(), append_plan.replaces());
-            let start_row = usize::from(replaces);
-            let held_name = target.name().map(|t| held_string_funded(t, res, "index name")).transpose()?;
-            let next_kind = match (target.kind(), rows.kind()) {
-                (IndexKind::Range { start, len }, IndexKind::Range { start: 0, .. }) if !replaces => {
-                    IndexKind::Range { start: *start, len: *len + added }
-                }
-                (IndexKind::Datetime(a, tz), IndexKind::Datetime(b, _)) => {
-                    let mut vals = try_alloc_exact_vec::<i64>(a.len() + added, res, "datetime index labels")?;
-                    vals.extend_from_slice(a.as_slice());
-                    vals.extend_from_slice(&b.as_slice()[start_row..]);
-                    IndexKind::Datetime(carve_buffer(vals, res, "datetime index labels")?, tz.clone())
-                }
-                (IndexKind::Str(a), IndexKind::Str(b)) => {
-                    let mut total_bytes = a.buffers().1.len();
-                    for row in start_row..b.len() {
-                        total_bytes = total_bytes.checked_add(b.get(row).len())
-                            .ok_or_else(|| capacity_overflow("string index labels"))?;
-                    }
-                    let mut builder = FundedStrBuilder::try_with_capacity(a.len() + added, total_bytes, res)?;
-                    for cell in a.iter() { builder.try_push(cell)?; }
-                    for row in start_row..b.len() { builder.try_push(b.get(row))?; }
-                    IndexKind::Str(builder.finish()?)
-                }
-                _ => {
-                    let mut vals = try_alloc_exact_vec::<i64>(target.len() + added, res, "integer index labels")?;
-                    push_i64_index_range(target, 0, &mut vals);
-                    if rows.is_unlabelled() && !replaces {
-                        let next_start = vals.last().map_or(0, |&last| last + 1);
-                        for i in 0..added { vals.push(next_start + i as i64); }
-                    } else {
-                        push_i64_index_range(rows, start_row, &mut vals);
-                    }
-                    IndexKind::Int64(carve_buffer(vals, res, "integer index labels")?)
-                }
-            };
-            let next_index = Index::new_funded(None, next_kind, budget)?.with_held_name(held_name)?;
-            Ok(Some(SharedIndex::try_new_funded(next_index)?))
+        if plan.appended() != 0 || plan.replaces() {
+            for column in &mut frame.columns {
+                column.mark_growth_prepared();
+            }
         }
-    }
-}
-
-fn push_i64_index_range(index: &Index, start_row: usize, out: &mut Vec<i64>) {
-    match index.kind() {
-        IndexKind::Range { start, len } => for i in start_row..*len { out.push(*start + i as i64); },
-        IndexKind::IntRange(labels) => for label in labels.iter().skip(start_row) { out.push(label); },
-        IndexKind::Int64(v) | IndexKind::Datetime(v, _) => out.extend_from_slice(&v.as_slice()[start_row..]),
-        IndexKind::Str(_) => unreachable!("integer index expected"),
+        frame.land_rows(rows, leads, plan, staged_index);
     }
 }
 

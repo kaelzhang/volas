@@ -61,10 +61,9 @@ impl Column {
         if other.is_empty() {
             return Ok(());
         }
-        let mut res = budget.try_reserve(0, "column growth")?;
-        let joined =
-            Column::join_segments_funded(&[(self, 0, self.len()), (other, 0, other.len())], 0, &mut res)?;
-        *self = joined;
+        self.prepare_growth_funded(other.len(), Some(other), None, false, budget)?;
+        self.append_whole(other.whole());
+        self.finish_growth();
         Ok(())
     }
 
@@ -79,16 +78,21 @@ impl Column {
         let Some(last) = self.len().checked_sub(1) else {
             return Err(VolasError::Shape("no last row to replace".into()));
         };
-        let mut res = budget.try_reserve(0, "column slice")?;
-        let cell = source.slice_funded(row, row + 1, 0, &mut res)?;
         if self.dtype() != source.dtype() {
+            let mut res = budget.try_reserve(0, "column slice")?;
+            let cell = source.slice_funded(row, row + 1, 0, &mut res)?;
             let converted = cell
                 .convert_lossless_funded(self.dtype(), budget)
                 .map_err(|e| self.append_error(source, e))?;
-            self.scatter_funded(&[last], &converted, budget)
-        } else {
-            self.scatter_funded(&[last], &cell, budget)
+            self.prepare_growth_funded(0, Some(&converted), Some(0), true, budget)?;
+            self.set_last_from_admitted(last, &converted, 0);
+            self.finish_growth();
+            return Ok(());
         }
+        self.prepare_growth_funded(0, Some(source), Some(row), true, budget)?;
+        self.set_last_from_admitted(last, source, row);
+        self.finish_growth();
+        Ok(())
     }
 
     #[doc(hidden)]

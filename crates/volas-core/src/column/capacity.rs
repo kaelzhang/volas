@@ -286,6 +286,53 @@ impl Column {
         Ok((true, data_bytes.saturating_add(validity_bytes)))
     }
 
+    /// Payload-only row growth bytes (omits AR6 header bookkeeping under M20).
+    pub(crate) fn row_growth_payload_bytes(
+        &self,
+        added: usize,
+        source: Option<&Self>,
+        replaces: bool,
+    ) -> Result<(bool, u128)> {
+        let bytes = source_str_bytes(source, None);
+        let missing = missing(source, None);
+        let replacement = replacement_valid(source, None, replaces);
+        if !self.frame_growth_needs_staging(added, bytes, missing, replacement)? {
+            return Ok((false, 0));
+        }
+        let len = self.len();
+        let data_bytes = dispatch_fixed_buffer!(
+            &self.data,
+            buffer => buffer.growth_payload_bytes_after_clone(written_from(len, replaces), added)?,
+            Str(buffer) => {
+                let net = str_net_growth(buffer, bytes, replaces);
+                let (offsets, data) = buffer.buffers();
+                let last = written_from(len, replaces);
+                let off_bytes =
+                    offsets.growth_payload_bytes_after_clone(last.saturating_add(1), added)?;
+                let data_start = offsets.get(last).map_or(data.len(), |&offset| offset as usize);
+                let data_bytes = if buffer.releases_empty_payload(added, net, replaces) {
+                    0
+                } else {
+                    data.growth_payload_bytes_after_clone(data_start, net)?
+                };
+                off_bytes.saturating_add(data_bytes)
+            }
+        );
+        let validity_bytes = if self.validity.is_unmasked_storage() && !missing {
+            0
+        } else {
+            let total = len
+                .checked_add(added)
+                .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
+            let target = crate::materialization::growth_capacity(
+                crate::validity::words_for(len),
+                crate::validity::words_for(total),
+            );
+            (target as u128).saturating_mul(8)
+        };
+        Ok((true, data_bytes.saturating_add(validity_bytes)))
+    }
+
     pub(crate) fn stage_row_growth_in(
         &self,
         added: usize,
@@ -343,6 +390,68 @@ impl Column {
             }
         );
         self.validity.prepare_growth_in(len, added, missing, replacement, sink)
+    }
+
+    pub(crate) fn prepare_growth_funded(
+        &mut self,
+        added: usize,
+        source: Option<&Column>,
+        cell: Option<usize>,
+        replaces: bool,
+        budget: &crate::budget::MemoryBudget,
+    ) -> Result<()> {
+        let str_bytes = source_str_bytes(source, cell);
+        let has_missing = missing(source, cell);
+        let replacement = replacement_valid(source, cell, replaces);
+        if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replacement)? {
+            self.validity.mark_growth_prepared();
+            return Ok(());
+        }
+        let mut res = budget.try_reserve(0, "column growth")?;
+        let mut staged = self.clone();
+        staged.prepare_growth_on_res(added, str_bytes, has_missing, replacement, &mut res)?;
+        *self = staged;
+        Ok(())
+    }
+
+    pub(crate) fn stage_row_growth_funded(
+        &self,
+        added: usize,
+        source: Option<&Self>,
+        replaces: bool,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> Result<Option<Self>> {
+        let bytes = source_str_bytes(source, None);
+        let has_missing = missing(source, None);
+        let replacement = replacement_valid(source, None, replaces);
+        if !self.frame_growth_needs_staging(added, bytes, has_missing, replacement)? {
+            return Ok(None);
+        }
+        let mut column = self.clone();
+        column.prepare_growth_on_res(added, bytes, has_missing, replacement, res)?;
+        Ok(Some(column))
+    }
+
+    fn prepare_growth_on_res(
+        &mut self,
+        added: usize,
+        bytes: usize,
+        has_missing: bool,
+        replacement: Option<bool>,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> Result<()> {
+        let replaces = replacement.is_some();
+        let len = self.len();
+        dispatch_fixed_buffer!(
+            &mut self.data,
+            buffer => buffer.try_reserve_from_funded(written_from(len, replaces), added, res)?,
+            Str(buffer) => {
+                let net = str_net_growth(buffer, bytes, replaces);
+                buffer.prepare_growth_ar7(added, net, replaces, res)?;
+            }
+        );
+        self.validity
+            .prepare_growth_ar7(len, added, has_missing, replacement, res)
     }
 
     pub(crate) fn mark_growth_prepared(&mut self) {

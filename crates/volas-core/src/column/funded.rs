@@ -238,19 +238,19 @@ impl Column {
                 ColumnValues::F32(v.try_copy_range_funded(start, count, spare, res, "column slice")?)
             }
             ColumnValues::Bool(v) => {
-                ColumnValues::Bool(v.try_copy_range_funded(start, count, spare, res, "column slice")?)
+                ColumnValues::Bool(v.try_copy_range_funded(start, count, 0, res, "column slice")?)
             }
             ColumnValues::I64(v) => {
-                ColumnValues::I64(v.try_copy_range_funded(start, count, spare, res, "column slice")?)
+                ColumnValues::I64(v.try_copy_range_funded(start, count, 0, res, "column slice")?)
             }
             ColumnValues::I32(v) => {
-                ColumnValues::I32(v.try_copy_range_funded(start, count, spare, res, "column slice")?)
+                ColumnValues::I32(v.try_copy_range_funded(start, count, 0, res, "column slice")?)
             }
             ColumnValues::Datetime(v) => ColumnValues::Datetime(
-                v.try_copy_range_funded(start, count, spare, res, "column slice")?,
+                v.try_copy_range_funded(start, count, 0, res, "column slice")?,
             ),
             ColumnValues::Str(v) => {
-                ColumnValues::Str(v.try_slice_funded(start, end, spare, 0, res)?)
+                ColumnValues::Str(v.try_slice_funded(start, end, 0, 0, res)?)
             }
         };
         let validity = self.validity.try_slice_funded(start, end, res)?;

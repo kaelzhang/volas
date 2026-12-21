@@ -30,6 +30,14 @@ enum BufferGrowth {
 }
 
 impl BufferGrowth {
+    fn payload_bytes<T: Element>(self) -> crate::Result<u128> {
+        let capacity = match self {
+            Self::Reset => 0,
+            Self::Grow(capacity) | Self::Copy(capacity) => capacity,
+        };
+        Ok((capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128))
+    }
+
     fn bytes<T: Element>(self) -> crate::Result<u128> {
         let capacity = match self {
             Self::Reset => 0,
@@ -114,6 +122,40 @@ impl<T: Element + Clone> Buffer<T> {
         output.facts.update(u64::MAX, self.facts.load());
         if output.nan_state() == IMMUTABLE_UNKNOWN { output.set_nan_state(UNKNOWN); }
         if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN { output.set_input_state(UNKNOWN); }
+        *self = output;
+        Ok(())
+    }
+
+    pub(crate) fn try_reserve_from_funded(
+        &mut self,
+        from: usize,
+        additional: usize,
+        res: &mut crate::budget::MemoryReservation,
+    ) -> crate::Result<()> {
+        if self.is_reserved_from(from, additional) {
+            return Ok(());
+        }
+        let capacity = match self.plan_growth(additional)? {
+            BufferGrowth::Reset => {
+                self.with_sole_vec(|_| ()).expect("reset requires the sole buffer owner");
+                return Ok(());
+            }
+            BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
+        };
+        let mut values = crate::budget::try_alloc_exact_vec::<T>(capacity, res, "column growth")?;
+        values.extend_from_slice(self.as_slice());
+        let bytes = (values.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<T>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let carved = res.carve_retained(bytes, "column growth")?;
+        let output = Buffer::try_from_vec_with_reservation(values, carved)?;
+        output.facts.update(u64::MAX, self.facts.load());
+        if output.nan_state() == IMMUTABLE_UNKNOWN {
+            output.set_nan_state(UNKNOWN);
+        }
+        if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN {
+            output.set_input_state(UNKNOWN);
+        }
         *self = output;
         Ok(())
     }
@@ -204,6 +246,23 @@ impl<T: Element + Clone> Buffer<T> {
     /// publishes every visible row, even if this view is currently the sole owner.
     pub(crate) fn growth_bytes_after_clone(&self, from: usize, additional: usize) -> crate::Result<u128> {
         Ok(self.growth_replacement_bytes(from, additional, true)?.unwrap_or(0))
+    }
+
+    /// Payload-only growth bytes after cloning (omits AR6 header bookkeeping for AR7 M20).
+    pub(crate) fn growth_payload_bytes_after_clone(
+        &self,
+        from: usize,
+        additional: usize,
+    ) -> crate::Result<u128> {
+        let reserved = from >= self.len && self.is_exclusive_from(from) && self.has_tail(additional);
+        if reserved {
+            return Ok(0);
+        }
+        let growth = self.plan_growth_for_owner(additional, false)?;
+        match growth {
+            BufferGrowth::Reset => Ok(0),
+            growth => growth.payload_bytes::<T>(),
+        }
     }
 
     /// New backing capacity, including a copy that releases the old allocation

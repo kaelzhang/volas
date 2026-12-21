@@ -393,7 +393,7 @@ impl DataFrame {
         Ok(storage)
     }
 
-    fn install_staged_columns(&mut self, staged: Vec<(usize, crate::Column)>) {
+    pub(super) fn install_staged_columns(&mut self, staged: Vec<(usize, crate::Column)>) {
         for (pos, column) in staged {
             self.columns[pos] = column;
         }
