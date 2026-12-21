@@ -28,21 +28,20 @@
 //! imports take that decision alike.
 //!
 //! ## Memory budget
-//! All allocations flow through [`volas_core::materialization::AllocSink`].
+//! All allocations flow through [`volas_core::budget::MemoryBudget`] reservations.
 //! Standalone imports use host physical memory as their limit, which
 //! [`ImportOptions::max_bytes`] can lower. Imports with [`BudgetImportOptions`] use
 //! the caller's memory budget.
 
-use std::any::Any;
 use std::panic::RefUnwindSafe;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 mod lib_tests;
 
+use arrow_buffer::alloc::Allocation;
 use arrow_buffer::Buffer as ArrowBuffer;
-use volas_core::Buffer;
 
 /// Default ownership policy for all Arrow-family imports, including Python bindings.
 pub const DEFAULT_IMPORT_COPY: bool = false;
@@ -76,31 +75,41 @@ pub use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 pub use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 pub use arrow_schema::Schema as ArrowSchema;
 
-/// Wraps a volas keep-alive (`Arc<dyn Any>`) so it satisfies Arrow's `Allocation`
-/// bound. The handle is only ever held to defer the drop of the backing
-/// allocation — never observed after a panic — so asserting `RefUnwindSafe` is sound.
-struct KeepAlive(#[allow(dead_code)] Arc<dyn Any + Send + Sync>);
-impl RefUnwindSafe for KeepAlive {}
+/// Zero-allocation shared no-op `Allocation` handle used when an external AR7
+/// `KeepAlive` (attached to `FFI_ArrowArray` or `ReadableArray`) owns the backing
+/// storage lifetime without per-buffer `Arc::new`.
+struct NoopAllocation;
+impl RefUnwindSafe for NoopAllocation {}
 
-/// Publish a volas [`Buffer<T>`] to Arrow as a borrowed allocation — no copy; the
-/// buffer's `Arc` keep-alive backs the returned Arrow buffer.
-fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<T>) -> ArrowBuffer {
-    let bytes = std::mem::size_of_val(buf.as_slice());
-    let ptr = NonNull::new(buf.as_ptr() as *mut u8).unwrap_or(NonNull::dangling());
-    // SAFETY: `ptr` covers `bytes` initialised bytes kept alive by `owner` (the
-    // buffer's `Arc`); Arrow only reads them and drops `owner` when done.
-    unsafe { ArrowBuffer::from_custom_allocation(ptr, bytes, Arc::new(KeepAlive(buf.keepalive()))) }
+pub(crate) fn noop_arrow_allocation() -> Arc<dyn Allocation> {
+    static NOOP: OnceLock<Arc<dyn Allocation>> = OnceLock::new();
+    Arc::clone(NOOP.get_or_init(|| Arc::new(NoopAllocation)))
+}
+
+/// Wrap `[ptr, ptr + bytes)` as an Arrow buffer whose lifetime is owned by an
+/// external fallible AR7 [`volas_core::budget::KeepAlive`].
+///
+/// # Safety
+/// The caller must guarantee that the backing `KeepAlive` outlives the returned
+/// [`ArrowBuffer`] and every clone derived from it, and that `[ptr, ptr + bytes)`
+/// remains initialized and immutable for that entire lifetime.
+pub(crate) unsafe fn arrow_buffer_view(ptr: NonNull<u8>, bytes: usize) -> ArrowBuffer {
+    unsafe { ArrowBuffer::from_custom_allocation(ptr, bytes, noop_arrow_allocation()) }
 }
 
 /// Single mapping point from arrow-rs errors to `volas_core::VolasError`.
 pub(crate) fn arrow_error(error: arrow_schema::ArrowError) -> volas_core::VolasError {
     match error {
-        arrow_schema::ArrowError::MemoryError(message) => volas_core::VolasError::memory_failure(
-            message,
-            false,
-            u128::from(volas_core::host_memory()),
-            0,
-        ),
+        arrow_schema::ArrowError::MemoryError(message) => {
+            volas_core::VolasError::quantized_memory_failure(
+                message,
+                volas_core::MemoryRefusalOrigin::Allocator,
+                0,
+                0,
+                0,
+                0,
+            )
+        }
         other => volas_core::VolasError::Value(format!("Arrow C-Data interface error: {other}")),
     }
 }

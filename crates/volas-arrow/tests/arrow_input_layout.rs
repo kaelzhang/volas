@@ -321,7 +321,7 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let batches = || vec![batch(first.clone()), batch(second.clone())];
-        let frame = import_stream("vu", batches(), options(Some(16 * 1024))).unwrap();
+        let frame = import_stream("vu", batches(), options(Some(256 * 1024))).unwrap();
         assert_eq!(cells(&frame.columns()[0]), expected, "copy={copy}, stream");
         let error = import_stream("vu", batches(), options(Some(32)));
         assert!(error.as_ref().unwrap_err().contains("max_bytes=32"), "{error:?}");

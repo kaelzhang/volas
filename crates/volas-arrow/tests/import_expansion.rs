@@ -66,15 +66,13 @@ fn a_null_column_the_host_refuses_is_an_import_error() {
 /// count that stopped at `usize::MAX` there would sit under a larger budget.
 #[test]
 fn an_expansion_past_a_32_bit_address_space_is_counted_exactly() {
-    use volas_core::materialization::{AllocLayout, Utf8BufferLayout};
-
     let long = "x".repeat(1 << 20);
     let keys = || arrow_array::Int16Array::from(vec![0; 4097]);
     let columns: [ArrayRef; 2] = [
         Arc::new(DictionaryArray::try_new(keys(), Arc::new(LargeStringArray::from(vec![long.as_str()]))).unwrap()),
         Arc::new(DictionaryArray::try_new(keys(), Arc::new(StringViewArray::from(vec![long.as_str()]))).unwrap()),
     ];
-    let offsets_floor = Utf8BufferLayout::new(4097, 0).exact_bytes().unwrap() as u64;
+    let offsets_floor = ((4097usize + 1) * std::mem::size_of::<i64>()) as u64;
     for column in columns {
         // Under M16(b), a cap below the metadata-only offsets floor refuses immediately at the floor.
         let floor_err = ffi_helpers::column_from_arrow_with(

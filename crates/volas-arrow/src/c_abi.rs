@@ -12,9 +12,7 @@ use arrow_array::{make_array, ArrayRef, OffsetSizeTrait};
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, Field, Fields};
-use volas_core::materialization::{
-    AdmittedVec, AllocLayout, AllocationOwner, BudgetScope, VecLayout,
-};
+use volas_core::budget::{try_alloc_exact_vec, KeepAlive, MemoryHold, MemoryReservation};
 use volas_core::{Column, Result, VolasError};
 
 use crate::align::{self, present, View};
@@ -60,11 +58,14 @@ pub(crate) enum SchemaKind {
     Values,
 }
 
-/// A validated readable `ArrayRef` paired with any admitted alignment/validation
-/// directory owners so their debits remain live until the array drops (`V-08`, `V-11`).
+/// A validated readable `ArrayRef` paired with any fallible AR7 keepalives and
+/// directory-capacity hold so debits stay live until the array drops (`V-08`, `V-11`).
 pub(crate) struct ReadableArray {
+    // Field order is load-bearing (AR7 §5.2): `array` drops strictly BEFORE
+    // `_keepalives` and `_hold`.
     array: ArrayRef,
-    _owners: Option<AdmittedVec<AllocationOwner>>,
+    _keepalives: Vec<KeepAlive>,
+    _hold: MemoryHold,
 }
 
 impl std::ops::Deref for ReadableArray {
@@ -78,8 +79,9 @@ impl std::ops::Deref for ReadableArray {
 
 /// One column of Arrow data an import reads.
 pub(crate) struct Imported {
+    // Field order is load-bearing: `inner` drops strictly BEFORE `_hold`.
     inner: ImportedKind,
-    _owners: Option<AdmittedVec<AllocationOwner>>,
+    _hold: MemoryHold,
 }
 
 enum ImportedKind {
@@ -94,11 +96,17 @@ enum ImportedKind {
 
 impl Imported {
     pub(crate) fn from_readable(src: ArrayRef) -> Self {
-        Self { inner: ImportedKind::Readable(src), _owners: None }
+        Self {
+            inner: ImportedKind::Readable(src),
+            _hold: MemoryHold::empty(),
+        }
     }
 
     pub(crate) fn from_unaligned(data: ArrayData) -> Self {
-        Self { inner: ImportedKind::Unaligned { data }, _owners: None }
+        Self {
+            inner: ImportedKind::Unaligned { data },
+            _hold: MemoryHold::empty(),
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -150,20 +158,35 @@ impl Imported {
         }
     }
 
-    /// Read in place, or realign the checked window on the serving ledger before validating it.
-    pub(crate) fn readable(&self, scope: &mut BudgetScope<'_>) -> Result<ReadableArray> {
+    /// Read in place, or realign the checked window on `res` before validating it.
+    pub(crate) fn readable(&self, res: &mut MemoryReservation) -> Result<ReadableArray> {
         match &self.inner {
             ImportedKind::Readable(src) => Ok(ReadableArray {
                 array: src.clone(),
-                _owners: None,
+                _keepalives: Vec::new(),
+                _hold: MemoryHold::empty(),
             }),
             ImportedKind::Unaligned { data } => {
-                let mut aligned = align::realigned(data, scope)?;
-                let validated = validate_array_data_into(aligned.data, &mut aligned.owners, scope)?;
-                Ok(ReadableArray {
-                    array: make_array(validated),
-                    _owners: Some(aligned.owners),
-                })
+                let align::AlignedArrayData { data, keepalives, mut dir_bytes } =
+                    align::realigned(data, res)?;
+                let validated = match validate_array_data_into(data, &mut dir_bytes, res) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(keepalives);
+                        res.shrink(dir_bytes);
+                        return Err(err);
+                    }
+                };
+                let hold = match res.carve_retained(dir_bytes, "Arrow alignment owners") {
+                    Ok(carved) => carved.into_hold()?,
+                    Err(err) => {
+                        drop(validated);
+                        drop(keepalives);
+                        res.shrink(dir_bytes);
+                        return Err(err);
+                    }
+                };
+                Ok(ReadableArray { array: make_array(validated), _keepalives: keepalives, _hold: hold })
             }
         }
     }
@@ -204,54 +227,28 @@ pub(crate) struct FormatSpec {
 /// whether it is admitted as a dictionary key format.
 pub(crate) fn format_spec(format: &[u8]) -> Option<FormatSpec> {
     let fixed = |item_bits, dictionary_key| {
-        Some(FormatSpec {
-            item_bits,
-            is_var_len: false,
-            dictionary_key,
-        })
+        Some(FormatSpec { item_bits, is_var_len: false, dictionary_key })
     };
+    let var = |item_bits| Some(FormatSpec { item_bits, is_var_len: true, dictionary_key: false });
     match format {
-        b"+s" => Some(FormatSpec {
-            item_bits: 1,
-            is_var_len: false,
-            dictionary_key: false,
-        }),
-        b"n" => fixed(1, false),
-        b"b" => fixed(1, false),
+        b"+s" | b"n" | b"b" => fixed(1, false),
         b"c" | b"C" => fixed(8, true),
         b"s" | b"S" => fixed(16, true),
-        b"i" => fixed(32, true),
-        b"I" => fixed(32, true),
+        b"i" | b"I" => fixed(32, true),
         b"l" | b"L" => fixed(64, true),
         b"f" => fixed(32, false),
         b"g" => fixed(64, false),
-        b"u" => Some(FormatSpec {
-            item_bits: 32,
-            is_var_len: true,
-            dictionary_key: false,
-        }),
-        b"U" => Some(FormatSpec {
-            item_bits: 64,
-            is_var_len: true,
-            dictionary_key: false,
-        }),
-        b"vu" => Some(FormatSpec {
-            item_bits: 128,
-            is_var_len: true,
-            dictionary_key: false,
-        }),
+        b"u" => var(32),
+        b"U" => var(64),
+        b"vu" => var(128),
         b"tdD" => fixed(32, false),
         b"tdm" => fixed(64, false),
         [b't', b's', b's' | b'm' | b'u' | b'n', b':', ..] => fixed(64, false),
-        [b'd', b':', rest @ ..] => {
-            let mut parts = rest.splitn(3, |&b| b == b',');
-            let width = parts.nth(2);
-            match width {
-                None | Some(b"128") => fixed(128, false),
-                Some(b"256") => fixed(256, false),
-                Some(_) => None,
-            }
-        }
+        [b'd', b':', rest @ ..] => match rest.splitn(3, |&b| b == b',').nth(2) {
+            None | Some(b"128") => fixed(128, false),
+            Some(b"256") => fixed(256, false),
+            Some(_) => None,
+        },
         _ => None,
     }
 }
@@ -697,41 +694,53 @@ fn string_views(a: &RawArray, n_buffers: usize, start: usize, end: usize) -> Res
 /// Admit a foreign `ArrayData`: check Arrow alignment and validate immediately
 /// when every buffer lies on Rust's required alignment, otherwise keep as
 /// unaligned until the admitted import copies its live slices.
-pub(crate) fn validate_imported(data: ArrayData, scope: &mut BudgetScope<'_>) -> Result<Imported> {
-    match align::unborrowable(&data)? {
-        None => {
-            let mut owners = scope.sink("Arrow validation owners").vec::<AllocationOwner>(0)?;
-            let validated = validate_array_data_into(data, &mut owners, scope)?;
-            Ok(Imported {
-                inner: ImportedKind::Readable(make_array(validated)),
-                _owners: Some(owners),
-            })
-        }
-        Some(_) => Ok(Imported::from_unaligned(data)),
+pub(crate) fn validate_imported(data: ArrayData, res: &mut MemoryReservation) -> Result<Imported> {
+    if align::unborrowable(&data)?.is_some() {
+        return Ok(Imported::from_unaligned(data));
     }
+    let mut dir_bytes = 0u64;
+    let validated = match validate_array_data_into(data, &mut dir_bytes, res) {
+        Ok(v) => v,
+        Err(err) => {
+            res.shrink(dir_bytes);
+            return Err(err);
+        }
+    };
+    let hold = match res.carve_retained(dir_bytes, "Arrow validation owners") {
+        Ok(carved) => carved.into_hold()?,
+        Err(err) => {
+            drop(validated);
+            res.shrink(dir_bytes);
+            return Err(err);
+        }
+    };
+    Ok(Imported { inner: ImportedKind::Readable(make_array(validated)), _hold: hold })
 }
 
 /// Check imported `ArrayData` in full once every buffer is borrowable in place,
-/// funding any rebuilt child-data directory on `scope` (`V-11`).
+/// funding any rebuilt child-data directory on `res` (`V-11`).
 fn validate_array_data_into(
     data: ArrayData,
-    owners: &mut AdmittedVec<AllocationOwner>,
-    scope: &mut BudgetScope<'_>,
+    dir_bytes: &mut u64,
+    res: &mut MemoryReservation,
 ) -> Result<ArrayData> {
     let dtype = data.data_type();
     if matches!(dtype, DataType::Utf8 | DataType::LargeUtf8) && data.is_empty() {
         return Ok(ArrayData::new_empty(dtype));
     }
     if !data.child_data().is_empty() {
-        let mut children = scope
-            .sink("Arrow validation children")
-            .vec::<ArrayData>(data.child_data().len())?;
+        let mut children = try_alloc_exact_vec::<ArrayData>(
+            data.child_data().len(),
+            res,
+            "Arrow validation children",
+        )?;
+        let child_bytes = (children.capacity() as u128)
+            .saturating_mul(size_of::<ArrayData>() as u128)
+            .min(u64::MAX as u128) as u64;
+        *dir_bytes = dir_bytes.saturating_add(child_bytes);
         for child in data.child_data() {
-            let validated = validate_array_data_into(child.clone(), owners, scope)?;
-            children.try_push(validated, &mut scope.sink("Arrow validation children"))?;
+            children.push(validate_array_data_into(child.clone(), dir_bytes, res)?);
         }
-        let (children, children_owner) = children.into_parts();
-        owners.try_push(children_owner, &mut scope.sink("Arrow validation owners"))?;
         return data.into_builder().child_data(children).build().map_err(arrow_error);
     }
     data.validate().map_err(arrow_error)?;
@@ -840,7 +849,7 @@ fn string_views_valid(data: &ArrayData) -> Result<()> {
 }
 
 fn layout_vec_bytes<T>(cap: usize) -> u128 {
-    VecLayout::<T>::new(cap).exact_bytes().unwrap_or(u128::MAX)
+    (cap as u128).saturating_mul(size_of::<T>() as u128)
 }
 
 /// Shared byte formula for owned Arrow `Fields` storage.
@@ -921,29 +930,39 @@ fn arrow_type_storage(dtype: &DataType) -> u128 {
     }
 }
 
-/// Build a stream schema's `Fields` using a pre-funded `fields` vector.
+/// Build a stream schema's `Fields` funded on `res`.
 ///
-/// The caller must hold a reservation for [`stream_schema_storage`] on the same
-/// scope across this call so the constructed `Field` names, `DataType`s,
-/// and `Fields` `Arc` remain funded without a drop-before-publish gap.
+/// The caller must hold a reservation for [`stream_schema_storage`] on `res`
+/// across this call so the constructed `Field` names, `DataType`s, and `Fields`
+/// `Arc` remain funded without a drop-before-publish gap.
 pub(crate) fn stream_fields_into(
     schema: &FFI_ArrowSchema,
-    mut fields: AdmittedVec<arrow_schema::FieldRef>,
+    res: &mut MemoryReservation,
 ) -> Result<Fields> {
-    if fields.capacity() == 0 {
+    let width = schema.children().count();
+    if width == 0 {
         return Ok(Fields::empty());
     }
+    let mut fields = try_alloc_exact_vec::<arrow_schema::FieldRef>(width, res, "Arrow schema fields")?;
+    let scratch_bytes = (fields.capacity() as u128)
+        .saturating_mul(size_of::<arrow_schema::FieldRef>() as u128)
+        .min(u64::MAX as u128) as u64;
     for child in schema.children() {
-        let raw_name = child.name().unwrap_or("");
-        let dtype = DataType::try_from(child).map_err(arrow_error)?;
-        fields.push_reserved(std::sync::Arc::new(Field::new(
-            raw_name,
+        let dtype = match DataType::try_from(child).map_err(arrow_error) {
+            Ok(dtype) => dtype,
+            Err(err) => {
+                drop(fields);
+                res.shrink(scratch_bytes);
+                return Err(err);
+            }
+        };
+        fields.push(std::sync::Arc::new(Field::new(
+            child.name().unwrap_or(""),
             dtype,
             child.nullable(),
         )));
     }
-    let (fields, scratch_owner) = fields.into_parts();
     let out: Fields = fields.into();
-    drop(scratch_owner);
+    res.shrink(scratch_bytes);
     Ok(out)
 }

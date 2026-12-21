@@ -11,10 +11,12 @@ use volas_core::Column;
 
 fn borrowed(c: &Column) -> bool {
     match c.view() {
-        ColumnView::F64(b, _) => b.is_borrowed(),
-        ColumnView::F32(b, _) => b.is_borrowed(),
-        ColumnView::I64(b, _) | ColumnView::Datetime(b, _) => b.is_borrowed(),
-        ColumnView::I32(b, _) => b.is_borrowed(),
+        ColumnView::F64(b, _) => b.is_borrowed() && b.is_excluded_producer(),
+        ColumnView::F32(b, _) => b.is_borrowed() && b.is_excluded_producer(),
+        ColumnView::I64(b, _) | ColumnView::Datetime(b, _) => {
+            b.is_borrowed() && b.is_excluded_producer()
+        }
+        ColumnView::I32(b, _) => b.is_borrowed() && b.is_excluded_producer(),
         _ => panic!("native primitive expected"),
     }
 }
@@ -63,14 +65,14 @@ fn all_import_entry_points_default_to_borrowed() {
         let names = vec!["close".into()];
         let height = owned.len();
         let cols = vec![owned];
-        let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::tracked()).unwrap();
+        let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::budget::MemoryBudget::tracked()).unwrap();
         // SAFETY: fresh stream; immutable columns stay alive through the import.
         let got = unsafe {
             take_and_import_frame(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
         }.unwrap();
         assert!(borrowed(&got.columns()[0]));
         for copy in [true, false] {
-            let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::MemoryBudget::tracked()).unwrap();
+            let mut stream = frame_to_c_stream_in_budget(&names, &cols, height, &mut volas_core::budget::MemoryBudget::tracked()).unwrap();
             // SAFETY: fresh stream with immutable source columns.
             let got = unsafe {
                 take_and_import_frame(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None })

@@ -27,6 +27,7 @@ fn f64_dense_roundtrip_borrows_the_imported_values() {
     let back = column_from_arrow(&array).unwrap();
     let ColumnView::F64(values, _) = back.view() else { panic!("expected float64") };
     assert!(values.is_borrowed());
+    assert!(values.is_excluded_producer());
     assert_eq!(values.as_slice(), &[1.0, 2.0, 3.0]);
 }
 
@@ -68,6 +69,7 @@ fn i64_with_nulls_roundtrips() {
     let back = column_from_arrow(&exported).unwrap();
     let ColumnView::I64(values, _) = back.view() else { panic!("expected int64") };
     assert!(values.is_borrowed());
+    assert!(values.is_excluded_producer());
     assert_eq!(values.as_slice(), &[7, 8]);
 }
 
@@ -339,7 +341,7 @@ fn c_stream_roundtrips_a_named_frame() {
         Column::i64_with(vec![1, 2, 3], na_at(3, &[1])).unwrap(),
         Column::str_with(vec!["x".into(), "y".into(), "z".into()], Validity::dense()).unwrap(),
     ];
-    let stream = frame_to_c_stream_in_budget(&names, &cols, 3, &mut volas_core::MemoryBudget::tracked()).unwrap();
+    let stream = frame_to_c_stream_in_budget(&names, &cols, 3, &mut volas_core::budget::MemoryBudget::tracked()).unwrap();
     // SAFETY: `stream` is a fresh, valid C-Stream; the import moves it out.
     let frame = unsafe { import_frame_stream(stream, ImportOptions::default()) }.unwrap();
     assert_eq!(frame.names(), names);
@@ -350,9 +352,9 @@ fn c_stream_roundtrips_a_named_frame() {
 #[test]
 fn c_stream_export_rejects_names_it_cannot_carry() {
     let cols = vec![Column::f64(vec![1.0])];
-    let err = frame_to_c_stream_in_budget(&["a\0b".to_string()], &cols, 1, &mut volas_core::MemoryBudget::tracked()).err().unwrap();
+    let err = frame_to_c_stream_in_budget(&["a\0b".to_string()], &cols, 1, &mut volas_core::budget::MemoryBudget::tracked()).err().unwrap();
     assert!(err.to_string().contains("NUL"), "{err}");
-    let err = frame_to_c_stream_in_budget(&[], &cols, 1, &mut volas_core::MemoryBudget::tracked()).err().unwrap();
+    let err = frame_to_c_stream_in_budget(&[], &cols, 1, &mut volas_core::budget::MemoryBudget::tracked()).err().unwrap();
     assert!(err.to_string().contains("0 names for 1 columns"), "{err}");
 }
 
@@ -404,6 +406,7 @@ fn float32_roundtrip_preserves_dtype_and_borrows_values() {
     let back = column_from_arrow(&array).unwrap();
     let ColumnView::F32(values, _) = back.view() else { panic!("expected float32") };
     assert!(values.is_borrowed());
+    assert!(values.is_excluded_producer());
     assert!(back.equals_exact(&col));
     assert_eq!(values[1].to_bits(), (-0.0f32).to_bits());
 }

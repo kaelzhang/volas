@@ -6,13 +6,12 @@ use arrow_array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow_buffer::i256;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, TimeUnit};
-use volas_core::materialization::{
-    capacity_overflow, AdmittedBufferBuilder, AdmittedUtf8Builder, AdmittedValidityBuilder,
-    AllocLayout, AllocPlan, BufferLayout, FundedPlan, LayoutToken, Utf8BufferLayout,
-    ValidityLayout, VecLayout,
+use volas_core::budget::{
+    capacity_overflow, try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec,
+    MemoryReservation,
 };
 use volas_core::{
-    datetime, Column, DType, FloatNaNMode, Result, Validity, VolasError,
+    datetime, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer, Validity, VolasError,
 };
 use volas_numeric::decimal;
 
@@ -120,55 +119,57 @@ impl Source {
     }
 }
 
+impl CellSource {
+    fn elem_width(self) -> usize {
+        match self {
+            Self::Null | Self::F64 | Self::Decimal128(_) | Self::Decimal256(_) => size_of::<f64>(),
+            Self::F32 => size_of::<f32>(),
+            Self::I64(_) | Self::Instant(_) => size_of::<i64>(),
+            Self::I32 => size_of::<i32>(),
+            Self::Bool => size_of::<bool>(),
+        }
+    }
+}
+
 pub(crate) fn target_dtype(dtype: &DataType) -> Result<DType> {
     Ok(Source::of(dtype)?.dtype())
+}
+
+#[inline]
+pub(crate) fn validity_bytes(rows: usize) -> u128 {
+    (rows as u128).div_ceil(64).saturating_mul(8)
+}
+
+#[inline]
+pub(crate) fn utf8_offsets_floor_bytes(rows: usize) -> Result<u128> {
+    (rows as u128)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(size_of::<i64>() as u128))
+        .ok_or_else(|| capacity_overflow("Arrow import"))
 }
 
 /// Minimum owned storage bytes required for `rows` of `dtype`, excluding variable text.
 pub(crate) fn owned_lower_bound(dtype: &DataType, rows: usize) -> Result<u128> {
     let source = Source::of(dtype)?;
-    let mask = rows != 0 && matches!(source, Source::Value(CellSource::Null));
-    let mut plan = AllocPlan::empty();
-    record_source_layout(source, rows, 0, mask, &mut plan)?;
-    Ok(plan.peak_bytes())
-}
-
-fn record_source_layout(
-    source: Source,
-    rows: usize,
-    text: usize,
-    mask: bool,
-    plan: &mut AllocPlan,
-) -> Result<()> {
+    let rows_u128 = rows as u128;
     match source {
-        Source::Value(cell) => match cell {
-            CellSource::Null
-            | CellSource::F64
-            | CellSource::Decimal128(_)
-            | CellSource::Decimal256(_) => {
-                plan.output(BufferLayout::<f64>::new(rows))?;
+        Source::Value(cell) => {
+            let mut total = rows_u128
+                .checked_mul(cell.elem_width() as u128)
+                .ok_or_else(|| capacity_overflow("Arrow import"))?;
+            if rows != 0 && matches!(cell, CellSource::Null) {
+                let mask = rows_u128
+                    .div_ceil(64)
+                    .checked_mul(size_of::<u64>() as u128)
+                    .ok_or_else(|| capacity_overflow("Arrow import"))?;
+                total = total
+                    .checked_add(mask)
+                    .ok_or_else(|| capacity_overflow("Arrow import"))?;
             }
-            CellSource::F32 => {
-                plan.output(BufferLayout::<f32>::new(rows))?;
-            }
-            CellSource::I64(_) | CellSource::Instant(_) => {
-                plan.output(BufferLayout::<i64>::new(rows))?;
-            }
-            CellSource::I32 => {
-                plan.output(BufferLayout::<i32>::new(rows))?;
-            }
-            CellSource::Bool => {
-                plan.output(BufferLayout::<bool>::new(rows))?;
-            }
-        },
-        Source::Text(_) => {
-            plan.output(Utf8BufferLayout::new(rows, text))?;
+            Ok(total)
         }
+        Source::Text(_) => utf8_offsets_floor_bytes(rows),
     }
-    if mask || (rows != 0 && matches!(source, Source::Value(CellSource::Null))) {
-        plan.output(ValidityLayout::new(rows))?;
-    }
-    Ok(())
 }
 
 /// The same conversion reads either a checked byte window before admission
@@ -368,84 +369,165 @@ pub(crate) fn needs_validity(src: &Imported, mode: FloatNaNMode) -> Result<bool>
     }
 }
 
-pub(crate) enum OwnedValueTokens {
-    F64(LayoutToken<BufferLayout<f64>>),
-    Null(LayoutToken<BufferLayout<f64>>),
-    Decimal128(LayoutToken<BufferLayout<f64>>, i32),
-    Decimal256(LayoutToken<BufferLayout<f64>>, i32),
-    F32(LayoutToken<BufferLayout<f32>>),
-    I64(LayoutToken<BufferLayout<i64>>, IntegerSource),
-    I32(LayoutToken<BufferLayout<i32>>),
-    Instant(LayoutToken<BufferLayout<i64>>, InstantSource),
-    Bool(LayoutToken<BufferLayout<bool>>),
-    Text(LayoutToken<Utf8BufferLayout>, TextSource),
+/// Allocate an exact-capacity `Vec<T>` whose `cap * size_of::<T>()` bytes were
+/// already admitted on the caller's [`MemoryReservation`].
+fn alloc_pre_funded_vec<T>(cap: usize, role: &'static str) -> Result<Vec<T>> {
+    if cap == 0 || size_of::<T>() == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<T>(cap).map_err(|_| capacity_overflow(role))?;
+    // SAFETY: `layout.size() > 0` because `cap > 0` and `size_of::<T>() > 0`.
+    let raw = unsafe { std::alloc::alloc(layout) }.cast::<T>();
+    if raw.is_null() {
+        return Err(VolasError::allocator_failure(cap, role));
+    }
+    // SAFETY: `raw` was allocated by the global allocator with `Layout::array::<T>(cap)`.
+    Ok(unsafe { Vec::from_raw_parts(raw, 0, cap) })
 }
 
-pub(crate) struct OwnedTokens {
-    values: OwnedValueTokens,
-    validity: Option<LayoutToken<ValidityLayout>>,
-    rows: usize,
-    mode: FloatNaNMode,
+#[inline]
+fn cap_bytes<T>(vec: &Vec<T>) -> u64 {
+    (vec.capacity() as u128)
+        .saturating_mul(size_of::<T>() as u128)
+        .min(u64::MAX as u128) as u64
 }
 
-/// Metadata-only floor for fixed-layout columns so standalone/batch import
-/// refuses insufficient caps before scanning float values for `AsNA` (`V-15`).
-pub(crate) struct FixedFloorTokens {
-    values: OwnedValueTokens,
-    validity: Option<LayoutToken<ValidityLayout>>,
-    rows: usize,
-    mode: FloatNaNMode,
+fn carve_vec<T>(vec: Vec<T>, parent: &mut MemoryReservation, role: &'static str) -> Result<(Vec<T>, MemoryReservation)> {
+    let bytes = cap_bytes(&vec);
+    match parent.carve_retained(bytes, role) {
+        Ok(res) => Ok((vec, res)),
+        Err(err) => {
+            drop(vec);
+            Err(err)
+        }
+    }
 }
 
-pub(crate) fn plan_fixed_floor(
-    dtype: &DataType,
-    rows: usize,
-    null_count: usize,
-    mode: FloatNaNMode,
-    plan: &mut AllocPlan,
-) -> Result<Option<FixedFloorTokens>> {
-    let source = Source::of(dtype)?;
-    let Source::Value(cell) = source else {
-        return Ok(None);
-    };
-    let values = match cell {
-        CellSource::Null => OwnedValueTokens::Null(plan.output(BufferLayout::<f64>::new(rows))?),
-        CellSource::F64 => OwnedValueTokens::F64(plan.output(BufferLayout::<f64>::new(rows))?),
-        CellSource::Decimal128(s) => {
-            OwnedValueTokens::Decimal128(plan.output(BufferLayout::<f64>::new(rows))?, s)
-        }
-        CellSource::Decimal256(s) => {
-            OwnedValueTokens::Decimal256(plan.output(BufferLayout::<f64>::new(rows))?, s)
-        }
-        CellSource::F32 => OwnedValueTokens::F32(plan.output(BufferLayout::<f32>::new(rows))?),
-        CellSource::I64(layout) => {
-            OwnedValueTokens::I64(plan.output(BufferLayout::<i64>::new(rows))?, layout)
-        }
-        CellSource::I32 => OwnedValueTokens::I32(plan.output(BufferLayout::<i32>::new(rows))?),
-        CellSource::Instant(layout) => {
-            OwnedValueTokens::Instant(plan.output(BufferLayout::<i64>::new(rows))?, layout)
-        }
-        CellSource::Bool => OwnedValueTokens::Bool(plan.output(BufferLayout::<bool>::new(rows))?),
-    };
-    let known_mask = null_count != 0 || (rows != 0 && matches!(cell, CellSource::Null));
-    let validity = if known_mask {
-        Some(plan.output(ValidityLayout::new(rows))?)
-    } else {
-        None
-    };
-    Ok(Some(FixedFloorTokens {
-        values,
-        validity,
-        rows,
-        mode,
-    }))
+struct OwnedBuffer<T> {
+    // Field order is load-bearing (AR7 §5.2): `values` drops strictly BEFORE `res` refunds.
+    values: Vec<T>,
+    res: MemoryReservation,
 }
 
-/// Exact `u128` minimum payload bytes for a fixed-layout column whose row count
-/// overflows `isize::MAX / elem_size` in [`BufferLayout`], derived from unit
-/// [`VecLayout`] element widths so standalone import reports the host/cap refusal
-/// with the full materialized byte count.
-pub(crate) fn fixed_floor_bytes_u128(
+impl<T: volas_core::Element> OwnedBuffer<T> {
+    fn alloc_pre_funded(rows: usize, parent: &mut MemoryReservation, role: &'static str) -> Result<Self> {
+        let (values, res) = carve_vec(alloc_pre_funded_vec::<T>(rows, role)?, parent, role)?;
+        Ok(Self { values, res })
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) { self.values.push(value); }
+
+    #[inline]
+    fn extend_from_slice(&mut self, slice: &[T]) { self.values.extend_from_slice(slice); }
+
+    fn finish(self) -> Result<Buffer<T>> {
+        Buffer::try_from_vec_with_reservation(self.values, self.res)
+    }
+}
+
+struct OwnedUtf8 {
+    // Field order is load-bearing (AR7 §5.2): Vecs drop strictly BEFORE reservations refund.
+    offsets: Vec<i64>,
+    data: Vec<u8>,
+    off_res: MemoryReservation,
+    data_res: MemoryReservation,
+}
+
+impl OwnedUtf8 {
+    fn alloc_pre_funded(rows: usize, text_bytes: usize, parent: &mut MemoryReservation) -> Result<Self> {
+        let off_cap = rows.checked_add(1).ok_or_else(|| capacity_overflow("string offsets"))?;
+        let mut offsets = alloc_pre_funded_vec::<i64>(off_cap, "string offsets")?;
+        offsets.push(0);
+        let (offsets, off_res) = carve_vec(offsets, parent, "string offsets")?;
+        let (data, data_res) = match alloc_pre_funded_vec::<u8>(text_bytes, "string bytes")
+            .and_then(|d| carve_vec(d, parent, "string bytes"))
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(offsets);
+                drop(off_res);
+                return Err(err);
+            }
+        };
+        Ok(Self { offsets, data, off_res, data_res })
+    }
+
+    #[inline]
+    fn push(&mut self, text: &str) -> Result<()> {
+        if !text.is_empty() {
+            if self.data.len() + text.len() <= self.data.capacity() {
+                self.data.extend_from_slice(text.as_bytes());
+            } else {
+                try_extend_exact_vec(&mut self.data, text.as_bytes(), &mut self.data_res, "string bytes")?;
+            }
+        }
+        let end = i64::try_from(self.data.len()).map_err(|_| capacity_overflow("string offsets"))?;
+        if self.offsets.len() < self.offsets.capacity() {
+            self.offsets.push(end);
+        } else {
+            try_push_exact_vec(&mut self.offsets, end, &mut self.off_res, "string offsets")?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<StrBuffer> {
+        StrBuffer::try_from_vecs_with_reservations(self.offsets, self.off_res, self.data, self.data_res)
+    }
+}
+
+pub(crate) struct OwnedValidity {
+    // Field order is load-bearing (AR7 §5.2): `words` drops strictly BEFORE `res` refunds.
+    words: Vec<u64>,
+    res: MemoryReservation,
+    len: usize,
+    written: usize,
+}
+
+impl OwnedValidity {
+    pub(crate) fn alloc_pre_funded(rows: usize, parent: &mut MemoryReservation) -> Result<Self> {
+        let count = rows.div_ceil(64);
+        let mut words = alloc_pre_funded_vec::<u64>(count, "validity words")?;
+        words.resize(count, 0);
+        let (words, res) = carve_vec(words, parent, "validity words")?;
+        Ok(Self { words, res, len: rows, written: 0 })
+    }
+
+    fn alloc_growing(rows: usize, parent: &mut MemoryReservation) -> Result<Self> {
+        let count = rows.div_ceil(64);
+        let mut words = try_alloc_exact_vec::<u64>(count, parent, "validity words")?;
+        words.resize(count, 0);
+        let bytes = cap_bytes(&words);
+        let res = match parent.carve_retained(bytes, "validity words") {
+            Ok(r) => r,
+            Err(err) => {
+                drop(words);
+                parent.shrink(bytes);
+                return Err(err);
+            }
+        };
+        Ok(Self { words, res, len: rows, written: 0 })
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, valid: bool) {
+        if self.written < self.len {
+            if valid {
+                self.words[self.written / 64] |= 1u64 << (self.written % 64);
+            }
+            self.written += 1;
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<Validity> {
+        Validity::from_words_funded(self.words, self.len, self.res)
+    }
+}
+
+/// Metadata-only floor bytes in `u128` for a fixed-layout column (`None` for text).
+/// Covers the value buffer and any metadata-known null mask so standalone/batch
+/// import refuses insufficient caps before scanning float values for `AsNA` (`M16(a)`).
+pub(crate) fn fixed_floor_bytes(
     dtype: &DataType,
     rows: usize,
     null_count: usize,
@@ -454,82 +536,66 @@ pub(crate) fn fixed_floor_bytes_u128(
     let Source::Value(cell) = source else {
         return Ok(None);
     };
-    let elem_bytes = match cell {
-        CellSource::Null
-        | CellSource::F64
-        | CellSource::Decimal128(_)
-        | CellSource::Decimal256(_) => VecLayout::<f64>::new(1).exact_bytes()?,
-        CellSource::F32 => VecLayout::<f32>::new(1).exact_bytes()?,
-        CellSource::I64(_) | CellSource::Instant(_) => VecLayout::<i64>::new(1).exact_bytes()?,
-        CellSource::I32 => VecLayout::<i32>::new(1).exact_bytes()?,
-        CellSource::Bool => VecLayout::<bool>::new(1).exact_bytes()?,
-    };
     let rows_u128 = rows as u128;
     let mut total = rows_u128
-        .checked_mul(elem_bytes)
+        .checked_mul(cell.elem_width() as u128)
         .ok_or_else(|| capacity_overflow("Arrow import"))?;
     let known_mask = null_count != 0 || (rows != 0 && matches!(cell, CellSource::Null));
     if known_mask {
-        let word_bytes = VecLayout::<u64>::new(1).exact_bytes()?;
-        let words = rows_u128.div_ceil(64);
-        let mask_bytes = words
-            .checked_mul(word_bytes)
+        let mask = rows_u128
+            .div_ceil(64)
+            .checked_mul(size_of::<u64>() as u128)
             .ok_or_else(|| capacity_overflow("Arrow import"))?;
         total = total
-            .checked_add(mask_bytes)
+            .checked_add(mask)
             .ok_or_else(|| capacity_overflow("Arrow import"))?;
     }
     Ok(Some(total))
 }
 
-impl FixedFloorTokens {
-    pub(crate) fn allocate_from_funded(
-        self,
-        funded: &mut FundedPlan<'_, '_>,
-        column: &Imported,
-    ) -> Result<Writer> {
-        let values = alloc_values(self.values, self.rows, funded)?;
-        let validity = match self.validity {
-            Some(tok) => Some(funded.alloc(tok)?),
-            None => {
-                if needs_validity(column, self.mode)? {
-                    Some(ValidityLayout::new(self.rows).allocate(&mut funded.growth_sink())?)
-                } else {
-                    None
-                }
-            }
-        };
-        Ok(Writer {
-            values,
-            validity,
-            mode: self.mode,
-        })
-    }
+/// Allocate a fixed-layout [`Writer`] whose metadata floor (`fixed_floor_bytes`)
+/// has already been admitted on `res`, scanning for `AsNA` masks only afterward.
+pub(crate) fn allocate_fixed_floor(
+    dtype: &DataType,
+    rows: usize,
+    null_count: usize,
+    mode: FloatNaNMode,
+    column: &Imported,
+    res: &mut MemoryReservation,
+) -> Result<Writer> {
+    let Source::Value(cell) = Source::of(dtype)? else {
+        unreachable!("fixed_floor_bytes returned Some only for Source::Value")
+    };
+    let values = alloc_cell_values(cell, rows, res)?;
+    let known_mask = null_count != 0 || (rows != 0 && matches!(cell, CellSource::Null));
+    let validity = if known_mask {
+        Some(OwnedValidity::alloc_pre_funded(rows, res)?)
+    } else if needs_validity(column, mode)? {
+        Some(OwnedValidity::alloc_growing(rows, res)?)
+    } else {
+        None
+    };
+    Ok(Writer {
+        values,
+        validity,
+        mode,
+    })
 }
 
-fn alloc_values(
-    tokens: OwnedValueTokens,
-    rows: usize,
-    funded: &FundedPlan<'_, '_>,
-) -> Result<Values> {
-    Ok(match tokens {
-        OwnedValueTokens::Null(tok) => Values::Null(
-            funded
-                .alloc(tok)
+fn alloc_cell_values(cell: CellSource, rows: usize, res: &mut MemoryReservation) -> Result<Values> {
+    Ok(match cell {
+        CellSource::Null => Values::Null(
+            OwnedBuffer::<f64>::alloc_pre_funded(rows, res, "float64 values")
                 .map_err(|error| null_allocation_error(rows, error))?,
         ),
-        OwnedValueTokens::F64(tok) => Values::F64(funded.alloc(tok)?),
-        OwnedValueTokens::Decimal128(tok, scale) => Values::Decimal128(funded.alloc(tok)?, scale),
-        OwnedValueTokens::Decimal256(tok, scale) => Values::Decimal256(funded.alloc(tok)?, scale),
-        OwnedValueTokens::F32(tok) => Values::F32(funded.alloc(tok)?),
-        OwnedValueTokens::I64(tok, layout) => Values::I64(funded.alloc(tok)?, layout),
-        OwnedValueTokens::I32(tok) => Values::I32(funded.alloc(tok)?),
-        OwnedValueTokens::Instant(tok, layout) => Values::Instant(funded.alloc(tok)?, layout),
-        OwnedValueTokens::Bool(tok) => Values::Bool(funded.alloc(tok)?),
-        OwnedValueTokens::Text(tok, layout) => Values::Text {
-            builder: funded.alloc(tok)?,
-            layout,
-        },
+        CellSource::F64 => Values::F64(OwnedBuffer::alloc_pre_funded(rows, res, "float64 values")?),
+        CellSource::Decimal128(s) => Values::Decimal128(OwnedBuffer::alloc_pre_funded(rows, res, "float64 values")?, s),
+        CellSource::Decimal256(s) => Values::Decimal256(OwnedBuffer::alloc_pre_funded(rows, res, "float64 values")?, s),
+        CellSource::F32 => Values::F32(OwnedBuffer::alloc_pre_funded(rows, res, "float32 values")?),
+        CellSource::I64(l) => Values::I64(OwnedBuffer::alloc_pre_funded(rows, res, "int64 values")?, l),
+        CellSource::I32 => Values::I32(OwnedBuffer::alloc_pre_funded(rows, res, "int32 values")?),
+        CellSource::Instant(l) => Values::Instant(OwnedBuffer::alloc_pre_funded(rows, res, "datetime values")?, l),
+        CellSource::Bool => Values::Bool(OwnedBuffer::alloc_pre_funded(rows, res, "bool values")?),
     })
 }
 
@@ -579,72 +645,45 @@ impl Owned {
     }
 
     pub(crate) fn storage_bytes(&self) -> Result<u128> {
-        let mut plan = AllocPlan::empty();
-        let text = match self.source {
-            Source::Text(_) => addressable_text(self.text)?,
-            Source::Value(_) => 0,
-        };
-        record_source_layout(self.source, self.rows, text, self.mask, &mut plan)?;
-        Ok(plan.peak_bytes())
-    }
-
-    pub(crate) fn record_plan(self, plan: &mut AllocPlan) -> Result<OwnedTokens> {
-        let rows = self.rows;
-        let values = match self.source {
-            Source::Value(source) => match source {
-                CellSource::Null => {
-                    OwnedValueTokens::Null(plan.output(BufferLayout::<f64>::new(rows))?)
-                }
-                CellSource::F64 => {
-                    OwnedValueTokens::F64(plan.output(BufferLayout::<f64>::new(rows))?)
-                }
-                CellSource::Decimal128(scale) => {
-                    OwnedValueTokens::Decimal128(plan.output(BufferLayout::<f64>::new(rows))?, scale)
-                }
-                CellSource::Decimal256(scale) => {
-                    OwnedValueTokens::Decimal256(plan.output(BufferLayout::<f64>::new(rows))?, scale)
-                }
-                CellSource::F32 => {
-                    OwnedValueTokens::F32(plan.output(BufferLayout::<f32>::new(rows))?)
-                }
-                CellSource::I64(layout) => {
-                    OwnedValueTokens::I64(plan.output(BufferLayout::<i64>::new(rows))?, layout)
-                }
-                CellSource::I32 => {
-                    OwnedValueTokens::I32(plan.output(BufferLayout::<i32>::new(rows))?)
-                }
-                CellSource::Instant(layout) => {
-                    OwnedValueTokens::Instant(plan.output(BufferLayout::<i64>::new(rows))?, layout)
-                }
-                CellSource::Bool => {
-                    OwnedValueTokens::Bool(plan.output(BufferLayout::<bool>::new(rows))?)
-                }
-            },
-            Source::Text(layout) => {
-                let bytes = addressable_text(self.text)?;
-                OwnedValueTokens::Text(plan.output(Utf8BufferLayout::new(rows, bytes))?, layout)
+        let rows_u128 = self.rows as u128;
+        let mut total = match self.source {
+            Source::Value(cell) => rows_u128
+                .checked_mul(cell.elem_width() as u128)
+                .ok_or_else(|| capacity_overflow("Arrow import"))?,
+            Source::Text(_) => {
+                let text = addressable_text(self.text)? as u128;
+                utf8_offsets_floor_bytes(self.rows)?
+                    .checked_add(text)
+                    .ok_or_else(|| capacity_overflow("Arrow import"))?
             }
         };
-        let validity = if self.mask || (rows != 0 && matches!(self.source, Source::Value(CellSource::Null))) {
-            Some(plan.output(ValidityLayout::new(rows))?)
+        if self.mask || (self.rows != 0 && matches!(self.source, Source::Value(CellSource::Null))) {
+            total = total
+                .checked_add(validity_bytes(self.rows))
+                .ok_or_else(|| capacity_overflow("Arrow import"))?;
+        }
+        Ok(total)
+    }
+
+    /// Allocate a [`Writer`] whose `self.storage_bytes()` have already been admitted on `res`.
+    pub(crate) fn allocate_pre_funded(self, res: &mut MemoryReservation) -> Result<Writer> {
+        let rows = self.rows;
+        let values = match self.source {
+            Source::Value(cell) => alloc_cell_values(cell, rows, res)?,
+            Source::Text(layout) => {
+                let text_bytes = addressable_text(self.text)?;
+                Values::Text {
+                    builder: OwnedUtf8::alloc_pre_funded(rows, text_bytes, res)?,
+                    layout,
+                }
+            }
+        };
+        let has_mask =
+            self.mask || (rows != 0 && matches!(self.source, Source::Value(CellSource::Null)));
+        let validity = if has_mask {
+            Some(OwnedValidity::alloc_pre_funded(rows, res)?)
         } else {
             None
-        };
-        Ok(OwnedTokens {
-            values,
-            validity,
-            rows,
-            mode: self.mode,
-        })
-    }
-}
-
-impl OwnedTokens {
-    pub(crate) fn allocate(self, funded: &FundedPlan<'_, '_>) -> Result<Writer> {
-        let values = alloc_values(self.values, self.rows, funded)?;
-        let validity = match self.validity {
-            Some(tok) => Some(funded.alloc(tok)?),
-            None => None,
         };
         Ok(Writer {
             values,
@@ -686,24 +725,24 @@ fn string_bytes<O: OffsetSizeTrait>(src: &Imported) -> Result<u128> {
 }
 
 enum Values {
-    F64(AdmittedBufferBuilder<f64>),
-    Null(AdmittedBufferBuilder<f64>),
-    Decimal128(AdmittedBufferBuilder<f64>, i32),
-    Decimal256(AdmittedBufferBuilder<f64>, i32),
-    F32(AdmittedBufferBuilder<f32>),
-    I64(AdmittedBufferBuilder<i64>, IntegerSource),
-    I32(AdmittedBufferBuilder<i32>),
-    Instant(AdmittedBufferBuilder<i64>, InstantSource),
-    Bool(AdmittedBufferBuilder<bool>),
+    F64(OwnedBuffer<f64>),
+    Null(OwnedBuffer<f64>),
+    Decimal128(OwnedBuffer<f64>, i32),
+    Decimal256(OwnedBuffer<f64>, i32),
+    F32(OwnedBuffer<f32>),
+    I64(OwnedBuffer<i64>, IntegerSource),
+    I32(OwnedBuffer<i32>),
+    Instant(OwnedBuffer<i64>, InstantSource),
+    Bool(OwnedBuffer<bool>),
     Text {
-        builder: AdmittedUtf8Builder,
+        builder: OwnedUtf8,
         layout: TextSource,
     },
 }
 
 pub(crate) struct Writer {
     values: Values,
-    validity: Option<AdmittedValidityBuilder>,
+    validity: Option<OwnedValidity>,
     mode: FloatNaNMode,
 }
 
@@ -785,7 +824,7 @@ impl Writer {
 }
 
 fn copy_present<T: volas_core::Element>(
-    out: &mut AdmittedBufferBuilder<T>,
+    out: &mut OwnedBuffer<T>,
     src: &ArrayRef,
     missing: T,
     mut read: impl FnMut(Leaf<'_>) -> Result<T>,
@@ -818,10 +857,7 @@ pub(crate) fn uint64_probe_at(data: &ArrayData, row: usize) -> Result<Option<u64
 
 /// Offsets were checked during planning. Validate each present value's UTF-8 as it is copied.
 #[inline(never)]
-fn strings<O: OffsetSizeTrait>(
-    builder: &mut AdmittedUtf8Builder,
-    src: &ArrayRef,
-) -> Result<()> {
+fn strings<O: OffsetSizeTrait>(builder: &mut OwnedUtf8, src: &ArrayRef) -> Result<()> {
     let value = |s, i| -> Result<&str> {
         let Some((a, i)) = cell(s, i) else {
             return Ok("");

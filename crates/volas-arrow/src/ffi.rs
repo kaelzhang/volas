@@ -5,33 +5,34 @@
 
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_schema::Field;
-use volas_core::{Column, MemoryBudget, Result};
+use volas_core::budget::{BudgetArg, MemoryBudget};
+use volas_core::{Column, Result};
 
 pub use crate::import::ArrowInput;
 
 /// Export owned C Data handles with the standalone host budget.
 pub fn column_to_c_data(column: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    column_to_c_data_in(column, &mut MemoryBudget::tracked())
+    let mut budget = MemoryBudget::try_tracked()?;
+    column_to_c_data_in(column, &mut budget)
 }
 
 /// Export owned C Data handles whose allocations stay funded through release.
 pub fn column_to_c_data_in(
     column: &Column,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> Result<(FFI_ArrowArray, FFI_ArrowSchema)> {
-    crate::export::export_column(column, budget)
+    let ar7 = budget.ar7_budget();
+    crate::export::export_column(column, &ar7)
 }
 
 /// Just the C-Data schema for a column (the `__arrow_c_schema__` half).
 pub fn column_to_c_schema(col: &Column) -> Result<FFI_ArrowSchema> {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let schema = crate::export::funded_schema(
+    let budget = MemoryBudget::try_tracked()?;
+    let mut res = budget.try_reserve(0, "Arrow C schema")?;
+    crate::export::funded_schema(
         &Field::new("", crate::export::arrow_type(col.dtype()), true),
-        &mut scope,
-    )?;
-    scope.commit();
-    Ok(schema)
+        &mut res,
+    )
 }
 
 #[cfg(test)]

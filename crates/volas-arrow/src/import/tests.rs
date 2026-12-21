@@ -182,3 +182,72 @@ fn planning_writing_and_borrowing_agree_on_presence_for_dict_null_and_nan_as_na(
     );
     check(&nested_dict, FloatNaNMode::Preserve, &[true, false]);
 }
+
+#[test]
+fn standalone_refusal_mapping_matches_ar7_contract() {
+    // 1. Quantized ExplicitCap refusal: limit=100, q=64, used=64, logical=1 -> ValueError.
+    let budget = MemoryBudget::with_cap_and_quantum(100, 64);
+    let _held = budget.try_reserve(64, "prior").unwrap();
+    let err = budget.try_reserve(1, "Arrow import").unwrap_err();
+    let mapped = map_standalone_cap(true, err.clone());
+    assert_eq!(
+        mapped,
+        VolasError::Value(
+            "the Arrow import requested 1 bytes (requiring 64 additional reserved bytes, only 36 available under max_bytes=100)".into()
+        )
+    );
+    // Non-standalone preserves VolasError::Memory.
+    assert!(matches!(map_standalone_cap(false, err), VolasError::Memory(_)));
+
+    // 2. ExplicitCap over-limit (requested > limit) -> ValueError.
+    let over = VolasError::quantized_memory_failure(
+        "cap",
+        MemoryRefusalOrigin::ExplicitCap,
+        128,
+        128,
+        36,
+        100,
+    );
+    assert_eq!(
+        map_standalone_cap(true, over),
+        VolasError::Value("the Arrow import would materialize 128 bytes, over max_bytes=100".into())
+    );
+
+    // 3. HostCap over-limit & quantized -> ValueError.
+    let host_over = VolasError::quantized_memory_failure(
+        "host",
+        MemoryRefusalOrigin::HostCap,
+        u128::from(u64::MAX) + 16,
+        u128::from(u64::MAX) + 16,
+        0,
+        4096,
+    );
+    assert_eq!(
+        map_standalone_cap(true, host_over),
+        VolasError::Value(format!(
+            "the Arrow import would materialize {} bytes, over the host's physical memory of 4096 bytes",
+            u128::from(u64::MAX) + 16
+        ))
+    );
+    let host_quantized = VolasError::quantized_memory_failure(
+        "host",
+        MemoryRefusalOrigin::HostCap,
+        1,
+        64,
+        36,
+        4096,
+    );
+    assert_eq!(
+        map_standalone_cap(true, host_quantized),
+        VolasError::Value(
+            "the Arrow import requested 1 bytes (requiring 64 additional reserved bytes, only 36 available under the host's physical memory of 4096 bytes)".into()
+        )
+    );
+
+    // 4. Allocator OOM remains VolasError::Memory even in standalone mode.
+    let oom = VolasError::allocator_failure(1, "Arrow borrowed keepalive");
+    assert!(matches!(
+        map_standalone_cap(true, oom),
+        VolasError::Memory(ref f) if f.origin == MemoryRefusalOrigin::Allocator
+    ));
+}
