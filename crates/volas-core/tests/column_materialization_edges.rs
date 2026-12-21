@@ -52,18 +52,24 @@ fn forward_fill_keeps_an_unfilled_leading_string_mask() {
 
 #[test]
 fn forward_fill_of_a_dense_column_charges_no_output_storage() {
-    let column = Column::i32(vec![12]);
+    let mut column = Column::i32(vec![12]);
     let zero = MemoryBudget::with_cap_and_quantum(0, 1);
+    assert!(matches!(
+        column.unary_funded(volas_core::UnaryOp::FillDir { forward: true }, &zero),
+        Err(VolasError::Memory(_))
+    ));
+    let exact = MemoryBudget::with_cap_and_quantum(4, 1);
+    column.admit_on(&exact, "dense input").unwrap();
     let budgeted = column
-        .unary_funded(volas_core::UnaryOp::FillDir { forward: true }, &zero)
+        .unary_funded(volas_core::UnaryOp::FillDir { forward: true }, &exact)
         .unwrap();
-    assert_eq!(zero.report().peak_reserved_bytes, 0);
+    assert_eq!(exact.report().peak_reserved_bytes, 4);
     assert_eq!(budgeted.storage_identity(), column.storage_identity());
-    let (ledger_calls, ledger_bytes) = allocation::measure_ledger();
-    let (out, calls, bytes) = allocation::measure(|| column.fill_dir(true).unwrap());
+    let (out, calls, bytes) = allocation::measure(|| {
+        column.unary_funded(volas_core::UnaryOp::FillDir { forward: true }, &exact).unwrap()
+    });
     assert_eq!(out.storage_identity(), column.storage_identity());
-    // M15/M19: unbudgeted `fill_dir` allocates exactly 1 tracked ledger and 0 output bytes.
-    assert_eq!((calls, bytes), (ledger_calls, ledger_bytes));
+    assert_eq!((calls, bytes), (0, 0));
 }
 
 #[test]

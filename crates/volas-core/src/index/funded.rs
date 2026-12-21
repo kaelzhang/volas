@@ -1,11 +1,9 @@
 //! AR7 quantized-reservation index construction, validation, selection,
 //! localization, and cross-ledger ownership hooks.
 
-use std::sync::Arc;
-
 use crate::budget::{
     try_alloc_exact_string, try_alloc_exact_vec, HeldString, LeaseBag, MemoryBudget,
-    MemoryReservation, OwnerDescriptor, ReservationHashSet, TrackedHandle,
+    MemoryReservation, OwnerDescriptor, OwnerId, ReservationHashSet, TrackedHandle,
 };
 use crate::buffer::Buffer;
 use crate::column::Column;
@@ -589,16 +587,16 @@ impl Index {
             IndexKind::Int64(v) | IndexKind::Datetime(v, _) => {
                 let s = v.as_slice();
                 if ascending {
-                    order.sort_by_key(|&i| s[i]);
+                    order.sort_unstable_by(|&a, &b| s[a].cmp(&s[b]).then_with(|| a.cmp(&b)));
                 } else {
-                    order.sort_by(|&a, &b| s[b].cmp(&s[a]));
+                    order.sort_unstable_by(|&a, &b| s[b].cmp(&s[a]).then_with(|| a.cmp(&b)));
                 }
             }
             IndexKind::Str(v) => {
                 if ascending {
-                    order.sort_by(|&a, &b| v.get(a).cmp(v.get(b)));
+                    order.sort_unstable_by(|&a, &b| v.get(a).cmp(v.get(b)).then_with(|| a.cmp(&b)));
                 } else {
-                    order.sort_by(|&a, &b| v.get(b).cmp(v.get(a)));
+                    order.sort_unstable_by(|&a, &b| v.get(b).cmp(v.get(a)).then_with(|| a.cmp(&b)));
                 }
             }
         }
@@ -638,7 +636,7 @@ impl Index {
                             VolasError::allocator_failure(1, "index owner descriptors")
                         })?;
                         out.push(OwnerDescriptor {
-                            owner_id: Arc::as_ptr(rules).addr(),
+                            owner_id: rules.owner_id(),
                             ledger_id: None,
                             chargeable_bytes: bytes,
                             excluded: false,
@@ -655,7 +653,7 @@ impl Index {
 
     /// Visit each chargeable backing `owner_id` owned by this index (label
     /// buffers, index name, and named TZ rules) without heap allocation.
-    pub(crate) fn for_each_owner_id(&self, mut f: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    pub(crate) fn for_each_owner_id(&self, mut f: impl FnMut(OwnerId) -> Result<()>) -> Result<()> {
         if let Some(name) = &self.name {
             let desc = name.descriptor();
             if !desc.excluded && desc.chargeable_bytes > 0 {
@@ -679,7 +677,7 @@ impl Index {
                 }
                 if let Tz::Named(rules) = tz {
                     if rules.storage_bytes() > 0 {
-                        f(Arc::as_ptr(rules).addr())?;
+                        f(rules.owner_id())?;
                     }
                 }
             }
@@ -735,7 +733,7 @@ impl Index {
                         bytes == 0
                             || covered(
                                 OwnerDescriptor {
-                                    owner_id: Arc::as_ptr(rules).addr(),
+                                    owner_id: rules.owner_id(),
                                     ledger_id: None,
                                     chargeable_bytes: bytes,
                                     excluded: false,
@@ -778,8 +776,7 @@ impl Index {
         }
         if let IndexKind::Datetime(_, Tz::Named(rules)) = &self.kind {
             if rules.storage_bytes() > 0 {
-                self.tz_leases
-                    .attach_for_owner(Arc::as_ptr(rules).addr(), leases)?;
+                self.tz_leases.attach_for_owner(rules.owner_id(), leases)?;
             }
         }
         match &mut self.kind {
@@ -805,7 +802,7 @@ impl Index {
             IndexKind::Datetime(_, Tz::Named(rules)) if rules.storage_bytes() > 0 => {
                 self.tz_leases.replace_for_ledger_owner(
                     ledger_id,
-                    Arc::as_ptr(rules).addr(),
+                    rules.owner_id(),
                     &replacement,
                 )?;
             }

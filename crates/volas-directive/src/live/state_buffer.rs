@@ -6,7 +6,7 @@ use volas_compute::resume::IndicatorState;
 use volas_compute::IndicatorOptions;
 use volas_core::budget::{
     try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, MemoryHold, MemoryReservation,
-    OwnerDescriptor,
+    OwnerDescriptor, OwnerId,
 };
 use volas_core::{Column, Result, VolasError};
 
@@ -25,6 +25,7 @@ pub(crate) struct ChainState {
     // Field order is load-bearing: `stages` drops strictly before `_hold` (AR7 §5.2).
     pub(crate) stages: Vec<ChainStageState>,
     pub(crate) _hold: MemoryHold,
+    pub(crate) owner_id: OwnerId,
 }
 
 impl ChainState {
@@ -47,6 +48,7 @@ impl ChainState {
             next_row,
             stages,
             _hold: hold,
+            owner_id: OwnerId::next(),
         })
     }
 
@@ -55,7 +57,7 @@ impl ChainState {
         if bytes > 0 {
             push_owner(
                 out,
-                OwnerDescriptor::from_hold(self.stages.as_ptr().addr(), &self._hold, bytes),
+                OwnerDescriptor::from_hold(self.owner_id, &self._hold, bytes),
             )?;
         }
         for stage in &self.stages {

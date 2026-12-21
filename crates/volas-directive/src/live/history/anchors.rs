@@ -1,7 +1,7 @@
 //! Sorted periodic checkpoint anchors owned by a cached computed column.
 
 use volas_core::budget::{
-    try_alloc_exact_vec, MemoryHold, MemoryReservation, OwnerDescriptor,
+    try_alloc_exact_vec, MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId,
 };
 use volas_core::{Result, VolasError};
 
@@ -11,11 +11,22 @@ use super::{Checkpoint, CheckpointRef};
 pub(crate) const ANCHOR_SPACING: usize = 256;
 
 /// Periodic checkpoint anchors stored in ascending `at` order.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Anchors {
     // Field order is load-bearing: `points` drops strictly before `_hold` (AR7 §5.2).
     points: Vec<CheckpointRef>,
     _hold: MemoryHold,
+    owner_id: OwnerId,
+}
+
+impl Default for Anchors {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            _hold: MemoryHold::empty(),
+            owner_id: OwnerId::next(),
+        }
+    }
 }
 
 /// Read-only borrowed view over a column's anchors.
@@ -82,6 +93,7 @@ impl Anchors {
         Ok(Self {
             points,
             _hold: hold,
+            owner_id: OwnerId::next(),
         })
     }
 
@@ -90,7 +102,7 @@ impl Anchors {
         if bytes > 0 {
             push_owner(
                 out,
-                OwnerDescriptor::from_hold(self.points.as_ptr().addr(), &self._hold, bytes),
+                OwnerDescriptor::from_hold(self.owner_id, &self._hold, bytes),
             )?;
         }
         for point in &self.points {
@@ -127,6 +139,7 @@ impl Anchors {
         Ok(Self {
             points,
             _hold: hold,
+            owner_id: OwnerId::next(),
         })
     }
 
@@ -180,6 +193,7 @@ impl Anchors {
         let old_points = std::mem::replace(&mut self.points, next);
         drop(old_points);
         self._hold = next_hold;
+        self.owner_id = OwnerId::next();
         Ok(())
     }
 
@@ -202,6 +216,7 @@ impl Anchors {
         self.points.clear();
         self.points.shrink_to_fit();
         self._hold = MemoryHold::empty();
+        self.owner_id = OwnerId::next();
     }
 }
 

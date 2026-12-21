@@ -27,7 +27,8 @@ pub use containers::{
 pub use keepalive::KeepAlive;
 #[doc(hidden)]
 pub use lease::{
-    admit_owner_on, LeaseBag, OwnerChargeClass, OwnerDescriptor, ServingLeaseHandle, TrackedHandle,
+    admit_owner_on, LeaseBag, OwnerChargeClass, OwnerDescriptor, OwnerId, ServingLeaseHandle,
+    TrackedHandle,
 };
 #[doc(hidden)]
 pub use refcount::{share_bytes, try_box, RefHandle, RefSlot, StateShare};

@@ -9,7 +9,7 @@ use std::sync::{
 };
 
 use volas_core::budget::{
-    try_alloc_exact_vec, MemoryHold, MemoryReservation, OwnerDescriptor,
+    try_alloc_exact_vec, MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId,
 };
 #[cfg(test)]
 use volas_core::budget::MemoryBudget;
@@ -231,6 +231,7 @@ pub(super) struct SourceDirectory {
     // Field order is load-bearing: `spans` drops strictly before `_hold` (AR7 §5.2).
     spans: Vec<GenerationSpan>,
     _hold: MemoryHold,
+    owner_id: OwnerId,
 }
 
 impl SourceDirectory {
@@ -239,6 +240,7 @@ impl SourceDirectory {
             return Ok(Self {
                 spans: Vec::new(),
                 _hold: MemoryHold::empty(),
+                owner_id: OwnerId::next(),
             });
         }
         let generation = SourceGeneration::issue()?;
@@ -246,7 +248,11 @@ impl SourceDirectory {
         spans.push(GenerationSpan { rows, generation });
         let bytes = spans_vec_bytes(&spans);
         let hold = res.carve_retained(bytes, "source directory")?.into_hold()?;
-        Ok(Self { spans, _hold: hold })
+        Ok(Self {
+            spans,
+            _hold: hold,
+            owner_id: OwnerId::next(),
+        })
     }
 
     pub(super) fn fork_in(&self, res: &mut MemoryReservation) -> Result<Self> {
@@ -254,6 +260,7 @@ impl SourceDirectory {
             return Ok(Self {
                 spans: Vec::new(),
                 _hold: MemoryHold::empty(),
+                owner_id: OwnerId::next(),
             });
         }
         let mut spans =
@@ -263,7 +270,11 @@ impl SourceDirectory {
         }
         let bytes = spans_vec_bytes(&spans);
         let hold = res.carve_retained(bytes, "source directory")?.into_hold()?;
-        Ok(Self { spans, _hold: hold })
+        Ok(Self {
+            spans,
+            _hold: hold,
+            owner_id: OwnerId::next(),
+        })
     }
 
     pub(super) fn from_history(history: SourceHistory) -> Self {
@@ -272,11 +283,13 @@ impl SourceDirectory {
             return Self {
                 spans: Vec::new(),
                 _hold: MemoryHold::empty(),
+                owner_id: OwnerId::next(),
             };
         }
         Self {
             spans: history.spans,
             _hold: history._hold,
+            owner_id: OwnerId::next(),
         }
     }
 
@@ -348,6 +361,7 @@ impl SourceDirectory {
                 let old = std::mem::replace(&mut self.spans, next);
                 drop(old);
                 self._hold = next_hold;
+                self.owner_id = OwnerId::next();
             }
         }
         Ok(())
@@ -418,6 +432,7 @@ impl SourceDirectory {
         let old = std::mem::replace(&mut self.spans, next);
         drop(old);
         self._hold = next_hold;
+        self.owner_id = OwnerId::next();
         Ok(())
     }
 
@@ -427,7 +442,11 @@ impl SourceDirectory {
         res: &mut MemoryReservation,
     ) -> Result<Self> {
         let (spans, hold) = spans_intersect_funded(&self.spans, retained, res)?;
-        Ok(Self { spans, _hold: hold })
+        Ok(Self {
+            spans,
+            _hold: hold,
+            owner_id: OwnerId::next(),
+        })
     }
 
     pub(super) fn snapshot_in(
@@ -444,11 +463,7 @@ impl SourceDirectory {
         if bytes > 0 {
             out.try_reserve(1)
                 .map_err(|_| VolasError::allocator_failure(1, "source directory owners"))?;
-            out.push(OwnerDescriptor::from_hold(
-                self.spans.as_ptr().addr(),
-                &self._hold,
-                bytes,
-            ));
+            out.push(OwnerDescriptor::from_hold(self.owner_id, &self._hold, bytes));
         }
         Ok(())
     }

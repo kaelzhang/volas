@@ -140,15 +140,16 @@ pub struct ArrowInput {
 impl ArrowInput {
     /// Move the array out of its capsule — leaving an empty (already-released) struct
     /// so the capsule's own destructor becomes a no-op — reading the schema, which its
-    /// capsule still owns, and admit it.
+    /// capsule still owns, and admit it using `budget` for validation allocations.
     ///
     /// # Safety
     /// `array` / `schema` must be the live capsule payloads of a valid C-Data pair
     /// (named `"arrow_array"` / `"arrow_schema"`), not yet consumed. For `copy=false`,
     /// all producer aliases must remain immutable for the borrow lifetime.
-    pub unsafe fn from_c_capsules(
+    pub unsafe fn from_c_capsules_in(
         array: *mut std::ffi::c_void,
         schema: *const std::ffi::c_void,
+        budget: &MemoryBudget,
     ) -> Result<Self> {
         let (array, schema) = (
             array.cast::<FFI_ArrowArray>(),
@@ -170,7 +171,6 @@ impl ArrowInput {
         let _consumed = Consumed(array);
         let array = std::ptr::read(array);
         check_array(&array, &*schema)?;
-        let budget = MemoryBudget::try_tracked()?;
         let mut res = budget.try_reserve(0, "Arrow capsule validation")?;
         let imported =
             validate_imported(from_ffi(array, &*schema).map_err(arrow_error)?, &mut res)?;
@@ -179,6 +179,22 @@ impl ArrowInput {
             imported,
             schema: classification,
         })
+    }
+
+    /// Move the array out of its capsule — leaving an empty (already-released) struct
+    /// so the capsule's own destructor becomes a no-op — reading the schema, which its
+    /// capsule still owns, and admit it.
+    ///
+    /// # Safety
+    /// `array` / `schema` must be the live capsule payloads of a valid C-Data pair
+    /// (named `"arrow_array"` / `"arrow_schema"`), not yet consumed. For `copy=false`,
+    /// all producer aliases must remain immutable for the borrow lifetime.
+    pub unsafe fn from_c_capsules(
+        array: *mut std::ffi::c_void,
+        schema: *const std::ffi::c_void,
+    ) -> Result<Self> {
+        let budget = MemoryBudget::try_tracked()?;
+        Self::from_c_capsules_in(array, schema, &budget)
     }
 
     /// The array's rows.

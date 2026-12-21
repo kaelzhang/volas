@@ -178,7 +178,9 @@ impl Imported {
                     }
                 };
                 let hold = match res.carve_retained(dir_bytes, "Arrow alignment owners") {
-                    Ok(carved) => carved.into_hold()?,
+                    Ok(carved) => carved
+                        .into_hold()
+                        .expect("MemoryReservation::into_hold is infallible"),
                     Err(err) => {
                         drop(validated);
                         drop(keepalives);
@@ -707,7 +709,9 @@ pub(crate) fn validate_imported(data: ArrayData, res: &mut MemoryReservation) ->
         }
     };
     let hold = match res.carve_retained(dir_bytes, "Arrow validation owners") {
-        Ok(carved) => carved.into_hold()?,
+        Ok(carved) => carved
+            .into_hold()
+            .expect("MemoryReservation::into_hold is infallible"),
         Err(err) => {
             drop(validated);
             res.shrink(dir_bytes);

@@ -6,6 +6,7 @@ use std::ops::Range;
 use volas_compute::resume::{HistoryNeed, IndicatorStep};
 use volas_core::budget::{
     try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget, MemoryHold, MemoryReservation,
+    OwnerId,
 };
 use volas_core::index::SharedIndex;
 use volas_core::{Column, Result, VolasError};
@@ -65,6 +66,7 @@ fn make_chain_state(
         next_row,
         stages,
         _hold: hold,
+        owner_id: OwnerId::next(),
     })
 }
 

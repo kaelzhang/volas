@@ -8,11 +8,11 @@ use std::sync::{Arc, Barrier};
 use volas_numeric::{SpillExhausted, SpillVec};
 
 use crate::budget::{
-    admit_owner_on, LeaseBag, MemoryHold, OwnerChargeClass, OwnerDescriptor, TrackedHandle,
+    admit_owner_on, LeaseBag, MemoryHold, OwnerChargeClass, OwnerDescriptor, OwnerId, TrackedHandle,
 };
 use crate::budget::test_support::{
     ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
-    assert_ar7_reclaimed, refuse_nth_allocation,
+    assert_ar7_reclaimed, refuse_next_layout, refuse_nth_allocation,
 };
 use crate::{MemoryRefusalOrigin, VolasError};
 
@@ -28,7 +28,7 @@ fn same_ledger_and_excluded_producer_charge_zero_and_leave_bag_empty() {
         hold,
         chargeable_bytes: 128,
     };
-    let desc = class.descriptor(1);
+    let desc = class.descriptor(OwnerId::from_raw(1));
     assert_eq!(desc.ledger_id, Some(budget_a.ledger_id()));
 
     // Same-ledger admission: 0 extra debit and empty LeaseBag.
@@ -40,10 +40,10 @@ fn same_ledger_and_excluded_producer_charge_zero_and_leave_bag_empty() {
 
     // M10 ExcludedProducer: 0 extra debit regardless of size (even on 1-byte cap).
     let tiny = ar7_capped_budget_with_quantum(1, 1);
-    let excluded_class = OwnerChargeClass::ExcludedProducer.descriptor(2);
+    let excluded_class = OwnerChargeClass::ExcludedProducer.descriptor(OwnerId::from_raw(2));
     assert!(admit_owner_on(excluded_class, &tiny, "excluded").unwrap().is_none());
     let huge_excluded = OwnerDescriptor {
-        owner_id: 3,
+        owner_id: OwnerId::from_raw(3),
         ledger_id: None,
         chargeable_bytes: u64::MAX,
         excluded: true,
@@ -63,7 +63,7 @@ fn untracked_chargeable_deduplicates_concurrently_and_refunds_on_last_drop() {
     let desc = OwnerChargeClass::UntrackedChargeable {
         chargeable_bytes: 128,
     }
-    .descriptor(42);
+    .descriptor(OwnerId::from_raw(42));
 
     let barrier = Arc::new(Barrier::new(8));
     let mut threads = Vec::with_capacity(8);
@@ -142,7 +142,7 @@ fn cross_ledger_a_to_b_charges_once_and_refunds_b_while_a_stays_live() {
 fn deterministic_last_drop_reacquire_race_at_one_lease_cap() {
     let budget = ar7_capped_budget_with_quantum(128, 64);
     let desc = OwnerDescriptor {
-        owner_id: 777,
+        owner_id: OwnerId::from_raw(777),
         ledger_id: None,
         chargeable_bytes: 128,
         excluded: false,
@@ -193,7 +193,7 @@ fn deterministic_last_drop_reacquire_race_at_one_lease_cap() {
 fn identity_keyed_owner_id_lease_id_cleanup_prevents_stale_removal() {
     let budget = ar7_capped_budget_with_quantum(128, 64);
     let desc = OwnerDescriptor {
-        owner_id: 99,
+        owner_id: OwnerId::from_raw(99),
         ledger_id: None,
         chargeable_bytes: 64,
         excluded: false,
@@ -246,9 +246,9 @@ fn identity_keyed_owner_id_lease_id_cleanup_prevents_stale_removal() {
 fn opposite_order_multi_owner_and_multi_ledger_admission_never_deadlocks() {
     // 1. LeaseBag::admit_owners with opposite-order input slices.
     let budget = ar7_capped_budget_with_quantum(4096, 64);
-    let forward: Vec<OwnerDescriptor> = (1usize..=8)
+    let forward: Vec<OwnerDescriptor> = (1u64..=8)
         .map(|id| OwnerDescriptor {
-            owner_id: id,
+            owner_id: OwnerId::from_raw(id),
             ledger_id: None,
             chargeable_bytes: 64,
             excluded: false,
@@ -287,9 +287,9 @@ fn opposite_order_multi_owner_and_multi_ledger_admission_never_deadlocks() {
     let budgets: Vec<_> = (0..4)
         .map(|_| ar7_capped_budget_with_quantum(1024, 64))
         .collect();
-    let owners: Vec<_> = (100usize..104)
+    let owners: Vec<_> = (100u64..104)
         .map(|id| OwnerDescriptor {
-            owner_id: id,
+            owner_id: OwnerId::from_raw(id),
             ledger_id: None,
             chargeable_bytes: 64,
             excluded: false,
@@ -338,13 +338,13 @@ fn opposite_order_multi_owner_and_multi_ledger_admission_never_deadlocks() {
 fn rollback_after_first_owner_keeps_peer_lease_intact_and_frees_sole_lease() {
     let budget = ar7_capped_budget_with_quantum(128, 64);
     let owner1 = OwnerDescriptor {
-        owner_id: 10,
+        owner_id: OwnerId::from_raw(10),
         ledger_id: None,
         chargeable_bytes: 64,
         excluded: false,
     };
     let owner2 = OwnerDescriptor {
-        owner_id: 20,
+        owner_id: OwnerId::from_raw(20),
         ledger_id: None,
         chargeable_bytes: 128,
         excluded: false,
@@ -390,7 +390,7 @@ fn dead_ephemeral_ledgers_prune_via_prune_dead_and_merge_from() {
     let live_budget = ar7_capped_budget_with_quantum(1024, 64);
     let other_live = ar7_capped_budget_with_quantum(1024, 64);
     let owner = OwnerDescriptor {
-        owner_id: 500,
+        owner_id: OwnerId::from_raw(500),
         ledger_id: None,
         chargeable_bytes: 64,
         excluded: false,
@@ -469,7 +469,7 @@ fn multithreaded_property_test_preserves_ledger_invariants() {
                 .into_iter()
                 .enumerate()
                 .map(|(idx, sz)| OwnerDescriptor {
-                    owner_id: 10_000 + idx,
+                    owner_id: OwnerId::from_raw(10_000 + idx as u64),
                     ledger_id: Some(origin.ledger_id()),
                     chargeable_bytes: sz,
                     excluded: false,
@@ -740,4 +740,87 @@ fn spill_bridge_injected_oom_and_unwind_safety() {
     drop(lent_res);
     assert_ar7_reclaimed(&lent_budget, 256);
     assert_ar7_reclaimed(&dyn_budget, 128);
+}
+
+#[test]
+fn admit_owner_on_lease_node_oom_refunds_reservation_and_ledger_refcount() {
+    let budget = ar7_capped_budget_with_quantum(512, 64);
+    // Warm up the registry table so the next LeaseNode-layout allocation is `try_box(LeaseNode)`.
+    let warmup = OwnerDescriptor {
+        owner_id: OwnerId::from_raw(9_001),
+        ledger_id: None,
+        chargeable_bytes: 64,
+        excluded: false,
+    };
+    drop(admit_owner_on(warmup, &budget, "warmup").unwrap().unwrap());
+    assert_eq!(budget.report().reserved_bytes, 0);
+
+    let before_refs = budget.share().strong_count();
+    let desc = OwnerDescriptor {
+        owner_id: OwnerId::from_raw(9_002),
+        ledger_id: None,
+        chargeable_bytes: 128,
+        excluded: false,
+    };
+    let (res, fired) = refuse_next_layout(
+        std::mem::size_of::<super::super::lease::LeaseNode>(),
+        std::mem::align_of::<super::super::lease::LeaseNode>(),
+        || admit_owner_on(desc, &budget, "lease_node_oom"),
+    );
+    assert!(fired, "expected OOM refusal on LeaseNode allocation");
+    assert!(matches!(
+        res,
+        Err(VolasError::Memory(f)) if f.origin == MemoryRefusalOrigin::Allocator
+    ));
+    assert_eq!(budget.report().reserved_bytes, 0, "LeaseNode OOM must leak 0 reserved bytes");
+    assert_eq!(
+        budget.share().strong_count(),
+        before_refs,
+        "LeaseNode OOM must leak 0 LedgerInner refcount"
+    );
+
+    let lease = admit_owner_on(desc, &budget, "after_oom").unwrap().unwrap();
+    assert_eq!(budget.report().reserved_bytes, 128);
+    drop(lease);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert_eq!(budget.share().strong_count(), before_refs);
+}
+
+#[test]
+fn monotonic_owner_id_never_aliases_after_carrier_drop_and_realloc() {
+    let origin = ar7_tracked_budget();
+    let serving = ar7_capped_budget_with_quantum(4096, 64);
+
+    let mut res1 = origin.try_reserve(0, "b1").unwrap();
+    let mut v1 = crate::budget::try_alloc_exact_vec::<i64>(16, &mut res1, "b1").unwrap();
+    v1.extend(0..16i64);
+    let b1 = crate::Buffer::try_from_vec_with_reservation(v1, res1).unwrap();
+    let desc1 = b1.owner_descriptor().unwrap();
+    let lease1 = admit_owner_on(desc1, &serving, "lease1").unwrap().unwrap();
+    assert_eq!(serving.report().reserved_bytes, 128);
+
+    // Drop carrier `b1` while `lease1` stays live on `serving`.
+    drop(b1);
+    assert_eq!(serving.report().reserved_bytes, 128);
+
+    // Allocate a new identically-sized carrier `b2` that may recycle `b1`'s heap slot.
+    let mut res2 = origin.try_reserve(0, "b2").unwrap();
+    let mut v2 = crate::budget::try_alloc_exact_vec::<i64>(16, &mut res2, "b2").unwrap();
+    v2.extend(16..32i64);
+    let b2 = crate::Buffer::try_from_vec_with_reservation(v2, res2).unwrap();
+    let desc2 = b2.owner_descriptor().unwrap();
+    assert_ne!(
+        desc1.owner_id, desc2.owner_id,
+        "monotonic OwnerId must stay distinct even across heap address recycling"
+    );
+
+    let lease2 = admit_owner_on(desc2, &serving, "lease2").unwrap().unwrap();
+    assert_eq!(serving.report().reserved_bytes, 256);
+
+    drop(lease1);
+    assert_eq!(serving.report().reserved_bytes, 128);
+    drop(lease2);
+    assert_ar7_reclaimed(&serving, 256);
+    drop(b2);
+    assert_eq!(origin.report().reserved_bytes, 0);
 }

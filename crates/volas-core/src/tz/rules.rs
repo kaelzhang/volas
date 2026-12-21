@@ -26,6 +26,7 @@ pub struct ZoneRules {
     /// The widest setback of the wall clock a transition can make, in seconds: the
     /// spread of the zone's offsets.
     setback: i64,
+    owner_id: crate::budget::OwnerId,
 }
 
 impl fmt::Debug for ZoneRules {
@@ -58,6 +59,11 @@ struct LocalSpan { start: i64, kind: Local }
 impl ZoneRules {
     pub(super) fn load(key: &str, bytes: Vec<u8>, source: String, version: Option<String>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self::compile(key.to_string(), bytes, source, version)?))
+    }
+
+    #[inline]
+    pub(crate) fn owner_id(&self) -> crate::budget::OwnerId {
+        self.owner_id
     }
 
     pub(crate) fn storage_bytes(&self) -> u128 {
@@ -118,7 +124,17 @@ impl ZoneRules {
         let local = local_index(&spans, &types, last + 1);
         let offsets = || spans.iter().map(|s| i64::from(types[s.kind].offset));
         let setback = offsets().max().unwrap_or(0) - offsets().min().unwrap_or(0);
-        Ok(Self { key, bytes, source, version, types, utc: spans, local, setback })
+        Ok(Self {
+            key,
+            bytes,
+            source,
+            version,
+            types,
+            utc: spans,
+            local,
+            setback,
+            owner_id: crate::budget::OwnerId::next(),
+        })
     }
 
     /// The name supplied with the snapshot (aliases keep their own names).

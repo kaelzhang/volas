@@ -181,10 +181,20 @@ fn readable_text_matches_built_plan() {
         assert!(matches!(col.astype_funded(target, &short), Err(VolasError::Memory(_))), "{at}");
         assert_eq!(short.report().reserved_bytes, 0, "{at}");
     }
-    // Identity: a text column cast to text plans nothing.
-    let text = Column::str(vec!["a".into()]);
+    // Identity: an already-admitted text column cast to text charges zero extra bytes,
+    // while an unadmitted column is admitted onto the caller ledger (AR-06).
+    let mut text = Column::str(vec!["a".into()]);
     let zero = MemoryBudget::with_cap_and_quantum(0, 1);
-    assert!(text.astype_funded(CastTarget::DType(DType::Utf8), &zero).unwrap().equals(&text));
+    assert!(matches!(text.astype_funded(CastTarget::DType(DType::Utf8), &zero), Err(VolasError::Memory(_))));
+    let probe = MemoryBudget::tracked_with_quantum(1);
+    text.admit_on(&probe, "text probe").unwrap();
+    let exact_bytes = probe.report().reserved_bytes;
+    let exact = capped_budget(exact_bytes);
+    text.admit_on(&exact, "text input").unwrap();
+    let before = exact.report().reserved_bytes;
+    let same = text.astype_funded(CastTarget::DType(DType::Utf8), &exact).unwrap();
+    assert!(same.equals(&text));
+    assert_eq!(exact.report().reserved_bytes, before);
 }
 
 #[test]

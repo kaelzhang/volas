@@ -287,7 +287,7 @@ impl<'py> Inspected<'py> {
             )))));
         }
         if let Some(method) = v.getattr_opt("__arrow_c_array__")? {
-            let input = crate::arrow::arrow_input(&method)?;
+            let input = crate::arrow::arrow_input_in(&method, budget)?;
             let options = BudgetImportOptions {
                 copy: true,
                 nan_to_na: native_mode,

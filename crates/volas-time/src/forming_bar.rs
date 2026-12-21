@@ -103,7 +103,8 @@ pub struct FormingBar {
 }
 
 impl FormingBar {
-    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         self.spec.collect_owners(out)?;
         self.state.collect_owners(out)
     }

@@ -14,7 +14,7 @@ use super::{
     try_alloc_exact_deque, try_alloc_exact_string, try_alloc_exact_vec, try_extend_exact_vec,
     try_grow_exact_deque, try_grow_exact_string, try_grow_exact_vec, try_push_exact_vec,
     try_push_str_exact, HeldString, KeepAlive, LeaseBag, MemoryBudget, MemoryHold,
-    MemoryReservation, OwnerDescriptor, ReservationHashAllocator, ReservationHashMap,
+    MemoryReservation, OwnerDescriptor, OwnerId, ReservationHashAllocator, ReservationHashMap,
     ReservationHashSet, TrackedHandle, DEFAULT_QUANTUM_BYTES,
 };
 use super::test_support::{
@@ -417,7 +417,7 @@ fn keepalive_try_new_and_try_from_reservation_drop_payload_before_refund_normal_
     let origin = ar7_capped_budget_with_quantum(512, 64);
     let serving = ar7_capped_budget_with_quantum(512, 64);
     let serving_desc = OwnerDescriptor {
-        owner_id: 1001,
+        owner_id: OwnerId::from_raw(1001),
         ledger_id: None,
         chargeable_bytes: 64,
         excluded: false,
@@ -856,5 +856,77 @@ fn reservation_hash_map_and_set_track_rehash_peak_and_refund_to_zero() {
         }
         drop(map);
         assert_ar7_reclaimed(&tight, 64);
+    }
+}
+
+#[test]
+fn reservation_hash_map_and_set_handle_tombstones_and_exact_cap_overwrite_without_aborting() {
+    // 1. ReservationHashMap: fill-to-cap -> overwrite existing -> remove (tombstones, growth_left == 0) -> try_insert.
+    {
+        let probe_budget = ar7_capped_budget_with_quantum(64 * 1024, 1);
+        let probe = ReservationHashMap::<u64, u64>::try_with_capacity(28, &probe_budget, "probe")
+            .unwrap();
+        let exact_bytes = probe.logical_bytes();
+        let cap = probe.capacity();
+        drop(probe);
+        assert!(cap >= 28 && exact_bytes > 0);
+
+        let tight = ar7_capped_budget_with_quantum(exact_bytes, 1);
+        let mut map =
+            ReservationHashMap::<u64, u64>::try_with_capacity(cap, &tight, "tombstone_map")
+                .unwrap();
+        assert_eq!(map.logical_bytes(), exact_bytes);
+        for k in 0..cap as u64 {
+            assert_eq!(map.try_insert(k, k * 10).unwrap(), None);
+        }
+        assert_eq!(map.len(), cap);
+        // Overwriting an existing key at exact cap with zero headroom must succeed without resizing.
+        assert_eq!(map.try_insert(0, 777).unwrap(), Some(0));
+        assert_eq!(map.get(&0), Some(&777));
+
+        // Remove keys to create tombstones (len < capacity while growth_left == 0).
+        assert_eq!(map.remove(&0), Some(777));
+        assert_eq!(map.remove(&1), Some(10));
+        assert_eq!(map.len(), cap - 2);
+        match map.try_insert(cap as u64 + 1, 999) {
+            Ok(None) => assert_eq!(map.get(&(cap as u64 + 1)), Some(&999)),
+            Err(VolasError::Memory(_)) => assert!(!map.contains_key(&(cap as u64 + 1))),
+            other => panic!("unexpected result on tombstone insert: {other:?}"),
+        }
+        drop(map);
+        assert_ar7_reclaimed(&tight, exact_bytes);
+    }
+
+    // 2. ReservationHashSet: fill-to-cap -> duplicate existing -> remove (tombstones) -> try_insert.
+    {
+        let probe_budget = ar7_capped_budget_with_quantum(64 * 1024, 1);
+        let probe = ReservationHashSet::<u64>::try_with_capacity(28, &probe_budget, "probe")
+            .unwrap();
+        let exact_bytes = probe.logical_bytes();
+        let cap = probe.capacity();
+        drop(probe);
+        assert!(cap >= 28 && exact_bytes > 0);
+
+        let tight = ar7_capped_budget_with_quantum(exact_bytes, 1);
+        let mut set =
+            ReservationHashSet::<u64>::try_with_capacity(cap, &tight, "tombstone_set").unwrap();
+        assert_eq!(set.logical_bytes(), exact_bytes);
+        for k in 0..cap as u64 {
+            assert!(set.try_insert(k).unwrap());
+        }
+        assert_eq!(set.len(), cap);
+        // Re-inserting an existing key at exact cap with zero headroom must succeed returning Ok(false).
+        assert!(!set.try_insert(0).unwrap());
+
+        assert!(set.remove(&0));
+        assert!(set.remove(&1));
+        assert_eq!(set.len(), cap - 2);
+        match set.try_insert(cap as u64 + 1) {
+            Ok(true) => assert!(set.contains(&(cap as u64 + 1))),
+            Err(VolasError::Memory(_)) => assert!(!set.contains(&(cap as u64 + 1))),
+            other => panic!("unexpected result on tombstone set insert: {other:?}"),
+        }
+        drop(set);
+        assert_ar7_reclaimed(&tight, exact_bytes);
     }
 }

@@ -261,7 +261,11 @@ impl LiveFrame {
             stale_by: self.stale_by,
             lead: None,
             source: initial_source,
-            window: self.window.clone(),
+            window: self
+                .window
+                .as_ref()
+                .map(|w| volas_core::budget::try_box(w.as_ref().clone(), "window state"))
+                .transpose()?,
             serving_leases: super::LedgerLeases::from_one(leases),
             column_leases: super::ColumnLeases::default(),
         };
@@ -279,7 +283,7 @@ impl LiveFrame {
             .source
             .select_in(retained_start..next.origin + next.frame.height(), &mut src_res)?;
         drop(src_res);
-        next.prune_window_declarations();
+        next.prune_window_declarations_in(budget)?;
         Ok(next)
     }
 
@@ -725,7 +729,7 @@ impl LiveFrame {
         }
         if !self.computed.is_empty() {
             self.refresh_first_computed();
-            self.prune_window_declarations();
+            self.prune_window_declarations_in(budget)?;
         }
         if let Some(first) = min_row {
             let mut src_res = budget.try_reserve(0, "source directory")?;

@@ -35,6 +35,7 @@ pub struct DataFrame {
     height: usize,
     // Declared AFTER `columns`, `names`, and `name_to_idx` so physical storage
     // frees strictly before AR7 holds and serving leases refund.
+    ar7_columns_owner_id: crate::budget::OwnerId,
     ar7_columns_hold: crate::budget::MemoryHold,
     ar7_schema_hold: Option<crate::budget::TrackedHandle<()>>,
     ar7_leases: crate::budget::LeaseBag,
@@ -78,15 +79,29 @@ impl DataFrame {
     pub fn clone_into_vec(&self, mut columns: Vec<Column>) -> Self {
         columns.clear();
         columns.extend_from_slice(&self.columns);
+        let mut ar7_leases = crate::budget::LeaseBag::empty();
+        if !self.ar7_leases.is_empty() {
+            let schema_owner = self
+                .ar7_schema_hold
+                .as_ref()
+                .map(crate::budget::TrackedHandle::owner_id)
+                .or_else(|| (self.schema_storage_bytes_ar7() > 0).then(|| self.names.owner_id()));
+            if let Some(id) = schema_owner {
+                if ar7_leases.attach_for_owner(id, &self.ar7_leases).is_err() {
+                    ar7_leases = self.ar7_leases.clone();
+                }
+            }
+        }
         Self {
             names: self.names.clone(),
             columns,
             name_to_idx: self.name_to_idx.clone(),
             index: self.index.clone(),
             height: self.height,
+            ar7_columns_owner_id: crate::budget::OwnerId::next(),
             ar7_columns_hold: crate::budget::MemoryHold::empty(),
             ar7_schema_hold: self.ar7_schema_hold.clone(),
-            ar7_leases: self.ar7_leases.clone(),
+            ar7_leases,
         }
     }
 }

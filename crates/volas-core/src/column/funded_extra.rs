@@ -446,7 +446,14 @@ impl Column {
             records.retain(|&(_, _, is_na)| !is_na);
         }
         if sort {
-            records.sort_by(|a, b| if ascending { a.1.cmp(&b.1) } else { b.1.cmp(&a.1) });
+            records.sort_unstable_by(|a, b| {
+                (if ascending {
+                    a.1.cmp(&b.1)
+                } else {
+                    b.1.cmp(&a.1)
+                })
+                .then_with(|| a.0.cmp(&b.0))
+            });
         }
         let n = records.len();
         let mut positions = match try_alloc_exact_vec::<usize>(n, &mut res, "value_counts") {
@@ -511,11 +518,12 @@ impl Column {
                 0
             }
         };
-        records.sort_by(|&(a, _, a_na), &(b, _, b_na)| {
+        records.sort_unstable_by(|&(a, _, a_na), &(b, _, b_na)| {
             let ca = category(a, a_na);
             let cb = category(b, b_na);
             ca.cmp(&cb)
                 .then_with(|| if ca == 0 { self.cmp_at(a, b) } else { Ordering::Equal })
+                .then_with(|| a.cmp(&b))
         });
         let mut positions = match try_alloc_exact_vec::<usize>(records.len(), &mut res, "mode") {
             Ok(v) => v,

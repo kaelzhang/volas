@@ -461,7 +461,11 @@ impl LiveFrame {
         self.computed.get(name).map(|m| m.directive.as_ref())
     }
 
-    pub(crate) fn set_window(&mut self, mut window: WindowState) {
+    pub(crate) fn set_window_in(
+        &mut self,
+        mut window: WindowState,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
         if window.declared().is_empty() && !self.computed.is_empty() {
             let cached: Vec<String> = self
                 .frame
@@ -470,33 +474,46 @@ impl LiveFrame {
                 .filter(|n| self.is_computed(n))
                 .cloned()
                 .collect();
-            window.set_declared(cached);
+            window.set_declared_in(cached, budget)?;
         }
-        self.window = Some(Box::new(window));
+        self.window = Some(try_box(window, "window state")?);
+        Ok(())
     }
 
-    pub(crate) fn declare_window_column(&mut self, canonical: String) {
+    pub(crate) fn declare_window_column_in(
+        &mut self,
+        canonical: String,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
         if let Some(window) = &mut self.window {
-            window.add_declared(canonical);
+            window.add_declared_in(canonical, budget)?;
         }
+        Ok(())
     }
 
-    pub(crate) fn prune_window_declarations(&mut self) {
+    pub(crate) fn prune_window_declarations_in(&mut self, budget: &MemoryBudget) -> Result<()> {
         let Some(mut window) = self.window.take() else {
-            return;
+            return Ok(());
         };
-        window.retain_declared(|name| self.is_computed(name));
+        let res = window.retain_declared_in(|name| self.is_computed(name), budget);
         self.window = Some(window);
+        res
     }
 
     /// Collect all AR7 backing-storage owner descriptors owned by this live frame.
     #[doc(hidden)]
     pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         self.frame.collect_owners(out)?;
+        if let Some(forming) = &self.forming {
+            forming.collect_owners(out)?;
+        }
         if let Some(lead) = &self.lead {
             lead.collect_owners(out)?;
         }
         self.source.collect_owners(out)?;
+        if let Some(window) = &self.window {
+            window.collect_owners(out)?;
+        }
         for (_, meta) in self.computed.iter() {
             meta.collect_owners(out)?;
         }
@@ -529,7 +546,11 @@ impl LiveFrame {
             stale_by: self.stale_by,
             lead: self.lead.clone(),
             source,
-            window: self.window.clone(),
+            window: self
+                .window
+                .as_ref()
+                .map(|w| try_box(w.as_ref().clone(), "window state"))
+                .transpose()?,
             serving_leases: LedgerLeases::default(),
             column_leases: ColumnLeases::default(),
         })

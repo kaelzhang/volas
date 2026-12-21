@@ -300,20 +300,20 @@ impl<T: Element> Buffer<T> {
                 }
                 let ledger_id = arc.ar7_hold.ledger_id();
                 Some(OwnerDescriptor {
-                    owner_id: arc.identity(),
+                    owner_id: arc.owner_id(),
                     ledger_id,
                     chargeable_bytes: bytes,
                     excluded: false,
                 })
             }
-            Owner::Foreign(owner) => Some(owner.ar7_class.descriptor(owner.identity())),
+            Owner::Foreign(owner) => Some(owner.ar7_class.descriptor(owner.owner_id())),
             Owner::Slab(slab) => {
                 let bytes = self.chargeable_bytes();
                 if bytes == 0 {
                     return None;
                 }
                 Some(OwnerDescriptor {
-                    owner_id: slab.identity(),
+                    owner_id: slab.owner_id(),
                     ledger_id: slab.ar7_hold.ledger_id(),
                     chargeable_bytes: bytes,
                     excluded: false,

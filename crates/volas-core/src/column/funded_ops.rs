@@ -54,132 +54,160 @@ impl Column {
         match op {
             UnaryOp::Abs => {
                 if matches!(self.data, ColumnValues::Bool(_)) {
-                    return Ok(self.clone());
+                    let mut out = self.clone();
+                    out.admit_on(budget, "column values")?;
+                    return Ok(out);
                 }
                 let mut res = budget.try_reserve(0, "column values")?;
-                match &self.data {
-                    ColumnValues::I64(v) => Ok(Column {
+                let mut col = match &self.data {
+                    ColumnValues::I64(v) => Column {
                         data: ColumnValues::I64(map_present_funded(v, valid, &mut res, |x| {
                             x.checked_abs().ok_or_else(|| overflow(DType::I64, "abs"))
                         })?),
                         validity: valid.clone(),
-                    }),
-                    ColumnValues::I32(v) => Ok(Column {
+                    },
+                    ColumnValues::I32(v) => Column {
                         data: ColumnValues::I32(map_present_funded(v, valid, &mut res, |x| {
                             x.checked_abs().ok_or_else(|| overflow(DType::I32, "abs"))
                         })?),
                         validity: valid.clone(),
-                    }),
+                    },
                     ColumnValues::F64(v) => Column::from_f64_buffer(
                         map_present_funded(v, valid, &mut res, |x| Ok(x.abs()))?,
                         valid.clone(),
-                    ),
+                    )?,
                     ColumnValues::F32(v) => Column::from_f32_buffer(
                         map_present_funded(v, valid, &mut res, |x| Ok(x.abs()))?,
                         valid.clone(),
-                    ),
-                    _ => Err(VolasError::DType(format!(
-                        "a numeric operation is not supported on a {} column",
-                        self.dtype()
-                    ))),
-                }
+                    )?,
+                    _ => {
+                        return Err(VolasError::DType(format!(
+                            "a numeric operation is not supported on a {} column",
+                            self.dtype()
+                        )));
+                    }
+                };
+                drop(res);
+                col.validity.admit_on(budget, "column values")?;
+                Ok(col)
             }
             UnaryOp::Neg => {
                 let mut res = budget.try_reserve(0, "column values")?;
-                match &self.data {
+                let mut col = match &self.data {
                     ColumnValues::F64(v) => Column::from_f64_buffer(
                         map_present_funded(v, valid, &mut res, |x| Ok(-x))?,
                         valid.clone(),
-                    ),
+                    )?,
                     ColumnValues::F32(v) => Column::from_f32_buffer(
                         map_present_funded(v, valid, &mut res, |x| Ok(-x))?,
                         valid.clone(),
-                    ),
-                    ColumnValues::I64(v) => Ok(Column {
+                    )?,
+                    ColumnValues::I64(v) => Column {
                         data: ColumnValues::I64(map_present_funded(v, valid, &mut res, |x| {
                             checked_negation(x.checked_neg())
                         })?),
                         validity: valid.clone(),
-                    }),
-                    ColumnValues::I32(v) => Ok(Column {
+                    },
+                    ColumnValues::I32(v) => Column {
                         data: ColumnValues::I32(map_present_funded(v, valid, &mut res, |x| {
                             checked_negation(x.checked_neg())
                         })?),
                         validity: valid.clone(),
-                    }),
-                    _ => Err(VolasError::DType(format!("cannot negate a {} column", self.dtype()))),
-                }
+                    },
+                    _ => {
+                        return Err(VolasError::DType(format!(
+                            "cannot negate a {} column",
+                            self.dtype()
+                        )));
+                    }
+                };
+                drop(res);
+                col.validity.admit_on(budget, "column values")?;
+                Ok(col)
             }
             UnaryOp::Not => {
                 let operand = self.checked_bitwise_operand()?;
                 let mut res = budget.try_reserve(0, "column values")?;
-                match operand {
+                let mut col = match operand {
                     BitwiseOperand::Bool(v) => {
                         let mut out = try_alloc_exact_vec::<bool>(v.values.len(), &mut res, "column values")?;
                         for (i, &b) in v.values.iter().enumerate() {
                             out.push(v.valid.is_valid_in_bounds(i) && !b);
                         }
-                        Ok(Column {
+                        Column {
                             data: ColumnValues::Bool(finish_vec_buffer(out, &mut res, "column values")?),
                             validity: v.valid.clone(),
-                        })
+                        }
                     }
                     BitwiseOperand::I32(v) => {
                         let mut out = try_alloc_exact_vec::<i32>(v.values.len(), &mut res, "column values")?;
                         for (i, &x) in v.values.iter().enumerate() {
                             out.push(if v.valid.is_valid_in_bounds(i) { !x } else { 0 });
                         }
-                        Ok(Column {
+                        Column {
                             data: ColumnValues::I32(finish_vec_buffer(out, &mut res, "column values")?),
                             validity: v.valid.clone(),
-                        })
+                        }
                     }
                     BitwiseOperand::I64(v) => {
                         let mut out = try_alloc_exact_vec::<i64>(v.values.len(), &mut res, "column values")?;
                         for (i, &x) in v.values.iter().enumerate() {
                             out.push(if v.valid.is_valid_in_bounds(i) { !x } else { 0 });
                         }
-                        Ok(Column {
+                        Column {
                             data: ColumnValues::I64(finish_vec_buffer(out, &mut res, "column values")?),
                             validity: v.valid.clone(),
-                        })
+                        }
                     }
-                }
+                };
+                drop(res);
+                col.validity.admit_on(budget, "column values")?;
+                Ok(col)
             }
             UnaryOp::Round { decimals } => {
                 if matches!(self.data, ColumnValues::Bool(_)) {
-                    return Ok(self.clone());
+                    let mut out = self.clone();
+                    out.admit_on(budget, "column values")?;
+                    return Ok(out);
                 }
                 let mut res = budget.try_reserve(0, "column values")?;
-                match &self.data {
+                let mut col = match &self.data {
                     ColumnValues::F64(v) => Column::from_f64_buffer(
                         map_present_funded(v, valid, &mut res, |x| {
                             decimal::round(x, decimals).ok_or_else(|| overflow(DType::F64, "round"))
                         })?,
                         valid.clone(),
-                    ),
+                    )?,
                     ColumnValues::F32(v) => Column::from_f32_buffer(
                         map_present_funded(v, valid, &mut res, |x| {
                             decimal::round(x, decimals).ok_or_else(|| overflow(DType::F32, "round"))
                         })?,
                         valid.clone(),
-                    ),
-                    ColumnValues::I64(v) => Ok(Column {
+                    )?,
+                    ColumnValues::I64(v) => Column {
                         data: ColumnValues::I64(map_present_funded(v, valid, &mut res, |x| {
                             decimal::round_i64(x, decimals).ok_or_else(|| overflow(DType::I64, "round"))
                         })?),
                         validity: valid.clone(),
-                    }),
-                    ColumnValues::I32(v) => Ok(Column {
+                    },
+                    ColumnValues::I32(v) => Column {
                         data: ColumnValues::I32(map_present_funded(v, valid, &mut res, |x| {
                             decimal::round_i64(i64::from(x), decimals)
                                 .and_then(|r| i32::try_from(r).ok())
                                 .ok_or_else(|| overflow(DType::I32, "round"))
                         })?),
                         validity: valid.clone(),
-                    }),
-                    _ => Err(VolasError::DType(format!("cannot round a {} column", self.dtype()))),
-                }
+                    },
+                    _ => {
+                        return Err(VolasError::DType(format!(
+                            "cannot round a {} column",
+                            self.dtype()
+                        )));
+                    }
+                };
+                drop(res);
+                col.validity.admit_on(budget, "column values")?;
+                Ok(col)
             }
             UnaryOp::CumSum => self.cumulatively_reduce_funded(Reduction::Sum, Default::default(), budget),
             UnaryOp::CumProd => self.cumulatively_reduce_funded(Reduction::Prod, Default::default(), budget),
@@ -206,7 +234,9 @@ impl Column {
 
     fn fill_dir_funded(&self, forward: bool, budget: &Ar7Budget) -> Result<Column> {
         if !self.has_missing() {
-            return Ok(self.clone());
+            let mut out = self.clone();
+            out.admit_on(budget, "column values")?;
+            return Ok(out);
         }
         let len = self.len();
         let mut res = budget.try_reserve(0, "column values")?;
@@ -480,7 +510,9 @@ impl Column {
         let n = self.len();
         let keep = |i: usize| self.is_valid_in_bounds(i) && mask.truth_at(i) == Some(false);
         if (0..n).all(|i| !self.is_valid_in_bounds(i) || mask.truth_at(i) == Some(false)) {
-            return Ok(self.clone());
+            let mut out = self.clone();
+            out.admit_on(budget, "selected column bytes")?;
+            return Ok(out);
         }
         let mut res = budget.try_reserve(0, "selected column bytes")?;
         macro_rules! mask_fixed {
@@ -539,7 +571,7 @@ impl Column {
         };
         let validity = &self.validity;
         let mut res = budget.try_reserve(0, "column values")?;
-        match (&self.data, output) {
+        let mut col = match (&self.data, output) {
             (ColumnValues::Bool(v), DType::Bool) => {
                 let force_true = lower.map(as_int) == Some(1);
                 let force_false = upper.map(as_int) == Some(0);
@@ -547,28 +579,28 @@ impl Column {
                 for i in 0..v.len() {
                     out.push(validity.is_valid_in_bounds(i) && !force_false && (force_true || v[i]));
                 }
-                Ok(Column {
+                Column {
                     data: ColumnValues::Bool(finish_vec_buffer(out, &mut res, "column values")?),
                     validity: validity.clone(),
-                })
+                }
             }
             (ColumnValues::I64(v), DType::I64) => {
                 let (lo, hi) = (lower.map(as_int), upper.map(as_int));
-                Ok(Column {
+                Column {
                     data: ColumnValues::I64(map_present_funded(v, validity, &mut res, |x| {
                         Ok(clip_value(x, lo, hi))
                     })?),
                     validity: validity.clone(),
-                })
+                }
             }
             (ColumnValues::I32(v), DType::I32) => {
                 let (lo, hi) = (lower.map(|b| as_int(b) as i32), upper.map(|b| as_int(b) as i32));
-                Ok(Column {
+                Column {
                     data: ColumnValues::I32(map_present_funded(v, validity, &mut res, |x| {
                         Ok(clip_value(x, lo, hi))
                     })?),
                     validity: validity.clone(),
-                })
+                }
             }
             (ColumnValues::F32(v), DType::F32) => {
                 let (lo, hi) = float_bounds()?;
@@ -576,14 +608,14 @@ impl Column {
                 Column::from_f32_buffer(
                     map_present_funded(v, validity, &mut res, |x| Ok(clip_value(x, lo, hi)))?,
                     validity.clone(),
-                )
+                )?
             }
             (ColumnValues::F64(v), _) => {
                 let (lo, hi) = float_bounds()?;
                 Column::from_f64_buffer(
                     map_present_funded(v, validity, &mut res, |x| Ok(clip_value(x, lo, hi)))?,
                     validity.clone(),
-                )
+                )?
             }
             _ => {
                 let (lo, hi) = float_bounds()?;
@@ -599,9 +631,12 @@ impl Column {
                 Column::from_f64_buffer(
                     finish_vec_buffer(out, &mut res, "column values")?,
                     validity.clone(),
-                )
+                )?
             }
-        }
+        };
+        drop(res);
+        col.validity.admit_on(budget, "column values")?;
+        Ok(col)
     }
 
     #[doc(hidden)]

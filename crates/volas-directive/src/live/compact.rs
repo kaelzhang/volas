@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use volas_core::budget::MemoryBudget;
+use volas_core::budget::{try_box, LeaseBag, MemoryBudget};
 use volas_core::{Result, SliceMode};
 
 use crate::operands::Frame;
@@ -24,11 +24,17 @@ impl LiveFrame {
             return Ok(());
         }
         let start = height - keep;
-        self.preflight_slice_and_lead(start, height, SliceMode::LiveAppend, budget)?;
         let ledger_id = budget.ledger_id();
         let _pre_leases = self.admit_on(budget, "compact source")?;
         let mut next = self.slice_rows_core(start, height, SliceMode::LiveAppend, budget)?;
-        let post_leases = next.admit_on(budget, "compact result")?;
+        let post_leases = {
+            let mut owners = Vec::new();
+            next.collect_owners(&mut owners)?;
+            if let Some(forming) = &self.forming {
+                forming.collect_owners(&mut owners)?;
+            }
+            LeaseBag::admit_owners(owners, budget, "compact result")?
+        };
         next.serving_leases
             .merge_from(&self.serving_leases, Some(ledger_id))?;
         next.serving_leases.set(ledger_id, post_leases)?;
@@ -430,7 +436,11 @@ impl LiveFrame {
             stale_by: self.stale_by,
             lead: next_lead,
             source: next_source,
-            window: self.window.clone(),
+            window: self
+                .window
+                .as_ref()
+                .map(|w| try_box(w.as_ref().clone(), "window state"))
+                .transpose()?,
             serving_leases: super::LedgerLeases::default(),
             column_leases: super::ColumnLeases::default(),
         };

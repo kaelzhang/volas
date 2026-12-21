@@ -3,15 +3,39 @@
 //! pruning (AR7 §4).
 
 use std::collections::HashMap;
-use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::refcount::{try_box, RefHandle, StateShare};
+use super::refcount::{try_box, RefHandle, StateShare, UninitRefSlot};
 use crate::{Result, VolasError};
 
 use super::ledger::{LedgerInner, MemoryBudget, MemoryHold, MemoryReservation};
+
+/// Monotonic process-unique backing owner identifier (never recycled on heap address reuse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnerId(std::num::NonZeroU64);
+
+impl OwnerId {
+    #[inline]
+    pub fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let raw = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match std::num::NonZeroU64::new(raw) {
+            Some(id) => Self(id),
+            None => std::process::abort(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        match std::num::NonZeroU64::new(raw) {
+            Some(id) => Self(id),
+            None => panic!("OwnerId::from_raw(0)"),
+        }
+    }
+}
 
 /// Ownership and charging classification for every backing storage owner (AR7 §4.1).
 #[derive(Debug, Default)]
@@ -30,7 +54,7 @@ pub enum OwnerChargeClass {
 
 impl OwnerChargeClass {
     #[inline]
-    pub fn descriptor(&self, owner_id: usize) -> OwnerDescriptor {
+    pub fn descriptor(&self, owner_id: OwnerId) -> OwnerDescriptor {
         match self {
             Self::Tracked {
                 hold,
@@ -68,7 +92,7 @@ impl OwnerChargeClass {
 /// Lightweight owner identity & charging metadata for lease acquisition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerDescriptor {
-    pub owner_id: usize,
+    pub owner_id: OwnerId,
     pub ledger_id: Option<usize>,
     pub chargeable_bytes: u64,
     pub excluded: bool,
@@ -76,7 +100,7 @@ pub struct OwnerDescriptor {
 
 impl OwnerDescriptor {
     #[inline]
-    pub fn from_hold(owner_id: usize, hold: &MemoryHold, chargeable_bytes: u64) -> Self {
+    pub fn from_hold(owner_id: OwnerId, hold: &MemoryHold, chargeable_bytes: u64) -> Self {
         Self {
             owner_id,
             ledger_id: hold.ledger_id(),
@@ -88,10 +112,10 @@ impl OwnerDescriptor {
 
 pub(super) struct LeaseNode {
     lease_id: u64,
-    owner_id: usize,
+    owner_id: OwnerId,
     refs: AtomicUsize,
     ledger: StateShare<LedgerInner>,
-    reservation: ManuallyDrop<MemoryReservation>,
+    reservation: Option<MemoryReservation>,
 }
 
 struct RegistryEntry {
@@ -108,7 +132,7 @@ unsafe impl Sync for RegistryEntry {}
 #[derive(Default)]
 pub(super) struct LeaseRegistry {
     next_lease_id: u64,
-    entries: HashMap<usize, RegistryEntry>,
+    entries: HashMap<OwnerId, RegistryEntry>,
 }
 
 /// Strong reference-counted cross-ledger serving lease (AR7 §4.2).
@@ -143,7 +167,7 @@ impl ServingLeaseHandle {
     }
 
     #[inline]
-    pub fn owner_id(&self) -> usize {
+    pub fn owner_id(&self) -> OwnerId {
         // SAFETY: `self` owns a live strong reference.
         unsafe { self.0.as_ref() }.owner_id
     }
@@ -199,8 +223,7 @@ impl Drop for ServingLeaseHandle {
                 // sole owner of `self.0`.
                 let mut boxed = unsafe { Box::from_raw(self.0.as_ptr()) };
                 // Refund BEFORE removing registry entry (AR7 §4.2).
-                // SAFETY: `reservation` is dropped exactly once here.
-                unsafe { ManuallyDrop::drop(&mut boxed.reservation) };
+                drop(boxed.reservation.take());
                 if reg
                     .entries
                     .get(&boxed.owner_id)
@@ -256,7 +279,7 @@ pub fn admit_owner_on(
             owner_id: desc.owner_id,
             refs: AtomicUsize::new(1),
             ledger: StateShare::clone(&ledger_share),
-            reservation: ManuallyDrop::new(res),
+            reservation: Some(res),
         },
         "serving lease",
     )?;
@@ -335,7 +358,7 @@ impl LeaseBag {
     ) -> Result<Self> {
         pairs.sort_unstable_by_key(|(b, d)| (b.ledger_id(), d.owner_id));
         let mut handles = Vec::new();
-        let mut last: Option<(usize, usize)> = None;
+        let mut last: Option<(usize, OwnerId)> = None;
         for (budget, desc) in pairs.iter() {
             let key = (budget.ledger_id(), desc.owner_id);
             if last == Some(key) {
@@ -356,7 +379,7 @@ impl LeaseBag {
     /// Admit one non-core `MemoryHold` onto `serving` and merge into `self` (Gap #2/#3).
     pub fn admit_hold(
         &mut self,
-        owner_id: usize,
+        owner_id: OwnerId,
         hold: &MemoryHold,
         chargeable_bytes: u64,
         serving: &MemoryBudget,
@@ -408,7 +431,7 @@ impl LeaseBag {
 
     /// Returns `true` if `self` contains at least one live lease for `owner_id`.
     #[inline]
-    pub fn has_live_owner(&self, owner_id: usize) -> bool {
+    pub fn has_live_owner(&self, owner_id: OwnerId) -> bool {
         owner_slice(self.as_slice(), owner_id)
             .iter()
             .any(ServingLeaseHandle::is_ledger_live)
@@ -416,7 +439,7 @@ impl LeaseBag {
 
     /// Returns `true` if `self` contains a live lease for `(owner_id, ledger_id)` in O(log N).
     #[inline]
-    pub fn has_live_owner_on_ledger(&self, owner_id: usize, ledger_id: usize) -> bool {
+    pub fn has_live_owner_on_ledger(&self, owner_id: OwnerId, ledger_id: usize) -> bool {
         let slice = self.as_slice();
         slice
             .binary_search_by_key(&(owner_id, ledger_id), |h| (h.owner_id(), h.ledger_id()))
@@ -424,7 +447,7 @@ impl LeaseBag {
     }
 
     /// Attach only live leases in `source` belonging to `owner_id` in O(log N).
-    pub fn attach_for_owner(&mut self, owner_id: usize, source: &Self) -> Result<()> {
+    pub fn attach_for_owner(&mut self, owner_id: OwnerId, source: &Self) -> Result<()> {
         let matching = owner_slice(source.as_slice(), owner_id);
         if !matching.iter().any(ServingLeaseHandle::is_ledger_live) {
             return Ok(());
@@ -472,7 +495,7 @@ impl LeaseBag {
     pub fn replace_for_ledger_owner(
         &mut self,
         ledger_id: usize,
-        owner_id: usize,
+        owner_id: OwnerId,
         replacement: &Self,
     ) -> Result<()> {
         let matching = owner_slice(replacement.as_slice(), owner_id);
@@ -547,7 +570,7 @@ impl LeaseBag {
 }
 
 #[inline]
-fn owner_slice(slice: &[ServingLeaseHandle], owner_id: usize) -> &[ServingLeaseHandle] {
+fn owner_slice(slice: &[ServingLeaseHandle], owner_id: OwnerId) -> &[ServingLeaseHandle] {
     let start = slice.partition_point(|h| h.owner_id() < owner_id);
     let mut end = start;
     while end < slice.len() && slice[end].owner_id() == owner_id {
@@ -609,6 +632,25 @@ fn merge_sorted_slices(
     Ok(next)
 }
 
+/// Pre-allocated, uninitialized [`TrackedHandle`] slot that can be initialized
+/// infallibly via [`Self::init`].
+pub(crate) struct TrackedSlot<T>(UninitRefSlot<T, (MemoryHold, u64)>);
+
+impl<T> TrackedSlot<T> {
+    #[inline]
+    pub(crate) fn init(
+        self,
+        value: T,
+        res: MemoryReservation,
+        chargeable_bytes: u64,
+    ) -> TrackedHandle<T> {
+        let hold = res.into_hold_infallible();
+        TrackedHandle {
+            inner: self.0.init(value, (hold, chargeable_bytes)),
+        }
+    }
+}
+
 /// Fallibly allocated, reference-counted owner wrapper for crate-owned shared
 /// state (`volas-time` / `volas-directive`), keeping `value` dropped strictly
 /// before `MemoryHold` refunds and supporting cross-ledger serving admission.
@@ -617,6 +659,9 @@ pub struct TrackedHandle<T> {
 }
 
 impl<T> TrackedHandle<T> {
+    pub(crate) fn try_alloc_slot(role: &'static str) -> Result<TrackedSlot<T>> {
+        Ok(TrackedSlot(UninitRefSlot::try_alloc(role)?))
+    }
     /// Atomically publish `value` with `res` (dropping `value` BEFORE `res` on OOM).
     pub fn try_new(
         value: T,
@@ -655,8 +700,8 @@ impl<T> TrackedHandle<T> {
     }
 
     #[inline]
-    pub fn owner_id(&self) -> usize {
-        self.inner.identity()
+    pub fn owner_id(&self) -> OwnerId {
+        self.inner.owner_id()
     }
 
     #[inline]

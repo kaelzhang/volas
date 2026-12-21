@@ -4,7 +4,8 @@
 
 use volas_compute::IndicatorOptions;
 use volas_core::budget::{
-    try_alloc_exact_vec, LeaseBag, MemoryBudget, MemoryReservation, TrackedHandle,
+    try_alloc_exact_string, try_alloc_exact_vec, LeaseBag, MemoryBudget, MemoryReservation,
+    OwnerDescriptor, TrackedHandle,
 };
 use volas_core::{Column, DataFrame, PhysicalRow, Result, VolasError};
 
@@ -15,20 +16,53 @@ use super::{
 };
 use crate::types::Ast;
 
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-struct OwnerHold(TrackedHandle<()>);
-
-impl PartialEq for OwnerHold {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
+#[inline]
+fn declared_bytes(declared: &Vec<String>) -> u64 {
+    (declared.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<String>() as u128)
+        .saturating_add(declared.iter().map(|s| s.capacity() as u128).sum::<u128>())
+        .min(u64::MAX as u128) as u64
 }
 
-impl Eq for OwnerHold {}
+fn alloc_declared_handle<'a>(
+    count: usize,
+    items: impl Iterator<Item = &'a str>,
+    budget: &MemoryBudget,
+    role: &'static str,
+) -> Result<Option<TrackedHandle<Vec<String>>>> {
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut res = budget.try_reserve(0, role)?;
+    let mut out = try_alloc_exact_vec::<String>(count, &mut res, role)?;
+    for item in items {
+        let mut owned = match try_alloc_exact_string(item.len(), &mut res, role) {
+            Ok(s) => s,
+            Err(err) => {
+                drop(out);
+                drop(res);
+                return Err(err);
+            }
+        };
+        owned.push_str(item);
+        out.push(owned);
+    }
+    let bytes = declared_bytes(&out);
+    let child = match res.carve_retained(bytes, role) {
+        Ok(c) => c,
+        Err(err) => {
+            drop(out);
+            drop(res);
+            return Err(err);
+        }
+    };
+    let handle = TrackedHandle::try_new(out, child, bytes, role)?;
+    drop(res);
+    Ok(Some(handle))
+}
 
 /// A bounded frame's retention configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct WindowState {
     /// The output window M — the logical row count once warmed.
     window: usize,
@@ -38,11 +72,21 @@ pub(crate) struct WindowState {
     capacity: usize,
     /// The physical row count that triggers a drop: twice the capacity.
     bound: usize,
-    /// The columns the frame keeps by declaration (canonical names).
-    declared: Vec<String>,
-    /// Retained allocation owner for `declared` when restored under a budget.
-    declared_owner: Option<OwnerHold>,
+    /// The columns the frame keeps by declaration (canonical names), shared O(1) on clone.
+    declared: Option<TrackedHandle<Vec<String>>>,
 }
+
+impl PartialEq for WindowState {
+    fn eq(&self, other: &Self) -> bool {
+        self.window == other.window
+            && self.lookback == other.lookback
+            && self.capacity == other.capacity
+            && self.bound == other.bound
+            && self.declared() == other.declared()
+    }
+}
+
+impl Eq for WindowState {}
 
 impl WindowState {
     /// Construct the retention of a `window`-row frame with a `lookback`-row margin.
@@ -61,8 +105,7 @@ impl WindowState {
             lookback,
             capacity,
             bound,
-            declared: Vec::new(),
-            declared_owner: None,
+            declared: None,
         })
     }
 
@@ -77,7 +120,14 @@ impl WindowState {
     #[allow(dead_code)]
     pub fn restored(window: usize, lookback: usize, declared: Vec<String>) -> Result<Self> {
         let mut state = Self::new(window, lookback)?;
-        state.declared = declared;
+        if !declared.is_empty() {
+            let bytes = declared_bytes(&declared);
+            state.declared = Some(TrackedHandle::try_new_untracked(
+                declared,
+                bytes,
+                "window declarations",
+            )?);
+        }
         Ok(state)
     }
 
@@ -88,10 +138,7 @@ impl WindowState {
         declared: Vec<String>,
         res: &mut MemoryReservation,
     ) -> Result<Self> {
-        let bytes = (declared.capacity() as u128)
-            .saturating_mul(std::mem::size_of::<String>() as u128)
-            .saturating_add(declared.iter().map(|s| s.capacity() as u128).sum::<u128>())
-            .min(u64::MAX as u128) as u64;
+        let bytes = declared_bytes(&declared);
         let mut state = match Self::new(window, lookback) {
             Ok(s) => s,
             Err(err) => {
@@ -100,26 +147,25 @@ impl WindowState {
                 return Err(err);
             }
         };
-        let declared_owner = if bytes > 0 {
-            let child = match res.carve_retained(bytes, "decoded window declarations") {
-                Ok(c) => c,
-                Err(err) => {
-                    drop(declared);
-                    res.shrink(bytes);
-                    return Err(err);
-                }
-            };
-            Some(OwnerHold(TrackedHandle::try_new(
-                (),
-                child,
-                bytes,
-                "decoded window declarations",
-            )?))
-        } else {
-            None
+        if declared.is_empty() {
+            drop(declared);
+            res.shrink(bytes);
+            return Ok(state);
+        }
+        let child = match res.carve_retained(bytes, "decoded window declarations") {
+            Ok(c) => c,
+            Err(err) => {
+                drop(declared);
+                res.shrink(bytes);
+                return Err(err);
+            }
         };
-        state.declared = declared;
-        state.declared_owner = declared_owner;
+        state.declared = Some(TrackedHandle::try_new(
+            declared,
+            child,
+            bytes,
+            "decoded window declarations",
+        )?);
         Ok(state)
     }
 
@@ -191,24 +237,122 @@ impl WindowState {
 
     /// The columns the frame keeps by declaration (canonical names).
     pub fn declared(&self) -> &[String] {
-        &self.declared
+        self.declared.as_deref().map_or(&[], Vec::as_slice)
     }
 
-    /// Mutable access to declared columns during construction.
-    pub(crate) fn set_declared(&mut self, declared: Vec<String>) {
-        self.declared = declared;
-    }
-
-    /// Record a canonical column name in the window's declared list if absent.
-    pub(crate) fn add_declared(&mut self, name: String) {
-        if !self.declared.contains(&name) {
-            self.declared.push(name);
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        if let Some(handle) = &self.declared {
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "window owner descriptors"))?;
+            out.push(handle.descriptor());
         }
+        Ok(())
     }
 
-    /// Retain only declared columns that satisfy `keep`.
-    pub(crate) fn retain_declared(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.declared.retain(|name| keep(name.as_str()));
+    /// Replace declared columns under `budget`.
+    pub(crate) fn set_declared_in(
+        &mut self,
+        declared: Vec<String>,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        self.declared = alloc_declared_handle(
+            declared.len(),
+            declared.iter().map(String::as_str),
+            budget,
+            "window declarations",
+        )?;
+        Ok(())
+    }
+
+    /// Record a canonical column name in the window's declared list if absent, funded on `budget`.
+    pub(crate) fn add_declared_in(
+        &mut self,
+        name: String,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        let current = self.declared();
+        if current.iter().any(|existing| existing == &name) {
+            return Ok(());
+        }
+        self.declared = alloc_declared_handle(
+            current.len() + 1,
+            current
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(name.as_str())),
+            budget,
+            "window declarations",
+        )?;
+        Ok(())
+    }
+
+    /// Retain only declared columns that satisfy `keep`, reallocating under `budget` if any drop.
+    pub(crate) fn retain_declared_in(
+        &mut self,
+        mut keep: impl FnMut(&str) -> bool,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        let current = self.declared();
+        if current.is_empty() {
+            return Ok(());
+        }
+        if current.len() <= 64 {
+            let mut mask = 0u64;
+            let mut kept = 0usize;
+            for (idx, name) in current.iter().enumerate() {
+                if keep(name.as_str()) {
+                    mask |= 1u64 << idx;
+                    kept += 1;
+                }
+            }
+            if kept == current.len() {
+                return Ok(());
+            }
+            if kept == 0 {
+                self.declared = None;
+                return Ok(());
+            }
+            self.declared = alloc_declared_handle(
+                kept,
+                current
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| (mask >> idx) & 1 == 1)
+                    .map(|(_, name)| name.as_str()),
+                budget,
+                "window declarations",
+            )?;
+            return Ok(());
+        }
+        let mut res = budget.try_reserve(0, "window declarations")?;
+        let mut kept_indices =
+            try_alloc_exact_vec::<usize>(current.len(), &mut res, "window declarations")?;
+        for (idx, name) in current.iter().enumerate() {
+            if keep(name.as_str()) {
+                kept_indices.push(idx);
+            }
+        }
+        if kept_indices.len() == current.len() {
+            drop(kept_indices);
+            drop(res);
+            return Ok(());
+        }
+        if kept_indices.is_empty() {
+            drop(kept_indices);
+            drop(res);
+            self.declared = None;
+            return Ok(());
+        }
+        let next = alloc_declared_handle(
+            kept_indices.len(),
+            kept_indices.iter().map(|&idx| current[idx].as_str()),
+            budget,
+            "window declarations",
+        );
+        drop(kept_indices);
+        drop(res);
+        self.declared = next?;
+        Ok(())
     }
 
     /// The output window M — the logical row count once warmed.
@@ -276,7 +420,7 @@ impl WindowState {
             }
         }
         let mut seen = volas_core::SeededHashSet::default();
-        for name in &self.declared {
+        for name in self.declared() {
             if !is_computed(name) {
                 return Err(refuse(format!("it declares '{name}', which is no cached column")));
             }
@@ -480,7 +624,7 @@ impl LiveFrame {
             } else {
                 self.install_computed_funded(canonical, node.clone(), options, budget)?;
             }
-            self.declare_window_column(canonical.clone());
+            self.declare_window_column_in(canonical.clone(), budget)?;
         }
         drop(nodes);
         drop(res);
@@ -543,7 +687,7 @@ impl LiveFrame {
             }
         }
         drop(res);
-        candidate.set_window(state);
+        candidate.set_window_in(state, budget)?;
         let _ = tx.publish();
         Ok(())
     }
@@ -721,7 +865,8 @@ mod tests {
     #[test]
     fn check_bound_admission_enforces_history_classes() {
         let mut live = sample_live(12);
-        live.set_window(WindowState::new(4, 5).unwrap());
+        live.set_window_in(WindowState::new(4, 5).unwrap(), &MemoryBudget::tracked())
+            .unwrap();
 
         let within = bind_ast(&live, "mom:5");
         assert!(live.check_bound_admission(&within, "mom:5").is_ok());

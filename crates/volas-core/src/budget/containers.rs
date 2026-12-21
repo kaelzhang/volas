@@ -440,9 +440,10 @@ impl<K: Eq + Hash, V> ReservationHashMap<K, V> {
     }
 
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>> {
-        if self.inner.len() == self.inner.capacity() {
-            self.try_reserve(1)?;
+        if let Some(slot) = self.inner.get_mut(&key) {
+            return Ok(Some(std::mem::replace(slot, value)));
         }
+        self.try_reserve(1)?;
         Ok(self.inner.insert(key, value))
     }
 
@@ -530,6 +531,11 @@ impl<T> ReservationHashSet<T> {
     }
 
     #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[inline]
     pub fn logical_bytes(&self) -> u64 {
         self.alloc.logical_bytes()
     }
@@ -548,10 +554,16 @@ impl<T: Eq + Hash> ReservationHashSet<T> {
     }
 
     pub fn try_insert(&mut self, value: T) -> Result<bool> {
-        if self.inner.len() == self.inner.capacity() {
-            self.try_reserve(1)?;
+        if self.inner.contains(&value) {
+            return Ok(false);
         }
+        self.try_reserve(1)?;
         Ok(self.inner.insert(value))
+    }
+
+    #[inline]
+    pub fn remove<Q: ?Sized + Hash + Equivalent<T>>(&mut self, value: &Q) -> bool {
+        self.inner.remove(value)
     }
 
     #[inline]

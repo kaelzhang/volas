@@ -116,14 +116,14 @@ pub(crate) fn column_from_arrow_obj(
     obj: &Bound<'_, PyAny>,
     options: ImportOptions,
 ) -> PyResult<Column> {
+    let budget = match options.max_bytes {
+        Some(cap) => MemoryBudget::try_with_cap(cap).map_err(pyerr)?,
+        None => MemoryBudget::try_tracked().map_err(pyerr)?,
+    };
     if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
-        let input = arrow_input(&method)?;
+        let input = arrow_input_in(&method, &budget)?;
         return obj.py().detach(|| input.into_column(options)).map_err(pyerr);
     }
-    let budget = match options.max_bytes {
-        Some(cap) => MemoryBudget::with_cap(cap),
-        None => MemoryBudget::tracked(),
-    };
     let data_options = BudgetImportOptions { copy: options.copy, nan_to_na: options.nan_to_na };
     let (import, empty) = column_import_with_cap(obj, data_options, &budget, true, true)?;
     let column = match empty {
@@ -171,7 +171,7 @@ fn column_import_with_cap(
 ) -> PyResult<(ArrowColumnImport, Option<DType>)> {
     if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
         let mut import = ArrowColumnImport::new_funded(options, budget);
-        let input = arrow_input(&method)?;
+        let input = arrow_input_in(&method, budget)?;
         if !require_pyarrow_chunked && input.rows() != obj.len()? {
             return Err(crate::errors::val_err("Arrow array length differs from its capsule"));
         }
@@ -197,7 +197,7 @@ fn column_import_with_cap(
     let mut rows = 0usize;
     for i in 0..count {
         let chunk = obj.call_method1("chunk", (i,))?;
-        let input = arrow_input(&chunk.getattr("__arrow_c_array__")?)?;
+        let input = arrow_input_in(&chunk.getattr("__arrow_c_array__")?, budget)?;
         rows = rows.checked_add(input.rows()).ok_or_else(|| {
             pyerr(volas_core::budget::capacity_overflow("Arrow chunk row count"))
         })?;
@@ -249,16 +249,20 @@ fn with_arrow_schema<T>(
 }
 
 /// The Arrow array the `__arrow_c_array__` method `method` exports, taken out of its
-/// capsules and validated while holding the GIL, nothing of it materialized yet.
-pub(crate) fn arrow_input(method: &Bound<'_, PyAny>) -> PyResult<ArrowInput> {
+/// capsules and validated under `budget` while holding the GIL, nothing of it
+/// materialized yet.
+pub(crate) fn arrow_input_in(
+    method: &Bound<'_, PyAny>,
+    budget: &MemoryBudget,
+) -> PyResult<ArrowInput> {
     let pair = method.call0()?;
     let (schema_cap, array_cap) = pair.extract::<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)>()?;
     let schema_ptr = capsule_pointer(&schema_cap, SCHEMA_NAME)?;
     let array_ptr = capsule_pointer(&array_cap, ARRAY_NAME)?;
     // SAFETY: `schema_cap` and `array_cap` are valid named C-Data capsules alive
-    // across this call while the GIL serializes capsule access; `from_c_capsules`
+    // across this call while the GIL serializes capsule access; `from_c_capsules_in`
     // moves the array out and marks `array_cap` released before returning.
-    let imported = unsafe { ArrowInput::from_c_capsules(array_ptr, schema_ptr) }
+    let imported = unsafe { ArrowInput::from_c_capsules_in(array_ptr, schema_ptr, budget) }
         .map_err(pyerr)?;
     drop((schema_cap, array_cap));
     Ok(imported)

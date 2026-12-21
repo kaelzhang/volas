@@ -54,28 +54,29 @@ fn dtype_buffer_bytes(dtype: DType, rows: usize) -> u128 {
 fn unary_exact_bounds(col: &Column, op: UnaryOp) -> (u64, u64) {
     let rows = col.len();
     let dtype = col.dtype();
+    let val = if col.has_missing() { validity_bytes(rows) } else { 0 };
     let (floor, peak) = match op {
         UnaryOp::Abs => {
-            if dtype == DType::Bool || !dtype.is_numeric() { (0, 0) } else { let b = dtype_buffer_bytes(dtype, rows); (b, b) }
+            if dtype == DType::Bool || !dtype.is_numeric() { (0, 0) } else { let b = dtype_buffer_bytes(dtype, rows); (b, b + val) }
         }
         UnaryOp::Neg => {
             if matches!(dtype, DType::F64 | DType::F32 | DType::I64 | DType::I32) {
-                let b = dtype_buffer_bytes(dtype, rows); (b, b)
+                let b = dtype_buffer_bytes(dtype, rows); (b, b + val)
             } else { (0, 0) }
         }
         UnaryOp::Not => {
             if matches!(dtype, DType::Bool | DType::I32 | DType::I64) {
-                let b = dtype_buffer_bytes(dtype, rows); (b, b)
+                let b = dtype_buffer_bytes(dtype, rows); (b, b + val)
             } else { (0, 0) }
         }
         UnaryOp::Round { .. } => {
-            if !dtype.is_numeric() || dtype == DType::Bool { (0, 0) } else { let b = dtype_buffer_bytes(dtype, rows); (b, b) }
+            if !dtype.is_numeric() || dtype == DType::Bool { (0, 0) } else { let b = dtype_buffer_bytes(dtype, rows); (b, b + val) }
         }
         UnaryOp::Clip { lower, upper } => {
             let lower_clean = lower.filter(|b| !matches!(b, ClipBound::Float(x) if x.is_nan()));
             let upper_clean = upper.filter(|b| !matches!(b, ClipBound::Float(x) if x.is_nan()));
             match ClipBound::output_dtype(dtype, lower_clean, upper_clean) {
-                Some(out) => { let b = dtype_buffer_bytes(out, rows); (b, b) }
+                Some(out) => { let b = dtype_buffer_bytes(out, rows); (b, b + val) }
                 None => (0, 0),
             }
         }
@@ -154,6 +155,10 @@ fn within_plan(peak: u64, live: usize) -> bool {
 /// with zero leaked debit one byte under `peak`, and admitted at `peak` with live
 /// peak within [`within_plan`].
 fn check_bounds(name: &str, floor: u64, peak: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
+    check_bounds_leased(name, floor, peak, 0, run);
+}
+
+fn check_bounds_leased(name: &str, floor: u64, peak: u64, leased: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
     let short_floor = MemoryBudget::with_cap_and_quantum(floor - 1, 1);
     let (refused, _, bytes) = measure(|| run(&short_floor));
     assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.message.contains("memory budget")),
@@ -168,7 +173,8 @@ fn check_bounds(name: &str, floor: u64, peak: u64, run: impl Fn(&MemoryBudget) -
     let exact = MemoryBudget::with_cap_and_quantum(peak, 1);
     let (out, live) = measure_peak(|| run(&exact));
     assert_eq!(out.unwrap_or_else(|e| panic!("{name}: {e}")).len(), ROWS, "{name}");
-    assert!(within_plan(peak, live), "{name}: planned {peak} bytes, live peak {live} ({:.4})", live as f64 / peak as f64);
+    let alloc_peak = peak.saturating_sub(leased);
+    assert!(within_plan(alloc_peak, live), "{name}: planned {alloc_peak} bytes (budget {peak}, leased {leased}), live peak {live} ({:.4})", live as f64 / alloc_peak as f64);
 }
 
 fn check(name: &str, peak: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
@@ -208,8 +214,12 @@ fn every_kind() -> Vec<(&'static str, Column)> {
 /// Check `run` against its plan when it succeeds on the host; one that raises
 /// must stay inside its plan (an unsupported dtype plans and allocates nothing).
 fn check_or_refused(name: &str, floor: u64, peak: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
+    check_or_refused_leased(name, floor, peak, 0, run);
+}
+
+fn check_or_refused_leased(name: &str, floor: u64, peak: u64, leased: u64, run: impl Fn(&MemoryBudget) -> volas_core::Result<Column>) {
     match run(&MemoryBudget::tracked()) {
-        Ok(_) if peak > 0 => check_bounds(name, floor, peak, run),
+        Ok(_) if peak > 0 => check_bounds_leased(name, floor, peak, leased, run),
         Ok(out) => assert!(out.len() == ROWS, "{name}: a zero plan produced {} rows", out.len()),
         // A value error (a NaN cast to int, an overflow) is found inside the
         // admitted plan, never past it.
@@ -692,7 +702,14 @@ fn unary_operations_admit_their_plan_on_every_storage_kind() {
                     assert_eq!(out.len(), ROWS, "{kind} {op:?}");
                 }
             } else {
-                check_or_refused(&format!("{kind} {op:?}"), floor, peak, |budget| col.unary_funded(op, budget));
+                let leased = if col.has_missing()
+                    && matches!(op, UnaryOp::Abs | UnaryOp::Neg | UnaryOp::Not | UnaryOp::Round { .. } | UnaryOp::Clip { .. })
+                {
+                    validity_bytes(col.len()) as u64
+                } else {
+                    0
+                };
+                check_or_refused_leased(&format!("{kind} {op:?}"), floor, peak, leased, |budget| col.unary_funded(op, budget));
             }
         }
     }

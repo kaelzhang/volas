@@ -198,14 +198,18 @@ impl Column {
     pub fn astype_funded(&self, target: CastTarget<'_>, budget: &Ar7Budget) -> Result<Column> {
         target.check(self.dtype())?;
         if self.dtype() == target.dtype() {
-            return Ok(self.clone());
+            let mut out = self.clone();
+            out.admit_on(budget, target.role())?;
+            return Ok(out);
         }
-        // M14: zero-copy Datetime -> I64 keeping values+validity owners & leases with 0 debit & 0 scan.
+        // M14: zero-copy Datetime -> I64 keeping values+validity owners & leases with 0 debit on same ledger.
         if matches!((self.dtype(), target), (DType::Datetime, CastTarget::DType(DType::I64))) {
             let ColumnValues::Datetime(values) = &self.data else {
                 unreachable!("checked datetime");
             };
-            return Column::from_i64_buffer(values.clone(), self.validity.clone());
+            let mut out = Column::from_i64_buffer(values.clone(), self.validity.clone())?;
+            out.admit_on(budget, target.role())?;
+            return Ok(out);
         }
         let mut res = budget.try_reserve(0, target.role())?;
         self.astype_on_reservation(target, &mut res)
@@ -234,13 +238,21 @@ impl Column {
         let dtype = self.dtype();
         target.check(dtype)?;
         if dtype == target.dtype() {
-            return Ok(self.clone());
+            let mut out = self.clone();
+            if let Some(budget) = res.budget() {
+                out.admit_on(&budget, target.role())?;
+            }
+            return Ok(out);
         }
         if matches!((dtype, target), (DType::Datetime, CastTarget::DType(DType::I64))) {
             let ColumnValues::Datetime(values) = &self.data else {
                 unreachable!("checked datetime");
             };
-            return Column::from_i64_buffer(values.clone(), self.validity.clone());
+            let mut out = Column::from_i64_buffer(values.clone(), self.validity.clone())?;
+            if let Some(budget) = res.budget() {
+                out.admit_on(&budget, target.role())?;
+            }
+            return Ok(out);
         }
         if can_cast_fixed_numeric(dtype, target.dtype()) {
             return self.cast_fixed_numeric_on_res(target.dtype(), res);
@@ -265,7 +277,9 @@ impl Column {
             )));
         }
         if self.dtype() == target {
-            return Ok(self.clone());
+            let mut out = self.clone();
+            out.admit_on(budget, "cast values")?;
+            return Ok(out);
         }
         self.astype_funded(CastTarget::DType(target), budget)
     }
@@ -282,7 +296,11 @@ impl Column {
             )));
         }
         if self.dtype() == target {
-            return Ok(self.clone());
+            let mut out = self.clone();
+            if let Some(budget) = res.budget() {
+                out.admit_on(&budget, "cast values")?;
+            }
+            return Ok(out);
         }
         self.astype_on_reservation(CastTarget::DType(target), res)
     }

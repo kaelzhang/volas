@@ -220,6 +220,9 @@ impl ComputedMeta {
         if let Some(state) = &self.state_before_last {
             state.collect_owners(out)?;
         }
+        if let Some(state) = &self.spare_state {
+            state.collect_owners(out)?;
+        }
         if let Some(cp) = &self.checkpoint {
             out.try_reserve(1)
                 .map_err(|_| VolasError::allocator_failure(1, "computed owner descriptors"))?;

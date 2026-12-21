@@ -102,13 +102,13 @@ fn float_cast_preallocates_the_output_without_a_validity_mask() {
 
 #[test]
 fn dense_fills_reuse_storage_and_leave_nan_fact_to_the_explicit_query() {
-    let (ledger_calls, _) = allocation::measure_ledger();
     for dtype in [DType::F64, DType::F32] {
         for forward in [None, Some(true), Some(false)] {
-            let c = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+            let mut c = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             assert_eq!(c.known_has_nan(), None);
             let fill = Column::f64(vec![2.0]);
             let budget = volas_core::MemoryBudget::tracked();
+            c.admit_on(&budget, "dense input").unwrap();
             let (out, calls, _) = measure(|| match forward {
                 None => {
                     use volas_core::column::selection::{Keep, Replacement, Selection};
@@ -117,15 +117,13 @@ fn dense_fills_reuse_storage_and_leave_nan_fact_to_the_explicit_query() {
                         .execute(&budget)
                         .unwrap()
                 },
-                Some(dir) => c.fill_dir(dir).unwrap(),
+                Some(dir) => c.unary_funded(volas_core::UnaryOp::FillDir { forward: dir }, &budget).unwrap(),
             });
             assert_eq!(c.known_has_nan(), None);
             assert!(!c.has_nan());
             assert_eq!(c.known_has_nan(), Some(false));
             assert!(out.equals(&c));
-            // M15/M19: unbudgeted `fill_dir` allocates exactly 1 tracked ledger; external-budget selection allocates 0.
-            let expected_calls = if forward.is_some() { ledger_calls } else { 0 };
-            assert_eq!(calls, expected_calls);
+            assert_eq!(calls, 0);
         }
     }
 }

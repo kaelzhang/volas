@@ -226,19 +226,20 @@ impl LiveFrame {
         self.verify_checkpoints(&anchors, &binding_key, options, since, end_abs)?;
 
         let pos = self.frame.require_column_pos(name)?;
-        let tail_leases = admit_column_leases(&tail, budget, "cache advance column")?;
         let mut res = budget.try_reserve(0, "cache advance join")?;
         let existing = &self.frame.columns()[pos];
         let next_col = if from == 0 && end_rel == height {
             tail
         } else if end_rel == height {
-            Column::join_segments_funded(
+            let joined = Column::join_segments_funded(
                 &[(existing, 0, from), (&tail, 0, tail.len())],
                 0,
                 &mut res,
-            )?
+            )?;
+            drop(tail);
+            joined
         } else {
-            Column::join_segments_funded(
+            let joined = Column::join_segments_funded(
                 &[
                     (existing, 0, from),
                     (&tail, 0, tail.len()),
@@ -246,8 +247,11 @@ impl LiveFrame {
                 ],
                 0,
                 &mut res,
-            )?
+            )?;
+            drop(tail);
+            joined
         };
+        let next_leases = admit_column_leases(&next_col, budget, "cache advance column")?;
         let meta = self.computed.get_mut(name).expect("checked above");
         if replace_anchors {
             meta.anchors = Anchors::from_checkpoints(anchors, &mut res)?;
@@ -264,7 +268,7 @@ impl LiveFrame {
         }
         meta.lost = None;
         meta.note_written(&self.frame.columns()[pos], self.origin, from, end_rel);
-        self.column_leases.set(name, tail_leases);
+        self.column_leases.set(name, next_leases);
         Ok(true)
     }
 
@@ -413,5 +417,71 @@ impl LiveFrame {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volas_core::DataFrame;
+
+    #[test]
+    fn stage_advance_partial_tail_admits_next_col_not_dropped_tail() {
+        let mut origin = MemoryBudget::tracked_with_quantum(1);
+        let init = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0])],
+            None,
+        )
+        .unwrap();
+        let mut live = LiveFrame::new_in_budget(init, &mut origin).unwrap();
+        let ast = (*crate::parse("ma:2@close").unwrap()).clone();
+        live.install_computed("ma:2@close", ast, IndicatorOptions::default(), &mut origin)
+            .unwrap();
+        let more = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64(vec![5.0, 6.0, 7.0, 8.0])],
+            None,
+        )
+        .unwrap();
+        live.append_rows(&more, &mut origin).unwrap();
+
+        // Untracked tail (foreign to `serving`) with `from > 0`: `stage_advance`
+        // joins into a new `next_col` on `serving` and drops `tail`, so `serving`
+        // must NOT retain a dead serving lease for the dropped `tail`.
+        let serving = MemoryBudget::tracked_with_quantum(1);
+        let binding_key = Arc::<str>::from(live.computed_binding_key("ma:2@close").unwrap());
+        let tail = Column::f64(vec![4.5, 5.5, 6.5, 7.5]);
+        let tail_bytes = (tail.len() * std::mem::size_of::<f64>()) as u64;
+        let advance = CacheAdvance {
+            from: 4,
+            tail,
+            binding_key,
+            since: 0,
+            state: None,
+            state_before_last: None,
+            anchors: Vec::new(),
+            pending: None,
+            replace_anchors: false,
+        };
+        assert!(live
+            .stage_advance("ma:2@close", advance, &serving)
+            .unwrap());
+
+        let mut next_owners = Vec::new();
+        live.frame()
+            .column("ma:2@close")
+            .unwrap()
+            .collect_owners(&mut next_owners)
+            .unwrap();
+        let next_col_bytes: u64 = next_owners.iter().map(|d| d.chargeable_bytes).sum();
+        assert_eq!(
+            serving.report().reserved_bytes,
+            next_col_bytes,
+            "dropped tail ({tail_bytes} B) leaked a dead serving lease on stage_advance"
+        );
+        drop(live);
+        assert_eq!(serving.report().reserved_bytes, 0);
+        assert_eq!(origin.report().reserved_bytes, 0);
     }
 }

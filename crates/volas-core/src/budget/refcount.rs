@@ -8,6 +8,7 @@ use std::sync::atomic::{fence, AtomicUsize, Ordering};
 
 use crate::Result;
 
+use super::lease::OwnerId;
 use super::reservation_error;
 
 #[doc(hidden)]
@@ -38,6 +39,7 @@ fn try_box_with<T>(value: impl FnOnce() -> T, role: &'static str) -> Result<Box<
 #[derive(Debug)]
 pub(super) struct RefBlock<T, C> {
     refs: AtomicUsize,
+    owner_id: OwnerId,
     value: T,
     meta: C,
 }
@@ -80,6 +82,7 @@ impl<T, C> RefSlot<T, C> {
         unsafe {
             ptr.as_ptr().write(RefBlock {
                 refs: AtomicUsize::new(1),
+                owner_id: OwnerId::next(),
                 value,
                 meta,
             });
@@ -96,6 +99,50 @@ impl<T, C> Drop for RefSlot<T, C> {
         unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
         // SAFETY: `meta` has not been taken because `init` forgets `self`.
         unsafe { ManuallyDrop::drop(&mut self.meta) };
+    }
+}
+
+/// Pre-allocated, uninitialized [`RefBlock`] slot whose `value` and `meta` are
+/// supplied later via infallible [`Self::init`]. Dropping before `init` frees
+/// the raw allocation without dropping any uninitialized payload.
+pub(crate) struct UninitRefSlot<T, C>(NonNull<RefBlock<T, C>>);
+
+// SAFETY: `UninitRefSlot` exclusively owns the uninitialized allocation.
+unsafe impl<T: Send, C: Send> Send for UninitRefSlot<T, C> {}
+
+impl<T, C> UninitRefSlot<T, C> {
+    pub(crate) fn try_alloc(role: &'static str) -> Result<Self> {
+        let layout = Layout::new::<RefBlock<T, C>>();
+        debug_assert!(layout.size() > 0, "RefBlock always contains AtomicUsize");
+        // SAFETY: `layout` has non-zero size (`AtomicUsize`).
+        let raw = unsafe { alloc(layout) }.cast::<RefBlock<T, C>>();
+        let ptr = NonNull::new(raw).ok_or_else(|| reservation_error(1, role))?;
+        Ok(Self(ptr))
+    }
+
+    #[inline]
+    pub(crate) fn init(self, value: T, meta: C) -> RefHandle<T, C> {
+        let ptr = self.0;
+        std::mem::forget(self);
+        // SAFETY: `ptr` was allocated with `Layout::new::<RefBlock<T, C>>()`
+        // and is uniquely owned.
+        unsafe {
+            ptr.as_ptr().write(RefBlock {
+                refs: AtomicUsize::new(1),
+                owner_id: OwnerId::next(),
+                value,
+                meta,
+            });
+        }
+        RefHandle(ptr)
+    }
+}
+
+impl<T, C> Drop for UninitRefSlot<T, C> {
+    fn drop(&mut self) {
+        let layout = Layout::new::<RefBlock<T, C>>();
+        // SAFETY: `self.0` was allocated with `layout` and never initialized.
+        unsafe { dealloc(self.0.as_ptr().cast::<u8>(), layout) };
     }
 }
 
@@ -120,6 +167,7 @@ impl<T, C> RefHandle<T, C> {
         let boxed = try_box(
             RefBlock {
                 refs: AtomicUsize::new(1),
+                owner_id: OwnerId::next(),
                 value,
                 meta,
             },
@@ -131,6 +179,7 @@ impl<T, C> RefHandle<T, C> {
     pub(crate) fn new_infallible(value: T, meta: C) -> Self {
         let boxed = Box::new(RefBlock {
             refs: AtomicUsize::new(1),
+            owner_id: OwnerId::next(),
             value,
             meta,
         });
@@ -189,6 +238,12 @@ impl<T, C> RefHandle<T, C> {
     #[doc(hidden)]
     pub fn identity(&self) -> usize {
         self.0.as_ptr().addr()
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn owner_id(&self) -> OwnerId {
+        self.block().owner_id
     }
 
     #[inline]
@@ -284,6 +339,12 @@ impl<T> StateShare<T> {
     #[inline]
     pub fn identity(&self) -> usize {
         self.0.identity()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn owner_id(&self) -> OwnerId {
+        self.0.owner_id()
     }
 }
 
