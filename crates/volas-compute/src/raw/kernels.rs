@@ -13,6 +13,7 @@
 
 use crate::raw::smoothing;
 use std::num::NonZeroUsize;
+use volas_core::budget::MemoryReservation;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
@@ -134,9 +135,10 @@ fn seed_mean_wide(data: &[f64], last: usize, period: usize) -> f64 {
 fn sma_seeded_in(
     data: &[f64],
     period: usize,
-    step: Seeded, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    step: Seeded,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, data.len(), f64::NAN, "sma seeded")?;
     if period == 0 {
         return Ok(out);
     }
@@ -194,9 +196,10 @@ pub(crate) fn ema_step(period: usize) -> Seeded {
 pub(crate) fn ema_diff_seeded_admitted(
     data: &[f64],
     fast: usize,
-    slow: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    let mut out = crate::buf::alloc_filled(workspace, data.len(), f64::NAN)?;
+    slow: usize,
+    res: &mut MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    let mut out = crate::buf::alloc_filled(res, data.len(), f64::NAN, "ema diff")?;
     ema_diff_into::<false>(data, fast, slow, out.as_mut_slice());
     // an overflow stays in an EMA for good: the last difference tells it
     if !out.as_slice().last().is_none_or(|v| v.is_finite()) {
@@ -273,9 +276,10 @@ fn ema_diff_into<const TESTED: bool>(data: &[f64], fast: usize, slow: usize, out
 #[inline]
 pub(crate) fn ema_seeded_in(
     data: &[f64],
-    period: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    period: usize,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    sma_seeded_in(data, period, ema_step(period), workspace)
+    sma_seeded_in(data, period, ema_step(period), res)
 }
 
 /// Traverse the SMA-seeded stages once, passing each stage's current value to
@@ -472,11 +476,12 @@ pub fn ema_cascade_step<const S: usize>(e: &mut [f64; S], x: f64, period: NonZer
 /// (TRIX).
 pub(crate) fn ema_cascade_in<const S: usize>(
     data: &[f64],
-    period: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    period: usize,
+    res: &mut MemoryReservation,
     _resident: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "ema cascade")?;
     let k = smoothing::ema_k(period);
     let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
     let Some((lookback, mut e)) = cascade_warmup_f64::<S>(data, period, false, step) else {
@@ -494,11 +499,12 @@ pub(crate) fn ema_cascade_in<const S: usize>(
 pub(crate) fn ewma_with_init_in(
     data: &[f64],
     period: usize,
-    init: f64, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    init: f64,
+    res: &mut MemoryReservation,
     _resident: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let (mut result, _result_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut result = crate::buf::alloc_filled(res, n, f64::NAN, "ewma")?;
     if data.is_empty() || period == 0 {
         return Ok(result); // a zero period has no weight
     }
@@ -551,9 +557,8 @@ mod tests {
     #[test]
     fn ema_cascade_final_declines_on_degenerate_shape() {
         let data: Vec<f64> = (0..40).map(|i| 100.0 + i as f64).collect();
-        let mut _ws_budget = volas_core::MemoryBudget::tracked();
-        let mut _ws_scope = _ws_budget.scope();
-        let mut ws = _ws_scope.sink("indicator codec test");
+        let _ws_budget = volas_core::budget::MemoryBudget::tracked();
+        let mut ws = _ws_budget.try_reserve(0, "indicator codec test").unwrap();
         // S == 0 -> the cascade has no stages.
         assert!(ema_cascade_in::<0>(&data, 12, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
         // period == 0 -> the smoothing factor is undefined.
@@ -606,9 +611,8 @@ mod tests {
         let opt = prop_options();
         let empty = Vec::<f64>::new();
         assert_eq!(sma_prod(&empty, 3, 0).len(), 0);
-        let mut _ws_budget = volas_core::MemoryBudget::tracked();
-        let mut _ws_scope = _ws_budget.scope();
-        let mut ws = _ws_scope.sink("indicator codec test");
+        let _ws_budget = volas_core::budget::MemoryBudget::tracked();
+        let mut ws = _ws_budget.try_reserve(0, "indicator codec test").unwrap();
         assert_eq!(ewma_with_init_in(&empty, 3, 0.0, &mut ws, 0).unwrap().len(), 0);
 
         let d = vec![1.0, 2.0];
@@ -785,9 +789,8 @@ mod tests {
         assert!(values(prod::macd(&col(&[1.0, 2.0]), 2, 5, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
 
         // ema_cascade_in: zero period, and lookback exceeding the input length.
-        let mut _ws_budget = volas_core::MemoryBudget::tracked();
-        let mut _ws_scope = _ws_budget.scope();
-        let mut ws = _ws_scope.sink("indicator codec test");
+        let _ws_budget = volas_core::budget::MemoryBudget::tracked();
+        let mut ws = _ws_budget.try_reserve(0, "indicator codec test").unwrap();
         assert!(ema_cascade_in::<3>(&[1.0, 2.0], 0, &mut ws, 0).unwrap().iter().all(|x| x.is_nan()));
         assert!(ema_cascade_in::<3>(&[1.0, 2.0, 3.0], 5, &mut ws, 0)
             .unwrap()

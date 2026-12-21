@@ -3,7 +3,7 @@
 
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::MemoryBudget;
+use volas_core::budget::MemoryBudget;
 use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
 
@@ -17,10 +17,9 @@ fn dpo_can_resume_before_its_first_full_window() {
     assert!(IndicatorCodec::new(IndicatorKernel::DetrendedPrice { period: 0 }, options).is_err());
 
     let prices = Column::f64(vec![2.0, 4.0, 6.0]);
-    let head = prices.slice_in_budget(0, 2, &mut MemoryBudget::tracked()).unwrap();
-    let mut ws_budget = budget_with(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("dpo resume");
+    let head = prices.take(&[0, 1]).unwrap();
+    let ws_budget = budget_with(1 << 20);
+    let mut ws = ws_budget.try_reserve(0, "dpo resume").unwrap();
     let codec = IndicatorCodec::new(IndicatorKernel::DetrendedPrice { period: 3 }, options)
         .expect("dpo codec");
 
@@ -32,14 +31,10 @@ fn dpo_can_resume_before_its_first_full_window() {
         .write_words(&captured, &mut words)
         .expect("write words");
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     let mut state = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator checkpoint");
-        let state = codec.restore(&words, &mut sink).expect("decode pre-window");
-        drop(sink);
-        scope.commit();
-        state
+        let mut res = budget.try_reserve(0, "indicator checkpoint").unwrap();
+        codec.restore(&words, &mut res).expect("decode pre-window")
     };
     let StepOutcome::Value(Some(value)) = codec
         .advance_row(&mut state, 7, &[Some(6.0)], Clock::Observations, &mut ws)
@@ -48,8 +43,11 @@ fn dpo_can_resume_before_its_first_full_window() {
         panic!("expected finite DPO value at first full window");
     };
     assert_eq!(value.to_bits(), (-2.0_f64).to_bits());
+    drop(state);
+    drop(captured);
     drop(ws);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[cfg(volas_test_work)]
@@ -58,10 +56,9 @@ fn dpo_resumes_overflowing_sums_without_rescanning() {
     const N: usize = 192;
     const W: usize = 32;
     let close = Column::f64(vec![f64::MAX; N]);
-    let head = close.slice_in_budget(0, W, &mut MemoryBudget::tracked()).unwrap();
-    let mut ws_budget = budget_with(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("dpo resume");
+    let head = close.take(&(0..W).collect::<Vec<_>>()).unwrap();
+    let ws_budget = budget_with(1 << 20);
+    let mut ws = ws_budget.try_reserve(0, "dpo resume").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::DetrendedPrice { period: W },
         IndicatorOptions::default(),
@@ -74,14 +71,10 @@ fn dpo_resumes_overflowing_sums_without_rescanning() {
         .write_words(&captured, &mut words)
         .expect("write words");
 
-    let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+    let budget = volas_core::test_support::ar7_tracked_budget();
     let mut state = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator checkpoint");
-        let state = codec.restore(&words, &mut sink).expect("decode");
-        drop(sink);
-        scope.commit();
-        state
+        let mut res = budget.try_reserve(0, "indicator checkpoint").unwrap();
+        codec.restore(&words, &mut res).expect("decode")
     };
     for row in W..N {
         let StepOutcome::Value(Some(value)) = codec
@@ -93,7 +86,8 @@ fn dpo_resumes_overflowing_sums_without_rescanning() {
         assert_eq!(value.to_bits(), 0.0_f64.to_bits());
     }
     drop(state);
-    assert_eq!(budget_h.report().committed_bytes, 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    drop(captured);
     drop(ws);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }

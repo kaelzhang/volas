@@ -1,11 +1,13 @@
 //! Typed stage graphs and transactional owned advancement.
 
+use volas_core::budget::{MemoryHold, MemoryReservation};
+use crate::buf::HeldVec;
 use super::activity::{Deferred, RowInput};
 use super::ring::{WindowGrowth, WindowSpec, WindowUpdate};
 #[cfg(test)]
 use super::IndicatorKernel;
 use super::{
-    read_optional_row, write_optional_row, AllocSink, GainLossActivity, HilbertActivity,
+    read_optional_row, write_optional_row, GainLossActivity, HilbertActivity,
     IndicatorCursor, IndicatorOptions, KdjLine, MaStage, Momentum, Result, Stage, StageSpec,
     StageState, Streak, Words,
 };
@@ -276,7 +278,8 @@ pub(super) fn local_cursor(
 
 pub(super) struct Pipeline {
     stages: Vec<PipelineStage>,
-    _owner: volas_core::materialization::AllocationOwner,
+    // Drop backing Vec above before refunding its MemoryHold (AR7 §5.2).
+    _hold: MemoryHold,
 }
 
 impl Pipeline {
@@ -349,38 +352,39 @@ impl Pipeline {
     pub(super) fn start(
         spec: PipelineSpec,
         rows: usize,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
-        Self::allocate(spec, rows, workspace, false)
+        Self::allocate(spec, rows, res, false)
     }
 
     pub(super) fn start_scalar_capture(
         spec: PipelineSpec,
         rows: usize,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
         debug_assert!(spec.can_finish_from_scalar_tail());
-        Self::allocate(spec, rows, workspace, true)
+        Self::allocate(spec, rows, res, true)
     }
 
     fn allocate(
         spec: PipelineSpec,
         rows: usize,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
         packed: bool,
     ) -> Result<Self> {
-        let (mut stages, _owner) = workspace.vec(spec.len())?.into_parts();
+        let mut stages = HeldVec::try_alloc(spec.len(), res, "indicator pipeline")?;
         for i in 0..spec.len() {
             let stage = spec.at(i).for_prefix(rows);
             let state = match stage {
                 StageSpec::Window(window) if packed => {
-                    StageState::Window(Box::new(super::Window::scalar_capture(window, workspace)?))
+                    StageState::Window(Box::new(super::Window::scalar_capture(window, res)?))
                 }
-                _ => stage.start(workspace)?,
+                _ => stage.start(res)?,
             };
-            stages.push(PipelineStage { state, last: None });
+            stages.try_push(PipelineStage { state, last: None }, res, "indicator pipeline")?;
         }
-        Ok(Self { stages, _owner })
+        let (stages, _hold) = stages.into_parts();
+        Ok(Self { stages, _hold })
     }
 
     pub(super) fn allocated_bytes(&self) -> u128 {
@@ -399,7 +403,7 @@ impl Pipeline {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> super::StepResult<(bool, Option<f64>)> {
         let mut resident = self.allocated_bytes();
         let stochastic_tail = match spec {
@@ -413,7 +417,7 @@ impl Pipeline {
         };
         if stochastic_tail && options.nan_policy != volas_core::NanPolicy::Raise {
             return self.advance_stochastic_pair(
-                spec, cursor, absolute, input, options, workspace, resident,
+                spec, cursor, absolute, input, options, res, resident,
             );
         }
         if let PipelineSpec::Difference { signal: None, .. } = spec {
@@ -486,7 +490,7 @@ impl Pipeline {
                 absolute,
                 values,
                 options,
-                workspace,
+                res,
                 resident,
             )?;
             resident += pending.update.allocated_bytes();
@@ -508,7 +512,7 @@ impl Pipeline {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
         resident: u128,
     ) -> super::StepResult<(bool, Option<f64>)> {
         let [extrema, average] = self.stages.as_mut_slice() else {
@@ -563,7 +567,7 @@ impl Pipeline {
                 last_observation: extrema.last,
                 ..cursor
             };
-            let spill = workspace.admit_wide_spill()?;
+            let spill = crate::buf::dynamic_spill(res, "window recovery")?;
             let Some(update) = window.preview(
                 window_spec,
                 local,
@@ -572,7 +576,7 @@ impl Pipeline {
                 options.window_clock,
                 options.recursive_clock,
                 &spill,
-                workspace,
+                res,
             )?
             else {
                 return Ok(None);
@@ -583,9 +587,9 @@ impl Pipeline {
                 options.window_clock,
                 cursor.history_start,
                 &spill,
-                workspace,
+                res,
             )?;
-            let growth = window.stage_extent(needed, workspace, resident)?;
+            let growth = window.stage_extent(needed, res, resident)?;
             pending = Some((update, growth));
             Ok(output)
         })?;
@@ -615,18 +619,23 @@ impl Pipeline {
         spec: PipelineSpec,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
-        let (mut stages, _owner) = workspace.vec(spec.len())?.into_parts();
+        let mut stages = HeldVec::try_alloc(spec.len(), res, "indicator pipeline")?;
         spec.walk(words, cursor, |math, stage_words, local| {
-            let state = math.decode(stage_words, local, workspace)?;
-            stages.push(PipelineStage {
-                state,
-                last: local.last_observation,
-            });
+            let state = math.decode(stage_words, local, res)?;
+            stages.try_push(
+                PipelineStage {
+                    state,
+                    last: local.last_observation,
+                },
+                res,
+                "indicator pipeline",
+            )?;
             Ok(())
         })?;
-        Ok(Self { stages, _owner })
+        let (stages, _hold) = stages.into_parts();
+        Ok(Self { stages, _hold })
     }
 }
 
@@ -647,12 +656,12 @@ pub(super) fn preview(
     row: usize,
     values: &[Option<f64>],
     options: IndicatorOptions,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     resident: u128,
 ) -> super::StepResult<Option<Projection>> {
     *candidate = Update::Hold;
     if let (StageState::Window(window), StageSpec::Window(spec)) = (state, spec) {
-        let eval_with = |spill: &volas_numeric::SpillBudget, ws: &mut AllocSink<'_, '_>| -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
+        let eval_with = |spill: &volas_numeric::SpillBudget, res: &mut MemoryReservation| -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
             let Some(update) = window.preview(
                 spec,
                 cursor,
@@ -661,7 +670,7 @@ pub(super) fn preview(
                 options.window_clock,
                 options.recursive_clock,
                 spill,
-                ws,
+                res,
             )?
             else {
                 return Ok(None);
@@ -672,15 +681,15 @@ pub(super) fn preview(
                 options.window_clock,
                 cursor.history_start,
                 spill,
-                ws,
+                res,
             )?;
             Ok(Some((update, output)))
         };
-        let evaluated = match eval_with(&crate::buf::INLINE_SPILL, workspace) {
+        let evaluated = match eval_with(&crate::buf::INLINE_SPILL, res) {
             Ok(res) => res,
             Err(super::StepError::Error(volas_core::VolasError::Memory(_))) => {
-                let spill = workspace.admit_wide_spill()?;
-                eval_with(&spill, workspace)?
+                let spill = crate::buf::dynamic_spill(res, "window recovery")?;
+                eval_with(&spill, res)?
             }
             Err(err) => return Err(err),
         };
@@ -688,7 +697,7 @@ pub(super) fn preview(
             return Ok(None);
         };
         let needed = spec.for_prefix(row + 1 - cursor.history_start);
-        let growth = window.stage_extent(needed, workspace, resident)?;
+        let growth = window.stage_extent(needed, res, resident)?;
         *candidate = Update::Window(spec, update, growth);
         return Ok(output);
     }

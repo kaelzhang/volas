@@ -35,13 +35,13 @@ fn swma_preserves_a_constant_subnormal_window() {
 
 #[test]
 fn t3_stages_preserve_subnormal_constants_in_batch_and_resume() {
-    let mut _ws_budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("indicator codec test");
+    let ws_budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
     for q in [Q, -Q] {
         let close = [q; 16];
         let batch = t3_pass(&close, 3, 0.0, &mut ws).unwrap();
         assert_eq!(&batch[12..], &[q; 4]);
+        crate::buf::drop_vec(batch, &mut ws);
 
         let state = t3_activity(&close[..13], 3).unwrap();
         assert_eq!(state, [q; 6]);

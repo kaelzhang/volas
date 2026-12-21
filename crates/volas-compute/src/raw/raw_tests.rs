@@ -9,15 +9,14 @@ pub(super) fn col_to_f64(col: volas_core::Column) -> Vec<f64> {
 
 pub(super) fn with_test_sink<R>(
     bytes: u128,
-    f: impl FnOnce(&mut volas_core::materialization::AllocSink<'_, '_>) -> R,
+    f: impl FnOnce(&mut volas_core::budget::MemoryReservation) -> R,
 ) -> R {
-    let mut budget = match u64::try_from(bytes) {
-        Ok(cap) => volas_core::MemoryBudget::with_cap(cap),
-        Err(_) => volas_core::MemoryBudget::tracked(),
+    let budget = match u64::try_from(bytes) {
+        Ok(cap) => volas_core::test_support::ar7_capped_budget_with_quantum(cap, 1),
+        Err(_) => volas_core::test_support::ar7_tracked_budget(),
     };
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("raw_tests");
-    f(&mut sink)
+    let mut res = budget.try_reserve(0, "raw_tests").expect("raw_tests reservation");
+    f(&mut res)
 }
 
 pub(super) fn ttm_squeeze_on_f64(
@@ -26,8 +25,6 @@ pub(super) fn ttm_squeeze_on_f64(
     with_test_sink(1 << 20, |ws| {
         crate::raw::indicators::ttm_squeeze_on_projected([h, l, c], n, [bb_mult, kc_mult], ws, false, |_, range| Ok(range))
             .unwrap()
-            .as_slice()
-            .to_vec()
     })
 }
 
@@ -41,7 +38,7 @@ pub(super) fn ttm_squeeze_momentum_f64(
             &volas_core::Column::f64(c.to_vec()),
             n, origin,
             crate::IndicatorOptions::default(),
-            &mut volas_core::MemoryBudget::tracked(),
+            &mut volas_core::test_support::ar7_tracked_budget(),
         )
         .unwrap(),
     )

@@ -1,3 +1,4 @@
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_numeric::exact::Csum;
 use volas_numeric::window::SlidingWideSums;
 
@@ -12,22 +13,24 @@ pub fn ultosc_pass_with(
     periods: [usize; 3],
     origin: usize,
     bounded: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&bars) { return Ok(Vec::new()); }
     let n = close.len();
     let [p1, p2, p3] = periods;
     let lookback = p1.max(p2).max(p3);
     if periods.contains(&0) || lookback >= n {
-        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
+        return crate::buf::alloc_filled(res, n, f64::NAN, "ultosc");
     }
-    let (mut terms, _terms_owner) = workspace.vec::<[f64; 2]>(n - 1)?.into_parts();
+    let mut terms = try_alloc_exact_vec::<[f64; 2]>(n - 1, res, "ultosc terms")?;
     ultosc_terms(high, low, close, &mut terms);
-    if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
-        ultosc_slide::<true>(&terms, bars, periods, lookback, origin, workspace)
+    let out = if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
+        ultosc_slide::<true>(&terms, bars, periods, lookback, origin, res)
     } else {
-        ultosc_slide::<false>(&terms, bars, periods, lookback, origin, workspace)
-    }
+        ultosc_slide::<false>(&terms, bars, periods, lookback, origin, res)
+    }?;
+    crate::buf::drop_vec(terms, res);
+    Ok(out)
 }
 
 fn ultosc_slide<const BOUNDED: bool>(
@@ -36,11 +39,11 @@ fn ultosc_slide<const BOUNDED: bool>(
     periods: [usize; 3],
     lookback: usize,
     origin: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = terms.len() + 1;
-    let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
-    let spill = workspace.admit_wide_spill()?;
+    let mut values = crate::buf::alloc_filled(res, n, f64::NAN, "ultosc")?;
+    let spill = crate::buf::dynamic_spill(res, "ultimate oscillator recovery")?;
     let mut slides = [Slide::<2>::at(origin); 3];
     let mut wide = [None, None, None];
     let mut slide_recovery = [None, None, None];
@@ -49,7 +52,7 @@ fn ultosc_slide<const BOUNDED: bool>(
             |j| terms[j], |i| [bars[0][i], bars[1][i], bars[2][i], bars[2][i - 1]], periods, lookback, row,
             &mut slides, &mut wide, &mut slide_recovery, &spill,
         )
-        .map_err(|_| workspace.over_budget_for_spill("ultimate oscillator recovery"))?;
+        .map_err(|_| res.spill_refusal_error("ultimate oscillator recovery"))?;
     }
     Ok(values)
 }
@@ -164,7 +167,7 @@ fn ultosc_wide<'a>(
 
 pub(crate) fn ultosc_step_at(
     periods: [usize; 3], row: usize, bar: impl Fn(usize) -> [f64; 4], state: &[f64], next: &mut [f64],
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _resident: u128,
+    res: &mut MemoryReservation, _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     const S: usize = Slide::<2>::STATE;
     let term = |j: usize| ultosc_term_at(bar(j + 1));
@@ -182,12 +185,12 @@ pub(crate) fn ultosc_step_at(
         }
     }
     let lookback = *periods.iter().max().expect("three periods");
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "ultimate oscillator recovery")?;
     let value = ultosc_row::<false>(
         term, &bar, periods, lookback, row, &mut slides,
         &mut [None, None, None], &mut [None, None, None], &spill,
     )
-    .map_err(|_| workspace.over_budget_for_spill("ultimate oscillator recovery"))?;
+    .map_err(|_| res.spill_refusal_error("ultimate oscillator recovery"))?;
     for (k, slide) in slides.iter().enumerate() {
         slide.write_state(&mut next[k * S..(k + 1) * S]);
     }

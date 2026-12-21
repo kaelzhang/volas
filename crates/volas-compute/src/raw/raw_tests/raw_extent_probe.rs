@@ -24,9 +24,8 @@ fn raw_entries_do_not_index_past_an_input() {
         }};
     }
 
-    let mut _ws_budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("raw extent probe");
+    let ws_budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = ws_budget.try_reserve(0, "raw extent probe").unwrap();
     probe!("accbands_band_pass", 2, |input, _state| ind::accbands_band_pass(input[0], input[1], 3, false, false, &mut ws));
     probe!("emv_pass", 3, |input, _state| ind::emv_pass(input[0], input[1], input[2], 3, &mut ws));
     probe!("emv_pass_with", 3, |input, _state| ind::emv_pass_with(input[0], input[1], input[2], 3, None, &mut ws));
@@ -35,10 +34,10 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("relative_vigor_pass_with", 4, |input, _state| ind::relative_vigor_pass_with(input[0], input[1], input[2], input[3], 3, false, &mut ws));
     probe!("relative_vigor_signal_pass", 4, |input, _state| ind::relative_vigor_signal_pass(input[0], input[1], input[2], input[3], 3, &mut ws));
     probe!("relative_vigor_signal_pass_with", 4, |input, _state| ind::relative_vigor_signal_pass_with(input[0], input[1], input[2], input[3], 3, false, &mut ws));
-    probe!("vr_pass_with", 2, |input, _state| ind::vr_pass_with(input[0], input[1], 3, 0, false, &mut ws).map(|v| v.as_slice().to_vec()));
+    probe!("vr_pass_with", 2, |input, _state| ind::vr_pass_with(input[0], input[1], 3, 0, false, &mut ws));
     probe!("wvad_pass", 5, |input, _state| ind::wvad_pass(input[0], input[1], input[2], input[3], input[4], 3, &mut ws));
     probe!("wvad_pass_with", 5, |input, _state| ind::wvad_pass_with(input[0], input[1], input[2], input[3], input[4], 3, None, &mut ws));
-    probe!("ichimoku_in", 3, |input, _state| ind::ichimoku_in(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan, false, &mut ws).unwrap().as_slice().to_vec());
+    probe!("ichimoku_in", 3, |input, _state| ind::ichimoku_in(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan, false, &mut ws).unwrap());
     probe!("mfi_pass", 4, |input, _state| ind::mfi_pass(input[0], input[1], input[2], input[3], 3, 0, &mut ws));
     probe!("imi_pass", 2, |input, _state| ind::imi_pass(input[0], input[1], 3, 0, &mut ws));
     probe!("imi_pass_with", 2, |input, _state| ind::imi_pass_with(input[0], input[1], 3, 0, false, &mut ws));

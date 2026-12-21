@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::ptr;
 
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, DType, DataFrame, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::ar7_capped_budget_with_quantum;
+use volas_core::{Column, DType, DataFrame, VolasError};
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -107,10 +109,10 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
         options: volas_core::ReductionOptions::default(),
     };
     let run = |cap| {
-        let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
+        let mut budget = ar7_capped_budget_with_quantum(cap, 512);
         let result = request.run_frame(&frame, &mut budget);
         if result.is_err() {
-            assert_eq!(budget_h.committed(), 0);
+            assert_eq!(budget.report().reserved_bytes, 0);
         }
         result
     };
@@ -125,7 +127,8 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
         }
     }
     assert!(matches!(run(high - 1), Err(VolasError::Memory(_))));
-    let (output, measured) = measure(|| run(high));
+    let mut budget = ar7_capped_budget_with_quantum(high, 512);
+    let (output, measured) = measure(|| request.run_frame(&frame, &mut budget));
     let output = output.unwrap();
     assert!(measured <= u128::from(high) + 512, "measured {measured} > high {high} + 512");
     for (original, column) in frame.columns().iter().zip(output.columns()) {
@@ -142,16 +145,9 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
         vec![Column::i32(vec![2]), Column::i64(vec![1 << 54])],
         None,
     ).unwrap();
-    let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
-    let _resident = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("resident data");
-        let reservation = sink.reserve(1, 8).unwrap();
-        drop(sink);
-        scope.commit();
-        reservation
-    };
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
+    let _resident = budget.try_reserve(8, "resident data").unwrap();
     assert!(matches!(request.run_frame(&invalid, &mut budget), Err(VolasError::PrecisionLoss(_))));
-    assert_eq!(budget_h.committed(), 8);
+    assert_eq!(budget.report().reserved_bytes, 8);
     assert_eq!(invalid.columns()[1].as_i64().unwrap(), &[1 << 54]);
 }

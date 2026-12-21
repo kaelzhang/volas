@@ -2,24 +2,17 @@
 
 use super::execute::missing_prefix_validity_inline;
 use super::{
-    Column, DType, MemoryBudget, NanPolicy, Result, VolasError, WindowMetric, WindowRequest,
+    Column, DType, NanPolicy, Result, VolasError, WindowMetric, WindowRequest,
 };
+use crate::buf::{drop_vec, f64_column_from_vec, finish_vec_buffer};
 use crate::missing::{classify_row, scatter_f64_column, KernelRow};
 use crate::{Clock, IndicatorOptions};
-use volas_core::materialization::{AllocPlan, BufferLayout, LayoutToken, VecLayout};
+use volas_core::budget::{try_alloc_exact_vec, BudgetArg, MemoryBudget};
 use volas_core::Validity;
 
 struct ObservationPlanSummary {
     count: usize,
     compact_dtype: DType,
-}
-
-#[derive(Clone, Copy)]
-enum CompactBufferToken {
-    I64(LayoutToken<BufferLayout<i64>>),
-    I32(LayoutToken<BufferLayout<i32>>),
-    F32(LayoutToken<BufferLayout<f32>>),
-    F64(LayoutToken<BufferLayout<f64>>),
 }
 
 impl WindowRequest {
@@ -117,13 +110,14 @@ impl WindowRequest {
         other: Option<&Column>,
         origin: usize,
         options: IndicatorOptions,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> Result<Column> {
+        let budget = budget.ar7_budget();
         let request = self.with_indicator_options(options);
         if options.window_clock == Clock::Positions || matches!(request, Self::Ewm { .. }) {
-            return request.run_from(source, other, origin, budget);
+            return request.run_in_budget(source, other, origin, &budget);
         }
-        request.run_observation_trailing(source, other, origin, budget)
+        request.run_observation_trailing(source, other, origin, &budget)
     }
 
     fn run_observation_trailing(
@@ -131,124 +125,71 @@ impl WindowRequest {
         source: &Column,
         other: Option<&Column>,
         origin: usize,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         self.validate_parameters()?;
         self.validate_operand_shapes(source, other)?;
         self.require_observation_trailing(other.is_some())?;
         let role = "windowed column bytes";
         let n = source.len();
-        let ledger = budget.ledger();
-        let floor_plan = super::WindowPlan::admission_floor_plan(self, source, None)?;
-        let mut scope = budget.scope();
-        let floor_funded = floor_plan.fund(&mut scope, role, n)?;
+        let (floor_peak, _) = super::WindowPlan::admission_floor_bytes(self, source, None)?;
+        let mut res = budget.try_reserve(floor_peak, role)?;
         let Some(summary) = self.prepare_observation_trailing(source, other, origin)? else {
-            drop(floor_funded);
-            let output = self.run_in_scope(source, other, origin, &mut scope)?;
-            scope.commit();
-            return Ok(output);
+            drop(res);
+            return self.run_in_budget(source, other, origin, budget);
         };
+        res.free();
         let count = summary.count;
         if count == 0 {
-            let mut zero_plan = AllocPlan::empty();
-            let out_token = zero_plan.output(BufferLayout::<f64>::new(n))?;
-            let out = if zero_plan.peak_bytes() <= floor_plan.peak_bytes() {
-                let mut values = floor_funded.alloc(out_token)?;
-                values.resize(n, 0.0);
-                let validity = missing_prefix_validity_inline(n, n);
-                drop(floor_funded);
-                Column::from_f64_buffer(values.finish()?, validity)?
-            } else {
-                drop(floor_funded);
-                let funded = zero_plan.fund(&mut scope, role, n)?;
-                let mut values = funded.alloc(out_token)?;
-                values.resize(n, 0.0);
-                let validity = missing_prefix_validity_inline(n, n);
-                drop(funded);
-                Column::from_f64_buffer(values.finish()?, validity)?
-            };
-            scope.commit();
-            return Ok(out);
+            let mut values = try_alloc_exact_vec::<f64>(n, &mut res, role)?;
+            values.resize(n, 0.0);
+            let validity = missing_prefix_validity_inline(n, n);
+            return f64_column_from_vec(values, validity, &mut res, role);
         }
         let policy = self.effective_nan_policy();
         let is_gap = |row: usize| classify_row(&[source], row, policy) == KernelRow::Gap;
-        let mut stage_plan = AllocPlan::empty();
-        let positions_token = stage_plan.output(VecLayout::<usize>::new(count))?;
-        let compact_token = match summary.compact_dtype {
-            DType::I64 => CompactBufferToken::I64(stage_plan.output(BufferLayout::<i64>::new(count))?),
-            DType::I32 => CompactBufferToken::I32(stage_plan.output(BufferLayout::<i32>::new(count))?),
-            DType::F32 => CompactBufferToken::F32(stage_plan.output(BufferLayout::<f32>::new(count))?),
-            _ => CompactBufferToken::F64(stage_plan.output(BufferLayout::<f64>::new(count))?),
-        };
-        let mut aux_budget = ledger.open_budget();
-        let mut aux_scope = aux_budget.scope();
-        let mut aux_sink = aux_scope.sink(role);
-        let (positions, compact_col) = {
-            let build_stage = |funded: &volas_core::materialization::FundedPlan<'_, '_>,
-                               aux_sink: &mut volas_core::materialization::AllocSink<'_, '_>|
-             -> Result<_> {
-                let mut positions = funded.alloc(positions_token)?;
-                for row in 0..n {
-                    if !is_gap(row) {
-                        positions.try_push(row, aux_sink)?;
-                    }
+        let mut positions = try_alloc_exact_vec::<usize>(count, &mut res, role)?;
+        for row in 0..n {
+            if !is_gap(row) {
+                positions.push(row);
+            }
+        }
+        let compact_col = match summary.compact_dtype {
+            DType::I64 => {
+                let values = source.as_i64().expect("I64 column");
+                let mut compact_vals = try_alloc_exact_vec::<i64>(count, &mut res, role)?;
+                for &row in &positions {
+                    compact_vals.push(values[row]);
                 }
-                let compact_col = match compact_token {
-                    CompactBufferToken::I64(tok) => {
-                        let values = source.as_i64().expect("I64 column");
-                        let mut compact_vals = funded.alloc(tok)?;
-                        for &row in positions.as_slice() {
-                            compact_vals.push(values[row]);
-                        }
-                        Column::from_i64_buffer(compact_vals.finish()?, Validity::dense())?
-                    }
-                    CompactBufferToken::I32(tok) => {
-                        let mut compact_vals = funded.alloc(tok)?;
-                        for &row in positions.as_slice() {
-                            compact_vals.push(source.get_f64(row) as i32);
-                        }
-                        Column::from_i32_buffer(compact_vals.finish()?, Validity::dense())?
-                    }
-                    CompactBufferToken::F32(tok) => {
-                        let mut compact_vals = funded.alloc(tok)?;
-                        for &row in positions.as_slice() {
-                            compact_vals.push(source.get_f64(row) as f32);
-                        }
-                        Column::from_f32_buffer(compact_vals.finish()?, Validity::dense())?
-                    }
-                    CompactBufferToken::F64(tok) => {
-                        let mut compact_vals = funded.alloc(tok)?;
-                        for &row in positions.as_slice() {
-                            compact_vals.push(source.get_f64(row));
-                        }
-                        Column::from_f64_buffer(compact_vals.finish()?, Validity::dense())?
-                    }
-                };
-                Ok((positions, compact_col))
-            };
-            if stage_plan.peak_bytes() <= floor_plan.peak_bytes() {
-                let staged = build_stage(&floor_funded, &mut aux_sink)?;
-                drop(floor_funded);
-                staged
-            } else {
-                drop(floor_funded);
-                let funded = stage_plan.fund(&mut scope, role, n)?;
-                build_stage(&funded, &mut aux_sink)?
+                Column::from_i64_buffer(finish_vec_buffer(compact_vals, &mut res, role)?, Validity::dense())?
+            }
+            DType::I32 => {
+                let mut compact_vals = try_alloc_exact_vec::<i32>(count, &mut res, role)?;
+                for &row in &positions {
+                    compact_vals.push(source.get_f64(row) as i32);
+                }
+                Column::from_i32_buffer(finish_vec_buffer(compact_vals, &mut res, role)?, Validity::dense())?
+            }
+            DType::F32 => {
+                let mut compact_vals = try_alloc_exact_vec::<f32>(count, &mut res, role)?;
+                for &row in &positions {
+                    compact_vals.push(source.get_f64(row) as f32);
+                }
+                Column::from_f32_buffer(finish_vec_buffer(compact_vals, &mut res, role)?, Validity::dense())?
+            }
+            _ => {
+                let mut compact_vals = try_alloc_exact_vec::<f64>(count, &mut res, role)?;
+                for &row in &positions {
+                    compact_vals.push(source.get_f64(row));
+                }
+                Column::from_f64_buffer(finish_vec_buffer(compact_vals, &mut res, role)?, Validity::dense())?
             }
         };
-        let compact_out = {
-            let mut run_scope = scope.nested_scope();
-            let out = self.run_in_scope(&compact_col, None, 0, &mut run_scope)?;
-            drop(compact_col);
-            run_scope.commit();
-            out
-        };
-        let out = {
-            let mut scatter_sink = scope.sink(role);
-            scatter_f64_column(n, positions.as_slice(), &compact_out, &mut scatter_sink)?
-        };
-        drop((compact_out, positions));
-        scope.commit();
+        let compact_out = self.run_in_budget(&compact_col, None, 0, budget)?;
+        drop(compact_col);
+        let out = scatter_f64_column(n, &positions, &compact_out, &mut res)?;
+        drop(compact_out);
+        drop_vec(positions, &mut res);
         Ok(out)
     }
 }

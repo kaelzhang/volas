@@ -9,7 +9,7 @@ use volas_numeric::window::SlidingWideSum;
 use crate::buf::admit_wide_rings;
 use volas_numeric::SpillBudget;
 use volas_numeric::window::SlidingQuotientSum;
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_numeric::scale::Total;
 use crate::raw::kernels;
 
@@ -85,14 +85,14 @@ fn normal_ratio_operands<const PERCENT: bool>(values: &[[f64; 2]], first: usize)
 #[allow(clippy::too_many_arguments)]
 fn try_ratio_of_terms<'a>(
     sums: &mut Option<[SlidingWideSum<'a>; 2]>, period: usize, row: usize, scale: f64,
-    spill: &'a SpillBudget, workspace: &mut AllocSink<'_, '_>, role: &'static str,
+    spill: &'a SpillBudget, res: &MemoryReservation, role: &'static str,
     terms: impl Fn(usize) -> [Wide; 2],
 ) -> volas_core::Result<f64> {
     if sums.is_none() {
-        *sums = Some(admit_wide_rings::<2>(period, spill, workspace, role)?);
+        *sums = Some(admit_wide_rings::<2>(period, spill, res, role)?);
     }
     read_ratio(sums.as_mut().expect("admitted ratio rings"), row, scale, terms)
-        .map_err(|_| workspace.over_budget_for_spill(role))
+        .map_err(|_| res.spill_refusal_error(role))
 }
 
 fn read_ratio(
@@ -108,12 +108,12 @@ fn read_ratio(
 /// `+VI = Σₙ(+VM) / Σₙ(TR)`, `−VI = Σₙ(−VM) / Σₙ(TR)`. `plus` selects the +VI line.
 /// Source: StockCharts ChartSchool / Wikipedia — Vortex Indicator.
 pub(crate) fn vortex_in(
-    [high, low, close]: [&[f64]; 3], n: usize, plus: bool, complete: bool, workspace: &mut AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return workspace.vec(0); }
+    [high, low, close]: [&[f64]; 3], n: usize, plus: bool, complete: bool, res: &mut MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let len = high.len();
     let (current, prior) = if plus { (high, low) } else { (low, high) };
-    let (mut terms, _terms_owner) = workspace.vec(len)?.into_parts();
+    let mut terms = try_alloc_exact_vec::<[f64; 2]>(len, res, "vortex terms")?;
     if len != 0 {
         terms.push([f64::NAN; 2]);
     }
@@ -128,15 +128,17 @@ pub(crate) fn vortex_in(
             super::tr_at(high, low, close, i),
         ]));
     }
-    let means = kernels::sma_internal_pair(&terms, n, 1, workspace, |pair| pair)?;
+    let means = kernels::sma_internal_pair(&terms, n, 1, res, |pair| pair)?;
     if !normal_ratio_operands::<false>(&means, n) && !vortex_terms_in_range(&terms) {
-        return vortex_settle(means, terms, [high, low, close], n, plus, workspace);
+        return vortex_settle(means, terms, [high, low, close], n, plus, res);
     }
-    drop((terms, _terms_owner));
-    let mut out = workspace.vec(means.len())?;
+    crate::buf::drop_vec(terms, res);
+    let mut out = try_alloc_exact_vec::<f64>(means.len(), res, "vortex")?;
+    let means_bytes = crate::buf::exact_array_bytes::<[f64; 2]>(means.capacity());
     for [vm, tr] in means {
-        out.try_push(sum_ratio::<false>(vm, tr, n), workspace)?;
+        out.push(sum_ratio::<false>(vm, tr, n));
     }
+    res.shrink(means_bytes);
     Ok(out)
 }
 
@@ -149,13 +151,15 @@ fn vortex_terms_in_range(terms: &[[f64; 2]]) -> bool {
 #[cold]
 #[inline(never)]
 fn vortex_settle(
-    means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize, plus: bool, workspace: &mut AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    let mut out = workspace.vec(means.len())?;
-    let spill = workspace.admit_wide_spill()?;
+    means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize, plus: bool, res: &mut MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    let mut out = try_alloc_exact_vec::<f64>(means.len(), res, "vortex")?;
+    let spill = crate::buf::dynamic_spill(res, "vortex recovery")?;
     let mut last_missing = 0;
     let mut sums = None;
     let mut fitted = None;
+    let scratch_bytes = crate::buf::exact_array_bytes::<[f64; 2]>(means.capacity())
+        .saturating_add(crate::buf::exact_array_bytes::<[f64; 2]>(terms.capacity()));
     for (i, ([vm, tr], [movement, range])) in means.into_iter().zip(terms).enumerate() {
         if movement.is_nan() || range.is_nan() {
             last_missing = i;
@@ -163,17 +167,18 @@ fn vortex_settle(
         let value = if n == 0 || i < n || i - n < last_missing {
             f64::NAN
         } else if !(vm.is_finite() && tr.is_finite()) {
-            try_vortex_wide([high, low, close], i, n, plus, &mut fitted, &spill, workspace)?
+            try_vortex_wide([high, low, close], i, n, plus, &mut fitted, &spill, res)?
         } else if ratio_operands_need_tail_recovery(vm, tr) {
-            try_ratio_of_terms(&mut sums, n, i, 1.0, &spill, workspace, "vortex recovery", |j| {
+            try_ratio_of_terms(&mut sums, n, i, 1.0, &spill, res, "vortex recovery", |j| {
                 [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
                     .map(Wide::of)
             })?
         } else {
             sum_ratio::<false>(vm, tr, n)
         };
-        out.try_push(value, workspace)?;
+        out.push(value);
     }
+    res.shrink(scratch_bytes);
     Ok(out)
 }
 
@@ -188,13 +193,13 @@ fn vortex_movement(high: &[f64], low: &[f64], i: usize, plus: bool, scale: f64) 
 #[allow(clippy::too_many_arguments)]
 fn try_vortex_wide<'a>(
     [high, low, close]: [&[f64]; 3], row: usize, n: usize, plus: bool,
-    sums: &mut Option<[SlidingWideSum<'a>; 2]>, spill: &'a SpillBudget, workspace: &mut AllocSink<'_, '_>,
+    sums: &mut Option<[SlidingWideSum<'a>; 2]>, spill: &'a SpillBudget, res: &MemoryReservation,
 ) -> volas_core::Result<f64> {
     let scale = volas_numeric::algebra::fit(n.saturating_mul(2));
     if sums.is_none() {
-        *sums = Some(admit_wide_rings::<2>(n, spill, workspace, "vortex recovery")?);
+        *sums = Some(admit_wide_rings::<2>(n, spill, res, "vortex recovery")?);
     }
-    let memory = |_| workspace.over_budget_for_spill("vortex recovery");
+    let memory = |_| res.spill_refusal_error("vortex recovery");
     let [vm, tr] = sums.as_mut().expect("admitted vortex rings");
     vm.try_step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale))).map_err(memory)?;
     tr.try_step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale))).map_err(memory)?;
@@ -214,61 +219,64 @@ fn try_vortex_wide<'a>(
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub(crate) fn brar_ar_in(
-    open: &[f64], high: &[f64], low: &[f64], n: usize, workspace: &mut AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    if !crate::missing::same_len(&[open, high, low]) { return workspace.vec(0); }
-    brar_in::<false>(high.len(), n, workspace, |i| [high[i], low[i], open[i]])
+    open: &[f64], high: &[f64], low: &[f64], n: usize, res: &mut MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[open, high, low]) { return Ok(Vec::new()); }
+    brar_in::<false>(high.len(), n, res, |i| [high[i], low[i], open[i]])
 }
 
 /// BRAR — BR (意愿指标) = `Σₙ max(0, H − Cᵧ) / Σₙ max(0, Cᵧ − L) × 100`, `Cᵧ` = prior close.
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub(crate) fn brar_br_in(
-    high: &[f64], low: &[f64], close: &[f64], n: usize, workspace: &mut AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return workspace.vec(0); }
-    brar_in::<true>(high.len(), n, workspace, |i| [high[i], low[i], close[i - 1]])
+    high: &[f64], low: &[f64], close: &[f64], n: usize, res: &mut MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
+    brar_in::<true>(high.len(), n, res, |i| [high[i], low[i], close[i - 1]])
 }
 
 fn brar_in<const CLAMP: bool>(
-    len: usize, n: usize, workspace: &mut AllocSink<'_, '_>, prices: impl Fn(usize) -> [f64; 3],
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    len: usize, n: usize, res: &mut MemoryReservation, prices: impl Fn(usize) -> [f64; 3],
+) -> volas_core::Result<Vec<f64>> {
     let start = usize::from(CLAMP);
-    let (mut inputs, _inputs_owner) = workspace.vec(len)?.into_parts();
+    let mut inputs = try_alloc_exact_vec::<[f64; 2]>(len, res, "brar inputs")?;
     inputs.extend((0..len).map(|i| {
         if i < start { return [f64::NAN; 2]; }
         let [high, low, base] = prices(i);
         let clamp = |x: f64| if CLAMP { x.max(0.0) } else { x };
         [missing::term(&[high, base], clamp(high - base)), missing::term(&[base, low], clamp(base - low))]
     }));
-    let means = kernels::sma_internal_pair(&inputs, n, start, workspace, |pair| pair)?;
-    drop((inputs, _inputs_owner));
+    let means = kernels::sma_internal_pair(&inputs, n, start, res, |pair| pair)?;
+    crate::buf::drop_vec(inputs, res);
     if normal_ratio_operands::<true>(&means, start.saturating_add(n.saturating_sub(1))) {
-        let mut out = workspace.vec(means.len())?;
+        let mut out = try_alloc_exact_vec::<f64>(means.len(), res, "brar")?;
+        let means_bytes = crate::buf::exact_array_bytes::<[f64; 2]>(means.capacity());
         for [a, b] in means {
-            out.try_push(sum_ratio::<false>(a, b, n) * 100.0, workspace)?;
+            out.push(sum_ratio::<false>(a, b, n) * 100.0);
         }
+        res.shrink(means_bytes);
         return Ok(out);
     }
-    brar_settle::<CLAMP>(means, n, workspace, prices)
+    brar_settle::<CLAMP>(means, n, res, prices)
 }
 
 #[cold]
 #[inline(never)]
 fn brar_settle<const CLAMP: bool>(
-    means: Vec<[f64; 2]>, n: usize, workspace: &mut AllocSink<'_, '_>, prices: impl Fn(usize) -> [f64; 3],
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    means: Vec<[f64; 2]>, n: usize, res: &mut MemoryReservation, prices: impl Fn(usize) -> [f64; 3],
+) -> volas_core::Result<Vec<f64>> {
     let start = usize::from(CLAMP);
-    let mut out = workspace.vec(means.len())?;
-    let spill = workspace.admit_wide_spill()?;
+    let mut out = try_alloc_exact_vec::<f64>(means.len(), res, "brar")?;
+    let spill = crate::buf::dynamic_spill(res, "brar recovery")?;
     let mut sums = None;
+    let means_bytes = crate::buf::exact_array_bytes::<[f64; 2]>(means.capacity());
     for (i, [a, b]) in means.into_iter().enumerate() {
         let value = if a.is_finite() && b.is_finite() && !ratio_operands_need_tail_recovery(a, b) {
             sum_ratio::<true>(a, b, n)
         } else if n == 0 || i + 1 < n || i + 1 - n < start {
             f64::NAN
         } else {
-            try_ratio_of_terms(&mut sums, n, i, 100.0, &spill, workspace, "brar recovery", |j| {
+            try_ratio_of_terms(&mut sums, n, i, 100.0, &spill, res, "brar recovery", |j| {
                 let [high, low, base] = prices(j);
                 let delta = |a, b| {
                     if missing::is_nan(a) || missing::is_nan(b) {
@@ -282,21 +290,22 @@ fn brar_settle<const CLAMP: bool>(
                 [delta(high, base), delta(base, low)]
             })?
         };
-        out.try_push(value, workspace)?;
+        out.push(value);
     }
+    res.shrink(means_bytes);
     Ok(out)
 }
 
 fn try_row_pass<'a>(
-    rows: usize, workspace: &mut AllocSink<'_, '_>,
+    rows: usize, res: &mut MemoryReservation,
     previous: &'a mut [f64],
     next: &'a mut [f64],
-    mut step: impl FnMut(usize, &[f64], &mut [f64], &mut AllocSink<'_, '_>) -> volas_core::Result<Option<f64>>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    let mut values = crate::buf::alloc_filled(workspace, rows, f64::NAN)?;
+    mut step: impl FnMut(usize, &[f64], &mut [f64], &mut MemoryReservation) -> volas_core::Result<Option<f64>>,
+) -> volas_core::Result<Vec<f64>> {
+    let mut values = crate::buf::alloc_filled(res, rows, f64::NAN, "row pass")?;
     let (mut previous, mut next) = (previous, next);
     for (row, value) in values.as_mut_slice().iter_mut().enumerate() {
-        *value = match step(row, previous, next, workspace)? {
+        *value = match step(row, previous, next, res)? {
             Some(computed) => computed,
             None => return Err(volas_core::VolasError::Value("kernel state rejected".into())),
         };
@@ -306,24 +315,24 @@ fn try_row_pass<'a>(
 }
 
 /// Batch VR with the finiteness guarantee of its original inputs when available.
-pub fn vr_pass_with(close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, workspace: &mut AllocSink<'_, '_>) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    if close.len() != volume.len() { return workspace.vec(0); }
+pub fn vr_pass_with(close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, res: &mut MemoryReservation) -> volas_core::Result<Vec<f64>> {
+    if close.len() != volume.len() { return Ok(Vec::new()); }
     let rows = close.len();
     if n == 0 || origin.checked_add(rows).is_none() {
-        return crate::buf::alloc_filled(workspace, rows, f64::NAN);
+        return crate::buf::alloc_filled(res, rows, f64::NAN, "vr");
     }
     let slide = Slide::<1>::at(origin);
     let mut previous = [0.0; VR_STATE_WORDS];
     for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "volume ratio recovery")?;
     let mut wide = None;
     try_row_pass(
-        rows, workspace, &mut previous, &mut [0.0; VR_STATE_WORDS],
-        |row, prev, next, workspace| {
+        rows, res, &mut previous, &mut [0.0; VR_STATE_WORDS],
+        |row, prev, next, res| {
             if complete {
-                resume::vr_row::<true>(close, volume, n, row, prev, next, &mut wide, &spill, workspace)
+                resume::vr_row::<true>(close, volume, n, row, prev, next, &mut wide, &spill, res)
             } else {
-                resume::vr_row::<false>(close, volume, n, row, prev, next, &mut wide, &spill, workspace)
+                resume::vr_row::<false>(close, volume, n, row, prev, next, &mut wide, &spill, res)
             }
         },
     )
@@ -359,11 +368,11 @@ fn vr_parts([u, d, p]: [f64; 3], scale: f64) -> (f64, f64) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn vr_of<'a>(
     means: [f64; 3], n: usize, row: usize, close: &[f64], volume: &[f64],
-    wide: &mut Option<[SlidingWideSum<'a>; 2]>, spill: &'a SpillBudget, workspace: &mut AllocSink<'_, '_>,
+    wide: &mut Option<[SlidingWideSum<'a>; 2]>, spill: &'a SpillBudget, res: &MemoryReservation,
 ) -> volas_core::Result<f64> {
     let (num, den) = vr_parts(means, vr_scale(n));
     if (ratio_operands_need_tail_recovery(num, den) || !num.is_finite() || !den.is_finite()) && n > 0 && row >= n {
-        vr_wide(close, volume, n, row, wide, spill, workspace)
+        vr_wide(close, volume, n, row, wide, spill, res)
     } else {
         Ok(volas_numeric::algebra::ratio_product(num, den, 100.0))
     }
@@ -372,11 +381,11 @@ pub(super) fn vr_of<'a>(
 #[cold]
 fn vr_wide<'a>(
     close: &[f64], volume: &[f64], n: usize, row: usize,
-    sums: &mut Option<[SlidingWideSum<'a>; 2]>, spill: &'a SpillBudget, workspace: &mut AllocSink<'_, '_>,
+    sums: &mut Option<[SlidingWideSum<'a>; 2]>, spill: &'a SpillBudget, res: &MemoryReservation,
 ) -> volas_core::Result<f64> {
-    let memory = || workspace.over_budget_for_spill("volume ratio recovery");
+    let memory = || res.spill_refusal_error("volume ratio recovery");
     if sums.is_none() {
-        *sums = Some(admit_wide_rings::<2>(n, spill, workspace, "volume ratio recovery")?);
+        *sums = Some(admit_wide_rings::<2>(n, spill, res, "volume ratio recovery")?);
     }
     read_ratio(sums.as_mut().expect("admitted ratio rings"), row, 100.0, |i| {
         let [up, down, flat] = vr_volumes::<false>(close, volume, i);
@@ -385,24 +394,24 @@ fn vr_wide<'a>(
     }).map_err(|_| memory())
 }
 
-/// Batch computation with admitted workspace.
-pub fn coppock_pass(close: &[f64], w: usize, roc_long: usize, roc_short: usize, workspace: &mut AllocSink<'_, '_>) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    coppock_pass_with(close, w, roc_long, roc_short, false, workspace)
+/// Batch computation with admitted reservation.
+pub fn coppock_pass(close: &[f64], w: usize, roc_long: usize, roc_short: usize, res: &mut MemoryReservation) -> volas_core::Result<Vec<f64>> {
+    coppock_pass_with(close, w, roc_long, roc_short, false, res)
 }
 
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
-pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: usize, complete: bool, workspace: &mut AllocSink<'_, '_>) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: usize, complete: bool, res: &mut MemoryReservation) -> volas_core::Result<Vec<f64>> {
     let rows = close.len();
     for period in [w, roc_long, roc_short] { crate::params::validate_period(period)?; }
     let mut recovery = None;
     try_row_pass(
-        rows, workspace, &mut [0.0; COPPOCK_STATE_WORDS], &mut [0.0; COPPOCK_STATE_WORDS],
-        |row, prev, next, workspace| {
+        rows, res, &mut [0.0; COPPOCK_STATE_WORDS], &mut [0.0; COPPOCK_STATE_WORDS],
+        |row, prev, next, res| {
             if complete {
-                resume::coppock_row::<true>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, workspace, 0)
+                resume::coppock_row::<true>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, res, 0)
             } else {
-                resume::coppock_row::<false>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, workspace, 0)
+                resume::coppock_row::<false>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, res, 0)
             }
         },
     )
@@ -412,16 +421,16 @@ pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: us
 #[inline(never)]
 fn coppock_recover(
     close: &[f64], w: usize, lags: [usize; 2], row: usize,
-    recovery: &mut Option<SlidingQuotientSum<true>>, workspace: &mut AllocSink<'_, '_>, _live: u128,
+    recovery: &mut Option<SlidingQuotientSum<true>>, res: &mut MemoryReservation, _live: u128,
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::FixedWide;
 
     if recovery.is_none() {
-        let spill = workspace.admit_wide_spill()?;
+        let spill = crate::buf::dynamic_spill(res, "weighted change recovery")?;
         *recovery = Some(SlidingQuotientSum::new(w, spill));
     }
-    let memory = |_| workspace.over_budget_for_spill("weighted change recovery");
+    let memory = |_| res.spill_refusal_error("weighted change recovery");
     let recovery = recovery.as_mut().expect("admitted weighted change recovery");
     recovery.try_step_in(row, |bar, budget| {
         let mut terms = QuotientSum::default();
@@ -443,15 +452,15 @@ fn coppock_recover(
         .map_err(memory)?.unwrap_or(f64::NAN))
 }
 
-/// Batch computation with admitted workspace.
+/// Batch computation with admitted reservation.
 #[allow(clippy::too_many_arguments)]
 pub fn wvad_pass(open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     volume: &[f64],
-    n: usize, workspace: &mut AllocSink<'_, '_>) -> volas_core::Result<Vec<f64>> {
-    wvad_pass_with(open, high, low, close, volume, n, None, workspace)
+    n: usize, res: &mut MemoryReservation) -> volas_core::Result<Vec<f64>> {
+    wvad_pass_with(open, high, low, close, volume, n, None, res)
 }
 
 /// Batch pass using the caller's remembered numeric input fact.
@@ -462,10 +471,12 @@ pub fn wvad_pass_with(open: &[f64],
     close: &[f64],
     volume: &[f64],
     n: usize,
-    _fact: Option<volas_core::missing::InputFact>, workspace: &mut AllocSink<'_, '_>) -> volas_core::Result<Vec<f64>> {
+    _fact: Option<volas_core::missing::InputFact>, res: &mut MemoryReservation) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[open, high, low, close, volume]) { return Ok(Vec::new()); }
-    let w = wvad_flows(open, high, low, close, volume, workspace)?.0;
-    Ok(super::math_ops::sum_pass_with_finiteness(&w, n, workspace)?.0)
+    let w = wvad_flows(open, high, low, close, volume, res)?.0;
+    let out = super::math_ops::sum_pass_with_finiteness(&w, n, res)?.0;
+    crate::buf::drop_vec(w, res);
+    Ok(out)
 }
 
 /// Write the ordinary flows, then check suspicious outputs against their volume.
@@ -475,22 +486,22 @@ fn wvad_flows(
     high: &[f64],
     low: &[f64],
     close: &[f64],
-    volume: &[f64], workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    volume: &[f64], res: &mut MemoryReservation,
 ) -> volas_core::Result<(Vec<f64>, bool)> {
     let len = close.len();
-    let (mut flows, _owner) = workspace.vec(len)?.into_parts();
+    let mut flows = try_alloc_exact_vec::<f64>(len, res, "wvad flows")?;
     flows.extend(
         close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]).zip(&volume[..len])
             .map(|((((&c, &o), &h), &l), &v)| resume::wvad_plain::<true>([o, h, l, c, v])),
     );
-    let workspace_cell = std::cell::RefCell::new(workspace);
+    let res_cell = std::cell::RefCell::new(res);
     let err = std::cell::RefCell::new(None);
     let bounded = volas_numeric::algebra::repair_ratio_products::<true>(&mut flows, 0, f64::MAX, |i, value| {
         if err.borrow().is_some() {
             return value;
         }
         if volas_numeric::algebra::ratio_product_needs_repair(value, volume[i]) {
-            match resume::wvad_term([open, high, low, close, volume], i, &mut workspace_cell.borrow_mut(), 0) {
+            match resume::wvad_term([open, high, low, close, volume], i, &mut res_cell.borrow_mut(), 0) {
                 Ok(repaired) => repaired,
                 Err(e) => {
                     *err.borrow_mut() = Some(e);
@@ -542,22 +553,26 @@ mod tests;
 #[cfg(test)]
 mod wvad_admission_tests {
     use super::resume;
-    use volas_core::{MemoryBudget, VolasError};
+    use volas_core::test_support::{ar7_capped_budget, ar7_tracked_budget};
+    use volas_core::VolasError;
 
     #[test]
     fn wvad_wide_respects_admitted_workspace() {
-        let mut budget = MemoryBudget::with_cap(0);
-        let mut _tight_scope = budget.scope();
-        let mut tight = _tight_scope.sink("zero workspace");
+        let budget = ar7_capped_budget(0);
+        let mut tight = budget.try_reserve(0, "zero workspace").unwrap();
         let err = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1e308], &mut tight, 0);
         assert!(
             matches!(err, Err(VolasError::Memory(_))),
             "expected Memory error for wvad_wide under zero workspace, got {err:?}"
         );
-        let mut _ample_budget = volas_core::MemoryBudget::tracked();
-        let mut _ample_scope = _ample_budget.scope();
-        let mut ample = _ample_scope.sink("indicator codec test");
+        drop(tight);
+        assert_eq!(budget.report().reserved_bytes, 0);
+        assert!(budget.report().refusal_count >= 1);
+        let ample_budget = ar7_tracked_budget();
+        let mut ample = ample_budget.try_reserve(0, "indicator codec test").unwrap();
         let ok = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1.0], &mut ample, 0).unwrap();
         assert_eq!(ok, 2.0);
+        drop(ample);
+        assert_eq!(ample_budget.report().reserved_bytes, 0);
     }
 }

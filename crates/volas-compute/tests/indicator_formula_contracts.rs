@@ -1,7 +1,8 @@
 //! Rounding contracts for the symmetric weighted mean and Ultimate Oscillator.
 
 use volas_compute::indicators::{swma, ultosc};
-use volas_core::{Column, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::Column;
 use volas_compute::IndicatorOptions;
 
 #[test]

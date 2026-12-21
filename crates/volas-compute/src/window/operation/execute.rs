@@ -1,10 +1,12 @@
-//! Funded execution routines for resolved [`WindowPlan`](super::WindowPlan) routes.
+//! AR7 reservation-backed execution routines for resolved [`WindowPlan`](super::WindowPlan) routes.
 
-use crate::missing::{classify_row, FundedObservationPlan, KernelRow, ObservationPlan, ObservationPlanTokens};
+use crate::buf::{
+    drop_deque, drop_vec, dynamic_spill, f64_column_from_vec, ContiguousSlice, LazyValidity,
+};
+use crate::missing::{classify_row, KernelRow, ObservationPlan};
 use crate::{Clock, ObsCount};
-use volas_core::materialization::{
-    AdmittedVec, AllocPlan, AllocSink, BufferLayout, DequeLayout, FundedPlan, LayoutToken,
-    ScratchGuard, ValidityLayout, VecLayout, WideSpillLayout,
+use volas_core::budget::{
+    try_alloc_exact_deque, try_alloc_exact_vec, FundedValidityBuilder, MemoryReservation,
 };
 use volas_core::{
     Column, DType, Reduction, ReductionOptions, Result, Scalar, Validity, VolasError,
@@ -12,133 +14,55 @@ use volas_core::{
 use volas_numeric::window::PairStatistic;
 use volas_numeric::SpillBudget;
 
-use super::super::sliding_reduction::{project, SlidingObservation, SlidingReduction, SlidingTokens};
+use super::super::sliding_reduction::{project, SlidingObservation, SlidingReduction};
 use super::super::{ewm, moments, order, pair, EwmMetric};
-use super::presence::{LazyValidity, Samples};
+use super::presence::Samples;
 use super::{span_rows, WindowMetric, WindowRequest};
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum MetricWorkspaceTokens {
-    None,
-    SpillOnly(LayoutToken<WideSpillLayout>),
-    Extremum {
-        spill: LayoutToken<WideSpillLayout>,
-        deque: LayoutToken<DequeLayout<usize>>,
-    },
-    Order {
-        spill: LayoutToken<WideSpillLayout>,
-        order: order::OrderTokens,
-    },
-    Dev {
-        spill: LayoutToken<WideSpillLayout>,
-        dev: order::DevTokens,
-    },
-    Moments {
-        spill: LayoutToken<WideSpillLayout>,
-        present: Option<LayoutToken<VecLayout<f64>>>,
-        normalized: LayoutToken<VecLayout<f64>>,
-    },
-    Pair {
-        spill: LayoutToken<WideSpillLayout>,
-        present: LayoutToken<VecLayout<(f64, f64)>>,
-    },
+pub(super) fn metric_workspace_bytes(
+    metric: WindowMetric,
+    rows: usize,
+    window: usize,
+    finite: bool,
+) -> Result<u128> {
+    let active = window.min(rows) as u128;
+    Ok(match metric {
+        WindowMetric::Var(_)
+        | WindowMetric::Std(_)
+        | WindowMetric::Sem(_)
+        | WindowMetric::Count
+        | WindowMetric::Nunique
+        | WindowMetric::First
+        | WindowMetric::Last
+        | WindowMetric::Sum
+        | WindowMetric::Mean => 0,
+        WindowMetric::Min | WindowMetric::Max => {
+            active.saturating_mul(std::mem::size_of::<usize>() as u128)
+        }
+        WindowMetric::Median | WindowMetric::Quantile { .. } | WindowMetric::Rank { .. } => {
+            order::order_workspace_bytes(rows, window, false)?
+        }
+        WindowMetric::Mode => order::order_workspace_bytes(rows, window, true)?,
+        WindowMetric::Dev => order::dev_workspace_bytes(rows, window)?,
+        WindowMetric::Skew | WindowMetric::Kurt => {
+            let one = active.saturating_mul(std::mem::size_of::<f64>() as u128);
+            if finite { one } else { one.saturating_mul(2) }
+        }
+        WindowMetric::Cov(_) | WindowMetric::Corr if !finite => {
+            active.saturating_mul(std::mem::size_of::<(f64, f64)>() as u128)
+        }
+        WindowMetric::Cov(_) | WindowMetric::Corr => 0,
+    })
 }
 
-impl MetricWorkspaceTokens {
-    pub(super) fn plan_scratch(
-        metric: WindowMetric,
-        rows: usize,
-        window: usize,
-        finite: bool,
-        plan: &mut AllocPlan,
-    ) -> Result<Self> {
-        let active = window.min(rows);
-        Ok(match metric {
-            WindowMetric::Var(_)
-            | WindowMetric::Std(_)
-            | WindowMetric::Sem(_)
-            | WindowMetric::Count
-            | WindowMetric::Nunique
-            | WindowMetric::First
-            | WindowMetric::Last => Self::None,
-            WindowMetric::Min | WindowMetric::Max => Self::Extremum {
-                spill: plan.scratch(WideSpillLayout::new())?,
-                deque: plan.scratch(DequeLayout::<usize>::new(active))?,
-            },
-            WindowMetric::Median | WindowMetric::Quantile { .. } | WindowMetric::Rank { .. } => {
-                Self::Order {
-                    spill: plan.scratch(WideSpillLayout::new())?,
-                    order: order::OrderTokens::plan_scratch(rows, window, false, plan)?,
-                }
-            }
-            WindowMetric::Mode => Self::Order {
-                spill: plan.scratch(WideSpillLayout::new())?,
-                order: order::OrderTokens::plan_scratch(rows, window, true, plan)?,
-            },
-            WindowMetric::Dev => Self::Dev {
-                spill: plan.scratch(WideSpillLayout::new())?,
-                dev: order::DevTokens::plan_scratch(rows, window, plan)?,
-            },
-            WindowMetric::Skew | WindowMetric::Kurt => Self::Moments {
-                spill: plan.scratch(WideSpillLayout::new())?,
-                present: (!finite)
-                    .then(|| plan.scratch(VecLayout::<f64>::new(active)))
-                    .transpose()?,
-                normalized: plan.scratch(VecLayout::<f64>::new(active))?,
-            },
-            WindowMetric::Cov(_) | WindowMetric::Corr if !finite => Self::Pair {
-                spill: plan.scratch(WideSpillLayout::new())?,
-                present: plan.scratch(VecLayout::<(f64, f64)>::new(active))?,
-            },
-            WindowMetric::Sum | WindowMetric::Mean | WindowMetric::Cov(_) | WindowMetric::Corr => {
-                Self::SpillOnly(plan.scratch(WideSpillLayout::new())?)
-            }
-        })
-    }
-
-    pub(super) fn release_buffers(&self, plan: &mut AllocPlan) {
-        match self {
-            Self::None | Self::SpillOnly(_) => {}
-            Self::Extremum { deque, .. } => plan.release_scratch(deque),
-            Self::Order { order, .. } => order.release(plan),
-            Self::Dev { dev, .. } => dev.release(plan),
-            Self::Moments { present, normalized, .. } => {
-                if let Some(present) = present {
-                    plan.release_scratch(present);
-                }
-                plan.release_scratch(normalized);
-            }
-            Self::Pair { present, .. } => plan.release_scratch(present),
-        }
-    }
-
-    pub(super) fn release_spill(&self, plan: &mut AllocPlan) {
-        match self {
-            Self::None => {}
-            Self::SpillOnly(spill)
-            | Self::Extremum { spill, .. }
-            | Self::Order { spill, .. }
-            | Self::Dev { spill, .. }
-            | Self::Moments { spill, .. }
-            | Self::Pair { spill, .. } => plan.release_scratch(spill),
-        }
-    }
-
-    pub(super) fn release(&self, plan: &mut AllocPlan) {
-        self.release_buffers(plan);
-        self.release_spill(plan);
-    }
-}
-
-fn ensure_spill<'s, 'f>(
-    token: LayoutToken<WideSpillLayout>,
-    funded: &'f FundedPlan<'_, '_>,
-    shared_spill: &'s mut Option<ScratchGuard<'f, SpillBudget>>,
+fn ensure_spill<'s>(
+    res: &MemoryReservation,
+    shared_spill: &'s mut Option<SpillBudget>,
 ) -> Result<&'s SpillBudget> {
     if shared_spill.is_none() {
-        *shared_spill = Some(funded.alloc_scratch(token)?);
+        *shared_spill = Some(dynamic_spill(res, "window expansion scratch")?);
     }
-    Ok(shared_spill.as_deref().expect("spill just allocated"))
+    Ok(shared_spill.as_ref().expect("spill just created"))
 }
 
 #[inline]
@@ -147,22 +71,6 @@ pub(super) fn missing_prefix_validity_inline(len: usize, missing: usize) -> Vali
         Validity::dense()
     } else {
         Validity::missing_prefix(len, missing.min(len))
-    }
-}
-
-enum BorrowedOrScratch<'a, 'f> {
-    Borrowed(&'a [f64]),
-    Scratch(ScratchGuard<'f, AdmittedVec<f64>>),
-}
-
-impl std::ops::Deref for BorrowedOrScratch<'_, '_> {
-    type Target = [f64];
-
-    fn deref(&self) -> &[f64] {
-        match self {
-            Self::Borrowed(slice) => slice,
-            Self::Scratch(vec) => vec.as_slice(),
-        }
     }
 }
 
@@ -175,11 +83,11 @@ pub(super) fn execute_ewm_dense(
     clock: Clock,
     min_periods: ObsCount,
     metric: EwmMetric,
-    out_token: LayoutToken<BufferLayout<f64>>,
-    funded: &FundedPlan<'_, '_>,
+    res: &mut MemoryReservation,
+    role: &'static str,
 ) -> Result<Column> {
     let n = x.len();
-    let mut values = funded.alloc(out_token)?;
+    let mut values = try_alloc_exact_vec::<f64>(n, res, role)?;
     values.resize(n, 0.0);
     ewm::ewm_into(
         x,
@@ -193,7 +101,7 @@ pub(super) fn execute_ewm_dense(
     )?;
     let missing = metric.first_present(min_periods.0, alpha).unwrap_or(n).min(n);
     let validity = missing_prefix_validity_inline(n, missing);
-    Column::from_f64_buffer(values.finish()?, validity)
+    f64_column_from_vec(values, validity, res, role)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,12 +110,11 @@ pub(super) fn execute_borrowed_statistic(
     data: &[f64],
     window: usize,
     minimum: usize,
-    out_token: LayoutToken<BufferLayout<f64>>,
-    funded: &FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
+    role: &'static str,
 ) -> Result<Column> {
     let n = data.len();
-    let mut out = funded.alloc(out_token)?;
+    let mut out = try_alloc_exact_vec::<f64>(n, res, role)?;
     out.resize(n, 0.0);
     if matches!(metric, WindowMetric::Skew | WindowMetric::Kurt) {
         match metric.moment_values::<true>(
@@ -218,11 +125,11 @@ pub(super) fn execute_borrowed_statistic(
             &mut [],
             &mut [],
             &crate::buf::INLINE_SPILL,
-            aux_sink,
+            res,
         ) {
             Ok(()) => {}
             Err(VolasError::Memory(_)) => {
-                let owned = aux_sink.admit_wide_spill()?;
+                let owned = dynamic_spill(res, "window expansion scratch")?;
                 metric.moment_values::<true>(
                     data,
                     window,
@@ -231,7 +138,7 @@ pub(super) fn execute_borrowed_statistic(
                     &mut [],
                     &mut [],
                     &owned,
-                    aux_sink,
+                    res,
                 )?;
             }
             Err(err) => return Err(err),
@@ -241,7 +148,7 @@ pub(super) fn execute_borrowed_statistic(
     }
     let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
     let validity = missing_prefix_validity_inline(n, missing);
-    Column::from_f64_buffer(out.finish()?, validity)
+    f64_column_from_vec(out, validity, res, role)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -249,12 +156,8 @@ pub(super) fn execute_ewm_general(
     request: WindowRequest,
     source: &Column,
     other: Option<&Column>,
-    obs_tokens: ObservationPlanTokens,
-    x_token: Option<LayoutToken<VecLayout<f64>>>,
-    y_token: Option<LayoutToken<VecLayout<f64>>>,
-    out_token: LayoutToken<BufferLayout<f64>>,
-    funded: &FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
+    role: &'static str,
 ) -> Result<Column> {
     let WindowRequest::Ewm { alpha, adjust, clock, min_periods, metric, nan_policy } = request else {
         unreachable!("EwmGeneral requires Ewm request");
@@ -263,17 +166,17 @@ pub(super) fn execute_ewm_general(
     let right = other.filter(|right| metric.paired() && !std::ptr::eq(source, *right));
     let inputs = [source, right.unwrap_or(source)];
     let inputs = &inputs[..if right.is_some() { 2 } else { 1 }];
-    let mut values = funded.alloc(out_token)?;
+    let mut values = try_alloc_exact_vec::<f64>(n, res, role)?;
     values.resize(n, 0.0);
     let mut prefix_missing = 0usize;
     let mut saw_valid = false;
     {
-        let rows = ObservationPlan::classify_funded(0..n, obs_tokens, funded, aux_sink, |row| {
+        let rows = ObservationPlan::classify(0..n, res, |row| {
             classify_row(inputs, row, nan_policy)
         })?;
-        let x = numeric_input_funded(source, 0, &rows, x_token, funded, aux_sink)?;
+        let x = numeric_input_funded(source, 0, &rows, res, role)?;
         let y = right
-            .map(|col| numeric_input_funded(col, 0, &rows, y_token, funded, aux_sink))
+            .map(|col| numeric_input_funded(col, 0, &rows, res, role))
             .transpose()?;
         let right_values: &[f64] = y.as_deref().unwrap_or(&x);
         ewm::evaluate(
@@ -294,27 +197,25 @@ pub(super) fn execute_ewm_general(
                 }
             },
         )?;
+        if let Some(y) = y {
+            y.drop_in(res);
+        }
+        x.drop_in(res);
+        rows.drop_in(res);
     }
     let validity = missing_prefix_validity_inline(n, prefix_missing);
-    Column::from_f64_buffer(values.finish()?, validity)
+    f64_column_from_vec(values, validity, res, role)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_general_trailing<'f>(
+pub(super) fn execute_general_trailing(
     request: WindowRequest,
     source: &Column,
     other: Option<&Column>,
     forward: usize,
-    obs_tokens: ObservationPlanTokens,
-    x_token: Option<LayoutToken<VecLayout<f64>>>,
-    y_token: Option<LayoutToken<VecLayout<f64>>>,
-    padded_out_token: Option<LayoutToken<VecLayout<f64>>>,
-    workspace_tokens: MetricWorkspaceTokens,
-    validity_token: Option<LayoutToken<ValidityLayout>>,
-    out_token: LayoutToken<BufferLayout<f64>>,
-    funded: &'f FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
-    shared_spill: &mut Option<ScratchGuard<'f, SpillBudget>>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+    shared_spill: &mut Option<SpillBudget>,
 ) -> Result<Column> {
     let WindowRequest::Trailing { span, min_periods, metric, options, .. } = request else {
         unreachable!("GeneralTrailing requires Trailing request");
@@ -332,17 +233,17 @@ pub(super) fn execute_general_trailing<'f>(
     let mathematical = metric.mathematical_minimum();
     let minimum = mathematical.max(options.min_count);
 
-    let rows = ObservationPlan::classify_funded(0..n, obs_tokens, funded, aux_sink, |row| {
+    let rows = ObservationPlan::classify(0..n, res, |row| {
         classify_row(inputs, row, policy)
     })?;
 
     if forward == 0 {
-        let mut output = funded.alloc(out_token)?;
+        let mut output = try_alloc_exact_vec::<f64>(n, res, role)?;
         output.resize(n, 0.0);
         {
-            let x = numeric_input_funded(source, 0, &rows, x_token, funded, aux_sink)?;
+            let x = numeric_input_funded(source, 0, &rows, res, role)?;
             let y = right
-                .map(|col| numeric_input_funded(col, 0, &rows, y_token, funded, aux_sink))
+                .map(|col| numeric_input_funded(col, 0, &rows, res, role))
                 .transpose()?;
             let right_values: &[f64] = y.as_deref().unwrap_or(&x);
             metric.execute_funded(
@@ -352,12 +253,14 @@ pub(super) fn execute_general_trailing<'f>(
                 window,
                 minimum,
                 output.as_mut_slice(),
-                workspace_tokens,
-                funded,
-                aux_sink,
+                res,
                 shared_spill,
                 false,
             )?;
+            if let Some(y) = y {
+                y.drop_in(res);
+            }
+            x.drop_in(res);
         }
         let validity = finish_general_validity(
             inputs,
@@ -368,21 +271,18 @@ pub(super) fn execute_general_trailing<'f>(
             metric,
             options,
             mathematical,
-            validity_token,
-            funded,
+            res,
         )?;
-        drop(rows);
-        Column::from_f64_buffer(output.finish()?, validity)
+        rows.drop_in(res);
+        f64_column_from_vec(output, validity, res, role)
     } else {
-        let mut padded_out = funded.alloc_scratch(padded_out_token.expect("padded scratch token"))?;
         let padded = n + forward;
-        for _ in 0..padded {
-            padded_out.try_push(0.0, aux_sink)?;
-        }
+        let mut padded_out = try_alloc_exact_vec::<f64>(padded, res, role)?;
+        padded_out.resize(padded, 0.0);
         {
-            let x = numeric_input_funded(source, forward, &rows, x_token, funded, aux_sink)?;
+            let x = numeric_input_funded(source, forward, &rows, res, role)?;
             let y = right
-                .map(|col| numeric_input_funded(col, forward, &rows, y_token, funded, aux_sink))
+                .map(|col| numeric_input_funded(col, forward, &rows, res, role))
                 .transpose()?;
             let right_values: &[f64] = y.as_deref().unwrap_or(&x);
             metric.execute_funded(
@@ -392,12 +292,14 @@ pub(super) fn execute_general_trailing<'f>(
                 window,
                 minimum,
                 padded_out.as_mut_slice(),
-                workspace_tokens,
-                funded,
-                aux_sink,
+                res,
                 shared_spill,
                 false,
             )?;
+            if let Some(y) = y {
+                y.drop_in(res);
+            }
+            x.drop_in(res);
         }
         let validity = finish_general_validity(
             inputs,
@@ -408,32 +310,30 @@ pub(super) fn execute_general_trailing<'f>(
             metric,
             options,
             mathematical,
-            validity_token,
-            funded,
+            res,
         )?;
-        drop(rows);
-        let mut values = funded.alloc(out_token)?;
-        values.extend_from_slice(&padded_out.as_slice()[forward..forward + n]);
-        drop(padded_out);
-        Column::from_f64_buffer(values.finish()?, validity)
+        rows.drop_in(res);
+        let mut values = try_alloc_exact_vec::<f64>(n, res, role)?;
+        values.extend_from_slice(&padded_out[forward..forward + n]);
+        drop_vec(padded_out, res);
+        f64_column_from_vec(values, validity, res, role)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_general_validity(
     inputs: &[&Column],
-    rows: &FundedObservationPlan<'_>,
+    rows: &ObservationPlan,
     output: &mut [f64],
     forward: usize,
     window: usize,
     metric: WindowMetric,
     options: ReductionOptions,
     mathematical: usize,
-    validity_token: Option<LayoutToken<ValidityLayout>>,
-    funded: &FundedPlan<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<Validity> {
     let n = inputs[0].len();
-    let mut valid = LazyValidity::new(n, validity_token);
+    let mut valid = FundedValidityBuilder::new(n, res);
     let mut samples = Samples::default();
     let mut start = 0;
     let mut end = 0;
@@ -466,7 +366,7 @@ fn finish_general_validity(
         if let Some(result) = result {
             *value = result;
         }
-        valid.push(result.is_some(), funded)?;
+        valid.push(result.is_some())?;
     }
     valid.finish()
 }
@@ -494,22 +394,16 @@ pub(super) fn dense_reduction_operands<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_dense_reduction<'f>(
+pub(super) fn execute_dense_reduction(
     metric: WindowMetric,
     source: &Column,
     right: &Column,
     forward: usize,
     window: usize,
     minimum: usize,
-    x_token: Option<LayoutToken<VecLayout<f64>>>,
-    y_token: Option<LayoutToken<VecLayout<f64>>>,
-    padded_out_token: Option<LayoutToken<VecLayout<f64>>>,
-    workspace_tokens: MetricWorkspaceTokens,
-    validity_token: Option<LayoutToken<ValidityLayout>>,
-    out_token: LayoutToken<BufferLayout<f64>>,
-    funded: &'f FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
-    shared_spill: &mut Option<ScratchGuard<'f, SpillBudget>>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+    shared_spill: &mut Option<SpillBudget>,
 ) -> Result<Column> {
     let n = source.len();
     if n == 0 {
@@ -518,12 +412,12 @@ pub(super) fn execute_dense_reduction<'f>(
     let padded = n + forward;
     let minimum = metric.mathematical_minimum().max(minimum);
     if forward == 0 {
-        let mut out = funded.alloc(out_token)?;
+        let mut out = try_alloc_exact_vec::<f64>(n, res, role)?;
         out.resize(n, 0.0);
         {
-            let x = dense_input_funded(source, 0, x_token, funded, aux_sink)?;
+            let x = dense_input_funded(source, 0, res, role)?;
             let y = (!std::ptr::eq(source, right))
-                .then(|| dense_input_funded(right, 0, y_token, funded, aux_sink))
+                .then(|| dense_input_funded(right, 0, res, role))
                 .transpose()?;
             let right_values: &[f64] = y.as_deref().unwrap_or(&x);
             metric.execute_funded(
@@ -533,25 +427,25 @@ pub(super) fn execute_dense_reduction<'f>(
                 window,
                 minimum,
                 out.as_mut_slice(),
-                workspace_tokens,
-                funded,
-                aux_sink,
+                res,
                 shared_spill,
                 true,
             )?;
+            if let Some(y) = y {
+                y.drop_in(res);
+            }
+            x.drop_in(res);
         }
         let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
         let validity = missing_prefix_validity_inline(n, missing);
-        Column::from_f64_buffer(out.finish()?, validity)
+        f64_column_from_vec(out, validity, res, role)
     } else {
-        let mut padded_out = funded.alloc_scratch(padded_out_token.expect("padded scratch token"))?;
-        for _ in 0..padded {
-            padded_out.try_push(0.0, aux_sink)?;
-        }
+        let mut padded_out = try_alloc_exact_vec::<f64>(padded, res, role)?;
+        padded_out.resize(padded, 0.0);
         {
-            let x = dense_input_funded(source, forward, x_token, funded, aux_sink)?;
+            let x = dense_input_funded(source, forward, res, role)?;
             let y = (!std::ptr::eq(source, right))
-                .then(|| dense_input_funded(right, forward, y_token, funded, aux_sink))
+                .then(|| dense_input_funded(right, forward, res, role))
                 .transpose()?;
             let right_values: &[f64] = y.as_deref().unwrap_or(&x);
             metric.execute_funded(
@@ -561,63 +455,62 @@ pub(super) fn execute_dense_reduction<'f>(
                 window,
                 minimum,
                 padded_out.as_mut_slice(),
-                workspace_tokens,
-                funded,
-                aux_sink,
+                res,
                 shared_spill,
                 false,
             )?;
+            if let Some(y) = y {
+                y.drop_in(res);
+            }
+            x.drop_in(res);
         }
-        let mut valid = LazyValidity::new(n, validity_token);
-        for row in 0..n {
-            let end = row + forward + 1;
-            valid.push(end.min(n) - end.saturating_sub(window) >= minimum, funded)?;
-        }
-        let validity = valid.finish()?;
-        let mut values = funded.alloc(out_token)?;
-        values.extend_from_slice(&padded_out.as_slice()[forward..forward + n]);
-        drop(padded_out);
-        Column::from_f64_buffer(values.finish()?, validity)
+        let validity = {
+            let mut valid = FundedValidityBuilder::new(n, res);
+            for row in 0..n {
+                let end = row + forward + 1;
+                valid.push(end.min(n) - end.saturating_sub(window) >= minimum)?;
+            }
+            valid.finish()?
+        };
+        let mut values = try_alloc_exact_vec::<f64>(n, res, role)?;
+        values.extend_from_slice(&padded_out[forward..forward + n]);
+        drop_vec(padded_out, res);
+        f64_column_from_vec(values, validity, res, role)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_sliding_values<'f>(
+pub(super) fn execute_sliding_values(
     source: &Column,
     other: Option<&Column>,
     forward: usize,
     window: usize,
     reduction: Reduction,
     options: ReductionOptions,
-    spill_token: Option<LayoutToken<WideSpillLayout>>,
-    sliding_tokens: SlidingTokens,
-    out_token: LayoutToken<BufferLayout<f64>>,
-    validity_token: Option<LayoutToken<ValidityLayout>>,
-    funded: &'f FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
-    shared_spill: &mut Option<ScratchGuard<'f, SpillBudget>>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+    shared_spill: &mut Option<SpillBudget>,
 ) -> Result<Column> {
     let n = source.len();
     if n == 0 {
         return Ok(Column::f64(Vec::new()));
     }
     let active = window.min(n);
-    let mut values = funded.alloc(out_token)?;
-    let mut valid = LazyValidity::new(n, validity_token);
+    let mut values = try_alloc_exact_vec::<f64>(n, res, role)?;
+    let mut valid = LazyValidity::new(n);
     {
-        let spill: &SpillBudget = match spill_token {
-            Some(tok) => ensure_spill(tok, funded, shared_spill)?,
-            None => &crate::buf::INLINE_SPILL,
+        let spill: &SpillBudget = if reduction_needs_spill(reduction) {
+            ensure_spill(res, shared_spill)?
+        } else {
+            &crate::buf::INLINE_SPILL
         };
-        let mut state = SlidingReduction::new_funded(
+        let mut state = SlidingReduction::try_new(
             reduction,
             options,
             source.dtype(),
             other.map(Column::dtype),
             active,
-            sliding_tokens,
-            funded,
-            aux_sink,
+            res,
             spill,
             Some(source),
         )?;
@@ -634,21 +527,22 @@ pub(super) fn execute_sliding_values<'f>(
             let right = row + forward + 1;
             let left = right.saturating_sub(window);
             while start < left && start < end {
-                state.remove(start, observation(start)?, aux_sink)?;
+                state.remove(start, observation(start)?, res)?;
                 start += 1;
             }
             while end < right.min(n) {
-                state.insert(end, observation(end)?, aux_sink)?;
+                state.insert(end, observation(end)?, res)?;
                 end += 1;
             }
-            let value = state.current(aux_sink)?;
+            let value = state.current(res)?;
             let is_valid = !matches!(value, Scalar::NA(_));
             values.push(if is_valid { project(value)? } else { 0.0 });
-            valid.push(is_valid, funded)?;
+            valid.push(is_valid, res)?;
         }
+        state.drop_in(res);
     }
-    let validity = valid.finish()?;
-    Column::from_f64_buffer(values.finish()?, validity)
+    let validity = valid.finish(res)?;
+    f64_column_from_vec(values, validity, res, role)
 }
 
 pub(super) fn reduction_needs_spill(reduction: Reduction) -> bool {
@@ -663,65 +557,59 @@ pub(super) fn reduction_needs_spill(reduction: Reduction) -> bool {
     )
 }
 
-fn dense_input_funded<'a, 'f>(
+fn dense_input_funded<'a>(
     source: &'a Column,
     forward: usize,
-    token: Option<LayoutToken<VecLayout<f64>>>,
-    funded: &'f FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
-) -> Result<BorrowedOrScratch<'a, 'f>> {
-    let Some(token) = token else {
-        return Ok(BorrowedOrScratch::Borrowed(
-            source.as_f64().expect("borrowed dense f64 input"),
-        ));
-    };
-    let rows = source.len() + forward;
-    let mut values = funded.alloc_scratch(token)?;
-    if let Some(data) = source.as_f64() {
-        values.try_extend_from_slice(data, aux_sink)?;
-    } else {
-        for row in 0..source.len() {
-            values.try_push(source.get_f64(row), aux_sink)?;
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<ContiguousSlice<'a>> {
+    if forward == 0 {
+        if let Some(data) = source.as_f64() {
+            return Ok(ContiguousSlice::Borrowed(data));
         }
     }
-    for _ in source.len()..rows {
-        values.try_push(f64::NAN, aux_sink)?;
+    let rows = source.len() + forward;
+    let mut values = try_alloc_exact_vec::<f64>(rows, res, role)?;
+    if let Some(data) = source.as_f64() {
+        values.extend_from_slice(data);
+    } else {
+        for row in 0..source.len() {
+            values.push(source.get_f64(row));
+        }
     }
-    Ok(BorrowedOrScratch::Scratch(values))
+    values.resize(rows, f64::NAN);
+    Ok(ContiguousSlice::Owned(values))
 }
 
-fn numeric_input_funded<'a, 'f>(
+fn numeric_input_funded<'a>(
     col: &'a Column,
     forward: usize,
-    rows: &FundedObservationPlan<'_>,
-    token: Option<LayoutToken<VecLayout<f64>>>,
-    funded: &'f FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
-) -> Result<BorrowedOrScratch<'a, 'f>> {
-    let Some(token) = token else {
-        return Ok(BorrowedOrScratch::Borrowed(
-            col.as_f64().expect("borrowed f64 input"),
-        ));
-    };
+    rows: &ObservationPlan,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<ContiguousSlice<'a>> {
+    if forward == 0 && col.null_count() == 0 {
+        if let Some(data) = col.as_f64() {
+            return Ok(ContiguousSlice::Borrowed(data));
+        }
+    }
     let len = col.len() + forward;
-    let mut values = funded.alloc_scratch(token)?;
+    let mut values = try_alloc_exact_vec::<f64>(len, res, role)?;
     for i in 0..col.len() {
         let value = if rows.row(i) != KernelRow::Gap {
             col.get_f64(i)
         } else {
             f64::NAN
         };
-        values.try_push(value, aux_sink)?;
+        values.push(value);
     }
-    for _ in col.len()..len {
-        values.try_push(f64::NAN, aux_sink)?;
-    }
-    Ok(BorrowedOrScratch::Scratch(values))
+    values.resize(len, f64::NAN);
+    Ok(ContiguousSlice::Owned(values))
 }
 
 impl WindowMetric {
     #[allow(clippy::too_many_arguments)]
-    fn execute_funded<'f>(
+    fn execute_funded(
         self,
         x: &[f64],
         y: &[f64],
@@ -729,34 +617,36 @@ impl WindowMetric {
         window: usize,
         minimum: usize,
         out: &mut [f64],
-        tokens: MetricWorkspaceTokens,
-        funded: &'f FundedPlan<'_, '_>,
-        aux_sink: &mut AllocSink<'_, '_>,
-        shared_spill: &mut Option<ScratchGuard<'f, SpillBudget>>,
+        res: &mut MemoryReservation,
+        shared_spill: &mut Option<SpillBudget>,
         finite: bool,
     ) -> Result<()> {
         let rows = x.len();
-        match (self, tokens) {
-            (Self::Var(_) | Self::Std(_) | Self::Sem(_), MetricWorkspaceTokens::None) => {
+        let active = window.min(rows);
+        match self {
+            Self::Var(_) | Self::Std(_) | Self::Sem(_) => {
                 self.variance_values((rows, |row| x[row]), window, minimum, out);
                 Ok(())
             }
-            (Self::Sum, MetricWorkspaceTokens::SpillOnly(spill_token)) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
+            Self::Sum => {
+                let spill = ensure_spill(res, shared_spill)?;
                 super::super::sum_into(x, window, minimum, out, spill)
-                    .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))
+                    .map_err(|_| res.spill_refusal_error("window expansion scratch"))
             }
-            (Self::Mean, MetricWorkspaceTokens::SpillOnly(spill_token)) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
+            Self::Mean => {
+                let spill = ensure_spill(res, shared_spill)?;
                 super::super::mean_into(x, window, minimum, out, spill)
-                    .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))
+                    .map_err(|_| res.spill_refusal_error("window expansion scratch"))
             }
-            (
-                Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode,
-                MetricWorkspaceTokens::Order { spill: spill_token, order: order_tokens },
-            ) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
-                let storage = order::Order::funded(order_tokens, funded, aux_sink, spill)?;
+            Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
+                let spill = ensure_spill(res, shared_spill)?;
+                let mut storage = order::Order::try_new(
+                    rows,
+                    window,
+                    matches!(self, Self::Mode),
+                    res,
+                    spill,
+                )?;
                 match self {
                     Self::Median => order::slide_into(
                         order::OrderMode::Plain,
@@ -765,7 +655,7 @@ impl WindowMetric {
                         minimum,
                         |tree, _| tree.median(),
                         out,
-                        storage,
+                        &mut storage,
                     ),
                     Self::Mode => order::slide_into(
                         order::OrderMode::Mode,
@@ -774,7 +664,7 @@ impl WindowMetric {
                         minimum,
                         |tree, _| tree.mode(),
                         out,
-                        storage,
+                        &mut storage,
                     ),
                     Self::Quantile { q, interpolation } => order::slide_into(
                         order::OrderMode::Plain,
@@ -783,7 +673,7 @@ impl WindowMetric {
                         minimum,
                         |tree, _| interpolation.project_sorted(tree.len(), q, |rank| tree.select(rank)),
                         out,
-                        storage,
+                        &mut storage,
                     ),
                     Self::Rank { method, ascending, pct } => order::slide_into(
                         order::OrderMode::Plain,
@@ -800,43 +690,34 @@ impl WindowMetric {
                             )
                         },
                         out,
-                        storage,
+                        &mut storage,
                     ),
                     _ => unreachable!(),
                 }
+                storage.drop_in(res);
                 Ok(())
             }
-            (
-                Self::Min | Self::Max,
-                MetricWorkspaceTokens::Extremum { spill: spill_token, deque: deque_token },
-            ) => {
-                let _spill = ensure_spill(spill_token, funded, shared_spill)?;
-                let mut indices = funded.alloc_scratch(deque_token)?;
-                super::super::extremum(
+            Self::Min | Self::Max => {
+                let mut indices =
+                    try_alloc_exact_deque::<usize>(active, res, "window extremum deque")?;
+                let result = super::super::extremum(
                     x,
                     window,
                     minimum,
                     matches!(self, Self::Min),
                     out,
                     &mut indices,
-                    aux_sink,
-                )
+                    res,
+                );
+                drop_deque(indices, res);
+                result
             }
-            (
-                Self::Skew | Self::Kurt,
-                MetricWorkspaceTokens::Moments {
-                    spill: spill_token,
-                    present: present_token,
-                    normalized: normalized_token,
-                },
-            ) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
-                let mut normalized = funded.alloc_scratch(normalized_token)?;
-                let cap = normalized.capacity();
-                for _ in 0..cap {
-                    normalized.try_push(0.0, aux_sink)?;
-                }
-                if finite {
+            Self::Skew | Self::Kurt => {
+                let spill = ensure_spill(res, shared_spill)?;
+                let mut normalized =
+                    try_alloc_exact_vec::<f64>(active, res, "window moment scratch")?;
+                normalized.resize(active, 0.0);
+                let result = if finite {
                     self.moment_values::<true>(
                         x,
                         window,
@@ -845,15 +726,13 @@ impl WindowMetric {
                         &mut [],
                         normalized.as_mut_slice(),
                         spill,
-                        aux_sink,
+                        res,
                     )
                 } else {
-                    let mut present = funded.alloc_scratch(present_token.expect("present scratch"))?;
-                    let cap = present.capacity();
-                    for _ in 0..cap {
-                        present.try_push(0.0, aux_sink)?;
-                    }
-                    self.moment_values::<false>(
+                    let mut present =
+                        try_alloc_exact_vec::<f64>(active, res, "window moment scratch")?;
+                    present.resize(active, 0.0);
+                    let r = self.moment_values::<false>(
                         x,
                         window,
                         minimum,
@@ -861,12 +740,16 @@ impl WindowMetric {
                         present.as_mut_slice(),
                         normalized.as_mut_slice(),
                         spill,
-                        aux_sink,
-                    )
-                }
+                        res,
+                    );
+                    drop_vec(present, res);
+                    r
+                };
+                drop_vec(normalized, res);
+                result
             }
-            (Self::Cov(ddof), MetricWorkspaceTokens::SpillOnly(spill_token)) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
+            Self::Cov(ddof) if finite => {
+                let spill = ensure_spill(res, shared_spill)?;
                 pair::slide_into::<true>(
                     x,
                     y,
@@ -877,10 +760,10 @@ impl WindowMetric {
                     &mut [],
                     spill,
                 )
-                .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))
+                .map_err(|_| res.spill_refusal_error("window expansion scratch"))
             }
-            (Self::Corr, MetricWorkspaceTokens::SpillOnly(spill_token)) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
+            Self::Corr if finite => {
+                let spill = ensure_spill(res, shared_spill)?;
                 pair::slide_into::<true>(
                     x,
                     y,
@@ -891,23 +774,18 @@ impl WindowMetric {
                     &mut [],
                     spill,
                 )
-                .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))
+                .map_err(|_| res.spill_refusal_error("window expansion scratch"))
             }
-            (
-                Self::Cov(_) | Self::Corr,
-                MetricWorkspaceTokens::Pair { spill: spill_token, present: present_token },
-            ) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
-                let mut present = funded.alloc_scratch(present_token)?;
-                let cap = present.capacity();
-                for _ in 0..cap {
-                    present.try_push((0.0, 0.0), aux_sink)?;
-                }
+            Self::Cov(_) | Self::Corr => {
+                let spill = ensure_spill(res, shared_spill)?;
+                let mut present =
+                    try_alloc_exact_vec::<(f64, f64)>(active, res, "window pair scratch")?;
+                present.resize(active, (0.0, 0.0));
                 let statistic = match self {
                     Self::Cov(ddof) => PairStatistic::Covariance(ddof),
                     _ => PairStatistic::Correlation,
                 };
-                pair::slide_into::<false>(
+                let result = pair::slide_into::<false>(
                     x,
                     y,
                     window,
@@ -917,14 +795,20 @@ impl WindowMetric {
                     present.as_mut_slice(),
                     spill,
                 )
-                .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))
+                .map_err(|_| res.spill_refusal_error("window expansion scratch"));
+                drop_vec(present, res);
+                result
             }
-            (Self::Dev, MetricWorkspaceTokens::Dev { spill: spill_token, dev: dev_tokens }) => {
-                let spill = ensure_spill(spill_token, funded, shared_spill)?;
-                let storage = order::DevStorage::funded(dev_tokens, funded, aux_sink, spill)?;
-                order::dev_into(x, window, minimum, out, storage, aux_sink)
+            Self::Dev => {
+                let spill = ensure_spill(res, shared_spill)?;
+                let mut storage = order::DevStorage::try_new(rows, window, res, spill)?;
+                let result = order::dev_into(x, window, minimum, out, &mut storage, res);
+                storage.drop_in(res);
+                result
             }
-            _ => unreachable!("mismatched metric and workspace tokens"),
+            Self::Count | Self::Nunique | Self::First | Self::Last => {
+                unreachable!("native metric dispatched to numeric executor")
+            }
         }
     }
 
@@ -955,7 +839,7 @@ impl WindowMetric {
         present: &mut [f64],
         normalized: &mut [f64],
         spill: &SpillBudget,
-        aux_sink: &AllocSink<'_, '_>,
+        res: &MemoryReservation,
     ) -> Result<()> {
         match self {
             Self::Skew => {
@@ -966,6 +850,6 @@ impl WindowMetric {
             }
             _ => unreachable!("moment metric"),
         }
-        .map_err(|_| aux_sink.over_budget_for_spill("window expansion scratch"))
+        .map_err(|_| res.spill_refusal_error("window expansion scratch"))
     }
 }

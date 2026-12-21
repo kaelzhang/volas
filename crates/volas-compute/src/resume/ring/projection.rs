@@ -1,6 +1,6 @@
 //! Indicator values projected from the window summary and retained samples.
 
-use super::{AllocSink, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, Reduction,
+use super::{Clock, FiniteComposition, IndicatorCursor, Math, MemoryReservation, Numerator, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
 use volas_numeric::exact::{Csum, certified_comoment};
 use volas_numeric::moments::Dispersion;
@@ -9,7 +9,7 @@ use crate::raw::{exact_average::average_factors, indicators::FiniteKind};
 impl WindowSpec {
     pub(super) fn project_bars(
         self, math: Math, newest: Sample, clock: Clock, budget: &volas_numeric::SpillBudget,
-        workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
+        res: &mut MemoryReservation, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<f64>> {
         if !self.full_window(math, newest, clock, || get(0).row) { return Ok(None); }
         if math.nans != 0 { return Ok(Some(f64::NAN)); }
@@ -19,13 +19,13 @@ impl WindowSpec {
                 crate::raw::indicators::cci_borrowed(self.period, |i| {
                     let row = get(i);
                     std::array::from_fn(|slot| row.values[slot].expect("complete CCI bar"))
-                }, budget, workspace).map(Some)
+                }, budget, res).map(Some)
             }
             WindowKind::RelativeVigor { period, signal } => {
                 crate::raw::indicators::rvi_borrowed(period, signal, |i| {
                     let row = get(i);
                     std::array::from_fn(|slot| row.values[slot].expect("complete relative vigor bar"))
-                }, budget, workspace).map(Some)
+                }, budget, res).map(Some)
             }
             _ => unreachable!("price bar window"),
         }
@@ -34,7 +34,7 @@ impl WindowSpec {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn projection(
         self, math: Math, newest: Sample, clock: Clock, history_start: usize, auxiliary: &[f64],
-        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
+        budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<crate::resume::pipeline::Projection>> {
         use crate::resume::pipeline::Projection;
         if matches!(self.kind, WindowKind::LaggedPair) {
@@ -63,7 +63,7 @@ impl WindowSpec {
                     }
                 }));
         }
-        Ok(self.project(math, newest, clock, auxiliary, budget, workspace, get)?.map(|value| {
+        Ok(self.project(math, newest, clock, auxiliary, budget, res, get)?.map(|value| {
             if matches!(self.kind, WindowKind::Kama) {
                 if self.signal_terms() { math.kama().project_signal() } else { Projection::wide(value, math.kama().project()) }
             } else {
@@ -101,13 +101,13 @@ impl WindowSpec {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project(
         self, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
-        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
+        budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<f64>> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
         #[allow(clippy::too_many_arguments)]
         fn project(this: WindowSpec, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
-            budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>, get: impl Fn(usize) -> Sample,
+            budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation, get: impl Fn(usize) -> Sample,
         ) -> Result<Option<f64>> {
             if this.kind.extreme_minimum().is_some() {
                 return Ok(extrema::project(this, math, newest, clock, || get(0).row, |i| auxiliary[i]));
@@ -208,14 +208,14 @@ impl WindowSpec {
                         let prices = get(i).values;
                         (prices[0].expect("full price window"), prices[1].expect("full volume window"))
                     });
-                    crate::raw::indicators::vwma_recover_window(pairs, budget, workspace)?
+                    crate::raw::indicators::vwma_recover_window(pairs, budget, res)?
                 }
                 WindowKind::LinearRegression(line) => {
                     if nonfinite { return Ok(Some(f64::NAN)); }
                     let [sum, weighted, ..] = math.numerators();
                     let flat = (math.flat == this.period).then(|| newest.values[0].expect("flat regression window"));
                     crate::raw::indicators::statistic::project_regression(sum, weighted, this.period, line, flat, budget)
-                        .map_err(|_| workspace.over_budget_for_spill("linear regression recovery"))?
+                        .map_err(|_| res.spill_refusal_error("linear regression recovery"))?
                 }
                 WindowKind::CenterOfGravity => {
                     let total = math.sums[0];
@@ -232,7 +232,7 @@ impl WindowSpec {
                         }
                     }
                     if nonfinite { f64::NAN } else {
-                        crate::raw::indicators::cog_window((0..math.len).rev().map(|i| get(i).values[0].unwrap()), math.len, budget, workspace)?
+                        crate::raw::indicators::cog_window((0..math.len).rev().map(|i| get(i).values[0].unwrap()), math.len, budget, res)?
                     }
                 }
                 WindowKind::Average(crate::raw::indicators::FiniteKind::Sma) => mean(),
@@ -266,7 +266,7 @@ impl WindowSpec {
                         let mut sum = Numerator::default();
                         WindowSpec::visit_triangle_inner_means(inner, this.period, |i| get(i).values[0].unwrap(),
                             budget, |mean| sum.add_product(mean, 1))
-                            .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
+                            .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
                         sum.mean([outer, 1])
                     };
                     if rounded.abs() > f64::MIN_POSITIVE || this.period == 1 {
@@ -337,7 +337,7 @@ impl WindowSpec {
                             let at = |i| auxiliary[i];
                             super::checkpoint::read_powers(Words { at: &at, start: 0, len: auxiliary.len() }, kurt)
                                 .expect("validated running powers").project(math.len, budget)
-                                .map_err(|_| workspace.over_budget_for_spill("window moment recovery"))?
+                                .map_err(|_| res.spill_refusal_error("window moment recovery"))?
                         }
                     }
                     _ => unreachable!("validated reduction"),
@@ -346,7 +346,7 @@ impl WindowSpec {
             }))
         }
         }
-        project(self, math, newest, clock, auxiliary, budget, workspace, get)
+        project(self, math, newest, clock, auxiliary, budget, res, get)
     }
 
     pub(super) fn composition_source(
@@ -419,8 +419,8 @@ mod standard_deviation_tests {
         math.account(row(0), spec, true);
         math.account(row(1), spec, true);
         let budget = volas_numeric::SpillBudget::new(0);
-        crate::raw::codec_test_support::with_sink(|workspace| {
-            assert_eq!(spec.project(math, row(1), Clock::Observations, &[], &budget, workspace, row).unwrap(), Some(0.0));
-        });
+        let mem = volas_core::budget::MemoryBudget::tracked();
+        let mut res = mem.try_reserve(0, "standard deviation test").unwrap();
+        assert_eq!(spec.project(math, row(1), Clock::Observations, &[], &budget, &mut res, row).unwrap(), Some(0.0));
     }
 }

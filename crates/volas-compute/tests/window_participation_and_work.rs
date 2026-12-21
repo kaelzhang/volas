@@ -2,7 +2,10 @@
 
 mod support;
 
-use support::{capped_budget, tracked_budget};
+use support::{
+    ar7_capped_budget, ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
+    assert_ar7_reclaimed,
+};
 use volas_compute::indicators;
 
 #[global_allocator]
@@ -11,7 +14,8 @@ static ALLOCATOR: volas_core::test_support::CountingAllocator =
 use volas_compute::metadata::{KdjLine, Momentum, VolatilityCodec};
 use volas_compute::window::{self, WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorCodec, IndicatorKernel, IndicatorOptions};
-use volas_core::{Column, DType, MemoryBudget, NanPolicy, Reduction, ReductionOptions, Validity, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DType, NanPolicy, Reduction, ReductionOptions, Validity, VolasError};
 
 fn assert_precision(error: VolasError, row: usize) {
     assert!(matches!(&error, VolasError::PrecisionLoss(_)), "{error:?}");
@@ -24,7 +28,7 @@ fn integer_domain_precedes_lagged_and_joint_participation() {
     let lagged = Column::i64(vec![LARGE]);
     let prices = Column::i64(vec![1, LARGE, 3, 4, 5]);
     let gap = Column::f64_with(vec![1.0; 5], Validity::from_valid_iter(5, [true, false, true, true, true]).unwrap()).unwrap();
-    let (budget_h, mut budget) = capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget(1 << 20);
     for clock in [Clock::Positions, Clock::Observations] {
         let options = IndicatorOptions { window_clock: clock, ..Default::default() };
         for kernel in [
@@ -54,23 +58,20 @@ fn integer_domain_precedes_lagged_and_joint_participation() {
         ).unwrap_err(), 11);
 
         {
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("single scalar admission");
+            let mut res = budget.try_reserve(0, "single scalar admission").unwrap();
             let codec = IndicatorCodec::new(IndicatorKernel::VolumeWeightedAverage { period: 2 }, options).unwrap();
-            let mut state = codec.start(10, &mut sink).unwrap();
+            let mut state = codec.start(10, &mut res).unwrap();
             let single_large = Column::i64(vec![LARGE]);
             let single_na = Column::f64_with(vec![0.0], Validity::from_valid_iter(1, [false]).unwrap()).unwrap();
             let input = volas_compute::IndicatorInput {
                 columns: &[&single_large, &single_na],
                 origin: volas_core::PhysicalRow(10),
             };
-            assert!(matches!(codec.step(&mut state, input, volas_core::PhysicalRow(10), &mut sink), Err(VolasError::PrecisionLoss(_))));
+            assert!(matches!(codec.step(&mut state, input, volas_core::PhysicalRow(10), &mut res), Err(VolasError::PrecisionLoss(_))));
             assert_eq!(state.cursor().next_row, 10);
-            drop(sink);
-            scope.commit();
         }
     }
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 fn assert_nan_rows(column: &Column, validity: &[bool], nan_rows: &[usize]) {
@@ -83,7 +84,7 @@ fn assert_nan_rows(column: &Column, validity: &[bool], nan_rows: &[usize]) {
 #[test]
 fn participating_nan_precedes_mathematical_minimum_after_availability() {
     let data = Column::f64(vec![f64::NAN, 1.0, 2.0]);
-    let (_budget_h, mut budget) = capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget(1 << 20);
     for metric in [WindowMetric::Var(1), WindowMetric::Std(1), WindowMetric::Sem(1), WindowMetric::Skew, WindowMetric::Kurt] {
         for center in [false, true] {
             let run = |min_periods, options, budget: &mut MemoryBudget| {
@@ -133,7 +134,7 @@ fn participating_nan_precedes_mathematical_minimum_after_availability() {
 fn ewm_alpha_one_keeps_nan_distinct_from_unavailable_unbiased_moments() {
     let values = Column::f64_with(vec![0.0, 1.0, f64::NAN, 2.0],
         Validity::from_valid_iter(4, [false, true, true, true]).unwrap()).unwrap();
-    let (_budget_h, mut budget) = capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget(1 << 20);
     for clock in [Clock::Positions, Clock::Observations] {
         for (minimum, validity) in [(1, [false, false, true, true]), (3, [false, false, false, true])] {
             let variance = window::ewm_var(&values, 1.0, true, clock, false, minimum, NanPolicy::Propagate, &mut budget).unwrap();
@@ -155,22 +156,24 @@ fn vortex_admits_the_live_pair_buffers_and_refuses_one_byte_less() {
     let mut hi = 4096u64;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if run(&mut MemoryBudget::with_cap(mid)).is_ok() {
+        if run(&mut ar7_capped_budget_with_quantum(mid, 1)).is_ok() {
             hi = mid;
         } else {
             lo = mid + 1;
         }
     }
     assert!(lo <= 2176, "vortex minimum cap grew: {lo}");
-    let mut budget = MemoryBudget::with_cap(lo);
+    let mut budget = ar7_capped_budget_with_quantum(lo, 1);
     let values = run(&mut budget).unwrap();
+    assert_ar7_cap_bounded(&budget);
     assert_eq!(values.validity_mask(true).unwrap(), [false; 8].into_iter().chain([true; 56]).collect::<Vec<_>>());
     for row in 8..64 {
         assert_eq!(values.get_f64(row).to_bits(), 1.5_f64.to_bits());
     }
-    let (short_h, mut short) = capped_budget(lo - 1);
+    let mut short = ar7_capped_budget_with_quantum(lo - 1, 1);
     assert!(matches!(run(&mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short_h.committed(), 0);
+    assert_eq!(short.report().reserved_bytes, 0);
+    assert!(short.report().refusal_count >= 1);
 }
 
 #[test]
@@ -178,7 +181,7 @@ fn rsv_and_kdj_use_the_same_percentage_while_stochastic_keeps_its_rounding() {
     let high = Column::f64(vec![3.0, 32.0]);
     let low = Column::f64(vec![0.0; 2]);
     let close = Column::f64(vec![1.0, f64::from_bits(1)]);
-    let (_budget_h, mut budget) = capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget(1 << 20);
     let cases = [
         (IndicatorKernel::Rsv { period: 1 }, [33.33333333333333_f64.to_bits(), 3]),
         (IndicatorKernel::Kdj { period_rsv: 1, period_k: 1, period_d: 1, init: 50.0, line: KdjLine::K },
@@ -200,7 +203,7 @@ fn rsv_and_kdj_use_the_same_percentage_while_stochastic_keeps_its_rounding() {
 fn zero_period_indicators_share_the_window_argument_error() {
     let prices = Column::f64(vec![1.0]);
     let options = IndicatorOptions::default();
-    let (budget_h, mut budget) = capped_budget(4096);
+    let mut budget = ar7_capped_budget(4096);
     for result in [
         indicators::supertrend(&prices, &prices, &prices, 0, 3.0, false, options, &mut budget),
         indicators::stoch_momentum(&prices, &prices, &prices, 0, 3, options, &mut budget),
@@ -210,7 +213,7 @@ fn zero_period_indicators_share_the_window_argument_error() {
     ] {
         assert!(matches!(result, Err(VolasError::Value(message)) if message == "rolling window must be >= 1"));
     }
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -231,8 +234,9 @@ fn fixed_line_adapters_fit_the_measured_batch_buffers() {
         assert!((output.get_f64(ROWS - 1) - expected).abs() <= expected.abs() * 4.0 * f64::EPSILON);
         // The allocator counts the simultaneously live buffers, including
         // the result, through the same public call as the budgeted check.
-        let mut tight = MemoryBudget::with_cap(peak as u64);
+        let mut tight = ar7_capped_budget_with_quantum(peak as u64, 1);
         let output = run(&mut tight).unwrap();
+        assert_ar7_cap_bounded(&tight);
         assert!(output.is_valid(ROWS - 1));
         assert!((output.get_f64(ROWS - 1) - expected).abs() <= expected.abs() * 4.0 * f64::EPSILON);
     };
@@ -255,7 +259,7 @@ fn high_and_close_gaps_keep_the_squeeze_support_and_atr_observation_clock() {
     let high = make(4.0, 1);
     let low = Column::f64(vec![0.0; 8]);
     let close = make(2.0, 4);
-    let (_budget_h, mut budget) = capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget(1 << 20);
     for clock in [Clock::Positions, Clock::Observations] {
         let options = IndicatorOptions { window_clock: clock, recursive_clock: clock, ..Default::default() };
         let squeeze = indicators::ttm_squeeze_on(&high, &low, &close, 2, 2.0, 1.5, 0, options, &mut budget).unwrap();
@@ -284,7 +288,7 @@ fn high_and_close_gaps_keep_the_squeeze_support_and_atr_observation_clock() {
 #[test]
 fn first_and_last_propagate_valid_nans_without_widening_float32() {
     let source = Column::f32_with(vec![1.0, f32::NAN, 3.0], Validity::dense()).unwrap();
-    let (budget_h, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     for metric in [WindowMetric::First, WindowMetric::Last] {
         let run = |window, min_periods, options, budget: &mut MemoryBudget| {
             WindowRequest::Trailing {
@@ -315,11 +319,11 @@ fn first_and_last_propagate_valid_nans_without_widening_float32() {
         check(run(2, 2, omit, &mut budget).unwrap(), [None, None, None]);
         let last = if matches!(metric, WindowMetric::First) { 1.0 } else { 3.0 };
         check(run(3, 1, omit, &mut budget).unwrap(), [Some(1.0), Some(1.0), Some(last)]);
-        let before = budget_h.committed();
+        let before = budget.report().reserved_bytes;
         let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..propagate };
         assert!(matches!(run(3, 3, raise, &mut budget),
             Err(VolasError::Value(message)) if message == "NaN in an indicator input at row 1"));
-        assert_eq!(budget_h.committed(), before);
+        assert_eq!(budget.report().reserved_bytes, before);
     }
 }
 
@@ -531,7 +535,7 @@ fn lazy_validity_matches_naive_reference_across_null_producing_conditions() {
         ("mixed_prefix_noskipna", &mixed_prefix, Some(&mixed_prefix_y), 3, 1, false, no_skipna),
     ];
 
-    let (budget_h, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     for &(name, xs, ys, window, min_periods, center, options) in scenarios {
         let src = column_from_opts(xs);
         let other = ys.map(column_from_opts);
@@ -564,15 +568,12 @@ fn lazy_validity_matches_naive_reference_across_null_producing_conditions() {
             }
         }
     }
-    assert_eq!(budget_h.committed(), 0, "all lazy validity allocations must reclaim on drop");
+    assert_ar7_reclaimed(&budget, 1);
 }
 
 #[test]
 fn lazy_validity_growth_sink_enforces_exact_budget_and_reclaims_on_refusal() {
     use volas_compute::{ObsCount, RowSpan, WindowSpan};
-    use volas_core::materialization::{
-        AllocLayout, BufferLayout, DequeLayout, ValidityLayout, VecLayout, WideSpillLayout,
-    };
     use volas_core::missing::JointCellFact;
     use volas_core::Scalar;
 
@@ -593,9 +594,8 @@ fn lazy_validity_growth_sink_enforces_exact_budget_and_reclaims_on_refusal() {
         y: f64,
     }
 
-    // Dense f64 (null_count == 0, forward == 0): plan does not pre-fund ValidityLayout,
-    // so the interior null after NaN exits the 3-row Kurt window allocates lazily via
-    // FundedPlan::growth_sink().
+    // Dense f64 (null_count == 0, forward == 0): plan does not pre-fund validity bitmap,
+    // so the interior null after NaN exits the 3-row Kurt window allocates lazily on the reservation.
     let mut values = vec![1.0; 128];
     values[10] = f64::NAN;
     let source = Column::f64(values);
@@ -606,29 +606,29 @@ fn lazy_validity_growth_sink_enforces_exact_budget_and_reclaims_on_refusal() {
         metric: WindowMetric::Kurt,
         options: ReductionOptions::default(),
     };
-    let output_bytes = BufferLayout::<f64>::new(source.len()).exact_bytes().unwrap();
-    let sliding_scratch = WideSpillLayout::new().exact_bytes().unwrap()
-        + DequeLayout::<SlidingEntryLayout>::new(3).exact_bytes().unwrap()
-        + 2 * VecLayout::<f64>::new(3).exact_bytes().unwrap();
+    let output_bytes = (source.len() * size_of::<f64>()) as u128;
+    let sliding_scratch = (3 * size_of::<SlidingEntryLayout>() + 2 * 3 * size_of::<f64>()) as u128;
     let expected_base = output_bytes + sliding_scratch;
     assert_eq!(req.planned_bytes(&source, None), expected_base);
 
-    let validity_bytes = ValidityLayout::new(source.len()).exact_bytes().unwrap();
+    let validity_bytes = (source.len().div_ceil(64) * size_of::<u64>()) as u128;
     let total_cap = u64::try_from(expected_base + validity_bytes).unwrap();
 
-    // One byte below base + lazy validity must refuse and leave 0 committed.
-    let (short_h, mut short) = capped_budget(total_cap - 1);
+    // One byte below base + lazy validity must refuse and leave 0 reserved.
+    let mut short = ar7_capped_budget_with_quantum(total_cap - 1, 1);
     assert!(matches!(req.run(&source, None, &mut short), Err(VolasError::Memory(_))));
-    assert_eq!(short_h.committed(), 0);
+    assert_eq!(short.report().reserved_bytes, 0);
+    assert!(short.report().refusal_count >= 1);
 
     // Exact cap succeeds and preserves the exact validity mask (only rows 10..=12 valid NaN).
-    let (exact_h, mut exact) = capped_budget(total_cap);
+    let mut exact = ar7_capped_budget_with_quantum(total_cap, 1);
     let out = req.run(&source, None, &mut exact).unwrap();
+    assert_ar7_cap_bounded(&exact);
     let expected: Vec<bool> = (0..128).map(|row| (10..=12).contains(&row)).collect();
     assert_eq!(out.validity_mask(true).unwrap(), expected);
     for row in 10..=12 {
         assert!(out.get_f64(row).is_nan());
     }
     drop(out);
-    assert_eq!(exact_h.committed(), 0);
+    assert_ar7_reclaimed(&exact, total_cap);
 }

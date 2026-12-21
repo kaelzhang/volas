@@ -2,7 +2,9 @@
 use crate::indicators as prod;
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::window;
-use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::ar7_tracked_budget;
+use volas_core::{Column, NanPolicy, ReductionOptions, VolasError};
 use crate::IndicatorOptions;
 
 fn options() -> ReductionOptions {
@@ -79,9 +81,9 @@ fn snapshot_kernel_bits() {
         for p in [1, 2, 3, 4, 20, 200, usize::MAX] {
             for min in [0, 1, 3, 20] {
                 if min > p {
-                    assert!(matches!(window::skew(&moment_prices, p, min, options(), &mut MemoryBudget::tracked()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
-                    assert!(matches!(window::kurt(&moment_prices, p, min, options(), &mut MemoryBudget::tracked()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
-                    assert!(matches!(window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::tracked()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::skew(&moment_prices, p, min, options(), &mut ar7_tracked_budget()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::kurt(&moment_prices, p, min, options(), &mut ar7_tracked_budget()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::var(&moment_prices, p, min, 1, options(), &mut ar7_tracked_budget()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
                     continue;
                 }
                 for (name, kernel) in [
@@ -90,12 +92,12 @@ fn snapshot_kernel_bits() {
                 ] {
                     println!(
                         "BITS,{fixture},{p},{min},{name},{:016x}",
-                        checksum(&kernel(&moment_prices, p, min, options(), &mut MemoryBudget::tracked()).unwrap().to_f64_vec().unwrap())
+                        checksum(&kernel(&moment_prices, p, min, options(), &mut ar7_tracked_budget()).unwrap().to_f64_vec().unwrap())
                     );
                 }
                 println!(
                     "BITS,{fixture},{p},{min},var,{:016x}",
-                    checksum(&window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::tracked()).unwrap().to_f64_vec().unwrap())
+                    checksum(&window::var(&moment_prices, p, min, 1, options(), &mut ar7_tracked_budget()).unwrap().to_f64_vec().unwrap())
                 );
             }
         }

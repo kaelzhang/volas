@@ -2,8 +2,9 @@
 
 use std::ops::Range;
 
-use volas_core::materialization::AllocSink;
+use volas_core::budget::MemoryReservation;
 use volas_core::Result;
+use crate::buf::HeldVec;
 use crate::Clock;
 
 use super::classic::Streak;
@@ -19,13 +20,15 @@ use crate::raw::indicators::{FiniteKind, MaKind, MaStage, RecursiveKind};
 use crate::raw::smoothing::{SmoothingCodec, Stage};
 
 impl StageSpecs {
-    pub(super) fn start_bank(self, rows: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Body> {
-        let (mut stages, stages_owner) = workspace.vec(self.len())?.into_parts();
-        let (candidates, candidates_owner) = workspace.vec(self.len())?.into_parts();
+    pub(super) fn start_bank(self, rows: usize, res: &mut MemoryReservation) -> Result<Body> {
+        let mut stages = HeldVec::try_alloc(self.len(), res, "indicator stage bank")?;
+        let candidates = HeldVec::try_alloc(self.len(), res, "indicator stage candidates")?;
         for index in 0..self.len() {
-            stages.push(self.at(index).for_prefix(rows).start(workspace)?);
+            stages.try_push(self.at(index).for_prefix(rows).start(res)?, res, "indicator stage bank")?;
         }
-        Ok(Body::Bank { stages, candidates, _owners: [stages_owner, candidates_owner] })
+        let (stages, stages_hold) = stages.into_parts();
+        let (candidates, candidates_hold) = candidates.into_parts();
+        Ok(Body::Bank { stages, candidates, _holds: [stages_hold, candidates_hold] })
     }
 
     pub(super) fn len(self) -> usize {
@@ -45,10 +48,10 @@ impl StageSpecs {
         rows: usize,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Body> {
-        let (mut stages, stages_owner) = workspace.vec(self.len())?.into_parts();
-        let (candidates, candidates_owner) = workspace.vec(self.len())?.into_parts();
+        let mut stages = HeldVec::try_alloc(self.len(), res, "indicator stage bank")?;
+        let candidates = HeldVec::try_alloc(self.len(), res, "indicator stage candidates")?;
         let mut offset = 0usize;
         for index in 0..self.len() {
             let spec = self.at_prefix(index, rows);
@@ -56,13 +59,15 @@ impl StageSpecs {
             if offset + width > words.len {
                 return Err(super::invalid_state());
             }
-            stages.push(spec.decode(words.sub(offset, width), cursor, workspace)?);
+            stages.try_push(spec.decode(words.sub(offset, width), cursor, res)?, res, "indicator stage bank")?;
             offset += width;
         }
         if offset != words.len {
             return Err(super::invalid_state());
         }
-        Ok(Body::Bank { stages, candidates, _owners: [stages_owner, candidates_owner] })
+        let (stages, stages_hold) = stages.into_parts();
+        let (candidates, candidates_hold) = candidates.into_parts();
+        Ok(Body::Bank { stages, candidates, _holds: [stages_hold, candidates_hold] })
     }
 
     pub(super) fn advance(
@@ -298,7 +303,7 @@ impl StageSpec {
         }
     }
 
-    pub(super) fn start(self, workspace: &mut AllocSink<'_, '_>) -> Result<StageState> {
+    pub(super) fn start(self, res: &mut MemoryReservation) -> Result<StageState> {
         Ok(match self {
             Self::Smooth { codec, kind, .. } => {
                 StageState::Smooth(Box::new([Stage::cascade(codec, kind.is_t3()); 6]))
@@ -311,7 +316,7 @@ impl StageSpec {
             Self::Streak => StageState::Streak(Streak::default()),
             Self::GainLoss(_) => StageState::GainLoss(GainLossActivity::new()),
             Self::Momentum(period) => StageState::Momentum(Momentum::new(period)),
-            Self::Window(spec) => StageState::Window(Box::new(Window::new(spec, None, workspace)?)),
+            Self::Window(spec) => StageState::Window(Box::new(Window::new(spec, None, res)?)),
         })
     }
 
@@ -408,11 +413,11 @@ impl StageSpec {
         self,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<StageState> {
         match self {
             Self::Window(spec) => {
-                let window = Window::decode(spec, None, words, cursor, crate::Clock::Observations, workspace)?;
+                let window = Window::decode(spec, None, words, cursor, crate::Clock::Observations, res)?;
                 Ok(StageState::Window(Box::new(window)))
             }
             _ => self.decode_fixed(words, cursor),
@@ -473,7 +478,7 @@ impl StageState {
         value: Option<f64>,
         clock: Clock,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Option<Projection>> {
         Ok(match (self, spec) {
             (Self::Smooth(stages), spec @ StageSpec::Smooth { .. }) => {
@@ -506,7 +511,7 @@ impl StageState {
                     &[value],
                     options.window_clock,
                     clock,
-                    workspace,
+                    res,
                 )?
                 .map(Projection::value),
             _ => unreachable!("stage and mathematical state have the same specification"),

@@ -3,17 +3,16 @@
 use crate::metadata::{MaStage, SmoothingCodec};
 use crate::resume::{IndicatorCodec, IndicatorKernel};
 use crate::IndicatorOptions;
-use volas_core::materialization::AllocSink;
-use volas_core::{Column, MemoryBudget, VolasError};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::{Column, VolasError};
 
-fn with_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let mut budget = match u64::try_from(bytes) {
+fn with_res<R>(bytes: u128, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = match u64::try_from(bytes) {
         Ok(cap) => MemoryBudget::with_cap(cap),
         Err(_) => MemoryBudget::tracked(),
     };
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("smoothing stage checkpoint validation");
-    f(&mut sink)
+    let mut res = budget.try_reserve(0, "smoothing stage checkpoint validation").unwrap();
+    f(&mut res)
 }
 
 fn assert_invalid_state<T>(result: volas_core::Result<T>, context: &str) {
@@ -29,12 +28,11 @@ fn assert_invalid_state<T>(result: volas_core::Result<T>, context: &str) {
     }
 }
 
-fn assert_all_decode_paths_reject(codec: &IndicatorCodec, words: &[f64], ws: &mut AllocSink<'_, '_>, label: &str) {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("indicator checkpoint");
-    assert_invalid_state(codec.restore(words, &mut sink), &format!("{label}: restore"));
-    assert_invalid_state(codec.restore(words, ws), &format!("{label}: restore"));
+fn assert_all_decode_paths_reject(codec: &IndicatorCodec, words: &[f64], res: &mut MemoryReservation, label: &str) {
+    let budget = MemoryBudget::tracked();
+    let mut fresh = budget.try_reserve(0, "indicator checkpoint").unwrap();
+    assert_invalid_state(codec.restore(words, &mut fresh), &format!("{label}: restore"));
+    assert_invalid_state(codec.restore(words, res), &format!("{label}: restore"));
     assert_invalid_state(
         codec.inspect_words(words.len(), |i| words[i]),
         &format!("{label}: inspect_words"),
@@ -43,7 +41,7 @@ fn assert_all_decode_paths_reject(codec: &IndicatorCodec, words: &[f64], ws: &mu
 
 #[test]
 fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
-    with_sink(1 << 20, |ws| {
+    with_res(1 << 20, |ws| {
         let codec = IndicatorCodec::new(
             IndicatorKernel::Smoothing(SmoothingCodec::ema(5)),
             IndicatorOptions::default(),
@@ -61,10 +59,9 @@ fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
         assert_eq!(&words[RESIDUAL_OFFSET..RESIDUAL_OFFSET + 3], &[0.0, 0.0, 0.0]);
 
         // Sanity-check: untampered checkpoint decodes cleanly on every path.
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator checkpoint");
-        assert!(codec.restore(&words, &mut sink).is_ok());
+        let budget = MemoryBudget::tracked();
+        let mut fresh = budget.try_reserve(0, "indicator checkpoint").unwrap();
+        assert!(codec.restore(&words, &mut fresh).is_ok());
         assert!(codec.restore(&words, ws).is_ok());
         codec.inspect_words(words.len(), |i| words[i]).unwrap();
 
@@ -86,7 +83,7 @@ fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
 
 #[test]
 fn moving_average_ema_malformed_seed_residual_rejected_on_every_decode_path() {
-    with_sink(1 << 20, |ws| {
+    with_res(1 << 20, |ws| {
         let codec = IndicatorCodec::new(
             IndicatorKernel::MovingAverage(MaStage::new(5, 1).unwrap()),
             IndicatorOptions::default(),

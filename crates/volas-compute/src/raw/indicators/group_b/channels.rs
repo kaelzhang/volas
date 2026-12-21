@@ -1,3 +1,4 @@
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_numeric::wide::Wide;
 
 use crate::missing;
@@ -17,40 +18,41 @@ pub enum MikeLine {
 /// Fallible workspace-admitted version of [`mike_with`].
 pub(crate) fn mike_in(
     high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return workspace.vec(0); }
+    res: &mut MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let start = n.saturating_sub(1).min(high.len());
     let complete = complete && (1..=high.len()).contains(&n);
     let (hh, ll) = match line {
-        MikeLine::WeakR => (Vec::new(), kernels::rolling_min_in(low, n, workspace)?),
-        MikeLine::WeakS => (kernels::rolling_max_in(high, n, workspace)?, Vec::new()),
-        _ => kernels::rolling_max_min_in(high, low, n, workspace, 0)?,
+        MikeLine::WeakR => (Vec::new(), kernels::rolling_min_in(low, n, res)?),
+        MikeLine::WeakS => (kernels::rolling_max_in(high, n, res)?, Vec::new()),
+        _ => kernels::rolling_max_min_in(high, low, n, res, 0)?,
     };
     let live = (hh.capacity() + ll.capacity()) as u128 * size_of::<f64>() as u128;
     let both = |i| [hh[i], ll[i]];
-    match line {
-        MikeLine::WeakR => mike_level([high, low, close], start, complete, |i| [0.0, ll[i]], [2., 2., 2., 0., -3.], line, workspace, live),
-        MikeLine::MidR => mike_level([high, low, close], start, complete, both, [1., 1., 1., 3., -3.], line, workspace, live),
-        MikeLine::StrongR => mike_strong(&hh, &ll, n, workspace, live),
-        MikeLine::WeakS => mike_level([high, low, close], start, complete, |i| [hh[i], 0.0], [2., 2., 2., -3., 0.], line, workspace, live),
-        MikeLine::MidS => mike_level([high, low, close], start, complete, both, [1., 1., 1., -3., 3.], line, workspace, live),
-        MikeLine::StrongS => mike_strong(&ll[..hh.len()], &hh, n, workspace, live),
-    }
+    let out = match line {
+        MikeLine::WeakR => mike_level([high, low, close], start, complete, |i| [0.0, ll[i]], [2., 2., 2., 0., -3.], line, res, live),
+        MikeLine::MidR => mike_level([high, low, close], start, complete, both, [1., 1., 1., 3., -3.], line, res, live),
+        MikeLine::StrongR => mike_strong(&hh, &ll, n, res, live),
+        MikeLine::WeakS => mike_level([high, low, close], start, complete, |i| [hh[i], 0.0], [2., 2., 2., -3., 0.], line, res, live),
+        MikeLine::MidS => mike_level([high, low, close], start, complete, both, [1., 1., 1., -3., 3.], line, res, live),
+        MikeLine::StrongS => mike_strong(&ll[..hh.len()], &hh, n, res, live),
+    }?;
+    crate::buf::drop_vec(ll, res);
+    crate::buf::drop_vec(hh, res);
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn mike_level(
     [high, low, close]: [&[f64]; 3], start: usize, complete: bool,
     extremes: impl Fn(usize) -> [f64; 2], weights: [f64; 5], line: MikeLine,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    res: &mut MemoryReservation, _live: u128,
+) -> volas_core::Result<Vec<f64>> {
     let n = high.len();
-    let mut out = workspace.vec(n)?;
+    let mut out = try_alloc_exact_vec::<f64>(n, res, "mike")?;
     let prefix = start.min(n);
-    for _ in 0..prefix {
-        out.try_push(f64::NAN, workspace)?;
-    }
+    out.resize(prefix, f64::NAN);
     for i in prefix..n {
         let [a, b] = extremes(i);
         let values = [high[i], low[i], close[i], a, b];
@@ -66,7 +68,7 @@ fn mike_level(
         } else {
             super::super::trend::finite_linear::project_with(values, weights, 3.0, complete)
         };
-        out.try_push(val, workspace)?;
+        out.push(val);
     }
     Ok(out)
 }
@@ -75,19 +77,17 @@ fn mike_level(
 /// ordinary loop vectorizable and fit the operands only for non-finite outputs.
 fn mike_strong(
     first: &[f64], second: &[f64], period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    res: &mut MemoryReservation, _live: u128,
+) -> volas_core::Result<Vec<f64>> {
     let n = first.len();
     let start = period.saturating_sub(1).min(n);
     let mut finite = missing::Finiteness::default();
-    let mut out = workspace.vec(n)?;
-    for _ in 0..start {
-        out.try_push(f64::NAN, workspace)?;
-    }
+    let mut out = try_alloc_exact_vec::<f64>(n, res, "mike strong")?;
+    out.resize(start, f64::NAN);
     for (&a, &b) in first[start..].iter().zip(&second[start..n]) {
         let value = mike_strong_value(a, b);
         finite.record(value);
-        out.try_push(value, workspace)?;
+        out.push(value);
     }
     if !finite.all_finite() {
         volas_numeric::algebra::settle(out.as_mut_slice(), start, |i| volas_numeric::algebra::fitted_value::<3, 2>(
@@ -143,36 +143,40 @@ pub(crate) fn ichimoku_in(
     senkou_b: usize,
     line: IchimokuLine,
     complete: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return workspace.vec(0); }
-    let mut midpoint = |period| -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-        let (mut out, ll) = kernels::rolling_max_min_in(high, low, period, workspace, 0)?;
+    res: &mut MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
+    let mut midpoint = |period| -> volas_core::Result<Vec<f64>> {
+        let (mut out, ll) = kernels::rolling_max_min_in(high, low, period, res, 0)?;
+        let ll_bytes = crate::buf::exact_array_bytes::<f64>(ll.capacity());
         for (h, l) in out.iter_mut().zip(ll) {
             *h = volas_numeric::algebra::midpoint(*h, l);
         }
-        crate::buf::admit_f64_vec(out, workspace)
+        res.shrink(ll_bytes);
+        Ok(out)
     };
     match line {
         IchimokuLine::Tenkan => midpoint(tenkan),
         IchimokuLine::Kijun => midpoint(kijun),
         IchimokuLine::SenkouA => {
-            let (mut th, tl) = kernels::rolling_max_min_in(high, low, tenkan, workspace, 0)?;
+            let (mut th, tl) = kernels::rolling_max_min_in(high, low, tenkan, res, 0)?;
             let live = (th.capacity() + tl.capacity()) as u128 * size_of::<f64>() as u128;
-            let (kh, kl) = kernels::rolling_max_min_in(high, low, kijun, workspace, live)?;
+            let (kh, kl) = kernels::rolling_max_min_in(high, low, kijun, res, live)?;
             for (i, high) in th.iter_mut().enumerate() {
                 *high = mean_of_four_extrema([*high, tl[i], kh[i], kl[i]]);
             }
-            drop((tl, kh, kl));
+            crate::buf::drop_vec(kl, res);
+            crate::buf::drop_vec(kh, res);
+            crate::buf::drop_vec(tl, res);
             shift_forward_in_place(&mut th, kijun);
-            crate::buf::admit_f64_vec(th, workspace)
+            Ok(th)
         }
         IchimokuLine::SenkouB => {
             let mut out = midpoint(senkou_b)?;
             shift_forward_in_place(out.as_mut_slice(), kijun);
             Ok(out)
         }
-        IchimokuLine::Chikou => missing::map_terms_in(close.len(), 0, complete, workspace, |i| [close[i]], |_, [c]| c),
+        IchimokuLine::Chikou => missing::map_terms_in(close.len(), 0, complete, res, |i| [close[i]], |_, [c]| c),
     }
 }
 

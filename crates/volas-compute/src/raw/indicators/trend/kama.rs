@@ -6,36 +6,36 @@ use volas_numeric::wide::Wide;
 use volas_numeric::{SpillBudget, SpillExhausted};
 use crate::raw::smoothing;
 
-/// Batch KAMA admitted under `workspace`.
+/// Batch KAMA admitted under `res`.
 pub fn kama_pass(
     data: &[f64],
     period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     if volas_core::missing::input_fact(data).is_bounded() {
-        kama_pass_rows::<true>(data, period, workspace)
+        kama_pass_rows::<true>(data, period, res)
     } else {
-        kama_pass_rows::<false>(data, period, workspace)
+        kama_pass_rows::<false>(data, period, res)
     }
 }
 
 fn kama_pass_rows<const BOUNDED: bool>(
     data: &[f64],
     period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "kama")?;
     let start = if BOUNDED { 0 } else { data.iter().position(|x| !x.is_nan()).unwrap_or(n) };
     let tail = &data[start..];
     if period == 0 || period >= tail.len() {
         return Ok(out);
     }
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "KAMA volatility")?;
     // The caller runs KAMA on the complete rows of its input (see `crate::missing`).
     let mut k = KamaState::seed(tail, period);
     out[start + period] = kama_bar::<BOUNDED>(tail, period, period, &mut k, &spill)
-        .map_err(|_| workspace.over_budget_for_spill("KAMA volatility"))?;
+        .map_err(|_| res.spill_refusal_error("KAMA volatility"))?;
     let changes = tail.array_windows().zip(tail[period..].array_windows());
     for (offset, ((&[old_prev, old], &[prev, price]), result)) in
         changes.zip(&mut out[start + period + 1..]).enumerate()
@@ -44,7 +44,7 @@ fn kama_pass_rows<const BOUNDED: bool>(
         *result = kama_update::<BOUNDED>(&mut k, [old, price], Some(slide), || {
             &tail[offset + 1..=offset + period + 1]
         }, &spill)
-        .map_err(|_| workspace.over_budget_for_spill("KAMA volatility"))?;
+        .map_err(|_| res.spill_refusal_error("KAMA volatility"))?;
     }
     Ok(out)
 }

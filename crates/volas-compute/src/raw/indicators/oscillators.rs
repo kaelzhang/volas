@@ -77,15 +77,15 @@ pub(crate) fn cog_window(
     prices: impl Iterator<Item = f64> + Clone,
     period: usize,
     budget: &volas_numeric::SpillBudget,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<f64> {
     let [num, den] = cog_sums_newest_first(prices.clone(), budget)
-        .map_err(|_| workspace.over_budget_for_spill("center of gravity recovery"))?;
+        .map_err(|_| res.spill_refusal_error("center of gravity recovery"))?;
     let (n, d) = (num.value(), den.value());
     if n.is_finite() && d.is_finite() && (d != 0.0 || den.is_exact()) {
         Ok(cog_value(n, d))
     } else {
-        cog_recover(prices, period, budget, workspace)
+        cog_recover(prices, period, budget, res)
     }
 }
 
@@ -97,14 +97,14 @@ fn cog_recover(
     prices: impl Iterator<Item = f64> + Clone,
     period: usize,
     budget: &volas_numeric::SpillBudget,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<f64> {
     use volas_numeric::ieee::{shift, unbiased_exponent};
     use volas_numeric::wide::{try_wide_mean_in, Wide};
 
     let scale = fit(period) * fit(period);
     let inverse = 1.0 / scale;
-    let memory = |_| workspace.over_budget_for_spill("center of gravity recovery");
+    let memory = |_| res.spill_refusal_error("center of gravity recovery");
     if prices.clone().all(|p| (p * scale) * inverse == p) {
         let [num, den] = cog_sums_newest_first(prices.map(|p| p * scale), budget).map_err(memory)?;
         return Ok(cog_value(num.value(), den.value()));
@@ -136,10 +136,10 @@ fn cog_seed[P: Iterator<Item = f64>]::[P](prices: P) -> [Csum; 2] {
 /// Fallible workspace-admitted version of [`rci`].
 pub(crate) fn rci_in(
     close: &[f64], period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "rci")?;
     if period < 2 || period > n {
         return Ok(out);
     }
@@ -148,8 +148,8 @@ pub(crate) fn rci_in(
     let p = period as f64;
     let t_mean = (p + 1.0) / 2.0;
     let t_ss: f64 = (1..=period).map(|t| (t as f64 - t_mean).powi(2)).sum();
-    let (mut idx, _idx_owner) = workspace.vec::<usize>(period)?.into_parts();
-    let (mut prank, _prank_owner) = workspace.vec::<f64>(period)?.into_parts();
+    let mut idx = volas_core::budget::try_alloc_exact_vec::<usize>(period, res, "rci idx")?;
+    let mut prank = volas_core::budget::try_alloc_exact_vec::<f64>(period, res, "rci prank")?;
     prank.resize(period, 0.0);
     for i in (period - 1)..n {
         let w = &close[i + 1 - period..=i];
@@ -188,6 +188,8 @@ pub(crate) fn rci_in(
         let denom = (p_ss * t_ss).sqrt();
         out[i] = if denom > 0.0 { cov / denom * 100.0 } else { f64::NAN };
     }
+    crate::buf::drop_vec(prank, res);
+    crate::buf::drop_vec(idx, res);
     Ok(out)
 }
 

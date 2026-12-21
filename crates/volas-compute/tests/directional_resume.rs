@@ -4,7 +4,7 @@
 use volas_compute::metadata::DirectionalLine;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::{AllocSink, MemoryBudget};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
 use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
 
@@ -53,9 +53,10 @@ fn resume_tail(
     codec: &IndicatorCodec,
     inputs: &[&Column],
     from: usize,
-    ws: &mut AllocSink<'_, '_>,
+    ws: &mut MemoryReservation,
 ) -> Vec<Option<f64>> {
-    let head_cols: Vec<Column> = inputs.iter().map(|c| c.slice_in_budget(0, from, &mut MemoryBudget::tracked()).unwrap()).collect();
+    let idx: Vec<usize> = (0..from).collect();
+    let head_cols: Vec<Column> = inputs.iter().map(|c| c.take(&idx).unwrap()).collect();
     let head_refs: Vec<&Column> = head_cols.iter().collect();
     let captured = codec.capture(&head_refs, 0, 0..from, ws).expect("capture");
     let mut words = vec![0.0; captured.word_len()];
@@ -63,14 +64,10 @@ fn resume_tail(
         .write_words(&captured, &mut words)
         .expect("write words");
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     let mut state = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator checkpoint");
-        let state = codec.restore(&words, &mut sink).expect("decode state");
-        drop(sink);
-        scope.commit();
-        state
+        let mut res = budget.try_reserve(0, "indicator checkpoint").unwrap();
+        codec.restore(&words, &mut res).expect("decode state")
     };
     let mut out = Vec::with_capacity(inputs[0].len() - from);
     for row in from..inputs[0].len() {
@@ -96,9 +93,8 @@ fn directional_resume_is_bit_identical_to_full() {
     let low = Column::f64(l);
     let close = Column::f64(c);
     let p = 14usize;
-    let mut ws_budget = budget_with(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("directional resume");
+    let ws_budget = budget_with(1 << 20);
+    let mut ws = ws_budget.try_reserve(0, "directional resume").unwrap();
     let options = IndicatorOptions::default();
 
     let lines = [
@@ -127,16 +123,15 @@ fn directional_resume_is_bit_identical_to_full() {
         }
     }
     drop(ws);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn di_dx_zero_divisor_guards() {
     let p = 14usize;
     let from = 20usize;
-    let mut ws_budget = budget_with(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("directional resume");
+    let ws_budget = budget_with(1 << 20);
+    let mut ws = ws_budget.try_reserve(0, "directional resume").unwrap();
     let options = IndicatorOptions::default();
 
     // FlatRun series (constant high == low == close): smoothed TR ~ 0 -> 0 on resume.
@@ -180,7 +175,7 @@ fn di_dx_zero_divisor_guards() {
         "dx resume zero DI-sum -> 0, got {tail:?}"
     );
     drop(ws);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }
 
 #[cfg(volas_test_work)]
@@ -191,10 +186,9 @@ fn adxr_batch_resume_moves_a_single_window() {
     const N: usize = START + 2 * W;
     let close_v: Vec<f64> = (1..=N).map(|i| i as f64).collect();
     let close = Column::f64(close_v.clone());
-    let seed = close.slice_in_budget(0, START, &mut MemoryBudget::tracked()).unwrap();
-    let mut ws_budget = budget_with(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("directional resume");
+    let seed = close.take(&(0..START).collect::<Vec<_>>()).unwrap();
+    let ws_budget = budget_with(1 << 20);
+    let mut ws = ws_budget.try_reserve(0, "directional resume").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Directional {
             line: DirectionalLine::Adxr,
@@ -218,12 +212,8 @@ fn adxr_batch_resume_moves_a_single_window() {
         .expect("write words");
 
     let mut state = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator checkpoint");
-        let state = codec.restore(&initial, &mut sink).expect("decode");
-        drop(sink);
-        scope.commit();
-        state
+        let mut res = budget.try_reserve(0, "indicator checkpoint").unwrap();
+        codec.restore(&initial, &mut res).expect("decode")
     };
     let mut batch = Vec::with_capacity(N - START);
     for (offset, &val) in close_v[START..N].iter().enumerate() {
@@ -244,12 +234,8 @@ fn adxr_batch_resume_moves_a_single_window() {
         let row = START + idx;
         let v = Some(close_v[row]);
         let mut step_state = {
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("indicator checkpoint");
-            let state = codec.restore(&prev_words, &mut sink).expect("decode step");
-            drop(sink);
-            scope.commit();
-            state
+            let mut res = budget.try_reserve(0, "indicator checkpoint").unwrap();
+            codec.restore(&prev_words, &mut res).expect("decode step")
         };
         let StepOutcome::Value(expected) = codec
             .advance_row(&mut step_state, row, &[v, v, v], Clock::Observations, &mut ws)
@@ -282,6 +268,7 @@ fn adxr_batch_resume_moves_a_single_window() {
         final_words.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         prev_words.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
     );
+    drop(captured);
     drop(ws);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }

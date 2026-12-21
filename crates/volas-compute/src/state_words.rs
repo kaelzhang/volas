@@ -1,6 +1,6 @@
 //! Fixed-width state word encoders, decoders, and bounded writers.
 
-use volas_core::{materialization::capacity_overflow, Result, VolasError};
+use volas_core::{budget::capacity_overflow, Result, VolasError};
 
 pub(crate) fn validate_checkpoint_layout<T>(capacity: usize) -> Result<()> {
     std::alloc::Layout::array::<T>(capacity)

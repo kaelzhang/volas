@@ -4,7 +4,8 @@ use volas_compute::metadata::{
 };
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, Reduction};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Reduction};
 
 fn assert_row_eq(name: &str, mode: &str, row: usize, got: Option<f64>, want: Option<f64>) {
     match (got, want) {
@@ -24,9 +25,8 @@ fn check_oracle(name: &str, kernel: K, inputs: &[Vec<f64>], expected: &[Option<f
     let refs: Vec<&Column> = cols.iter().collect();
     let opt = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, opt).unwrap();
-    let mut budget = MemoryBudget::with_cap(8 << 20);
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("nonfinite oracle workspace");
+    let budget = MemoryBudget::with_cap(8 << 20);
+    let mut sink = budget.try_reserve(0, "nonfinite oracle workspace").unwrap();
     let n = expected.len();
     let pass = codec.prepare_capture(volas_compute::CaptureRequest {
         input: volas_compute::IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
@@ -53,8 +53,9 @@ fn check_oracle(name: &str, kernel: K, inputs: &[Vec<f64>], expected: &[Option<f
             assert_row_eq(name, &format!("resume@{split}"), row, got, want);
         }
     }
+    drop(pass);
     drop(sink);
-    scope.commit();
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 fn sma_oracle(x: &[f64], p: usize) -> Vec<Option<f64>> {
@@ -328,9 +329,8 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
     }
 
     // Hilbert TrendLine & TrendMode must never emit finite values after ±inf / NaN poisons state
-    let mut hilbert_budget = MemoryBudget::with_cap(8 << 20);
-    let mut hilbert_scope = hilbert_budget.scope();
-    let mut sink = hilbert_scope.sink("nonfinite oracle workspace");
+    let hilbert_budget = MemoryBudget::with_cap(8 << 20);
+    let mut sink = hilbert_budget.try_reserve(0, "nonfinite oracle workspace").unwrap();
     let opt = IndicatorOptions::default();
     let sine: Vec<f64> = (0..100).map(|i| 100.0 + (i as f64 * 0.2).sin() * 5.0).collect();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -375,7 +375,7 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
         }
     }
     drop(sink);
-    hilbert_scope.commit();
+    assert_eq!(hilbert_budget.report().reserved_bytes, 0);
 
     // Window-sum-ratio and additional kernel families with independent IEEE ±inf / NaN oracles
     let wsr_o = vec![10.0, 12.0, 11.0, 14.0, 13.0, 15.0, 14.0, 16.0, 15.0, 17.0];

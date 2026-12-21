@@ -20,7 +20,7 @@
 // is incidental — keep the `max` so a future settings change stays correct.
 #![allow(clippy::unnecessary_min_or_max)]
 
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 mod precision;
 use precision::Price;
 use volas_numeric::wide::Wide;
@@ -35,30 +35,51 @@ use two_bar::*;
 
 type Bars<'a, P> = [&'a [P]; 4];
 type CandleEval<'a, P> =
-    dyn Fn(Bars<'_, P>, usize, Vec<f64>, &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> + 'a;
+    dyn Fn(Bars<'_, P>, usize, Vec<f64>, &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> + 'a;
 
 const SUM_LIMIT: f64 = f64::MAX * volas_numeric::algebra::fit(40);
 const PRICE_FLOOR: f64 = f64::from_bits((1023 - 950) << 52);
 
-pub(super) struct CandleMem<'a, 's, 'b> {
-    pub(super) sink: &'a mut AllocSink<'s, 'b>,
-    owners: Vec<volas_core::materialization::AllocationOwner>,
+pub(super) struct CandleMem<'a> {
+    pub(super) res: &'a mut MemoryReservation,
+    scratch_bytes: u64,
 }
 
-impl<'a, 's, 'b> CandleMem<'a, 's, 'b> {
-    fn new(sink: &'a mut AllocSink<'s, 'b>) -> Self {
-        Self { sink, owners: Vec::new() }
+impl<'a> CandleMem<'a> {
+    fn new(res: &'a mut MemoryReservation) -> Self {
+        Self { res, scratch_bytes: 0 }
     }
 
     fn alloc<T>(&mut self, len: usize) -> volas_core::Result<Vec<T>> {
-        let (buf, owner) = self.sink.vec(len)?.into_parts();
-        self.owners.push(owner);
+        let buf = try_alloc_exact_vec::<T>(len, self.res, "candle scratch")?;
+        self.scratch_bytes = self
+            .scratch_bytes
+            .saturating_add(crate::buf::exact_array_bytes::<T>(buf.capacity()));
         Ok(buf)
+    }
+
+    fn track(&mut self, bytes: u64) {
+        self.scratch_bytes = self.scratch_bytes.saturating_add(bytes);
+    }
+
+    fn release(&mut self, bytes: u64) {
+        let shrink = bytes.min(self.scratch_bytes);
+        self.scratch_bytes -= shrink;
+        self.res.shrink(shrink);
     }
 }
 
-fn reserve_output(n: usize, workspace: &mut AllocSink<'_, '_>) -> volas_core::Result<(Vec<f64>, volas_core::materialization::AllocationOwner)> {
-    Ok(workspace.vec(n)?.into_parts())
+impl Drop for CandleMem<'_> {
+    fn drop(&mut self) {
+        if self.scratch_bytes > 0 {
+            self.res.shrink(self.scratch_bytes);
+            self.scratch_bytes = 0;
+        }
+    }
+}
+
+fn reserve_output(n: usize, res: &mut MemoryReservation) -> volas_core::Result<Vec<f64>> {
+    try_alloc_exact_vec::<f64>(n, res, "candle output")
 }
 
 #[inline]
@@ -67,14 +88,14 @@ fn detect<const CLEAN: bool>(
     reach: usize,
     origin: usize,
     penetration: f64,
-    workspace: &mut AllocSink<'_, '_>,
-    plain: impl Fn(Bars<'_, f64>, usize, Vec<f64>, &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>>,
-    wide: impl Fn(Bars<'_, Wide>, usize, Vec<f64>, &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>>,
+    res: &mut MemoryReservation,
+    plain: impl Fn(Bars<'_, f64>, usize, Vec<f64>, &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>>,
+    wide: impl Fn(Bars<'_, Wide>, usize, Vec<f64>, &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&bars) { return Ok(Vec::new()); }
     let factor = if penetration.is_finite() { penetration.abs().max(1.0) } else { 1.0 };
     let low_factor = if penetration == 0.0 || !penetration.is_finite() { 1.0 } else { penetration.abs().min(1.0) };
-    let mut out = check_range(bars, reach, origin, PRICE_FLOOR / low_factor..=SUM_LIMIT / factor, workspace, &plain, &wide)?;
+    let mut out = check_range(bars, reach, origin, PRICE_FLOOR / low_factor..=SUM_LIMIT / factor, res, &plain, &wide)?;
     if !CLEAN {
         let [o, h, l, c] = bars;
         out = admit_candles(out, o, h, l, c, reach);
@@ -90,13 +111,13 @@ fn check_range(
     reach: usize,
     origin: usize,
     band: std::ops::RangeInclusive<f64>,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     plain: &CandleEval<'_, f64>,
     wide: &CandleEval<'_, Wide>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = bars[3].len();
     if origin.checked_add(n).is_none() {
-        let (reserved, _owner) = reserve_output(n, workspace)?;
+        let reserved = reserve_output(n, res)?;
         // SAFETY: `warm == n`, so every slot is initialized.
         return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
@@ -105,11 +126,11 @@ fn check_range(
         price != 0.0 && price.is_finite() && !band.contains(&price)
     })).peekable();
     if n <= reach || risks.peek().is_none() {
-        let mut mem = CandleMem::new(workspace);
-        let reserved = mem.alloc::<f64>(n)?;
+        let reserved = reserve_output(n, res)?;
+        let mut mem = CandleMem::new(res);
         return plain(bars, origin, reserved, &mut mem);
     }
-    let (mut out, _out_owner) = reserve_output(n, workspace)?;
+    let mut out = reserve_output(n, res)?;
     out.resize(reach, f64::NAN);
     let mut next = reach;
     let slice = |start, end| bars.map(|x| &x[start..end]);
@@ -122,29 +143,31 @@ fn check_range(
         }
         if next < start {
             let start_of_slice = next - reach;
-            let mut mem = CandleMem::new(workspace);
+            let mut mem = CandleMem::new(res);
             let reserved = mem.alloc::<f64>(start - start_of_slice)?;
             let ordinary = plain(slice(start_of_slice, start), origin + start_of_slice, reserved, &mut mem)?;
             out.extend_from_slice(&ordinary[reach..]);
         }
         let start_of_slice = start - reach;
         let slice_len = end - start_of_slice;
-        let mut mem = CandleMem::new(workspace);
-        let raw_slices = slice(start_of_slice, end);
-        let mut extended = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        for (dst, src) in extended.iter_mut().zip(raw_slices) {
-            let mut buf = mem.alloc::<Wide>(slice_len)?;
-            buf.extend(src.iter().copied().map(Wide::of));
-            *dst = buf;
+        {
+            let mut mem = CandleMem::new(res);
+            let raw_slices = slice(start_of_slice, end);
+            let mut extended = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for (dst, src) in extended.iter_mut().zip(raw_slices) {
+                let mut buf = mem.alloc::<Wide>(slice_len)?;
+                buf.extend(src.iter().copied().map(Wide::of));
+                *dst = buf;
+            }
+            let reserved = mem.alloc::<f64>(slice_len)?;
+            let recovered = wide(extended.each_ref().map(Vec::as_slice), origin + start_of_slice, reserved, &mut mem)?;
+            out.extend_from_slice(&recovered[reach..]);
         }
-        let reserved = mem.alloc::<f64>(slice_len)?;
-        let recovered = wide(extended.each_ref().map(Vec::as_slice), origin + start_of_slice, reserved, &mut mem)?;
-        out.extend_from_slice(&recovered[reach..]);
         next = end;
     }
     if next < n {
         let start_of_slice = next - reach;
-        let mut mem = CandleMem::new(workspace);
+        let mut mem = CandleMem::new(res);
         let reserved = mem.alloc::<f64>(n - start_of_slice)?;
         let tail = plain(slice(start_of_slice, n), origin + start_of_slice, reserved, &mut mem)?;
         out.extend_from_slice(&tail[reach..]);
@@ -156,17 +179,17 @@ macro_rules! candle_entry {
     ($entry:ident, $kernel:ident, $reach:literal) => {
         #[doc = concat!("Recognize `", stringify!($entry), "` from OHLC prices.")]
         pub(crate) fn $entry(
-            o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize, workspace: &mut AllocSink<'_, '_>,
+            o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize, res: &mut MemoryReservation,
         ) -> volas_core::Result<Vec<f64>> {
-            candle_entry!(@plain false, $kernel, $reach, o, h, l, c, origin, workspace)
+            candle_entry!(@plain false, $kernel, $reach, o, h, l, c, origin, res)
         }
     };
     ($entry:ident, $kernel:ident, $reach:literal, $default:literal) => {
         #[doc = concat!("Recognize `", stringify!($entry), "` from OHLC prices and a penetration ratio.")]
         pub(crate) fn $entry(
-            o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize, workspace: &mut AllocSink<'_, '_>,
+            o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize, res: &mut MemoryReservation,
         ) -> volas_core::Result<Vec<f64>> {
-            candle_entry!(@pen false, $kernel, $reach, o, h, l, c, pen, origin, workspace)
+            candle_entry!(@pen false, $kernel, $reach, o, h, l, c, pen, origin, res)
         }
     };
     (@plain $clean:literal, $kernel:ident, $reach:literal, $o:ident, $h:ident, $l:ident, $c:ident, $origin:ident, $workspace:expr) => {
@@ -422,7 +445,7 @@ fn range_at<P: Price>(range: RangeType, o: &[P], h: &[P], l: &[P], c: &[P], i: u
 #[allow(clippy::too_many_arguments)]
 fn range_mean(
     range: RangeType, p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64],
-    mem: &mut CandleMem<'_, '_, '_>,
+    mem: &mut CandleMem<'_>,
 ) -> volas_core::Result<Vec<f64>> {
     match range {
         RangeType::RealBody => range_mean_for::<0>(p, o, h, l, c, mem),
@@ -442,7 +465,7 @@ fn range_at_for<const R: u8>(o: &[f64], h: &[f64], l: &[f64], c: &[f64], i: usiz
 volas_numeric::fma_dispatch! {
 #[allow(clippy::too_many_arguments)]
 fn range_mean_for[const R: u8]::[R](
-    p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], mem: &mut CandleMem<'_, '_, '_>,
+    p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], mem: &mut CandleMem<'_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = c.len();
     let r = |i: usize| range_at_for::<R>(o, h, l, c, i);
@@ -461,9 +484,9 @@ fn range_mean_for[const R: u8]::[R](
     out.resize(p - 1, f64::NAN);
     let spill = std::cell::OnceCell::new();
     let mut sum = {
-        let budget = crate::buf::lazy_spill(&spill, mem.sink)?;
+        let budget = crate::buf::lazy_spill(&spill, mem.res, "candle range sum")?;
         Csum::try_of((0..p).map(r), budget)
-            .map_err(|_| mem.sink.over_budget_for_spill("candle range sum"))?
+            .map_err(|_| mem.res.spill_refusal_error("candle range sum"))?
     };
     let mut clean = sum.value().is_finite();
     if clean {
@@ -478,9 +501,9 @@ fn range_mean_for[const R: u8]::[R](
                 if !clean {
                     break;
                 }
-                let budget = crate::buf::lazy_spill(&spill, mem.sink)?;
+                let budget = crate::buf::lazy_spill(&spill, mem.res, "candle range sum")?;
                 sum = Csum::try_of((i + 1 - p..=i).map(r), budget)
-                    .map_err(|_| mem.sink.over_budget_for_spill("candle range sum"))?;
+                    .map_err(|_| mem.res.spill_refusal_error("candle range sum"))?;
             }
             out.push(sum.mean(pf));
         }
@@ -488,11 +511,16 @@ fn range_mean_for[const R: u8]::[R](
     if clean && sum.value().is_finite() {
         return Ok(out);
     }
+    let out_bytes = crate::buf::exact_array_bytes::<f64>(out.capacity());
     drop(out);
+    mem.release(out_bytes);
     let mut ranges = mem.alloc::<f64>(n)?;
     ranges.extend((0..n).map(r));
-    let sma = kernels::sma_internal_pass(&ranges, p, mem.sink)?;
+    let sma = kernels::sma_internal_pass(&ranges, p, mem.res)?;
+    mem.track(crate::buf::exact_array_bytes::<f64>(sma.capacity()));
+    let ranges_bytes = crate::buf::exact_array_bytes::<f64>(ranges.capacity());
     drop(ranges);
+    mem.release(ranges_bytes);
     Ok(sma)
 }
 }
@@ -520,7 +548,7 @@ fn setting_average<P: Price>(s: Setting, inv_div: f64, mean: &[P], i: usize) -> 
 /// total has drifted.
 #[allow(clippy::too_many_arguments)]
 fn candle_average_series<P: Price>(
-    s: Setting, o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, mem: &mut CandleMem<'_, '_, '_>,
+    s: Setting, o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, mem: &mut CandleMem<'_>,
 ) -> volas_core::Result<Vec<P>> {
     let mut mean = P::range_mean(s.range, s.avg_period, o, h, l, c, origin, mem)?;
     let inv_div = 1.0 / divisor(s);
@@ -549,7 +577,7 @@ impl<const K: usize, P: Price> Averages<K, P> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         settings: [Setting; K], o: &[P], h: &[P], l: &[P], c: &[P], origin: usize,
-        mem: &mut CandleMem<'_, '_, '_>,
+        mem: &mut CandleMem<'_>,
     ) -> volas_core::Result<Self> {
         let mut keys: Vec<(RangeType, usize)> = Vec::with_capacity(K);
         let mut means = Vec::with_capacity(K);
@@ -648,7 +676,7 @@ fn each_bar_avg<const K: usize, P: Price>(
     c: &[P],
     origin: usize,
     reserved: Vec<f64>,
-    mem: &mut CandleMem<'_, '_, '_>,
+    mem: &mut CandleMem<'_>,
     f: impl Fn(usize, &[P; K]) -> f64,
 ) -> volas_core::Result<Vec<f64>> {
     let avg = Averages::new(settings, o, h, l, c, origin, mem)?;
@@ -669,7 +697,7 @@ fn each_bar_avg2<const K: usize, P: Price>(
     c: &[P],
     origin: usize,
     reserved: Vec<f64>,
-    mem: &mut CandleMem<'_, '_, '_>,
+    mem: &mut CandleMem<'_>,
     f: impl Fn(usize, &[P; K], &[P; K]) -> f64,
 ) -> volas_core::Result<Vec<f64>> {
     let avg = Averages::new(settings, o, h, l, c, origin, mem)?;
@@ -690,7 +718,7 @@ fn each_bar_avg_n<const K: usize, const L: usize, P: Price>(
     c: &[P],
     origin: usize,
     reserved: Vec<f64>,
-    mem: &mut CandleMem<'_, '_, '_>,
+    mem: &mut CandleMem<'_>,
     f: impl Fn(usize, &[[P; K]; L]) -> f64,
 ) -> volas_core::Result<Vec<f64>> {
     let avg = Averages::new(settings, o, h, l, c, origin, mem)?;
@@ -736,18 +764,17 @@ mod tests {
             for i in [4, 21, 40] {
                 high[i] = [f64::NAN, f64::INFINITY, -f64::MAX][i % 3];
             }
-            let mut budget = volas_core::MemoryBudget::tracked();
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("candle test");
-            let mut mem = CandleMem::new(&mut sink);
+            let budget = volas_core::budget::MemoryBudget::tracked();
+            let mut res = budget.try_reserve(0, "candle test").unwrap();
+            let mut mem = CandleMem::new(&mut res);
             let series = candle_average_series(NEAR, &o, &high, &l, &c, 17, &mut mem).unwrap();
-            drop(mem);
-            drop(sink);
-            scope.commit();
             let sparse = (NEAR.avg_period..c.len())
                 .map(|i| candle_average_at(NEAR, &o, &high, &l, &c, i))
                 .collect::<Vec<_>>();
             assert_eq!(bits(&sparse), bits(&series[NEAR.avg_period..]));
+            drop(series);
+            drop(mem);
+            drop(res);
         }
     }
 
@@ -762,14 +789,13 @@ mod tests {
             let [o, h, l, c] = ohlc(n);
             for s in [BODY_LONG, BODY_DOJI, SHADOW_SHORT, SHADOW_LONG, NEAR] {
                 let r: Vec<f64> = (0..n).map(|i| range_at(s.range, &o, &h, &l, &c, i)).collect();
-                let mut budget = volas_core::MemoryBudget::tracked();
-                let mut scope = budget.scope();
-                let mut sink = scope.sink("candle test");
-                let mut mem = CandleMem::new(&mut sink);
-                let series = candle_average_series(s, &o, &h, &l, &c, 0, &mut mem).unwrap();
-                drop(mem);
-                drop(sink);
-                scope.commit();
+                let budget = volas_core::budget::MemoryBudget::tracked();
+                let mut res = budget.try_reserve(0, "candle test").unwrap();
+                let series = {
+                    let mut mem = CandleMem::new(&mut res);
+                    candle_average_series(s, &o, &h, &l, &c, 0, &mut mem).unwrap()
+                };
+                drop(res);
                 for (i, v) in series.iter().enumerate() {
                     if i < s.avg_period {
                         assert!(v.is_nan());
@@ -786,14 +812,13 @@ mod tests {
                 if n == 60 {
                     for start in [7, 13, 20] {
                         let tail = |x: &[f64]| x[start..].to_vec();
-                        let mut budget = volas_core::MemoryBudget::tracked();
-                        let mut scope = budget.scope();
-                        let mut sink = scope.sink("candle test");
-                        let mut mem = CandleMem::new(&mut sink);
-                        let part = candle_average_series(s, &tail(&o), &tail(&h), &tail(&l), &tail(&c), start, &mut mem).unwrap();
-                        drop(mem);
-                        drop(sink);
-                        scope.commit();
+                        let budget = volas_core::budget::MemoryBudget::tracked();
+                        let mut res = budget.try_reserve(0, "candle test").unwrap();
+                        let part = {
+                            let mut mem = CandleMem::new(&mut res);
+                            candle_average_series(s, &tail(&o), &tail(&h), &tail(&l), &tail(&c), start, &mut mem).unwrap()
+                        };
+                        drop(res);
                         let settled = start + 2 * s.avg_period.max(1) + 1;
                         assert_eq!(bits(&part[settled - start..]), bits(&series[settled..]), "start {start}");
                     }
@@ -810,20 +835,18 @@ mod tests {
     fn a_missing_candle_reaches_only_the_bars_that_read_it() {
         let [o, h, l, c] = ohlc(80);
         let run = |o: &[f64], h: &[f64], l: &[f64], c: &[f64]| {
-            let mut budget = volas_core::MemoryBudget::tracked();
-            let mut scope = budget.scope();
-            let mut sink = scope.sink("candle test");
-            let mut mem = CandleMem::new(&mut sink);
-            let res = [
+            let budget = volas_core::budget::MemoryBudget::tracked();
+            let mut res = budget.try_reserve(0, "candle test").unwrap();
+            let mut mem = CandleMem::new(&mut res);
+            let out = [
                 admit_candles(each_bar_avg([BODY_DOJI], 10, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |i, a| realbody(o, c, i) - a[0]).unwrap(), o, h, l, c, 10),
                 admit_candles(each_bar_avg2([BODY_LONG, SHADOW_SHORT], 11, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |_, a, b| a[0] + b[1]).unwrap(), o, h, l, c, 11),
                 admit_candles(each_bar_avg_n::<2, 3, _>([NEAR, SHADOW_LONG], 12, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |_, x| x[2][0] + x[1][1]).unwrap(), o, h, l, c, 12),
                 admit_candles(each_bar(5, o, h, l, c, Vec::with_capacity(c.len()), |i| c[i] - o[i - 5]), o, h, l, c, 5),
             ];
             drop(mem);
-            drop(sink);
-            scope.commit();
-            res
+            drop(res);
+            out
         };
         let clean = run(&o, &h, &l, &c);
         for col in 0..4 {

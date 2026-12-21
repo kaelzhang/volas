@@ -4,7 +4,8 @@ use volas_compute::metadata::{
     SmoothingCodec, VolatilityCodec,
 };
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
-use volas_core::{Column, MemoryBudget, Reduction};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Reduction};
 
 fn assert_row_eq(name: &str, mode: &str, row: usize, got: Option<f64>, want: Option<f64>) {
     match (got, want) {
@@ -25,9 +26,8 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
     let base_l = vec![8.0, 10.0, 9.0, 12.0, 11.0, 14.0, 13.0, 16.0];
     let base_v = vec![100.0, 200.0, 150.0, 300.0, 250.0, 400.0, 350.0, 500.0];
     let n = base_c.len();
-    let mut ws_budget = MemoryBudget::with_cap(8 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("nan isolation workspace");
+    let ws_budget = MemoryBudget::with_cap(8 << 20);
+    let mut sink = ws_budget.try_reserve(0, "nan isolation workspace").unwrap();
     let opt = IndicatorOptions::default();
 
     // Each entry: (name, kernel, input_selector, span_of_bad_step)
@@ -140,7 +140,7 @@ fn period_one_nan_affects_only_own_step_all_kernels() {
         }
     }
     drop(sink);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 
     // ewma_with_init(1) on both dense and non-dense inputs
     let mut budget = MemoryBudget::with_cap(16 << 20);

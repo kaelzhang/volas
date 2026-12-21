@@ -1,4 +1,4 @@
-use volas_core::materialization::AllocSink;
+use volas_core::budget::MemoryReservation;
 use volas_core::{NanPolicy, Result};
 use crate::IndicatorOptions;
 use volas_numeric::scale::{ScaledState, Total};
@@ -132,21 +132,21 @@ impl CumulativeActivity {
         row: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<(bool, Option<f64>)> {
         use CumulativeVolume::*;
         let policy = options.nan_policy;
         let first = cursor.last_observation.is_none();
         let result = match (self, kind) {
             (Self::Total { total, .. }, Ad) => {
-                let Some(flow) = flow(input, policy, workspace)? else {
+                let Some(flow) = flow(input, policy, res)? else {
                     return Ok((false, None));
                 };
                 total.add(flow);
                 total.value()
             }
             (Self::Oscillator { activity, seen }, AdOsc { fast, slow }) => {
-                let Some(flow) = flow(input, policy, workspace)? else {
+                let Some(flow) = flow(input, policy, res)? else {
                     return Ok((false, None));
                 };
                 let mut candidate = Adosc(activity.0);
@@ -276,11 +276,11 @@ impl CumulativeActivity {
 fn flow(
     input: RowInput<'_>,
     policy: NanPolicy,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<Option<f64>> {
     let Some(values) = input.read([0, 1, 2, 3], policy)? else {
         return Ok(None);
     };
     let spill = std::cell::OnceCell::new();
-    money_flow_volume_in(values, workspace, &spill).map(Some)
+    money_flow_volume_in(values, res, &spill).map(Some)
 }

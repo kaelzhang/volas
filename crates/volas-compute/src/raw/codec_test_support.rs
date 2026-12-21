@@ -1,15 +1,14 @@
 //! Shared `IndicatorCodec` test helpers for migrating raw indicator tests onto the production resume path.
 
 use crate::{IndicatorCodec, IndicatorInput, IndicatorKernel};
-use volas_core::materialization::AllocSink;
-use volas_core::{Column, MemoryBudget, PhysicalRow, Result, VolasError};
+use volas_core::budget::MemoryReservation;
+use volas_core::{Column, PhysicalRow, Result, VolasError};
 use crate::IndicatorOptions;
 
-pub(crate) fn with_sink<R>(f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("indicator codec test");
-    f(&mut sink)
+pub(crate) fn with_sink<R>(f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = volas_core::test_support::ar7_tracked_budget();
+    let mut res = budget.try_reserve(0, "indicator codec test").unwrap();
+    f(&mut res)
 }
 
 pub(crate) fn to_columns(inputs: &[&[f64]]) -> Vec<Column> {
@@ -29,7 +28,7 @@ pub(crate) fn column_values_with(
     let codec = IndicatorCodec::new(kernel, options)?;
     let cols = to_columns(inputs);
     let refs: Vec<&Column> = cols.iter().collect();
-    let out = codec.column(&refs, PhysicalRow(origin), &mut MemoryBudget::tracked())?;
+    let out = codec.column(&refs, PhysicalRow(origin), &mut volas_core::test_support::ar7_tracked_budget())?;
     Ok(col_to_vec(&out))
 }
 

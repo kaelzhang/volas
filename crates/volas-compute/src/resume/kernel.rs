@@ -347,8 +347,9 @@ impl IndicatorKernel {
         rows: std::ops::Range<usize>,
         prior: usize,
         options: IndicatorOptions,
-        budget: &mut volas_core::MemoryBudget,
+        budget: &mut impl volas_core::budget::BudgetArg,
     ) -> Result<usize> {
+        let mut ar7 = budget.ar7_budget(); // M26 compat
         if prior == 0 || !self.uses_observation_clock(options) {
             return Ok(rows.start.saturating_add(prior));
         }
@@ -411,21 +412,12 @@ impl IndicatorKernel {
                         options,
                     )?;
                     let prior_output = if inputs.iter().all(|input| input.len() == rows.end) {
-                        codec.column(inputs, volas_core::PhysicalRow(0), budget)?
+                        codec.column(inputs, volas_core::PhysicalRow(0), &mut ar7)?
                     } else {
-                        let (high, low, close, _leases) = {
-                            let mut scope = budget.scope();
-                            let (high, low, close) = {
-                                let mut sink = scope.sink("stochastic prior slice");
-                                let high = inputs[0].slice_in(0, rows.end, &mut sink)?;
-                                let low = inputs[1].slice_in(0, rows.end, &mut sink)?;
-                                let close = inputs[2].slice_in(0, rows.end, &mut sink)?;
-                                (high, low, close)
-                            };
-                            let leases = scope.commit_leased();
-                            (high, low, close, leases)
-                        };
-                        codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), budget)?
+                        let high = inputs[0].slice_in_ar7_budget(0, rows.end, &ar7)?;
+                        let low = inputs[1].slice_in_ar7_budget(0, rows.end, &ar7)?;
+                        let close = inputs[2].slice_in_ar7_budget(0, rows.end, &ar7)?;
+                        codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), &mut ar7)?
                     };
                     first = crate::missing::observation_end(
                         &[&prior_output], first..rows.end, lb, options.nan_policy,

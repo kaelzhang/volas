@@ -2,7 +2,7 @@
 //! [`kernels::cascade_warmup`] and the cascade lattice resume.
 
 use super::finite_linear::TrimaNumerator;
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
 use volas_numeric::wide::{Wide, WideExpansion};
@@ -12,32 +12,32 @@ use crate::raw::smoothing::{self, ema_k, Weighted};
 pub(crate) use trima_row::trima_row;
 pub(super) use trima_row::{trima_admits, trima_write_initial, TRIMA_STATE_WORDS};
 
-/// DEMA batch pass admitted under `workspace`.
+/// DEMA batch pass admitted under `res`.
 pub fn dema_pass(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> VolasResult<Vec<f64>> {
-    ema_cascade_pass::<2>(data, period, workspace, |[e0, e1]| dema_of(e0, e1))
+    ema_cascade_pass::<2>(data, period, res, |[e0, e1]| dema_of(e0, e1))
 }
 
 /// Shared single-pass EMA cascade lattice for DEMA (`STAGES = 2`) and TEMA (`STAGES = 3`).
 fn ema_cascade_pass<const STAGES: usize>(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     combine: impl Copy + Fn([f64; STAGES]) -> f64,
 ) -> VolasResult<Vec<f64>> {
     if period == 1 {
-        return ema_cascade_pass_with::<STAGES, false, true>(data, period, workspace, combine);
+        return ema_cascade_pass_with::<STAGES, false, true>(data, period, res, combine);
     }
-    let out = ema_cascade_pass_with::<STAGES, false, false>(data, period, workspace, combine)?;
+    let out = ema_cascade_pass_with::<STAGES, false, false>(data, period, res, combine)?;
     // an overflow stays in the cascade for good: the last value tells it
     if out.last().is_none_or(|v| v.is_finite()) {
         return Ok(out);
     }
-    drop(out);
-    ema_cascade_pass_with::<STAGES, true, false>(data, period, workspace, combine)
+    crate::buf::drop_vec(out, res);
+    ema_cascade_pass_with::<STAGES, true, false>(data, period, res, combine)
 }
 
 #[inline(always)]
@@ -48,11 +48,11 @@ fn ema_cascade_pass_with<
 >(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     combine: impl Copy + Fn([f64; STAGES]) -> f64,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "ema cascade")?;
     let k = ema_k(period);
     let step = |prev: f64, x: f64| {
         if IDENTITY {
@@ -131,47 +131,49 @@ pub(super) fn tema_wide_value(e1: f64, e2: f64, e3: f64) -> volas_numeric::wide:
     volas_numeric::wide::Wide::new(3.0 * (e1 * 0.0625) - 3.0 * (e2 * 0.0625) + (e3 * 0.0625), 4)
 }
 
-/// TEMA batch pass admitted under `workspace`.
+/// TEMA batch pass admitted under `res`.
 pub fn tema_pass(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> VolasResult<Vec<f64>> {
-    ema_cascade_pass::<3>(data, period, workspace, |[e0, e1, e2]| tema_of(e0, e1, e2))
+    ema_cascade_pass::<3>(data, period, res, |[e0, e1, e2]| tema_of(e0, e1, e2))
 }
 
-/// Fused TRIMA batch pass admitted under `workspace`.
+/// Fused TRIMA batch pass admitted under `res`.
 pub fn trima_pass(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
-) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
-    trima_pass_admitted(data, period, workspace)
+    res: &mut MemoryReservation,
+) -> VolasResult<Vec<f64>> {
+    trima_pass_admitted(data, period, res)
 }
 
 volas_numeric::fma_dispatch! {
-/// Fused TRIMA batch pass admitted under `workspace`, returning the admitted buffer directly.
+/// Fused TRIMA batch pass admitted under `res`, returning the admitted buffer directly.
 pub(crate) fn trima_pass_admitted(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
-) -> VolasResult<volas_core::materialization::AdmittedVec<f64>> {
+    res: &mut MemoryReservation,
+) -> VolasResult<Vec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
-        return crate::buf::alloc_filled(workspace, n, f64::NAN);
+        return crate::buf::alloc_filled(res, n, f64::NAN, "trima");
     }
     if period == 1 {
-        return crate::buf::admit_f64_vec(kernels::sma_pass(data, 1, workspace)?, workspace);
+        return kernels::sma_pass(data, 1, res);
     }
     // Skip a leading-NaN warm-up prefix (see `wma`).
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if start > 0 {
-        let sub = trima_pass_admitted(&data[start..], period, workspace)?;
-        let mut out = crate::buf::alloc_filled(workspace, start, f64::NAN)?;
-        out.try_extend_from_slice(sub.as_slice(), workspace)?;
+        let sub = trima_pass_admitted(&data[start..], period, res)?;
+        let mut out = try_alloc_exact_vec::<f64>(n, res, "trima")?;
+        out.resize(start, f64::NAN);
+        out.extend_from_slice(sub.as_slice());
+        crate::buf::drop_vec(sub, res);
         return Ok(out);
     }
-    let mut out = crate::buf::alloc_filled(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "trima")?;
     let dst = out.as_mut_slice();
     let (a, b) = trima_windows(period);
     let af = a as f64;
@@ -181,12 +183,10 @@ pub(crate) fn trima_pass_admitted(
     let mut numerator = Csum::default();
     let mut reproject = false;
     let mut clean = true;
-    let mut ring = workspace.vec(b)?;
+    let mut ring_buf = try_alloc_exact_vec::<f64>(b, res, "trima ring")?;
+    ring_buf.resize(b, 0.0);
     let spill = std::cell::OnceCell::new();
-    for _ in 0..b {
-        ring.try_push(0.0, workspace)?;
-    }
-    let ring = ring.as_mut_slice();
+    let ring = ring_buf.as_mut_slice();
     let mut slot = 0usize;
     let mut inner_cnt = 0usize;
     let mut ahead = Csum::default();
@@ -207,9 +207,9 @@ pub(crate) fn trima_pass_admitted(
             }
         }
         if clean && i + 1 >= a && !ahead.is_exact() {
-            let budget = crate::buf::lazy_spill(&spill, workspace)?;
+            let budget = crate::buf::lazy_spill(&spill, res, "TRIMA recovery")?;
             ahead = Csum::try_of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)), budget)
-                .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
+                .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
             clean &= ahead.is_exact();
         }
         sum1.add(data[i]);
@@ -219,9 +219,9 @@ pub(crate) fn trima_pass_admitted(
         if !sum1.is_exact() && i + 1 >= a {
             clean &= sum1.value().is_finite();
             if clean {
-                let budget = crate::buf::lazy_spill(&spill, workspace)?;
+                let budget = crate::buf::lazy_spill(&spill, res, "TRIMA recovery")?;
                 sum1 = Csum::try_of(data[i + 1 - a..=i].iter().copied(), budget)
-                    .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
+                    .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
                 clean &= sum1.is_exact();
             }
         }
@@ -246,9 +246,9 @@ pub(crate) fn trima_pass_admitted(
                 if clean {
                     // the window's inner means, oldest first (fewer than `b` at the start)
                     let m = inner_cnt.min(b);
-                    let budget = crate::buf::lazy_spill(&spill, workspace)?;
+                    let budget = crate::buf::lazy_spill(&spill, res, "TRIMA recovery")?;
                     sum2 = Csum::try_of((0..m).map(|k| ring[(slot + b - m + k) % b]), budget)
-                        .map_err(|_| workspace.over_budget_for_spill("TRIMA recovery"))?;
+                        .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
                     clean &= sum2.is_exact();
                 }
             }
@@ -268,25 +268,28 @@ pub(crate) fn trima_pass_admitted(
             }
         }
     }
-    if clean && sum1.value().is_finite() && crate::guard::finite_means(dst, period - 1) {
+    drop(spill);
+    crate::buf::drop_vec(ring_buf, res);
+    if clean && sum1.value().is_finite() && crate::guard::finite_means(out.as_slice(), period - 1) {
         if reproject {
-            TrimaNumerator::new().project_rows(data, period, 0..n, dst);
+            TrimaNumerator::new().project_rows(data, period, 0..n, out.as_mut_slice());
         }
         return Ok(out);
     }
-    drop((ring, out));
-    crate::buf::admit_f64_vec(trima_composed(data, period, workspace)?, workspace)
+    crate::buf::drop_vec(out, res);
+    trima_composed(data, period, res)
 }
 }
 
 fn trima_composed(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> VolasResult<Vec<f64>> {
     let (a, b) = trima_windows(period);
-    let inner = kernels::sma_pass(data, a, workspace)?;
-    let mut out = kernels::sma_internal_pass(&inner, b, workspace)?;
+    let inner = kernels::sma_pass(data, a, res)?;
+    let mut out = kernels::sma_internal_pass(&inner, b, res)?;
+    crate::buf::drop_vec(inner, res);
     TrimaNumerator::new().project_rows(data, period, 0..data.len(), &mut out);
     Ok(out)
 }
@@ -473,9 +476,9 @@ pub fn t3_pass(
     data: &[f64],
     period: usize,
     vfactor: f64,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> VolasResult<Vec<f64>> {
-    t3_admitted_pass(data, period, vfactor, false, workspace)
+    t3_admitted_pass(data, period, vfactor, false, res)
 }
 
 /// T3 with prices known bounded when `bounded` is true.
@@ -484,20 +487,20 @@ pub fn t3_admitted_pass(
     period: usize,
     vfactor: f64,
     bounded: bool,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> VolasResult<Vec<f64>> {
     // With these coefficients all the nonzero terms of the combination
     // stay normal when the stages stay in the signed input band.
     if !t3_factor_in_range(vfactor) || !smoothing::weighted_prices_in_range(data.iter().copied()) {
-        return t3_pass_with::<true, false>(data, period, vfactor, workspace);
+        return t3_pass_with::<true, false>(data, period, vfactor, res);
     }
     if bounded && (0.0..=1.0).contains(&vfactor) {
-        return t3_pass_with::<false, true>(data, period, vfactor, workspace);
+        return t3_pass_with::<false, true>(data, period, vfactor, res);
     }
     // The same-sign input band bounds all six weighted stages. With vfactor
     // in [0, 1], the absolute coefficient sum is at most 27, so the combine
     // cannot overflow either.
-    t3_pass_with::<false, false>(data, period, vfactor, workspace)
+    t3_pass_with::<false, false>(data, period, vfactor, res)
 }
 
 /// [`t3_pass`] with plain or checked stage steps and combines.
@@ -506,10 +509,10 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool>(
     data: &[f64],
     period: usize,
     vfactor: f64,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "t3")?;
     let t3 = T3::new(period, vfactor);
     let stage = t3.stage;
     // Single-pass lattice instead of six sequential passes: the six stages cascade
@@ -528,7 +531,7 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool>(
     else {
         return Ok(out);
     };
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "t3 recovery")?;
     out[lookback] = t3.combine_in(&e, &spill);
     for i in (lookback + 1)..n {
         out[i] = if TESTED {

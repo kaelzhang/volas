@@ -13,7 +13,7 @@ use super::{
 /// Engulfing (TA-Lib CDLENGULFING): the 2nd real body engulfs the 1st of the opposite
 /// colour. `color(i)·100` for a strict engulf, `color(i)·80` when a boundary just
 /// touches, else 0. Lookback 2.
-pub(super) fn cdl_engulfing_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_engulfing_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     Ok(each_bar(2, o, h, l, c, reserved, |i| {
         let previous = i - 1;
         let (open, close) = (o[i], c[i]);
@@ -59,7 +59,7 @@ fn harami_signal<P: Price>(o: &[P], c: &[P], i: usize) -> f64 {
 /// Harami (TA-Lib CDLHARAMI): a long body followed by a short body contained within it.
 /// `-color(prev)·{100 strict | 80 touching}` (reversal against the 1st bar's colour) or
 /// 0. Lookback 11.
-pub(super) fn cdl_harami_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_harami_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 1;
     each_bar_avg2([BODY_LONG, BODY_SHORT], lb, o, h, l, c, origin, reserved, mem, |i, cur, prev| {
         if realbody(o, c, i - 1) > prev[0] && realbody(o, c, i) <= cur[1] {
@@ -71,7 +71,7 @@ pub(super) fn cdl_harami_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origi
 }
 
 /// Harami Cross (TA-Lib CDLHARAMICROSS): a harami whose 2nd body is a doji. Lookback 11.
-pub(super) fn cdl_haramicross_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_haramicross_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_DOJI.avg_period.max(BODY_LONG.avg_period) + 1;
     each_bar_avg2([BODY_LONG, BODY_DOJI], lb, o, h, l, c, origin, reserved, mem, |i, cur, prev| {
         if realbody(o, c, i - 1) > prev[0] && realbody(o, c, i) <= cur[1] {
@@ -85,7 +85,7 @@ pub(super) fn cdl_haramicross_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], 
 /// Piercing (TA-Lib CDLPIERCING): a long black candle then a long white candle that
 /// opens below the prior low and closes back above the prior body's midpoint — bullish
 /// `100`. Lookback 11.
-pub(super) fn cdl_piercing_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_piercing_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_LONG.avg_period + 1;
     let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin, mem)?; // read at i-1 and i
     Ok(each_bar(lb, o, h, l, c, reserved, |i| {
@@ -115,7 +115,7 @@ pub(super) fn cdl_darkcloudcover_raw<P: Price>(
     l: &[P],
     c: &[P],
     penetration: f64,
-    origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>,
+    origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>,
 ) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_LONG.avg_period + 1;
     let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin, mem)?; // read at i-1
@@ -137,7 +137,7 @@ pub(super) fn cdl_darkcloudcover_raw<P: Price>(
 
 /// Doji Star (TA-Lib CDLDOJISTAR): a long body then a doji gapping in the body's
 /// direction. `-color(prev)·100` (potential reversal) or 0. Lookback 11.
-pub(super) fn cdl_dojistar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_dojistar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_DOJI.avg_period.max(BODY_LONG.avg_period) + 1;
     let long = candle_average_series(BODY_LONG, o, h, l, c, origin, mem)?;
     Ok(each_bar(lb, o, h, l, c, reserved, |i| {
@@ -161,7 +161,7 @@ pub(super) fn cdl_dojistar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], ori
 
 /// Homing Pigeon (TA-Lib CDLHOMINGPIGEON): two black candles, the 2nd short body inside
 /// the 1st long body — bullish `100`. Lookback 11.
-pub(super) fn cdl_homingpigeon_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_homingpigeon_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = BODY_SHORT.avg_period.max(BODY_LONG.avg_period) + 1;
     Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let prior = i - 1;
@@ -180,7 +180,7 @@ pub(super) fn cdl_homingpigeon_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P],
 
 /// Matching Low (TA-Lib CDLMATCHINGLOW): two black candles with equal closes — bullish
 /// `100`. Lookback 6 (Equal average).
-pub(super) fn cdl_matchinglow_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_matchinglow_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = EQUAL.avg_period + 1;
     each_bar_avg2([EQUAL], lb, o, h, l, c, origin, reserved, mem, |i, _cur, prev| {
         let eq = prev[0];
@@ -198,7 +198,7 @@ pub(super) fn cdl_matchinglow_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], 
 
 /// In-Neck (TA-Lib CDLINNECK): a long black candle then a white candle closing just into
 /// the prior body (≈ prior close) — bearish continuation `-100`. Lookback 11.
-pub(super) fn cdl_inneck_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_inneck_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = EQUAL.avg_period.max(BODY_LONG.avg_period) + 1;
     // In-Neck reads both BodyLong and Equal at i-1 only.
     let body_long = candle_average_series(BODY_LONG, o, h, l, c, origin, mem)?;
@@ -220,7 +220,7 @@ pub(super) fn cdl_inneck_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origi
 
 /// On-Neck (TA-Lib CDLONNECK): a long black candle then a white candle closing ≈ the
 /// prior low — bearish continuation `-100`. Lookback 11.
-pub(super) fn cdl_onneck_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_onneck_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = EQUAL.avg_period.max(BODY_LONG.avg_period) + 1;
     Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let prior = i - 1;
@@ -238,7 +238,7 @@ pub(super) fn cdl_onneck_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _orig
 
 /// Thrusting (TA-Lib CDLTHRUSTING): a long black candle then a white candle closing into
 /// the prior body but below its midpoint — bearish continuation `-100`. Lookback 11.
-pub(super) fn cdl_thrusting_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_thrusting_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = EQUAL.avg_period.max(BODY_LONG.avg_period) + 1;
     Ok(each_bar(lb, o, h, l, c, reserved, |i| {
         let previous = i - 1;
@@ -257,13 +257,13 @@ pub(super) fn cdl_thrusting_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _o
 
 /// Kicking (TA-Lib CDLKICKING): two opposite-colour marubozu separated by a gap in the
 /// 2nd's direction. `color(i)·100`. Lookback 11.
-pub(super) fn cdl_kicking_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_kicking_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     Ok(kicking::<false, P>(o, h, l, c, reserved))
 }
 
 /// Kicking-by-Length (TA-Lib CDLKICKINGBYLENGTH): a kicking whose signal takes the colour
 /// of the *longer* marubozu. `color(longer)·100`. Lookback 11.
-pub(super) fn cdl_kickingbylength_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_kickingbylength_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], _origin: usize, reserved: Vec<f64>, _mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     Ok(kicking::<true, P>(o, h, l, c, reserved))
 }
 
@@ -301,7 +301,7 @@ fn kicking<const BY_LENGTH: bool, P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], 
 
 /// Separating Lines (TA-Lib CDLSEPARATINGLINES): opposite-colour candles sharing an open,
 /// the 2nd a belt-hold long body — continuation `color(i)·100`. Lookback 11.
-pub(super) fn cdl_separatinglines_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_separatinglines_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = SHADOW_VERY_SHORT
         .avg_period
         .max(BODY_LONG.avg_period)
@@ -335,7 +335,7 @@ pub(super) fn cdl_separatinglines_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[
 
 /// Counterattack (TA-Lib CDLCOUNTERATTACK): two long opposite-colour candles with equal
 /// closes. `color(i)·100`. Lookback 11.
-pub(super) fn cdl_counterattack_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_, '_, '_>) -> volas_core::Result<Vec<f64>> {
+pub(super) fn cdl_counterattack_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], origin: usize, reserved: Vec<f64>, mem: &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>> {
     let lb = EQUAL.avg_period.max(BODY_LONG.avg_period) + 1;
     let averages = Averages::new([BODY_LONG], o, h, l, c, origin, mem)?;
     let long = averages.views([BODY_LONG]);

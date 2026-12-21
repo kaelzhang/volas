@@ -83,18 +83,16 @@ impl MaStage {
         }
     }
 
-    /// Evaluate the batch kernel admitted under `workspace`.
+    /// Evaluate the batch kernel admitted under `res`.
     pub(crate) fn pass(
         &self,
-        data: &[f64], workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+        data: &[f64], res: &mut volas_core::budget::MemoryReservation,
     ) -> volas_core::Result<Option<Vec<f64>>> {
         Ok(Some(match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => kernels::sma_pass(data, self.period, workspace)?,
-            MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, workspace)?.as_slice().to_vec(),
-            MaKind::Finite(FiniteKind::Trima) => {
-                super::trima_pass(data, self.period, workspace)?.as_slice().to_vec()
-            }
-            MaKind::Recursive(kind) => return kind.pass(data, self.period, workspace).map(Some),
+            MaKind::Finite(FiniteKind::Sma) => kernels::sma_pass(data, self.period, res)?,
+            MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, res)?,
+            MaKind::Finite(FiniteKind::Trima) => super::trima_pass(data, self.period, res)?,
+            MaKind::Recursive(kind) => return kind.pass(data, self.period, res).map(Some),
         }))
     }
 
@@ -541,41 +539,65 @@ impl RecursiveKind {
     fn pass(
         self,
         data: &[f64],
-        p: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+        p: usize, res: &mut volas_core::budget::MemoryReservation,
     ) -> volas_core::Result<Vec<f64>> {
         use snapshots::NaNRows;
-        let rows = NaNRows::try_of(data, workspace)?;
+        let rows = NaNRows::try_of(data, res)?;
         if self.is_ema_identity(p) {
-            let gathered = rows.try_gather(data, workspace)?;
+            let gathered = match rows.try_gather(data, res) {
+                Ok(gathered) => gathered,
+                Err(err) => {
+                    rows.drop_in(res);
+                    return Err(err);
+                }
+            };
             let values = match gathered {
                 std::borrow::Cow::Owned(v) => v,
                 std::borrow::Cow::Borrowed(s) => {
-                    let (mut v, _v_owner) = workspace.vec(s.len())?.into_parts();
-                    v.extend_from_slice(s);
-                    v
+                    match volas_core::budget::try_alloc_exact_vec::<f64>(s.len(), res, "moving average stage") {
+                        Ok(mut v) => {
+                            v.extend_from_slice(s);
+                            v
+                        }
+                        Err(err) => {
+                            rows.drop_in(res);
+                            return Err(err);
+                        }
+                    }
                 }
             };
-            return rows.try_scatter(data.len(), values, workspace);
+            let out = rows.try_scatter(data.len(), values, res);
+            rows.drop_in(res);
+            return out;
         }
         // Preserve the raw kernel's NaN warm-up prefix without a second output
         // allocation for a kernel that skips such a prefix itself.
         if let NaNRows::After(start) = &rows {
             if self.skips_leading_nan() && data[..*start].iter().all(|v| v.is_nan()) {
-                return self.compute_in(data, p, workspace);
+                return self.compute_in(data, p, res);
             }
         }
-        let gathered = rows.try_gather(data, workspace)?;
-        let _gathered_bytes = match &gathered {
-            std::borrow::Cow::Borrowed(_) => 0,
-            std::borrow::Cow::Owned(v) => v.capacity() as u128 * 8,
+        let gathered = match rows.try_gather(data, res) {
+            Ok(gathered) => gathered,
+            Err(err) => {
+                rows.drop_in(res);
+                return Err(err);
+            }
         };
-        let values = self.compute_in(
-            &gathered,
-            p,
-            workspace,
-        )?;
-        drop(gathered);
-        rows.try_scatter(data.len(), values, workspace)
+        let values = self.compute_in(&gathered, p, res);
+        if let std::borrow::Cow::Owned(v) = gathered {
+            crate::buf::drop_vec(v, res);
+        }
+        let values = match values {
+            Ok(values) => values,
+            Err(err) => {
+                rows.drop_in(res);
+                return Err(err);
+            }
+        };
+        let out = rows.try_scatter(data.len(), values, res);
+        rows.drop_in(res);
+        out
     }
 }
 
@@ -586,13 +608,12 @@ mod nonfinite_tests {
     #[test]
     fn stage_inputs_preserve_infinity_and_nan_in_batch_and_step() {
         use crate::resume::{IndicatorCodec, IndicatorKernel};
-        use volas_core::{Column, MemoryBudget};
+        use volas_core::Column;
         use crate::IndicatorOptions;
 
-        let mut budget = MemoryBudget::tracked();
-        let mut ws_budget = MemoryBudget::tracked();
-        let mut ws_scope = ws_budget.scope();
-        let mut workspace = ws_scope.sink("EMA continuation test");
+        let mut budget = volas_core::test_support::ar7_tracked_budget();
+        let ws_budget = volas_core::test_support::ar7_tracked_budget();
+        let mut workspace = ws_budget.try_reserve(0, "EMA continuation test").unwrap();
         let options = IndicatorOptions::default();
         let kernels = [IndicatorKernel::MovingAverage(MaStage::new(3, 1).unwrap()),
             IndicatorKernel::Smoothing(SmoothingCodec::ema(3))];
@@ -644,9 +665,8 @@ mod leading_missing_tests {
     fn a_leading_missing_prefix_is_skipped_by_every_path_of_every_type() {
         use crate::raw::indicators::test_support::{col, obs_options, values};
         use crate::{IndicatorCodec, IndicatorKernel};
-        let mut _ws_budget = volas_core::MemoryBudget::tracked();
-        let mut _ws_scope = _ws_budget.scope();
-        let mut ws = _ws_scope.sink("indicator codec test");
+        let ws_budget = volas_core::test_support::ar7_tracked_budget();
+        let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
         let rest: Vec<f64> = (0..80).map(|i| 50.0 + 7.0 * (i as f64 * 0.61).sin() + (i % 5) as f64).collect();
         for matype in 0..9 {
             for period in [2, 3, 6] {
@@ -657,7 +677,7 @@ mod leading_missing_tests {
                     data.extend_from_slice(&rest);
                     let dc = col(&data);
                     let plain = stage.pass(&data, &mut ws).unwrap().unwrap();
-                    let mut budget = volas_core::MemoryBudget::tracked();
+                    let mut budget = volas_core::test_support::ar7_tracked_budget();
                     let captured = values(codec.column(&[&dc], volas_core::PhysicalRow(0), &mut budget).unwrap());
                     let mut state = stage.initial(data.len(), 0).unwrap();
                     let mut next = state.clone();
@@ -673,9 +693,12 @@ mod leading_missing_tests {
                     assert!(stepped.iter().any(|x| !x.is_nan()), "matype {matype} period {period}: no value");
                     assert_eq!(bits(&plain), bits(&stepped), "matype {matype} period {period} prefix {prefix}: value-only pass");
                     assert_eq!(bits(&captured), bits(&stepped), "matype {matype} period {period} prefix {prefix}: capturing pass");
+                    crate::buf::drop_vec(plain, &mut ws);
                 }
             }
         }
+        drop(ws);
+        volas_core::test_support::assert_ar7_reclaimed(&ws_budget, 0);
     }
 }
 

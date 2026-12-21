@@ -119,8 +119,8 @@ pub(crate) mod test_support {
         }
     }
 
-    pub fn budget() -> volas_core::MemoryBudget {
-        volas_core::MemoryBudget::tracked()
+    pub fn budget() -> volas_core::budget::MemoryBudget {
+        volas_core::budget::MemoryBudget::tracked()
     }
 }
 
@@ -169,7 +169,8 @@ mod tests {
 
     #[test]
     fn repeat_uses_kleene_truth_and_rejects_a_zero_window() {
-        use volas_core::{Column, MemoryBudget};
+        use volas_core::budget::MemoryBudget;
+        use volas_core::Column;
         let (t, f) = (Some(true), Some(false));
         let run = |vals: &[Option<bool>], k: usize| {
             let mut budget = MemoryBudget::tracked();
@@ -180,18 +181,19 @@ mod tests {
         assert_eq!(run(&[t, t, t, f], 2), vec![None, t, t, f]);
         assert_eq!(run(&[f, t, None, t], 2), vec![f, f, None, None]);
         assert_eq!(run(&[t, None], 1), vec![t, None]);
-        let (handle, mut budget) = volas_core::test_support::tracked_budget();
+        let mut budget = volas_core::test_support::ar7_tracked_budget();
         let col = Column::bool_from_options(vec![t, f]);
         assert!(matches!(
             crate::indicators::repeat(&col, 0, &mut budget),
             Err(volas_core::VolasError::Value(message)) if message == "rolling window must be >= 1"
         ));
-        assert_eq!(handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 
     #[test]
     fn increase_is_the_kleene_and_of_its_steps() {
-        use volas_core::{Column, MemoryBudget, Validity};
+        use volas_core::budget::MemoryBudget;
+        use volas_core::{Column, Validity};
         use crate::{Clock, IndicatorOptions};
         let (t, f) = (Some(true), Some(false));
         let x = Column::f64_with(
@@ -215,7 +217,8 @@ mod tests {
 
     #[test]
     fn nan_delta_and_oversized_windows() {
-        use volas_core::{Column, MemoryBudget};
+        use volas_core::budget::MemoryBudget;
+        use volas_core::Column;
         use crate::IndicatorOptions;
         // rsi skips NaN deltas (the `continue` branch)
         let r = values(prod::rsi(&col(&[1.0, f64::NAN, 3.0, 4.0, 5.0]), 2, prop_options(), &mut budget()).unwrap());

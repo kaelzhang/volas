@@ -11,15 +11,15 @@ pub(crate) use beta::{beta_checkpoint_matches, beta_checkpoint_peak, beta_step_a
 fn linreg_fit_pass<const BOUNDED: bool>(
     data: &[f64],
     period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
     line: LinregLine,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    let mut output = crate::buf::alloc_filled(workspace, data.len(), f64::NAN)?;
+) -> volas_core::Result<Vec<f64>> {
+    let mut output = crate::buf::alloc_filled(res, data.len(), f64::NAN, "linear regression")?;
     debug_assert!(period >= crate::LINEAR_REGRESSION_MIN_PERIOD);
     if period > data.len() {
         return Ok(output);
     }
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "linear regression recovery")?;
     let (mut sum, mut weighted) = (Numerator::default(), Numerator::default());
     let mut nonfinite = 0usize;
     let mut flat = 0usize;
@@ -44,7 +44,7 @@ fn linreg_fit_pass<const BOUNDED: bool>(
         }
         if row + 1 >= period && nonfinite == 0 {
             *slot = project_regression(&sum, &weighted, period, line, (flat == period).then_some(value), &spill)
-                .map_err(|_| workspace.over_budget_for_spill("linear regression recovery"))?;
+                .map_err(|_| res.spill_refusal_error("linear regression recovery"))?;
         }
     }
     Ok(output)
@@ -91,11 +91,11 @@ pub(crate) fn linreg_admitted_with(
     period: usize,
     line: LinregLine,
     bounded: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    res: &mut volas_core::budget::MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
     if bounded {
-        linreg_fit_pass::<true>(data, period, workspace, line)
+        linreg_fit_pass::<true>(data, period, res, line)
     } else {
-        linreg_fit_pass::<false>(data, period, workspace, line)
+        linreg_fit_pass::<false>(data, period, res, line)
     }
 }

@@ -1,4 +1,4 @@
-use volas_core::materialization::AllocSink;
+use volas_core::budget::MemoryReservation;
 use volas_core::{Column, NanPolicy, Result};
 use crate::{Clock, IndicatorOptions};
 
@@ -52,18 +52,18 @@ impl IndicatorState {
         }
     }
 
-    pub(super) fn step_columns(&mut self, inputs: &[&Column], origin: usize, row: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Option<f64>> {
+    pub(super) fn step_columns(&mut self, inputs: &[&Column], origin: usize, row: usize, res: &mut MemoryReservation) -> Result<Option<f64>> {
         let absolute = origin + row;
-        self.step_input(absolute, RowInput::Columns { inputs, row }, self.kernel.clock(self.options), workspace)
+        self.step_input(absolute, RowInput::Columns { inputs, row }, self.kernel.clock(self.options), res)
             .map_err(|error| crate::missing::input_error_at_row(error.into_volas_error(), absolute))
     }
 
-    pub(super) fn step(&mut self, absolute: usize, values: &[Option<f64>], clock: Clock, workspace: &mut AllocSink<'_, '_>) -> StepResult<Option<f64>> {
-        self.step_input(absolute, RowInput::Values(values), clock, workspace)
+    pub(super) fn step(&mut self, absolute: usize, values: &[Option<f64>], clock: Clock, res: &mut MemoryReservation) -> StepResult<Option<f64>> {
+        self.step_input(absolute, RowInput::Values(values), clock, res)
     }
 
     pub(super) fn step_input(
-        &mut self, absolute: usize, input: RowInput<'_>, clock: Clock, workspace: &mut AllocSink<'_, '_>,
+        &mut self, absolute: usize, input: RowInput<'_>, clock: Clock, res: &mut MemoryReservation,
     ) -> StepResult<Option<f64>> {
         let slots = self.kernel.inputs();
         input.check_width(slots)?;
@@ -73,12 +73,12 @@ impl IndicatorState {
         if matches!(&self.body, Body::MavpCovered(_) | Body::TtmSqueeze) { return Err(invalid_state().into()); }
         if matches!(&self.body, Body::Activity(_) | Body::Pipeline(_) | Body::Direction(_)) {
             let options = self.kernel.with_clock(self.options, clock);
-            return self.step_activity(absolute, input, options, workspace);
+            return self.step_activity(absolute, input, options, res);
         }
         if let (IndicatorKernel::UltimateOscillator { .. }, Body::Window(window)) = (&self.kernel, &mut self.body) {
             let spec = self.kernel.window().expect("ultimate oscillator window");
             let options = self.kernel.with_clock(self.options, clock);
-            let (cursor, result) = window.advance_ultimate(spec, self.cursor, absolute, input, options, workspace)?;
+            let (cursor, result) = window.advance_ultimate(spec, self.cursor, absolute, input, options, res)?;
             self.cursor = cursor;
             return Ok(result);
         }
@@ -98,24 +98,24 @@ impl IndicatorState {
         let result = if let Body::MavpWarmup(warmup) = &mut self.body {
             let specs = self.kernel.stage_specs().expect("MAVP stage specification");
             let (bank, value) = warmup.advance(specs, self.cursor, cursor, values, observed,
-                clock, self.options, workspace)?;
+                clock, self.options, res)?;
             if let Some(bank) = bank { self.body = bank; }
             value
         } else {
-            self.body.advance(&self.kernel, values, observed, absolute, clock, self.options, self.cursor, workspace)?
+            self.body.advance(&self.kernel, values, observed, absolute, clock, self.options, self.cursor, res)?
         };
         self.cursor = cursor;
         Ok(result)
     }
 
-    fn step_activity(&mut self, absolute: usize, row: RowInput<'_>, options: IndicatorOptions, workspace: &mut AllocSink<'_, '_>) -> StepResult<Option<f64>> {
+    fn step_activity(&mut self, absolute: usize, row: RowInput<'_>, options: IndicatorOptions, res: &mut MemoryReservation) -> StepResult<Option<f64>> {
         self.cursor.candidate(absolute, false)?;
         let (observed, result) = match &mut self.body {
-            Body::Activity(activity) => activity.advance(&self.kernel, self.cursor, absolute, row, options, workspace)?,
-            Body::Direction(direction) => direction.advance(absolute, row, options, workspace)?,
+            Body::Activity(activity) => activity.advance(&self.kernel, self.cursor, absolute, row, options, res)?,
+            Body::Direction(direction) => direction.advance(absolute, row, options, res)?,
             Body::Pipeline(pipeline) => {
                 let spec = PipelineSpec::of(&self.kernel).expect("pipeline specification");
-                pipeline.advance(spec, self.cursor, absolute, row, options, workspace)?
+                pipeline.advance(spec, self.cursor, absolute, row, options, res)?
             }
             _ => unreachable!("stage-local operand state"),
         };
@@ -165,7 +165,7 @@ impl Body {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance_bank(&mut self, specs: StageSpecs, values: &[Option<f64>], observed: bool,
         absolute: usize, clock: Clock, options: IndicatorOptions, cursor: IndicatorCursor,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> StepResult<Option<f64>> {
         let Self::Bank { stages, candidates, .. } = self else { unreachable!("stage bank") };
         let options = IndicatorOptions { recursive_clock: clock, ..options };
@@ -190,7 +190,7 @@ impl Body {
             }).sum::<u128>();
         let result = specs.advance(values, observed, |i, spec, value| {
             let candidate = &mut candidates[i];
-            let output = pipeline::preview(candidate, &stages[i], spec, cursor, absolute, &[value], options, workspace, resident)?;
+            let output = pipeline::preview(candidate, &stages[i], spec, cursor, absolute, &[value], options, res, resident)?;
             resident += candidate.allocated_bytes();
             Ok(output)
         });
@@ -211,7 +211,7 @@ impl Body {
     #[allow(clippy::too_many_arguments)]
     fn advance(&mut self, kernel: &IndicatorKernel, values: &[Option<f64>], observed: bool,
         absolute: usize, clock: Clock, options: IndicatorOptions, cursor: IndicatorCursor,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> StepResult<Option<f64>> {
         match self {
             Self::Activity(_) | Self::Pipeline(_) | Self::Direction(_) | Self::MavpWarmup(_) | Self::MavpCovered(_) | Self::TtmSqueeze =>
@@ -219,23 +219,23 @@ impl Body {
             Self::Window(window) => {
                 let spec = kernel.window().expect("window state has a window specification");
                 let gaps = [None; 8];
-                Ok(window.advance(spec, kernel.composition(), cursor, absolute, if observed || matches!(spec.kind, WindowKind::Rolling(_)) { values } else { &gaps[..values.len()] }, clock, clock, workspace)?)
+                Ok(window.advance(spec, kernel.composition(), cursor, absolute, if observed || matches!(spec.kind, WindowKind::Rolling(_)) { values } else { &gaps[..values.len()] }, clock, clock, res)?)
             }
             Self::Stage(stage) => {
                 let StageSpecs::One(spec) = kernel.stage_specs().expect("single stage specification") else { unreachable!() };
                 let value = if observed { values[0] } else { None };
-                Ok(stage.advance(spec, cursor, absolute, value, clock, options, workspace)?.map(|projection| projection.value))
+                Ok(stage.advance(spec, cursor, absolute, value, clock, options, res)?.map(|projection| projection.value))
             }
             Self::Volatility(activity) => {
                 let codec = kernel.volatility().expect("volatility kernel");
                 if !observed { return Ok(None); }
                 let values = std::array::from_fn(|i| values[i].expect("joint observation"));
                 let elapsed = crate::raw::kernels::clock::elapsed(clock, absolute, cursor.last_observation, 1);
-                Ok(activity.advance(codec, values, elapsed, workspace)?)
+                Ok(activity.advance(codec, values, elapsed, res)?)
             }
             Self::Bank { .. } => {
                 let specs = kernel.stage_specs().expect("stage bank specification");
-                self.advance_bank(specs, values, observed, absolute, clock, options, cursor, workspace)
+                self.advance_bank(specs, values, observed, absolute, clock, options, cursor, res)
             }
         }
     }

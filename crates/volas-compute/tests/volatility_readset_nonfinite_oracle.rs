@@ -5,7 +5,8 @@
 use volas_compute::metadata::VolatilityCodec;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::Column;
 
 fn sample_ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut high = Vec::with_capacity(n);
@@ -224,9 +225,8 @@ fn assert_batch_resume_and_words_agree(
     ];
     let refs: Vec<&Column> = cols.iter().collect();
     let mut budget = MemoryBudget::tracked();
-    let mut ws_budget = MemoryBudget::with_cap(64 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("volatility-readset-oracle");
+    let ws_budget = MemoryBudget::with_cap(64 << 20);
+    let mut res = ws_budget.try_reserve(0, "volatility-readset-oracle").unwrap();
 
     let batch = col_values(&codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap());
     assert_matches_oracle(tag, &batch, oracle);
@@ -243,7 +243,7 @@ fn assert_batch_resume_and_words_agree(
                 initial: None,
             })
             .unwrap()
-            .capture(&mut sink)
+            .capture(&mut res)
             .unwrap()
             .values,
     );
@@ -257,15 +257,15 @@ fn assert_batch_resume_and_words_agree(
     }
 
     for split in 0..n {
-        let before = codec.capture(&refs, 0, 0..split, &mut sink).unwrap();
+        let before = codec.capture(&refs, 0, 0..split, &mut res).unwrap();
         let mut words = vec![0.0; before.word_len()];
         codec.write_words(&before, &mut words).unwrap();
-        let mut state = codec.restore(&words, &mut sink).unwrap();
+        let mut state = codec.restore(&words, &mut res).unwrap();
         let mut cur = words;
         for row in split..n {
             let rin = [Some(high[row]), Some(low[row]), Some(close[row])];
             let StepOutcome::Value(got) = codec
-                .advance_row(&mut state, row, &rin, Clock::Observations, &mut sink)
+                .advance_row(&mut state, row, &rin, Clock::Observations, &mut res)
                 .unwrap()
             else {
                 panic!("{tag} split {split} row {row}: unexpected non-value outcome");
@@ -278,9 +278,9 @@ fn assert_batch_resume_and_words_agree(
 
             let wl = codec.state_words_for_prefix(row + 1).unwrap();
             let mut cand = vec![0.0; wl];
-            let mut s_cur = codec.restore(&cur, &mut sink).unwrap();
+            let mut s_cur = codec.restore(&cur, &mut res).unwrap();
             let StepOutcome::Value(got_words) = codec
-                .advance_row(&mut s_cur, row, &rin, Clock::Observations, &mut sink)
+                .advance_row(&mut s_cur, row, &rin, Clock::Observations, &mut res)
                 .unwrap()
             else {
                 panic!("{tag} words split {split} row {row}: unexpected non-value outcome");
@@ -294,8 +294,8 @@ fn assert_batch_resume_and_words_agree(
             cur = cand;
         }
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }
 
 #[test]

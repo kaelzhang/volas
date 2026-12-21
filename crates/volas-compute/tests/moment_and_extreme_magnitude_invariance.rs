@@ -5,16 +5,14 @@ use volas_compute::metadata::{BollLine, LinregLine, MaKind, MaStage};
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::window::{WindowMetric as M, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions, VolasError};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::test_support::ar7_capped_budget_with_quantum;
+use volas_core::{Column, Reduction, ReductionOptions, VolasError};
 
-fn with_sink<R>(f: impl FnOnce(&mut volas_core::materialization::AllocSink<'_, '_>) -> R) -> R {
-    let mut budget = MemoryBudget::with_cap(64 << 20);
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("moment-invariance");
-    let out = f(&mut sink);
-    drop(sink);
-    scope.commit();
-    out
+fn with_sink<R>(f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = MemoryBudget::with_cap(64 << 20);
+    let mut res = budget.try_reserve(0, "moment-invariance").unwrap();
+    f(&mut res)
 }
 
 fn col_values(col: &Column) -> Vec<Option<f64>> {
@@ -75,9 +73,8 @@ fn assert_codec_paths_agree(
     let cols: Vec<Column> = inputs.iter().map(|v| Column::f64(v.clone())).collect();
     let refs: Vec<&Column> = cols.iter().collect();
     let mut budget = MemoryBudget::tracked();
-    let mut ws_budget = MemoryBudget::with_cap(64 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut w = ws_scope.sink("moment-invariance");
+    let ws_budget = MemoryBudget::with_cap(64 << 20);
+    let mut w = ws_budget.try_reserve(0, "moment-invariance").unwrap();
 
     let batch = col_values(&codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap());
     let pass = col_values(&codec.prepare_capture(volas_compute::CaptureRequest {
@@ -116,7 +113,7 @@ fn assert_codec_paths_agree(
         }
     }
     drop(w);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 
     if check_slices {
         let lookback = (0..n).find(|&r| batch[r].is_some()).unwrap_or(n);
@@ -746,7 +743,7 @@ fn squeeze_column_prices_only_its_serving_buffers_and_requires_a_regression_peri
     use volas_compute::indicators::{ttm_squeeze_momentum, ttm_squeeze_on};
 
     let [high, low, close] = [2.0, 0.0, 1.0].map(|value| Column::f64(vec![value; 1024]));
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(40_000);
+    let mut budget = ar7_capped_budget_with_quantum(40_000, 1);
     let on = ttm_squeeze_on(&high, &low, &close, 2, 1.0, 1.0, 0, Default::default(), &mut budget)
         .unwrap();
     assert!(col_values(&on)[2..].iter().all(|&value| value == Some(1.0)));
@@ -755,12 +752,12 @@ fn squeeze_column_prices_only_its_serving_buffers_and_requires_a_regression_peri
         .unwrap();
     assert!(col_values(&momentum)[2..].iter().all(|&value| value == Some(0.0)));
 
-    let committed = budget_h.committed();
+    let reserved = budget.report().reserved_bytes;
     assert!(matches!(
         ttm_squeeze_momentum(&high, &low, &close, 1, 0, Default::default(), &mut budget),
         Err(VolasError::Value(_))
     ));
-    assert_eq!(budget_h.committed(), committed);
+    assert_eq!(budget.report().reserved_bytes, reserved);
 }
 
 #[test]

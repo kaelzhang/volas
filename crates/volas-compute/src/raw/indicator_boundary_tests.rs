@@ -43,14 +43,17 @@ fn ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 fn rolling_max_min_van_herk_fast_path_matches_separate_kernels() {
     let (_, high, low, _) = ohlc(64);
     let opt = prop_options();
-    let mut _ws_budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("indicator codec test");
+    let ws_budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
     let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, &mut ws, 0).unwrap();
     let want_h = values(prod_kern::rolling_max(&col(&high), 17, opt, &mut budget()).unwrap());
     let want_l = values(prod_kern::rolling_min(&col(&low), 17, opt, &mut budget()).unwrap());
     assert_f64_same(&hh, &want_h);
     assert_f64_same(&ll, &want_l);
+    crate::buf::drop_vec(hh, &mut ws);
+    crate::buf::drop_vec(ll, &mut ws);
+    drop(ws);
+    volas_core::test_support::assert_ar7_reclaimed(&ws_budget, 0);
 }
 
 #[test]
@@ -278,9 +281,8 @@ fn scalar_continuations_admit_only_complete_compatible_activity() {
         IndicatorOptions::default(),
     )
     .unwrap();
-    let mut _ws_budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("indicator codec test");
+    let ws_budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
     let hc = volas_core::Column::f64(h.clone());
     let lc = volas_core::Column::f64(l.clone());
     let cc = volas_core::Column::f64(c.clone());

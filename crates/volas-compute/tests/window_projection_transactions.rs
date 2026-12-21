@@ -5,11 +5,14 @@ use std::cell::Cell;
 use volas_compute::metadata::{BollLine, LinregLine};
 use volas_compute::resume::{KernelPoints, StepOutcome};
 use volas_compute::{Clock, IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
-use volas_core::{MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{
+    ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+};
+use volas_core::VolasError;
 
 fn vec_bytes<T>(n: usize) -> u128 {
-    VecLayout::<T>::new(n).exact_bytes().unwrap()
+    n as u128 * size_of::<T>() as u128
 }
 
 #[derive(Clone, Copy)]
@@ -111,20 +114,18 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
         Default::default(),
     ).unwrap();
     let row_bytes = (vec_bytes::<usize>(1) + vec_bytes::<Option<f64>>(1)) as usize;
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget((3 * row_bytes) as u64 + 80);
-    let mut scope = budget.scope();
-    let mut storage = scope.sink("growing window");
+    let budget = ar7_capped_budget_with_quantum((3 * row_bytes) as u64 + 80, 1);
+    let mut storage = budget.try_reserve(0, "growing window").unwrap();
     let mut state = codec.start(0, &mut storage).unwrap();
     assert_eq!(
         codec.advance_row(&mut state, 0, &[Some(1.0)], Clock::Observations, &mut storage).unwrap(),
         StepOutcome::Value(None),
     );
     let original = checkpoint(&codec, &state);
-    let committed_before = budget_h.committed();
+    let reserved_before = budget.report().reserved_bytes;
     let cursor = state.cursor();
-    let mut too_small_budget = MemoryBudget::with_cap((3 * row_bytes - 1) as u64);
-    let mut too_small_scope = too_small_budget.scope();
-    let mut too_small = too_small_scope.sink("growing window");
+    let too_small_budget = ar7_capped_budget_with_quantum((3 * row_bytes - 1) as u64, 1);
+    let mut too_small = too_small_budget.try_reserve(0, "growing window").unwrap();
     let (refused, bytes) = probe(2, false, || {
         codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &mut too_small)
     });
@@ -141,7 +142,7 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
     assert_eq!(bytes.peak as u128, vec_bytes::<usize>(2));
     assert_eq!(checkpoint(&codec, &state), original);
     assert_eq!(state.cursor().next_row, cursor.next_row);
-    assert_eq!(budget_h.committed(), committed_before);
+    assert_eq!(budget.report().reserved_bytes, reserved_before);
 
     let (retry, bytes) = probe(2, false, || {
         codec.advance_row(&mut state, 1, &[Some(2.0)], Clock::Observations, &mut storage)
@@ -151,9 +152,8 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
     assert_eq!(bytes.peak as usize, 2 * row_bytes);
     assert_eq!(retry.unwrap(), StepOutcome::Value(None));
 
-    let mut ample_budget = MemoryBudget::with_cap(1024);
-    let mut ample_scope = ample_budget.scope();
-    let mut ample = ample_scope.sink("growing window");
+    let ample_budget = ar7_capped_budget_with_quantum(1024, 1);
+    let mut ample = ample_budget.try_reserve(0, "growing window").unwrap();
     for row in 2..5 {
         let got = codec.advance_row(&mut state, row, &[Some((row + 1) as f64)], Clock::Observations, &mut ample).unwrap();
         let expected = (row >= 3).then(|| (row as f64 - 0.5) + 5.0_f64.sqrt());
@@ -161,19 +161,17 @@ fn window_growth_admits_both_moves_and_preserves_capacity_on_refusal() {
     }
     drop(state);
     drop(storage);
-    drop(scope);
-    assert_eq!(budget_h.committed(), 0);
+    assert_ar7_reclaimed(&budget, 1);
+    assert_ar7_cap_bounded(&budget);
 }
 
 #[test]
 fn projection_refusal_discards_both_candidate_buffers() {
     const PERIOD: usize = 32;
     let row_bytes = (vec_bytes::<usize>(1) + vec_bytes::<Option<f64>>(1)) as usize;
-    let cap = ((2 * PERIOD - 1) * row_bytes) as u64
-        + WideSpillLayout::new().exact_bytes().unwrap() as u64;
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
-    let mut scope = budget.scope();
-    let mut storage = scope.sink("regression projection");
+    let cap = ((2 * PERIOD - 1) * row_bytes) as u64;
+    let budget = ar7_capped_budget_with_quantum(cap, 1);
+    let mut storage = budget.try_reserve(0, "regression projection").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::LinearRegression { period: PERIOD, line: LinregLine::Slope },
         Default::default(),
@@ -187,7 +185,7 @@ fn projection_refusal_discards_both_candidate_buffers() {
         );
     }
     let original = checkpoint(&codec, &state);
-    let committed_before = budget_h.committed();
+    let reserved_before = budget.report().reserved_bytes;
     let last = PERIOD - 1;
     let (refused, bytes) = probe(PERIOD, false, || {
         codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &mut storage)
@@ -198,32 +196,27 @@ fn projection_refusal_discards_both_candidate_buffers() {
     assert!(bytes.peak as usize <= 2 * PERIOD * row_bytes + 512, "peak {}", bytes.peak);
     assert_eq!(state.cursor().next_row, last);
     assert_eq!(checkpoint(&codec, &state), original);
-    assert_eq!(budget_h.committed(), committed_before);
+    assert_eq!(budget.report().reserved_bytes, reserved_before);
 
-    let mut ample_budget = MemoryBudget::with_cap(64 << 10);
-    let mut ample_scope = ample_budget.scope();
-    let mut ample = ample_scope.sink("regression projection");
+    let ample_budget = MemoryBudget::with_cap_and_quantum(64 << 10, 4096);
+    let mut ample = ample_budget.try_reserve(0, "regression projection").unwrap();
     let value = codec.advance_row(&mut state, last, &[Some(input(last))], Clock::Observations, &mut ample).unwrap();
     // The first price contributes -6*2^1000 / (32*33). The remaining
     // terms alter it by less than 2^-63 relative, below the midpoint margin.
     assert_eq!(value, StepOutcome::Value(Some(-2.0_f64.powi(1000) / 176.0)));
     drop(state);
     drop(storage);
-    drop(scope);
-    assert_eq!(budget_h.committed(), 0);
+    assert_ar7_reclaimed(&budget, 1);
+    assert_ar7_cap_bounded(&budget);
 }
 
 #[test]
 fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
     let bytes = KernelPoints::uniform_capture_bytes(1, 1);
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(bytes as u64);
+    let budget = ar7_capped_budget_with_quantum(bytes as u64, 1);
     let mut points = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("one checkpoint");
-        let pts = KernelPoints::try_with_uniform_in(1, 1, &mut sink).unwrap();
-        drop(sink);
-        scope.commit();
-        pts
+        let mut res = budget.try_reserve(0, "one checkpoint").unwrap();
+        KernelPoints::try_with_uniform_in(1, 1, &mut res).unwrap()
     };
     let mut called = false;
     assert!(matches!(
@@ -234,9 +227,10 @@ fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
     assert_eq!(points.allocated_bytes(), bytes);
     points.try_capture(1, 1, |words| words[0] = -0.0).unwrap();
     assert_eq!(points.at(1).unwrap()[0].to_bits(), (-0.0_f64).to_bits());
-    assert_eq!(budget_h.committed(), bytes);
+    assert_eq!(u128::from(budget.report().reserved_bytes), bytes);
     drop(points);
-    assert_eq!(budget_h.committed(), 0);
+    assert_ar7_reclaimed(&budget, bytes as u64);
+    assert_ar7_cap_bounded(&budget);
 }
 
 #[cfg(volas_test_work)]
@@ -270,8 +264,7 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
         assert!(!column.is_valid(2 * row + 1));
     }
 
-    let mut scope = budget.scope();
-    let mut storage = scope.sink("wide Bollinger");
+    let mut storage = budget.try_reserve(0, "wide Bollinger").unwrap();
     let mut owned = codec.start(0, &mut storage).unwrap();
     for row in 0..ROWS {
         let output = codec.advance_row(&mut owned, row, &[Some(price(row))], Clock::Observations, &mut storage).unwrap();
@@ -300,19 +293,17 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
 
 #[test]
 fn checkpoint_layout_overflow_precedes_budget_and_fixed_plan_refusal() {
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(32);
+    let budget = ar7_capped_budget_with_quantum(32, 1);
     let width = isize::MAX as usize / size_of::<f64>() + 1;
     {
-        let mut scope = budget.scope();
-        let mut storage = scope.sink("checkpoint layout");
+        let mut storage = budget.try_reserve(0, "checkpoint layout").unwrap();
         assert!(matches!(
             KernelPoints::try_with_uniform_in(1, width, &mut storage),
             Err(VolasError::Overflow(_))
         ));
     }
-    let mut room_budget = MemoryBudget::with_cap(128);
-    let mut room_scope = room_budget.scope();
-    let mut room = room_scope.sink("fixed checkpoint overflow");
+    let room_budget = ar7_capped_budget_with_quantum(128, 1);
+    let mut room = room_budget.try_reserve(0, "fixed checkpoint overflow").unwrap();
     let mut points = KernelPoints::try_with_uniform_in(1, 1, &mut room).unwrap();
     assert!(matches!(
         points.try_capture(1, width, |_| panic!("impossible layout reached the encoder")),
@@ -323,5 +314,5 @@ fn checkpoint_layout_overflow_precedes_budget_and_fixed_plan_refusal() {
         Err(VolasError::Value(_))
     ));
     assert!(points.is_empty());
-    assert_eq!(budget_h.committed(), 0);
+    assert_ar7_reclaimed(&budget, 0);
 }

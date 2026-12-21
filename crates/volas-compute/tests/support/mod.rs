@@ -11,9 +11,10 @@
 use std::ops::Range;
 
 use volas_compute::resume::{IndicatorCodec, IndicatorState, MavpSource};
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{MemoryBudget, MemoryReservation};
 pub use volas_core::test_support::{
-    assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget,
+    ar7_capped_budget, ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
+    assert_ar7_reclaimed,
 };
 use volas_core::{Column, Validity, VolasError};
 
@@ -113,10 +114,14 @@ impl StateRecord {
     }
 }
 
-pub fn encode_record(codec: &IndicatorCodec, state: &IndicatorState, ws: &mut AllocSink<'_, '_>) -> StateRecord {
-    let mut bytes = ws.vec::<u8>(0).expect("alloc record vec");
-    codec.encode_state(state, &mut bytes, ws).expect("encode state");
-    StateRecord::unpack(bytes.as_slice())
+pub fn encode_record(codec: &IndicatorCodec, state: &IndicatorState, res: &mut MemoryReservation) -> StateRecord {
+    let mut bytes = Vec::new();
+    codec.encode_state_funded(state, &mut bytes, res).expect("encode state");
+    let record = StateRecord::unpack(bytes.as_slice());
+    let cap = bytes.capacity() as u64;
+    drop(bytes);
+    res.shrink(cap);
+    record
 }
 
 pub fn capture_record(
@@ -124,10 +129,10 @@ pub fn capture_record(
     columns: &[&Column],
     origin: usize,
     rows: Range<usize>,
-    ws: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> StateRecord {
-    let state = codec.capture(columns, origin, rows, ws).expect("capture state");
-    encode_record(codec, &state, ws)
+    let state = codec.capture(columns, origin, rows, res).expect("capture state");
+    encode_record(codec, &state, res)
 }
 
 pub fn capture_mavp_covered_record(
@@ -137,7 +142,7 @@ pub fn capture_mavp_covered_record(
     coverage: Range<usize>,
     keep_from: usize,
     rows: Range<usize>,
-    ws: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> StateRecord {
     let source = MavpSource::new(prices, periods, coverage.clone(), keep_from).expect("mavp source");
     let mut captured = codec
@@ -151,16 +156,16 @@ pub fn capture_mavp_covered_record(
             initial: None,
         })
         .expect("prepare mavp capture")
-        .capture(ws)
+        .capture(res)
         .expect("capture mavp");
     codec
-        .retain_mavp_prefix(&mut captured.end, &source, ws)
+        .retain_mavp_prefix(&mut captured.end, &source, res)
         .expect("retain mavp prefix");
-    let record = encode_record(codec, &captured.end, ws);
+    let record = encode_record(codec, &captured.end, res);
     let restored = codec
-        .decode_state_with_mavp_source(&record.pack(), Some(&source), ws)
+        .decode_state_with_mavp_source(&record.pack(), Some(&source), res)
         .expect("restore mavp");
-    encode_record(codec, &restored, ws)
+    encode_record(codec, &restored, res)
 }
 
 /// Return `(obs_count, lane_start_offset)` for a `MAVP_COVERED` word buffer.
@@ -186,18 +191,27 @@ pub fn assert_invalid_state<T>(result: volas_core::Result<T>, context: &str) {
     }
 }
 
-pub fn with_budget<R>(cap_bytes: Option<u64>, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let (handle, mut budget) = match cap_bytes {
-        Some(cap) => capped_budget(cap),
-        None => tracked_budget(),
+pub fn with_budget<R>(cap_bytes: Option<u64>, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = match cap_bytes {
+        Some(cap) => ar7_capped_budget(cap),
+        None => ar7_tracked_budget(),
     };
     let result = {
-        let mut scope = budget.scope();
-        let mut ws = scope.sink("continuation decode test");
-        f(&mut ws)
+        let mut res = budget
+            .try_reserve(0, "continuation decode test")
+            .expect("zero reserve");
+        f(&mut res)
     };
-    assert_eq!(handle.committed(), 0, "memory budget leaked debit after decode test");
+    assert_eq!(
+        budget.report().reserved_bytes,
+        0,
+        "memory budget leaked debit after decode test"
+    );
     result
+}
+
+pub fn ar7_budget() -> MemoryBudget {
+    ar7_tracked_budget()
 }
 
 pub struct Ohlcv {

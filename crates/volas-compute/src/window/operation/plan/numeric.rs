@@ -1,60 +1,77 @@
 //! Numeric and scratch-backed window routes (`EwmGeneral`, `DenseReduction`,
 //! `SlidingReduction`, `GeneralTrailing`).
 
-use volas_core::materialization::{
-    AllocPlan, AllocSink, BufferLayout, FundedPlan, ScratchGuard, VecLayout, WideSpillLayout,
-};
+use volas_core::budget::MemoryReservation;
 use volas_core::{Column, NanPolicy, Reduction, ReductionOptions, Result};
 use volas_numeric::SpillBudget;
 
-use crate::missing::{classify_row, ObservationPlan};
-use super::super::super::sliding_reduction::SlidingTokens;
+use crate::missing::{classify_row, KernelRow};
+use super::super::super::sliding_reduction::sliding_workspace_bytes;
 use super::super::execute::{
     execute_dense_reduction, execute_ewm_general, execute_general_trailing,
-    execute_sliding_values, reduction_needs_spill, MetricWorkspaceTokens,
+    execute_sliding_values, metric_workspace_bytes,
 };
-use super::super::presence::plan_possible_validity;
-use super::WindowRoute;
+use super::super::presence::possible_validity_bytes;
 use super::super::{WindowMetric, WindowRequest};
+use super::WindowRoute;
+
+fn obs_plan_bytes(n: usize, classify: impl Fn(usize) -> KernelRow) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut start = n;
+    let mut end = n;
+    let mut all_values = true;
+    for row in 0..n {
+        let class = classify(row);
+        all_values &= class == KernelRow::Value;
+        if class != KernelRow::Gap {
+            if count == 0 {
+                start = row;
+            }
+            count += 1;
+            end = row + 1;
+        }
+    }
+    let classes = if all_values {
+        0u128
+    } else {
+        (n as u128).saturating_mul(std::mem::size_of::<KernelRow>() as u128)
+    };
+    let selected = if count == end.saturating_sub(start) {
+        0u128
+    } else {
+        (count as u128).saturating_mul(std::mem::size_of::<usize>() as u128)
+    };
+    classes.saturating_add(selected)
+}
 
 pub(super) fn plan_ewm_general<'a>(
     source: &'a Column,
     other: Option<&'a Column>,
     paired: bool,
     nan_policy: NanPolicy,
-) -> Result<(WindowRoute<'a>, AllocPlan)> {
+) -> (WindowRoute<'a>, u128, u128) {
     let n = source.len();
     let right = other.filter(|r| paired && !std::ptr::eq(source, *r));
     let inputs = [source, right.unwrap_or(source)];
     let inputs = &inputs[..if right.is_some() { 2 } else { 1 }];
-    let mut plan = AllocPlan::empty();
-    let out_token = plan.output(BufferLayout::<f64>::new(n))?;
-    let obs_tokens = ObservationPlan::plan_scratch(0..n, &mut plan, |row| {
-        classify_row(inputs, row, nan_policy)
-    })?;
-    let x_token = (!(source.null_count() == 0 && source.as_f64().is_some()))
-        .then(|| plan.scratch(VecLayout::<f64>::new(n)))
-        .transpose()?;
-    let y_token = right
+    let out = (n as u128).saturating_mul(8);
+    let obs = obs_plan_bytes(n, |row| classify_row(inputs, row, nan_policy));
+    let x_copy = if source.null_count() == 0 && source.as_f64().is_some() {
+        0
+    } else {
+        out
+    };
+    let y_copy = right
         .filter(|col| !(col.null_count() == 0 && col.as_f64().is_some()))
-        .map(|_| plan.scratch(VecLayout::<f64>::new(n)))
-        .transpose()?;
-    obs_tokens.release(&mut plan);
-    if let Some(tok) = &x_token {
-        plan.release_scratch(tok);
-    }
-    if let Some(tok) = &y_token {
-        plan.release_scratch(tok);
-    }
-    Ok((
-        WindowRoute::EwmGeneral {
-            obs_tokens,
-            x_token,
-            y_token,
-            out_token,
-        },
-        plan,
-    ))
+        .map_or(0, |_| out);
+    let peak = out
+        .saturating_add(obs)
+        .saturating_add(x_copy)
+        .saturating_add(y_copy);
+    (WindowRoute::EwmGeneral, peak, out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,81 +82,45 @@ pub(super) fn plan_dense_reduction<'a>(
     window: usize,
     forward: usize,
     minimum: usize,
-) -> Result<(WindowRoute<'a>, AllocPlan)> {
+) -> Result<(WindowRoute<'a>, u128, u128)> {
     let n = source.len();
     let padded = n + forward;
-    let mut plan = AllocPlan::empty();
-    let (out_token, padded_out_token, x_token, y_token, workspace_tokens, validity_token) =
-        if forward == 0 {
-            let out_token = plan.output(BufferLayout::<f64>::new(n))?;
-            let x_token = source
-                .as_f64()
-                .is_none()
-                .then(|| plan.scratch(VecLayout::<f64>::new(padded)))
-                .transpose()?;
-            let y_token = (!std::ptr::eq(source, right) && right.as_f64().is_none())
-                .then(|| plan.scratch(VecLayout::<f64>::new(padded)))
-                .transpose()?;
-            let workspace_tokens =
-                MetricWorkspaceTokens::plan_scratch(metric, padded, window, true, &mut plan)?;
-            if let Some(tok) = &x_token {
-                plan.release_scratch(tok);
-            }
-            if let Some(tok) = &y_token {
-                plan.release_scratch(tok);
-            }
-            workspace_tokens.release(&mut plan);
-            (out_token, None, x_token, y_token, workspace_tokens, None)
+    let out = (n as u128).saturating_mul(8);
+    let padded_bytes = (padded as u128).saturating_mul(8);
+    let (peak, retained) = if forward == 0 {
+        let x_copy = if source.as_f64().is_some() { 0 } else { padded_bytes };
+        let y_copy = if std::ptr::eq(source, right) || right.as_f64().is_some() {
+            0
         } else {
-            let padded_out_token = plan.scratch(VecLayout::<f64>::new(padded))?;
-            let x_token = Some(plan.scratch(VecLayout::<f64>::new(padded))?);
-            let y_token = (!std::ptr::eq(source, right))
-                .then(|| plan.scratch(VecLayout::<f64>::new(padded)))
-                .transpose()?;
-            let workspace_tokens =
-                MetricWorkspaceTokens::plan_scratch(metric, padded, window, false, &mut plan)?;
-            if let Some(tok) = &x_token {
-                plan.release_scratch(tok);
-            }
-            if let Some(tok) = &y_token {
-                plan.release_scratch(tok);
-            }
-            workspace_tokens.release_buffers(&mut plan);
-            let validity_token = plan_possible_validity(
-                &mut plan,
-                n,
-                window,
-                forward,
-                minimum,
-                source,
-                Some(right),
-            )?;
-            let out_token = plan.output(BufferLayout::<f64>::new(n))?;
-            plan.release_scratch(&padded_out_token);
-            workspace_tokens.release_spill(&mut plan);
-            (
-                out_token,
-                Some(padded_out_token),
-                x_token,
-                y_token,
-                workspace_tokens,
-                validity_token,
-            )
+            padded_bytes
         };
+        let ws = metric_workspace_bytes(metric, padded, window, true)?;
+        let peak = out
+            .saturating_add(x_copy)
+            .saturating_add(y_copy)
+            .saturating_add(ws);
+        (peak, out)
+    } else {
+        let x_copy = padded_bytes;
+        let y_copy = if std::ptr::eq(source, right) { 0 } else { padded_bytes };
+        let ws = metric_workspace_bytes(metric, padded, window, false)?;
+        let val = possible_validity_bytes(n, window, forward, minimum, source, Some(right));
+        let phase1 = padded_bytes
+            .saturating_add(x_copy)
+            .saturating_add(y_copy)
+            .saturating_add(ws);
+        let phase2 = padded_bytes.saturating_add(val).saturating_add(out);
+        (phase1.max(phase2), out.saturating_add(val))
+    };
     Ok((
         WindowRoute::DenseReduction {
             right,
             window,
             forward,
             minimum,
-            x_token,
-            y_token,
-            padded_out_token,
-            workspace_tokens,
-            validity_token,
-            out_token,
         },
-        plan,
+        peak,
+        retained,
     ))
 }
 
@@ -151,36 +132,25 @@ pub(super) fn plan_sliding_reduction<'a>(
     window: usize,
     forward: usize,
     effective_min: usize,
-    _options: ReductionOptions,
-) -> Result<(WindowRoute<'a>, AllocPlan)> {
+) -> (WindowRoute<'a>, u128, u128) {
     let n = source.len();
     let active = window.min(n);
     let required_min = reduction.minimum_observations().max(effective_min);
-    let mut plan = AllocPlan::empty();
-    let out_token = plan.output(BufferLayout::<f64>::new(n))?;
-    let validity_token =
-        plan_possible_validity(&mut plan, n, window, forward, required_min, source, other)?;
-    let spill_token = reduction_needs_spill(reduction)
-        .then(|| plan.scratch(WideSpillLayout::new()))
-        .transpose()?;
-    let sliding_tokens = SlidingTokens::plan_scratch(reduction, Some(source), active, &mut plan)?;
-    if let Some(tok) = &spill_token {
-        plan.release_scratch(tok);
-    }
-    sliding_tokens.release(&mut plan);
-    Ok((
+    let out = (n as u128).saturating_mul(8);
+    let val = possible_validity_bytes(n, window, forward, required_min, source, other);
+    let ws = sliding_workspace_bytes(reduction, Some(source), active);
+    let retained = out.saturating_add(val);
+    let peak = retained.saturating_add(ws);
+    (
         WindowRoute::SlidingReduction {
             window,
             forward,
             reduction,
             effective_min,
-            spill_token,
-            sliding_tokens,
-            out_token,
-            validity_token,
         },
-        plan,
-    ))
+        peak,
+        retained,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,7 +161,7 @@ pub(super) fn plan_general_trailing<'a>(
     window: usize,
     forward: usize,
     metric: WindowMetric,
-) -> Result<(WindowRoute<'a>, AllocPlan)> {
+) -> Result<(WindowRoute<'a>, u128, u128)> {
     let WindowRequest::Trailing { min_periods, options, .. } = request else {
         unreachable!("GeneralTrailing requires Trailing request");
     };
@@ -204,108 +174,60 @@ pub(super) fn plan_general_trailing<'a>(
     let right = other.filter(|r| metric.paired() && !std::ptr::eq(source, *r));
     let inputs = [source, right.unwrap_or(source)];
     let inputs = &inputs[..if right.is_some() { 2 } else { 1 }];
-    let mut plan = AllocPlan::empty();
-    let obs_tokens = ObservationPlan::plan_scratch(0..n, &mut plan, |row| {
-        classify_row(inputs, row, policy)
-    })?;
-    let (out_token, padded_out_token, x_token, y_token, workspace_tokens, validity_token) =
-        if forward == 0 {
-            let out_token = plan.output(BufferLayout::<f64>::new(n))?;
-            let x_token = (!(source.null_count() == 0 && source.as_f64().is_some()))
-                .then(|| plan.scratch(VecLayout::<f64>::new(padded)))
-                .transpose()?;
-            let y_token = right
-                .filter(|col| !(col.null_count() == 0 && col.as_f64().is_some()))
-                .map(|_| plan.scratch(VecLayout::<f64>::new(padded)))
-                .transpose()?;
-            let workspace_tokens =
-                MetricWorkspaceTokens::plan_scratch(metric, padded, window, false, &mut plan)?;
-            if let Some(tok) = &x_token {
-                plan.release_scratch(tok);
-            }
-            if let Some(tok) = &y_token {
-                plan.release_scratch(tok);
-            }
-            workspace_tokens.release_buffers(&mut plan);
-            let validity_token =
-                plan_possible_validity(&mut plan, n, window, forward, required_min, source, right)?;
-            obs_tokens.release(&mut plan);
-            workspace_tokens.release_spill(&mut plan);
-            (out_token, None, x_token, y_token, workspace_tokens, validity_token)
+    let obs = obs_plan_bytes(n, |row| classify_row(inputs, row, policy));
+    let out = (n as u128).saturating_mul(8);
+    let padded_bytes = (padded as u128).saturating_mul(8);
+    let val = possible_validity_bytes(n, window, forward, required_min, source, right);
+    let ws = metric_workspace_bytes(metric, padded, window, false)?;
+    let retained = out.saturating_add(val);
+    let peak = if forward == 0 {
+        let x_copy = if source.null_count() == 0 && source.as_f64().is_some() {
+            0
         } else {
-            let padded_out_token = plan.scratch(VecLayout::<f64>::new(padded))?;
-            let x_token = Some(plan.scratch(VecLayout::<f64>::new(padded))?);
-            let y_token = right
-                .map(|_| plan.scratch(VecLayout::<f64>::new(padded)))
-                .transpose()?;
-            let workspace_tokens =
-                MetricWorkspaceTokens::plan_scratch(metric, padded, window, false, &mut plan)?;
-            if let Some(tok) = &x_token {
-                plan.release_scratch(tok);
-            }
-            if let Some(tok) = &y_token {
-                plan.release_scratch(tok);
-            }
-            workspace_tokens.release_buffers(&mut plan);
-            let validity_token =
-                plan_possible_validity(&mut plan, n, window, forward, required_min, source, right)?;
-            obs_tokens.release(&mut plan);
-            let out_token = plan.output(BufferLayout::<f64>::new(n))?;
-            plan.release_scratch(&padded_out_token);
-            workspace_tokens.release_spill(&mut plan);
-            (
-                out_token,
-                Some(padded_out_token),
-                x_token,
-                y_token,
-                workspace_tokens,
-                validity_token,
-            )
+            padded_bytes
         };
-    Ok((
-        WindowRoute::GeneralTrailing {
-            forward,
-            obs_tokens,
-            x_token,
-            y_token,
-            padded_out_token,
-            workspace_tokens,
-            validity_token,
-            out_token,
-        },
-        plan,
-    ))
+        let y_copy = right
+            .filter(|col| !(col.null_count() == 0 && col.as_f64().is_some()))
+            .map_or(0, |_| padded_bytes);
+        let phase1 = obs
+            .saturating_add(out)
+            .saturating_add(x_copy)
+            .saturating_add(y_copy)
+            .saturating_add(ws);
+        let phase2 = obs.saturating_add(out).saturating_add(val);
+        phase1.max(phase2)
+    } else {
+        let x_copy = padded_bytes;
+        let y_copy = right.map_or(0, |_| padded_bytes);
+        let phase1 = obs
+            .saturating_add(padded_bytes)
+            .saturating_add(x_copy)
+            .saturating_add(y_copy)
+            .saturating_add(ws);
+        let phase2 = obs.saturating_add(padded_bytes).saturating_add(val);
+        let phase3 = padded_bytes.saturating_add(val).saturating_add(out);
+        phase1.max(phase2).max(phase3)
+    };
+    Ok((WindowRoute::GeneralTrailing { forward }, peak, retained))
 }
 
-pub(super) fn execute_numeric<'f>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_numeric(
     request: WindowRequest,
     source: &Column,
     other: Option<&Column>,
     route: &WindowRoute<'_>,
-    funded: &'f FundedPlan<'_, '_>,
-    aux_sink: &mut AllocSink<'_, '_>,
-    shared_spill: &mut Option<ScratchGuard<'f, SpillBudget>>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+    shared_spill: &mut Option<SpillBudget>,
 ) -> Result<Column> {
     match *route {
-        WindowRoute::EwmGeneral {
-            obs_tokens,
-            x_token,
-            y_token,
-            out_token,
-        } => execute_ewm_general(
-            request, source, other, obs_tokens, x_token, y_token, out_token, funded, aux_sink,
-        ),
+        WindowRoute::EwmGeneral => execute_ewm_general(request, source, other, res, role),
         WindowRoute::DenseReduction {
             right,
             window,
             forward,
             minimum,
-            x_token,
-            y_token,
-            padded_out_token,
-            workspace_tokens,
-            validity_token,
-            out_token,
         } => {
             let WindowRequest::Trailing { metric, .. } = request else {
                 unreachable!("DenseReduction route requires Trailing request");
@@ -317,14 +239,8 @@ pub(super) fn execute_numeric<'f>(
                 forward,
                 window,
                 minimum,
-                x_token,
-                y_token,
-                padded_out_token,
-                workspace_tokens,
-                validity_token,
-                out_token,
-                funded,
-                aux_sink,
+                res,
+                role,
                 shared_spill,
             )
         }
@@ -333,10 +249,6 @@ pub(super) fn execute_numeric<'f>(
             forward,
             reduction,
             effective_min,
-            spill_token,
-            sliding_tokens,
-            out_token,
-            validity_token,
         } => {
             let WindowRequest::Trailing { metric, options, .. } = request else {
                 unreachable!("SlidingReduction route requires Trailing request");
@@ -352,40 +264,14 @@ pub(super) fn execute_numeric<'f>(
                 window,
                 reduction,
                 options,
-                spill_token,
-                sliding_tokens,
-                out_token,
-                validity_token,
-                funded,
-                aux_sink,
+                res,
+                role,
                 shared_spill,
             )
         }
-        WindowRoute::GeneralTrailing {
-            forward,
-            obs_tokens,
-            x_token,
-            y_token,
-            padded_out_token,
-            workspace_tokens,
-            validity_token,
-            out_token,
-        } => execute_general_trailing(
-            request,
-            source,
-            other,
-            forward,
-            obs_tokens,
-            x_token,
-            y_token,
-            padded_out_token,
-            workspace_tokens,
-            validity_token,
-            out_token,
-            funded,
-            aux_sink,
-            shared_spill,
-        ),
+        WindowRoute::GeneralTrailing { forward } => {
+            execute_general_trailing(request, source, other, forward, res, role, shared_spill)
+        }
         _ => unreachable!("non-numeric route passed to execute_numeric"),
     }
 }

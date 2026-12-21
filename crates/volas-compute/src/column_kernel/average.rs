@@ -1,13 +1,14 @@
 //! Recursive averages with typed input gaps and explicitly initialized activity.
 
-use volas_core::{Column, MemoryBudget, Result};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Result};
 use crate::IndicatorOptions;
 
 use crate::missing::{KernelClock, KernelRow};
 use crate::raw::smoothing::SmoothingCodec;
 use crate::raw::smoothing::Stage;
 
-use crate::buf::{admit_f64_vec, contiguous_input, dense_batch_output};
+use crate::buf::{contiguous_input, dense_batch_output};
 use super::{output, run};
 use crate::missing::{is_dense_float, is_dense_within_band};
 
@@ -18,7 +19,7 @@ pub(crate) enum Average {
 }
 
 pub(crate) fn smooth<const N: usize>(
-    data: &Column, length: usize, average: Average, options: IndicatorOptions, budget: &mut MemoryBudget,
+    data: &Column, length: usize, average: Average, options: IndicatorOptions, budget: &MemoryBudget,
 ) -> Result<Column> {
     crate::params::validate_period(length)?;
     crate::params::validate_period(N)?;
@@ -32,23 +33,23 @@ pub(crate) fn smooth<const N: usize>(
             Average::Initialized(_) => 0,
             _ => N.saturating_mul(length - 1),
         };
-        return dense_batch_output(len, lookback, budget, |workspace| {
-            let values = contiguous_input(data, workspace)?;
+        return dense_batch_output(len, lookback, budget, |res| {
+            let values = contiguous_input(data, res)?;
             let raw = match average {
-                Average::Initialized(init) => crate::raw::kernels::ewma_with_init_in(&values, length, init, workspace, 0)?,
-                _ => crate::raw::kernels::ema_cascade_in::<N>(&values, length, workspace, 0)?,
+                Average::Initialized(init) => crate::raw::kernels::ewma_with_init_in(&values, length, init, res, 0)?,
+                _ => crate::raw::kernels::ema_cascade_in::<N>(&values, length, res, 0)?,
             };
-            drop(values);
-            admit_f64_vec(raw, workspace)
+            values.drop_in(res);
+            Ok(raw)
         });
     }
     let initial = match average {
         Average::Ema => Stage::periodic(SmoothingCodec::ema(length)),
         Average::Initialized(init) => Stage::initialized(length, init),
     };
-    run(&[data], 0, KernelClock::Recursive, options, budget, |rows, workspace| {
+    run(&[data], 0, KernelClock::Recursive, options, budget, |rows, res| {
         let mut stages = [initial; N];
-        output(workspace, len, (0..len).map(|row| {
+        output(res, len, (0..len).map(|row| {
             if rows.row(row) == KernelRow::Gap {
                 return None;
             }

@@ -16,8 +16,10 @@ pub(crate) use params::WindowError;
 pub use params::{
     resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window,
 };
-use volas_core::materialization::{AdmittedDeque, AllocSink};
-use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions};
+use std::collections::VecDeque;
+
+use volas_core::budget::{BudgetArg, MemoryReservation};
+use volas_core::{Column, NanPolicy, RankMethod, ReductionOptions};
 use volas_numeric::QuantileMethod;
 use crate::{Clock, ObsCount, RowSpan, WindowSpan};
 
@@ -159,8 +161,8 @@ fn extremum(
     min_periods: usize,
     is_min: bool,
     out: &mut [f64],
-    deque: &mut AdmittedDeque<usize>,
-    sink: &mut AllocSink<'_, '_>,
+    deque: &mut VecDeque<usize>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<()> {
     let n = data.len();
     out.fill(f64::NAN);
@@ -184,7 +186,7 @@ fn extremum(
                     break;
                 }
             }
-            deque.try_push_back(i, sink)?;
+            crate::buf::try_push_back_exact_deque(deque, i, res, "window extremum deque")?;
         }
         if nobs >= min_periods.max(1) {
             if let Some(&front) = deque.front() {
@@ -264,7 +266,7 @@ fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
 
 // --- order statistics ----------------------------------------------------------
 
-fn rank_value(s: &order::Order<'_, '_>, x: f64, method: RankMethod, ascending: bool, pct: bool) -> f64 {
+fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool, pct: bool) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
@@ -398,7 +400,7 @@ macro_rules! trailing {
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             data: &Column, window: usize, min_periods: usize, $($arg: $ty,)*
-            options: ReductionOptions, budget: &mut MemoryBudget,
+            options: ReductionOptions, budget: &mut impl BudgetArg,
         ) -> volas_core::Result<Column> {
             WindowRequest::Trailing {
                 span: window_span(window),
@@ -423,7 +425,7 @@ pub fn count(
     window: usize,
     min_periods: usize,
     center: bool,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
         span: window_span(window),
@@ -467,7 +469,7 @@ pub fn cov(
     min_periods: usize,
     ddof: usize,
     options: ReductionOptions,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
         span: window_span(window),
@@ -491,7 +493,7 @@ pub fn corr(
     window: usize,
     min_periods: usize,
     options: ReductionOptions,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> volas_core::Result<Column> {
     WindowRequest::Trailing {
         span: window_span(window),
@@ -514,7 +516,7 @@ macro_rules! ewm_request {
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             $data: &Column, alpha: f64, adjust: bool, clock: Clock, $($bias: bool,)*
-            min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
+            min_periods: usize, nan_policy: NanPolicy, budget: &mut impl BudgetArg,
         ) -> volas_core::Result<Column> {
             WindowRequest::Ewm {
                 alpha,
@@ -549,7 +551,7 @@ pub fn ewm_cov(
     bias: bool,
     min_periods: usize,
     nan_policy: NanPolicy,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> volas_core::Result<Column> {
     WindowRequest::Ewm {
         alpha,
@@ -577,7 +579,7 @@ pub fn ewm_corr(
     clock: Clock,
     min_periods: usize,
     nan_policy: NanPolicy,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> volas_core::Result<Column> {
     WindowRequest::Ewm {
         alpha,
@@ -602,7 +604,7 @@ pub fn ewm_sum(
     clock: Clock,
     min_periods: usize,
     nan_policy: NanPolicy,
-    budget: &mut MemoryBudget,
+    budget: &mut impl BudgetArg,
 ) -> volas_core::Result<Column> {
     WindowRequest::Ewm {
         alpha,

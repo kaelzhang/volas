@@ -2,15 +2,17 @@
 
 use std::ops::Range;
 
-use volas_core::materialization::{AdmittedVec, AllocSink};
-use volas_core::{Column, MemoryBudget, Result};
+use volas_core::budget::{
+    capacity_overflow, try_alloc_exact_vec, MemoryBudget, MemoryReservation,
+};
+use volas_core::{Column, Result};
 use crate::{Clock, IndicatorOptions};
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs_at};
 
 use crate::buf::{
-    admit_f64_vec, f64_column_from_admitted, missing_prefix_validity, stage_contiguous_inputs,
-    ContiguousSlice,
+    drop_contiguous_array, drop_vec, f64_column_from_vec, missing_prefix_validity,
+    stage_contiguous_inputs, ContiguousSlice,
 };
 use super::output;
 use crate::missing::is_dense_float;
@@ -46,125 +48,56 @@ impl Layout<'_> {
 /// Generic kernels receive equal-length operands. Output readiness depends on
 /// the span or seed, and each output is projected onto the original labels.
 pub(crate) fn evaluate<const N: usize>(
-    inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>) -> Result<Vec<f64>>,
+    inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    evaluate_with_layout(inputs, lookback, None, origin, options, budget, |inputs, sink, _| kernel(inputs, sink))
+    evaluate_with_layout(inputs, lookback, None, origin, options, budget, |inputs, res, _| kernel(inputs, res))
 }
 
-/// Zero-copy variant of [`evaluate`] for kernels that return an [`volas_core::materialization::AdmittedVec`].
+/// Zero-copy alias of [`evaluate`] (every AR7 kernel allocates its returned `Vec<f64>` on `res`).
 pub(crate) fn evaluate_admitted<const N: usize>(
-    inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>) -> Result<volas_core::materialization::AdmittedVec<f64>>,
+    inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    let len = inputs[0].len();
-    let clock = KernelClock::Window { span: lookback.saturating_add(1) };
-    if inputs.iter().all(|input| is_dense_float(input)) {
-        validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator column bytes");
-        let operands = stage_contiguous_inputs(inputs, &mut sink)?;
-        let missing = lookback.min(len);
-        let mut values = if len == 0 {
-            sink.vec(0)?
-        } else {
-            let raw = kernel(std::array::from_fn(|i| operands[i].as_ref()), &mut sink)?;
-            if raw.len() != len {
-                return Err(volas_core::VolasError::Value("incomplete contiguous indicator output".into()));
-            }
-            drop(operands);
-            raw
-        };
-        values.as_mut_slice()[..missing].fill(0.0);
-        let validity = missing_prefix_validity(len, missing, &sink)?;
-        let column = f64_column_from_admitted(values, validity, &mut sink)?;
-        drop(sink);
-        scope.commit();
-        return Ok(column);
-    }
-    evaluate_projected_admitted(inputs, lookback, None, origin, options, budget, true, Some, |slices, sink, _| {
-        kernel(slices, sink)
-    })
+    evaluate(inputs, lookback, origin, options, budget, kernel)
 }
 
 /// A position window can read different lag ranges from its operands.
 pub(crate) fn evaluate_with_support<const N: usize>(
     inputs: [&Column; N], lookback: usize, lags: [&[(usize, usize)]; N],
-    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>) -> Result<Vec<f64>>,
+    origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation) -> Result<Vec<f64>>,
 ) -> Result<Column> {
     evaluate_with_layout(inputs, lookback, Some(lags), origin, options, budget,
-        |inputs, sink, _| kernel(inputs, sink))
+        |inputs, res, _| kernel(inputs, res))
 }
 
-/// A position window whose kernel returns an already-admitted `AdmittedVec<f64>`.
+/// Alias of [`evaluate_with_support`] for kernels returning a `Vec<f64>` allocated on `res`.
 pub(crate) fn evaluate_with_support_admitted<const N: usize>(
     inputs: [&Column; N], lookback: usize, lags: [&[(usize, usize)]; N],
-    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>) -> Result<AdmittedVec<f64>>,
+    origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    evaluate_projected_admitted(inputs, lookback, Some(lags), origin, options, budget, true, Some,
-        |inputs, sink, _| kernel(inputs, sink))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_projected_admitted<const N: usize>(
-    inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
-    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    preserves_validity: bool,
-    project: impl Fn(f64) -> Option<f64>,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>, &Layout<'_>) -> Result<AdmittedVec<f64>>,
-) -> Result<Column> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("indicator column bytes");
-    let column = evaluate_projected_admitted_in(
-        inputs, lookback, support, origin, options, &mut sink, preserves_validity, project, kernel,
-    )?;
-    drop(sink);
-    scope.commit();
-    Ok(column)
-}
-
-trait FloatOutput {
-    fn as_f64_slice(&self) -> &[f64];
-    fn into_admitted(self, sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<f64>>;
-}
-
-impl FloatOutput for AdmittedVec<f64> {
-    fn as_f64_slice(&self) -> &[f64] {
-        self.as_slice()
-    }
-    fn into_admitted(self, _sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<f64>> {
-        Ok(self)
-    }
-}
-
-impl FloatOutput for Vec<f64> {
-    fn as_f64_slice(&self) -> &[f64] {
-        self.as_slice()
-    }
-    fn into_admitted(self, sink: &mut AllocSink<'_, '_>) -> Result<AdmittedVec<f64>> {
-        admit_f64_vec(self, sink)
-    }
+    evaluate_with_support(inputs, lookback, lags, origin, options, budget, kernel)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_projected_admitted_in<const N: usize>(
     inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
-    origin: usize, options: IndicatorOptions, sink: &mut AllocSink<'_, '_>,
+    origin: usize, options: IndicatorOptions, res: &mut MemoryReservation,
     preserves_validity: bool,
     project: impl Fn(f64) -> Option<f64>,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>, &Layout<'_>) -> Result<AdmittedVec<f64>>,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation, &Layout<'_>) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    evaluate_projected_generic_in(
-        inputs, lookback, support, origin, options, sink, preserves_validity, project, kernel,
+    evaluate_projected_in(
+        inputs, lookback, support, origin, options, res, preserves_validity, project, kernel,
     )
 }
 
 pub(crate) fn evaluate_with_layout<const N: usize>(
     inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
-    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>, &Layout<'_>) -> Result<Vec<f64>>,
+    origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation, &Layout<'_>) -> Result<Vec<f64>>,
 ) -> Result<Column> {
     evaluate_projected(inputs, lookback, support, origin, options, budget, true, Some, kernel)
 }
@@ -172,65 +105,49 @@ pub(crate) fn evaluate_with_layout<const N: usize>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_projected<const N: usize>(
     inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
-    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+    origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
     preserves_validity: bool,
     project: impl Fn(f64) -> Option<f64>,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>, &Layout<'_>) -> Result<Vec<f64>>,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation, &Layout<'_>) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("indicator column bytes");
-    let column = evaluate_projected_in(
-        inputs, lookback, support, origin, options, &mut sink, preserves_validity, project, kernel,
-    )?;
-    drop(sink);
-    scope.commit();
-    Ok(column)
+    let mut res = budget.try_reserve(0, "indicator column bytes")?;
+    evaluate_projected_in(
+        inputs, lookback, support, origin, options, &mut res, preserves_validity, project, kernel,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_projected_in<const N: usize>(
     inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
-    origin: usize, options: IndicatorOptions, sink: &mut AllocSink<'_, '_>,
+    origin: usize, options: IndicatorOptions, res: &mut MemoryReservation,
     preserves_validity: bool,
     project: impl Fn(f64) -> Option<f64>,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>, &Layout<'_>) -> Result<Vec<f64>>,
+    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation, &Layout<'_>) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    evaluate_projected_generic_in(
-        inputs, lookback, support, origin, options, sink, preserves_validity, project, kernel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_projected_generic_in<const N: usize, R: FloatOutput>(
-    inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
-    origin: usize, options: IndicatorOptions, sink: &mut AllocSink<'_, '_>,
-    preserves_validity: bool,
-    project: impl Fn(f64) -> Option<f64>,
-    kernel: impl FnOnce([&[f64]; N], &mut AllocSink<'_, '_>, &Layout<'_>) -> Result<R>,
-) -> Result<Column> {
+    let role = "indicator column bytes";
     let len = inputs[0].len();
     let clock = KernelClock::Window { span: lookback.saturating_add(1) };
     if preserves_validity && inputs.iter().all(|input| is_dense_float(input)) {
         validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
-        let operands = stage_contiguous_inputs(inputs, sink)?;
+        let operands = stage_contiguous_inputs(inputs, res)?;
         let missing = lookback.min(len);
         let mut values = if len == 0 {
-            sink.vec(0)?
+            Vec::new()
         } else {
             let raw = kernel(
                 std::array::from_fn(|i| operands[i].as_ref()),
-                sink,
+                res,
                 &Layout::Positions(0..len),
             )?;
-            if raw.as_f64_slice().len() != len {
+            if raw.len() != len {
                 return Err(volas_core::VolasError::Value("incomplete contiguous indicator output".into()));
             }
-            drop(operands);
-            raw.into_admitted(sink)?
+            drop_contiguous_array(operands, res);
+            raw
         };
-        values.as_mut_slice()[..missing].fill(0.0);
-        let validity = missing_prefix_validity(len, missing, sink)?;
-        return f64_column_from_admitted(values, validity, sink);
+        values[..missing].fill(0.0);
+        let validity = missing_prefix_validity(len, missing);
+        return f64_column_from_vec(values, validity, res, role);
     }
     let positional_support = support.is_some() && options.window_clock == Clock::Positions;
     if positional_support {
@@ -245,11 +162,10 @@ fn evaluate_projected_generic_in<const N: usize, R: FloatOutput>(
     } else {
         validate_inputs_at(&inputs, &(0..len), origin, clock, options.nan_policy)?;
     }
-    let plan = ObservationPlan::classify(0..len, sink, |row| {
+    let plan = ObservationPlan::classify(0..len, res, |row| {
         crate::missing::classify_row(&inputs, row, options.nan_policy)
     })?;
-    let plan = &plan;
-    {
+    let col = {
         let layout = if options.window_clock == Clock::Positions {
             Layout::Positions(0..len)
         } else {
@@ -270,27 +186,23 @@ fn evaluate_projected_generic_in<const N: usize, R: FloatOutput>(
                     }
                 }
             }
-            let mut data = sink.vec(count)?;
+            let mut data = try_alloc_exact_vec::<f64>(count, res, role)?;
             for row in 0..count {
                 let position = layout.position(row);
                 let row = if positional_support { class(input, position) } else { plan.row(position) };
                 let value = if row == KernelRow::Gap { 0.0 } else { input.get_f64(position) };
-                data.try_push(value, sink)?;
+                data.push(value);
             }
             *destination = ContiguousSlice::Owned(data);
         }
 
         // Tally the actual operand supports when they differ by lag.
         let mut classes = Vec::new();
-        let mut _classes_owner = None;
         let mut operand_classes = Vec::new();
-        let mut _operand_classes_owner = None;
         if (0..count).any(|i| plan.row(layout.position(i)) != KernelRow::Value) {
-            let capacity = count.checked_add(1).ok_or_else(|| volas_core::materialization::capacity_overflow("indicator span"))?;
+            let capacity = count.checked_add(1).ok_or_else(|| capacity_overflow("indicator span"))?;
             if support.is_some() {
-                let (vec, owner) = sink.vec(capacity)?.into_parts();
-                operand_classes = vec;
-                _operand_classes_owner = Some(owner);
+                operand_classes = try_alloc_exact_vec(capacity, res, "indicator span")?;
                 let mut counts = [(0, 0); N];
                 operand_classes.push(counts);
                 for i in 0..count {
@@ -305,9 +217,7 @@ fn evaluate_projected_generic_in<const N: usize, R: FloatOutput>(
                     operand_classes.push(counts);
                 }
             } else {
-                let (vec, owner) = sink.vec(capacity)?.into_parts();
-                classes = vec;
-                _classes_owner = Some(owner);
+                classes = try_alloc_exact_vec(capacity, res, "indicator span")?;
                 let (mut gaps, mut nans) = (0, 0);
                 classes.push((gaps, nans));
                 for i in 0..count {
@@ -320,12 +230,13 @@ fn evaluate_projected_generic_in<const N: usize, R: FloatOutput>(
                 }
             }
         }
-        let result = kernel(std::array::from_fn(|i| values[i].as_ref()), sink, &layout)?;
-        output(sink, len, (0..len).map(|row| {
+        let result = kernel(std::array::from_fn(|i| values[i].as_ref()), res, &layout)?;
+        drop_contiguous_array(values, res);
+        let col = output(res, len, (0..len).map(|row| {
             if !positional_support && plan.row(row) == KernelRow::Gap {
                 return None;
             }
-            let i = layout.index(row, plan)?;
+            let i = layout.index(row, &plan)?;
             if i < lookback {
                 return None;
             }
@@ -350,9 +261,15 @@ fn evaluate_projected_generic_in<const N: usize, R: FloatOutput>(
                     return Some(f64::NAN);
                 }
             }
-            result.as_f64_slice().get(i).copied().and_then(&project)
-        }))
-    }
+            result.get(i).copied().and_then(&project)
+        }))?;
+        drop_vec(result, res);
+        drop_vec(classes, res);
+        drop_vec(operand_classes, res);
+        col
+    };
+    plan.drop_in(res);
+    Ok(col)
 }
 
 fn validate_positional_support<const N: usize>(

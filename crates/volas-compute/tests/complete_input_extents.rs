@@ -5,7 +5,8 @@
 use volas_compute::metadata::CumulativeVolume;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::{Column, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Validity, VolasError};
 use volas_compute::{Clock, IndicatorOptions};
 
 fn obv_codec() -> IndicatorCodec {
@@ -37,9 +38,8 @@ fn obv_mismatches(mut check: impl FnMut(&[f64], &[f64])) {
 #[test]
 fn obv_typed_gap_preserves_last_observation() {
     let codec = obv_codec();
-    let mut ws_budget = MemoryBudget::tracked();
-    let mut scope = ws_budget.scope();
-    let mut workspace = scope.sink("OBV extent test");
+    let ws_budget = MemoryBudget::tracked();
+    let mut workspace = ws_budget.try_reserve(0, "OBV extent test").unwrap();
     let prefix = [Column::f64(REAL[..FROM].to_vec()), Column::f64(VOLUME[..FROM].to_vec())];
     let mut state_with_gap = codec.capture(&[&prefix[0], &prefix[1]], 0, 0..FROM, &mut workspace).unwrap();
     let previous = state_with_gap.cursor();
@@ -62,23 +62,23 @@ fn obv_typed_gap_preserves_last_observation() {
             .unwrap(),
         StepOutcome::Value(Some(30.0)),
     );
+    drop(state_with_gap);
     drop(workspace);
-    scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn typed_observation_rejects_unaligned_extents_before_reading_operands() {
     let codec = obv_codec();
-    let mut ws_budget = MemoryBudget::tracked();
-    let mut scope = ws_budget.scope();
-    let mut workspace = scope.sink("OBV extent test");
+    let ws_budget = MemoryBudget::tracked();
+    let mut workspace = ws_budget.try_reserve(0, "OBV extent test").unwrap();
     obv_mismatches(|real, volume| {
         let real = Column::f64(real.to_vec());
         let volume = Column::f64(volume.to_vec());
         let inputs = [&real, &volume];
-        let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+        let mut budget = volas_core::test_support::ar7_tracked_budget();
         assert!(matches!(codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget), Err(VolasError::Shape(_))));
-        assert_eq!(budget_h.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
         assert!(matches!(codec.capture(&inputs, 0, 0..real.len(), &mut workspace), Err(VolasError::Shape(_))));
         assert!(matches!(
             codec.prepare_capture(volas_compute::CaptureRequest {
@@ -94,7 +94,7 @@ fn typed_observation_rejects_unaligned_extents_before_reading_operands() {
     let mut state = codec.start(0, &mut workspace).unwrap();
     let mut before = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut before).unwrap();
-    let one_na = Column::na_of_in_budget(volas_core::DType::F64, 1, &mut MemoryBudget::tracked()).unwrap();
+    let one_na = Column::f64_with(vec![0.0], Validity::missing_prefix(1, 1)).unwrap();
     let one_val = Column::f64(vec![REAL[0]]);
     for col in [&one_na, &one_val] {
         assert!(matches!(
@@ -113,6 +113,7 @@ fn typed_observation_rejects_unaligned_extents_before_reading_operands() {
             before.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
         );
     }
+    drop(state);
     drop(workspace);
-    scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }

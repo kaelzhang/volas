@@ -421,12 +421,12 @@ impl Window {
         words: Words<'_>,
         cursor: IndicatorCursor,
         clock: super::Clock,
-        workspace: &mut super::AllocSink<'_, '_>,
+        res: &mut volas_core::budget::MemoryReservation,
     ) -> super::Result<Self> {
         if !spec.inspect(words, cursor, composition, clock) {
             return Err(super::invalid_state());
         }
-        let mut window = Self::new(spec, composition, workspace)?;
+        let mut window = Self::new(spec, composition, res)?;
         window.math = Math::read(spec, words).ok_or_else(super::invalid_state)?;
         let summary = spec.math_width(None);
         if !spec.kind.indexed_extrema() {

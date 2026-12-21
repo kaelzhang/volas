@@ -6,7 +6,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use volas_compute::indicators::{self, IchimokuLine};
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{
+    ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+};
+use volas_core::{Column, VolasError};
 use volas_compute::IndicatorOptions;
 
 thread_local! {
@@ -136,12 +140,13 @@ fn restoring_a_window_spends_the_request_workspace() {
     let result_bytes = rows as u128 * size_of::<f64>() as u128;
     let expected = indicators::sum(&prices, period, 0, IndicatorOptions::default(), &mut MemoryBudget::tracked()).unwrap();
     let attempt = |cap| -> volas_core::Result<(Column, u128)> {
-        let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
+        let mut budget = ar7_capped_budget_with_quantum(cap, 1);
         let (values, measured) = measure(|| {
             indicators::sum(&prices, period, 0, IndicatorOptions::default(), &mut budget)
         });
+        assert_ar7_cap_bounded(&budget);
         if values.is_err() {
-            assert_eq!(budget_h.committed(), 0);
+            assert_ar7_reclaimed(&budget, 0);
         }
         assert!(measured <= u128::from(cap) + 640, "live allocations {measured} exceeded {cap} + 640");
         values.map(|values| (values, measured))
@@ -201,10 +206,11 @@ fn small_window_plans_track_live_storage() {
                 for (extreme, (source, other)) in [(false, &ordinary_pair), (true, &extreme_pair)] {
                     let right = matches!(metric, WindowMetric::Cov(_)).then_some(other);
                     let run = |cap| {
-                        let (budget_h, mut budget) = volas_core::test_support::capped_budget(cap);
+                        let mut budget = ar7_capped_budget_with_quantum(cap, 1);
                         let (output, peak) = measure(|| request.run(source, right, &mut budget));
+                        assert_ar7_cap_bounded(&budget);
                         if output.is_err() {
-                            assert_eq!(budget_h.committed(), 0);
+                            assert_ar7_reclaimed(&budget, 0);
                         }
                         (output, peak)
                     };

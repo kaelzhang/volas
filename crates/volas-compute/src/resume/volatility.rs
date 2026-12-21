@@ -1,11 +1,13 @@
 //! Volatility warm-up and bound activity words.
 
-use volas_core::materialization::AdmittedVec;
-use super::{AllocSink, IndicatorCursor, Result, VolatilityCodec, Words,
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
+
+use crate::buf::{drop_vec, HeldVec};
+use super::{IndicatorCursor, Result, VolatilityCodec, Words,
     capacity_error, invalid_state, read_integer, read_u32, write_integer};
 
 pub(super) struct VolatilityActivity {
-    seed: Option<AdmittedVec<[f64; 3]>>,
+    seed: Option<HeldVec<[f64; 3]>>,
     live: Option<crate::raw::indicators::VolatilityState>,
     poisoned: bool,
     pub(super) seen: usize,
@@ -19,7 +21,7 @@ enum VolatilityStep {
 
 impl VolatilityActivity {
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
-        let src_slice = src.seed.as_ref().map_or(&[][..], AdmittedVec::as_slice);
+        let src_slice = src.seed.as_ref().map_or(&[][..], HeldVec::as_slice);
         if src_slice.is_empty() {
             self.seed = None;
         } else {
@@ -40,7 +42,7 @@ impl VolatilityActivity {
         values: [f64; 3],
         elapsed: usize,
         prior: &[ [f64; 3] ],
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<VolatilityStep> {
         let minimum = codec.seed_rows();
         let next_seen = seen.saturating_add(1).min(minimum);
@@ -82,7 +84,7 @@ impl VolatilityActivity {
                 output,
             });
         }
-        let seeded = Self::seed(codec, values, prior, workspace)?;
+        let seeded = Self::seed(codec, values, prior, res)?;
         let output = seeded.map_or(f64::NAN, |state| codec.project(state, values[2]));
         let live = seeded.filter(|state| !carry_nan && (codec.is_memoryless_tr() || !state.is_poisoned()));
         Ok(VolatilityStep::Bound { seen: next_seen, live, output })
@@ -106,16 +108,16 @@ impl VolatilityActivity {
         else { seed }
     }
 
-    pub(super) fn new(codec: VolatilityCodec, rows: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(super) fn new(codec: VolatilityCodec, rows: usize, res: &mut MemoryReservation) -> Result<Self> {
         let cap = rows.min(codec.seed_rows() - 1);
-        let seed = if cap > 0 { Some(workspace.vec(cap)?) } else { None };
+        let seed = if cap > 0 { Some(HeldVec::try_alloc(cap, res, "volatility seed")?) } else { None };
         Ok(Self { seed, live: None, poisoned: false, seen: 0 })
     }
 
     pub(super) fn advance(&mut self, codec: VolatilityCodec, values: [f64; 3], elapsed: usize,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Option<f64>> {
-        let prior = self.seed.as_ref().map_or(&[][..], AdmittedVec::as_slice);
+        let prior = self.seed.as_ref().map_or(&[][..], HeldVec::as_slice);
         let step = Self::step_transition(
             codec,
             self.seen,
@@ -124,7 +126,7 @@ impl VolatilityActivity {
             values,
             elapsed,
             prior,
-            workspace,
+            res,
         )?;
         match step {
             VolatilityStep::Poisoned { seen, output } => {
@@ -137,9 +139,9 @@ impl VolatilityActivity {
             VolatilityStep::Warmup { seen } => {
                 let seed = match &mut self.seed {
                     Some(seed) => seed,
-                    None => self.seed.insert(workspace.vec(1)?),
+                    None => self.seed.insert(HeldVec::try_alloc(1, res, "volatility seed")?),
                 };
-                seed.try_push(values, workspace)?;
+                seed.try_push(values, res, "volatility seed")?;
                 self.seen = seen;
                 Ok(None)
             }
@@ -155,20 +157,22 @@ impl VolatilityActivity {
 
     fn seed(
         codec: VolatilityCodec, values: [f64; 3], prior: &[[f64; 3]],
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Option<crate::raw::indicators::VolatilityState>> {
         let rows = codec.seed_rows();
         let capacity = rows.checked_mul(3).ok_or_else(capacity_error)?;
-        let mut scratch = workspace.vec(capacity)?;
+        let mut scratch = try_alloc_exact_vec(capacity, res, "volatility seed")?;
         for (slot, value) in values.into_iter().enumerate() {
             for bar in prior {
-                scratch.try_push(bar[slot], workspace)?;
+                scratch.push(bar[slot]);
             }
-            scratch.try_push(value, workspace)?;
+            scratch.push(value);
         }
         let slice = scratch.as_slice();
         let bars = std::array::from_fn(|slot| &slice[slot * rows..(slot + 1) * rows]);
-        Ok(codec.capture(bars))
+        let captured = codec.capture(bars);
+        drop_vec(scratch, res);
+        Ok(captured)
     }
 
     pub(super) fn write(&self, codec: VolatilityCodec, words: &mut [f64]) {
@@ -215,17 +219,17 @@ impl VolatilityActivity {
         codec: VolatilityCodec,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
         let (seen, tag, live) = Self::parse(codec, words, cursor).ok_or_else(invalid_state)?;
         let rows = if !codec.channel() && tag == 0 { seen } else { 0 };
-        let mut activity = Self::new(codec, rows, workspace)?;
+        let mut activity = Self::new(codec, rows, res)?;
         activity.seen = seen;
         match tag {
             0 => {
                 if let Some(seed) = &mut activity.seed {
                     for row in 0..seen {
-                        seed.try_push(words.array::<3>(3 + 3 * row), workspace)?;
+                        seed.try_push(words.array::<3>(3 + 3 * row), res, "volatility seed")?;
                     }
                 }
             }

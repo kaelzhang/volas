@@ -1,6 +1,7 @@
 use crate::guard::{all_finite, Order, Slide, Window};
 use crate::missing;
 use crate::raw::kernels;
+use volas_core::budget::MemoryReservation;
 use volas_numeric::algebra::relative_change;
 use volas_numeric::exact::Csum;
 use volas_numeric::window::SlidingWideSums;
@@ -144,15 +145,15 @@ pub(crate) fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: 
     }
 }
 
-/// Batch computation admitted under `workspace`.
+/// Batch computation admitted under `res`.
 pub fn imi_pass(
     open: &[f64],
     close: &[f64],
     period: usize,
     origin: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    imi_pass_with(open, close, period, origin, false, workspace)
+    imi_pass_with(open, close, period, origin, false, res)
 }
 
 /// The IMI batch pass, using an available input magnitude bound.
@@ -162,15 +163,15 @@ pub fn imi_pass_with(
     period: usize,
     origin: usize,
     bounded: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     if open.len() != close.len() {
         return Ok(Vec::new());
     }
     if bounded {
-        imi_slide::<true>(open, close, period, origin, workspace)
+        imi_slide::<true>(open, close, period, origin, res)
     } else {
-        imi_slide::<false>(open, close, period, origin, workspace)
+        imi_slide::<false>(open, close, period, origin, res)
     }
 }
 
@@ -179,19 +180,20 @@ fn imi_slide<const BOUNDED: bool>(
     close: &[f64],
     period: usize,
     origin: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
     if period == 0 || period > n {
-        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
+        return crate::buf::alloc_filled(res, n, f64::NAN, "imi");
     }
     let lookback = period - 1;
     let updown = |i: usize| -> (f64, f64) {
         let [u, d] = imi_updown(open[i], close[i]);
         (u, d)
     };
-    let (values, _values_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
-    let spill = workspace.admit_wide_spill()?;
+    let values = crate::buf::alloc_filled(res, n, f64::NAN, "imi")?;
+    let values_bytes = crate::buf::exact_array_bytes::<f64>(values.capacity());
+    let spill = crate::buf::dynamic_spill(res, "intraday momentum recovery")?;
     let budget = &spill;
     let (mut up_sum, mut down_sum) = (Csum::default(), Csum::default());
     for i in 0..lookback {
@@ -207,16 +209,17 @@ fn imi_slide<const BOUNDED: bool>(
         down_sum.add(d);
         if !(up_sum.is_exact() && down_sum.is_exact()) {
             drop(wide);
+            drop(spill);
             drop(out);
-            drop(_values_owner);
-            return imi_nonfinite(open, close, period, origin, workspace);
+            res.shrink(values_bytes);
+            return imi_nonfinite(open, close, period, origin, res);
         }
         let (up, down) = (up_sum.value(), down_sum.value());
         let value = if BOUNDED {
             imi_value(up, down)
         } else {
             imi_read(open, close, period, today, [up, down], &mut wide, budget)
-                .map_err(|_| workspace.over_budget_for_spill("intraday momentum recovery"))?
+                .map_err(|_| res.spill_refusal_error("intraday momentum recovery"))?
         };
         // SAFETY: `today < n`, the buffer's length.
         unsafe { out.set(today, value) };
@@ -229,9 +232,10 @@ fn imi_slide<const BOUNDED: bool>(
         return Ok(unsafe { out.finish() });
     }
     drop(wide);
+    drop(spill);
     drop(out);
-    drop(_values_owner);
-    imi_nonfinite(open, close, period, origin, workspace)
+    res.shrink(values_bytes);
+    imi_nonfinite(open, close, period, origin, res)
 }
 
 #[cold]
@@ -241,13 +245,13 @@ fn imi_nonfinite(
     close: &[f64],
     period: usize,
     origin: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
-    let spill = workspace.admit_wide_spill()?;
+    let mut values = crate::buf::alloc_filled(res, n, f64::NAN, "imi")?;
+    let spill = crate::buf::dynamic_spill(res, "intraday momentum recovery")?;
     let budget = &spill;
-    let memory = || workspace.over_budget_for_spill("intraday momentum recovery");
+    let memory = || res.spill_refusal_error("intraday momentum recovery");
     let mut slide = Slide::at(origin);
     let mut wide = None;
     let term = |i| all_finite(imi_term(open[i], close[i]));
@@ -307,7 +311,7 @@ pub(crate) fn imi_step_at(
     get: impl Fn(usize) -> [f64; 2],
     state: &[f64],
     next: &mut [f64],
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let term = |j| {
@@ -319,7 +323,7 @@ pub(crate) fn imi_step_at(
     else {
         return Ok(None);
     };
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "intraday momentum recovery")?;
     let failure = std::cell::Cell::new(false);
     let mut slide_recovery = None;
     let sums = match slide.row_with_recovery(Order::AddReadDrop, period, row, term, |_| {
@@ -334,12 +338,12 @@ pub(crate) fn imi_step_at(
         Window::Bad => [f64::INFINITY; 2],
     };
     if failure.get() {
-        return Err(workspace.over_budget_for_spill("intraday momentum recovery"));
+        return Err(res.spill_refusal_error("intraday momentum recovery"));
     }
     let [up, down] = sums;
     let value = if (up + down).is_infinite() {
         imi_wide_at(get, period, row, &mut None, &spill)
-            .map_err(|_| workspace.over_budget_for_spill("intraday momentum recovery"))?
+            .map_err(|_| res.spill_refusal_error("intraday momentum recovery"))?
     } else {
         imi_value(up, down)
     };

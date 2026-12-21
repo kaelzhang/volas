@@ -1,8 +1,54 @@
 //! Typed indicator activity and the current mathematical checkpoint format.
 
-use volas_core::materialization::{AllocSink, capacity_overflow};
+use volas_core::budget::{
+    capacity_overflow, MemoryBudget, MemoryHold, MemoryReservation,
+};
 use volas_core::{Column, DType, NanPolicy, PhysicalRow, Reduction, Result, Scalar, VolasError};
 use crate::{Clock, IndicatorOptions};
+
+pub use crate::buf::HeldVec;
+
+/// Temporary M26 Expand–Migrate bridge allowing migrated `resume` entrypoints to
+/// accept both `&mut MemoryReservation` (AR7) and unmigrated
+/// `&mut volas_core::materialization::AllocSink<'_, '_>` until Step 10 Contract.
+#[doc(hidden)]
+pub trait ReservationArg {
+    fn with_ar7_reservation<R>(
+        &mut self,
+        role: &'static str,
+        f: impl FnOnce(&mut MemoryReservation) -> Result<R>,
+    ) -> Result<R>;
+}
+
+impl ReservationArg for MemoryReservation {
+    #[inline]
+    fn with_ar7_reservation<R>(
+        &mut self,
+        _role: &'static str,
+        f: impl FnOnce(&mut MemoryReservation) -> Result<R>,
+    ) -> Result<R> {
+        f(self)
+    }
+}
+
+// M26 compat: deleted in Step 10 Contract
+impl ReservationArg for volas_core::materialization::AllocSink<'_, '_> {
+    fn with_ar7_reservation<R>(
+        &mut self,
+        role: &'static str,
+        f: impl FnOnce(&mut MemoryReservation) -> Result<R>,
+    ) -> Result<R> {
+        let budget = MemoryBudget::try_tracked_with_quantum(1)?;
+        let mut res = budget.try_reserve(0, role)?;
+        let out = f(&mut res)?;
+        drop(res);
+        let peak = budget.report().peak_reserved_bytes;
+        if peak > 0 {
+            let _guard = self.reserve(1, u128::from(peak))?;
+        }
+        Ok(out)
+    }
+}
 
 pub(crate) mod directional;
 pub(crate) mod gain_loss;
@@ -288,7 +334,8 @@ enum Body {
     Bank {
         stages: Vec<StageState>,
         candidates: Vec<pipeline::Update>,
-        _owners: [volas_core::materialization::AllocationOwner; 2],
+        // Drop backing Vecs above before refunding their MemoryHolds (AR7 §5.2).
+        _holds: [MemoryHold; 2],
     },
     TtmSqueeze,
 }
@@ -343,12 +390,12 @@ impl IndicatorCodec {
         Ok(Self { kernel, options, binding })
     }
 
-    pub fn start(&self, history_start: usize, sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
-        self.start_prefix(history_start, 0, sink)
+    pub fn start(&self, history_start: usize, res: &mut impl ReservationArg) -> Result<IndicatorState> {
+        res.with_ar7_reservation("indicator state", |res| self.start_prefix(history_start, 0, res))
     }
 
-    fn start_prefix(&self, history_start: usize, rows: usize, sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
-        let body = self.start_body(rows, sink)?;
+    fn start_prefix(&self, history_start: usize, rows: usize, res: &mut MemoryReservation) -> Result<IndicatorState> {
+        let body = self.start_body(rows, res)?;
         Ok(self.assemble(IndicatorCursor::new(history_start), body))
     }
 
@@ -356,30 +403,32 @@ impl IndicatorCodec {
         IndicatorState { kernel: self.kernel.clone(), options: self.options, binding: self.binding, cursor, body }
     }
 
-    fn start_body(&self, rows: usize, sink: &mut AllocSink<'_, '_>) -> Result<Body> {
+    fn start_body(&self, rows: usize, res: &mut MemoryReservation) -> Result<Body> {
         match self.kernel.dispatch()? {
             KernelDispatch::TtmSqueeze => Ok(Body::TtmSqueeze),
             KernelDispatch::Activity => Ok(Body::Activity(Box::new(Activity::new(&self.kernel).expect("activity kernel")))),
-            KernelDispatch::Pipeline(spec) => Ok(Body::Pipeline(Box::new(Pipeline::start(spec, rows, sink)?))),
+            KernelDispatch::Pipeline(spec) => Ok(Body::Pipeline(Box::new(Pipeline::start(spec, rows, res)?))),
             KernelDispatch::Direction { line, period } => Ok(Body::Direction(Box::new(Direction::new(line, period, rows)))),
             KernelDispatch::Window(spec) => {
-                Ok(Body::Window(Box::new(Window::new(spec.for_prefix(rows), self.kernel.composition(), sink)?)))
+                Ok(Body::Window(Box::new(Window::new(spec.for_prefix(rows), self.kernel.composition(), res)?)))
             }
             KernelDispatch::Volatility(codec) => {
-                Ok(Body::Volatility(Box::new(VolatilityActivity::new(codec, rows, sink)?)))
+                Ok(Body::Volatility(Box::new(VolatilityActivity::new(codec, rows, res)?)))
             }
-            KernelDispatch::Stages(StageSpecs::One(spec)) => Ok(Body::Stage(Box::new(spec.start(sink)?))),
+            KernelDispatch::Stages(StageSpecs::One(spec)) => Ok(Body::Stage(Box::new(spec.start(res)?))),
             KernelDispatch::Stages(StageSpecs::Mavp { .. }) => Ok(Body::MavpWarmup(mavp::Warmup::default())),
-            KernelDispatch::Stages(specs) => specs.start_bank(rows, sink),
+            KernelDispatch::Stages(specs) => specs.start_bank(rows, res),
         }
     }
-    /// Restore a serialized checkpoint under the caller's admitted sink.
-    pub fn restore(&self, words: &[f64], sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
-        let at = |i| words[i];
-        self.decode_words(Words { at: &at, start: 0, len: words.len() }, sink)
+    /// Restore a serialized checkpoint under the caller's reservation.
+    pub fn restore(&self, words: &[f64], res: &mut impl ReservationArg) -> Result<IndicatorState> {
+        res.with_ar7_reservation("indicator state", |res| {
+            let at = |i| words[i];
+            self.decode_words(Words { at: &at, start: 0, len: words.len() }, res)
+        })
     }
 
-    fn decode_words(&self, reader: Words<'_>, sink: &mut AllocSink<'_, '_>) -> Result<IndicatorState> {
+    fn decode_words(&self, reader: Words<'_>, res: &mut MemoryReservation) -> Result<IndicatorState> {
         if let Some(codec) = self.kernel.smoothing() {
             let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
             let (cursor, stage) = smoothing::read(spec, codec, self.options, reader)?;
@@ -387,11 +436,11 @@ impl IndicatorCodec {
         }
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
             if mavp::covered::Covered::is_record(reader) {
-                let (cursor, state) = mavp::covered::Covered::decode(self, specs, reader, None, sink)?;
+                let (cursor, state) = mavp::covered::Covered::decode(self, specs, reader, None, res)?;
                 return Ok(self.assemble(cursor, Body::MavpCovered(state)));
             }
             if mavp::Warmup::is_record(reader) {
-                let (cursor, warmup) = mavp::Warmup::decode(specs, self.options, reader, sink)?;
+                let (cursor, warmup) = mavp::Warmup::decode(specs, self.options, reader, res)?;
                 return Ok(self.assemble(cursor, Body::MavpWarmup(warmup)));
             }
         }
@@ -405,24 +454,24 @@ impl IndicatorCodec {
                 Body::Activity(Box::new(Activity::read(&self.kernel, body, cursor).ok_or_else(invalid_state)?))
             }
             KernelDispatch::Pipeline(spec) => {
-                Body::Pipeline(Box::new(Pipeline::decode(spec, body, cursor, sink)?))
+                Body::Pipeline(Box::new(Pipeline::decode(spec, body, cursor, res)?))
             }
             KernelDispatch::Direction { line, period } => {
-                Body::Direction(Box::new(Direction::decode(line, period, body, cursor, sink)?))
+                Body::Direction(Box::new(Direction::decode(line, period, body, cursor, res)?))
             }
             KernelDispatch::Window(spec) => {
                 let spec = spec.for_prefix(cursor.range().len());
-                Body::Window(Box::new(Window::decode(spec, self.kernel.composition(), body, cursor, self.clock(), sink)?))
+                Body::Window(Box::new(Window::decode(spec, self.kernel.composition(), body, cursor, self.clock(), res)?))
             }
             KernelDispatch::Volatility(codec) => {
-                Body::Volatility(Box::new(VolatilityActivity::decode(codec, body, cursor, sink)?))
+                Body::Volatility(Box::new(VolatilityActivity::decode(codec, body, cursor, res)?))
             }
-            KernelDispatch::Stages(StageSpecs::One(spec)) => Body::Stage(Box::new(spec.decode(body, cursor, sink)?)),
+            KernelDispatch::Stages(StageSpecs::One(spec)) => Body::Stage(Box::new(spec.decode(body, cursor, res)?)),
             KernelDispatch::Stages(specs @ StageSpecs::Mavp { .. }) => {
-                specs.decode_bank(usize::MAX, body, cursor, sink)?
+                specs.decode_bank(usize::MAX, body, cursor, res)?
             }
             KernelDispatch::Stages(specs @ StageSpecs::Ppo(_)) => {
-                specs.decode_bank(cursor.range().len(), body, cursor, sink)?
+                specs.decode_bank(cursor.range().len(), body, cursor, res)?
             }
         };
         Ok(self.assemble(cursor, decoded))
@@ -551,67 +600,77 @@ impl IndicatorCodec {
         state: &mut IndicatorState,
         input: IndicatorInput<'_>,
         row: PhysicalRow,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut impl ReservationArg,
     ) -> Result<IndicatorStep> {
-        let origin = input.origin.0;
-        let row = row.0;
-        self.require_state(state)?;
-        if input.columns.len() != self.kernel.inputs() {
-            return Err(VolasError::Shape("incorrect number of indicator operands".into()));
-        }
-        let len = input.columns.first().map_or(0, |column| column.len());
-        if input.columns.iter().any(|column| column.len() != len) {
-            return Err(VolasError::Shape("indicator operand lengths differ".into()));
-        }
-        let local_row = row.checked_sub(origin)
-            .filter(|&local| local < len)
-            .ok_or_else(|| VolasError::Shape("row out of range for indicator input".into()))?;
-        if state.cursor.next_row != row {
-            return Err(invalid_state());
-        }
-        if matches!(self.kernel, IndicatorKernel::Increase { .. }) {
-            crate::missing::validate_numeric_shapes(input.columns, &(local_row..local_row + 1), origin)?;
-        } else {
-            crate::missing::validate_inputs_at(
-                input.columns,
-                &(local_row..local_row + 1),
-                origin,
-                crate::missing::KernelClock::Pointwise,
-                volas_core::NanPolicy::Propagate,
-            )?;
-        }
-        if matches!(&state.body, Body::TtmSqueeze) {
-            return Ok(IndicatorStep::ReplayRequired);
-        }
-        if let Body::MavpCovered(activity) = &state.body {
-            let keep_from = if activity.retained_to() == row { row + 1 } else { origin };
-            let source = mavp::covered::MavpSource::new(
-                input.columns[0],
-                input.columns[1],
-                origin..origin + len,
-                keep_from,
-            )?;
-            let value = self.advance_mavp(state, &source, sink)?;
-            let scalar = value.map_or(Scalar::NA(DType::F64), Scalar::F64);
-            return Ok(IndicatorStep::Value(scalar));
-        }
-        match state.step_input(row, RowInput::Columns { inputs: input.columns, row: local_row }, self.clock(), sink) {
-            Ok(value) => {
-                let scalar = match self.output_dtype() {
-                    DType::Bool => value.map_or(Scalar::NA(DType::Bool), |word| Scalar::Bool(decode_bool_word(word))),
-                    _ => value.map_or(Scalar::NA(DType::F64), Scalar::F64),
-                };
-                Ok(IndicatorStep::Value(scalar))
+        res.with_ar7_reservation("indicator step", |res| {
+            let origin = input.origin.0;
+            let row = row.0;
+            self.require_state(state)?;
+            if input.columns.len() != self.kernel.inputs() {
+                return Err(VolasError::Shape("incorrect number of indicator operands".into()));
             }
-            Err(StepError::RescaleDeclined) => Ok(IndicatorStep::ReplayRequired),
-            Err(StepError::Error(error)) => Err(crate::missing::input_error_at_row(error, row)),
-        }
+            let len = input.columns.first().map_or(0, |column| column.len());
+            if input.columns.iter().any(|column| column.len() != len) {
+                return Err(VolasError::Shape("indicator operand lengths differ".into()));
+            }
+            let local_row = row.checked_sub(origin)
+                .filter(|&local| local < len)
+                .ok_or_else(|| VolasError::Shape("row out of range for indicator input".into()))?;
+            if state.cursor.next_row != row {
+                return Err(invalid_state());
+            }
+            if matches!(self.kernel, IndicatorKernel::Increase { .. }) {
+                crate::missing::validate_numeric_shapes(input.columns, &(local_row..local_row + 1), origin)?;
+            } else {
+                crate::missing::validate_inputs_at(
+                    input.columns,
+                    &(local_row..local_row + 1),
+                    origin,
+                    crate::missing::KernelClock::Pointwise,
+                    volas_core::NanPolicy::Propagate,
+                )?;
+            }
+            if matches!(&state.body, Body::TtmSqueeze) {
+                return Ok(IndicatorStep::ReplayRequired);
+            }
+            if let Body::MavpCovered(activity) = &state.body {
+                let keep_from = if activity.retained_to() == row { row + 1 } else { origin };
+                let source = mavp::covered::MavpSource::new(
+                    input.columns[0],
+                    input.columns[1],
+                    origin..origin + len,
+                    keep_from,
+                )?;
+                let value = self.advance_mavp(state, &source, res)?;
+                let scalar = value.map_or(Scalar::NA(DType::F64), Scalar::F64);
+                return Ok(IndicatorStep::Value(scalar));
+            }
+            match state.step_input(row, RowInput::Columns { inputs: input.columns, row: local_row }, self.clock(), res) {
+                Ok(value) => {
+                    let scalar = match self.output_dtype() {
+                        DType::Bool => value.map_or(Scalar::NA(DType::Bool), |word| Scalar::Bool(decode_bool_word(word))),
+                        _ => value.map_or(Scalar::NA(DType::F64), Scalar::F64),
+                    };
+                    Ok(IndicatorStep::Value(scalar))
+                }
+                Err(StepError::RescaleDeclined) => Ok(IndicatorStep::ReplayRequired),
+                Err(StepError::Error(error)) => Err(crate::missing::input_error_at_row(error, row)),
+            }
+        })
     }
 
-    pub fn advance_row(&self, state: &mut IndicatorState, absolute: usize, values: &[Option<f64>],
-        clock: Clock, sink: &mut AllocSink<'_, '_>) -> Result<StepOutcome> {
-        self.require_state(state)?;
-        into_step_outcome(state.step(absolute, values, clock, sink))
+    pub fn advance_row(
+        &self,
+        state: &mut IndicatorState,
+        absolute: usize,
+        values: &[Option<f64>],
+        clock: Clock,
+        res: &mut impl ReservationArg,
+    ) -> Result<StepOutcome> {
+        res.with_ar7_reservation("indicator step", |res| {
+            self.require_state(state)?;
+            into_step_outcome(state.step(absolute, values, clock, res))
+        })
     }
 
     /// Advance `state` by one absolute row from native numeric scalars without allocating columns.
@@ -621,19 +680,21 @@ impl IndicatorCodec {
         absolute: usize,
         values: &[Scalar],
         clock: Clock,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut impl ReservationArg,
     ) -> Result<StepOutcome> {
-        self.require_state(state)?;
-        if matches!(&state.body, Body::TtmSqueeze | Body::MavpCovered(_)) {
-            return Ok(StepOutcome::RescaleDeclined);
-        }
-        let input = RowInput::Scalars(values);
-        input.check_width(self.kernel.inputs())?;
-        if !matches!(self.kernel, IndicatorKernel::Increase { .. }) {
-            input.validate_f64(absolute)?;
-        }
-        into_step_outcome(state.step_input(absolute, input, clock, sink))
-            .map_err(|error| crate::missing::input_error_at_row(error, absolute))
+        res.with_ar7_reservation("indicator step", |res| {
+            self.require_state(state)?;
+            if matches!(&state.body, Body::TtmSqueeze | Body::MavpCovered(_)) {
+                return Ok(StepOutcome::RescaleDeclined);
+            }
+            let input = RowInput::Scalars(values);
+            input.check_width(self.kernel.inputs())?;
+            if !matches!(self.kernel, IndicatorKernel::Increase { .. }) {
+                input.validate_f64(absolute)?;
+            }
+            into_step_outcome(state.step_input(absolute, input, clock, res))
+                .map_err(|error| crate::missing::input_error_at_row(error, absolute))
+        })
     }
 
     fn require_state(&self, state: &IndicatorState) -> Result<()> {

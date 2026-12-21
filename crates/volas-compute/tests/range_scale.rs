@@ -3,7 +3,8 @@
 //! `src/raw/indicators/range_scale_tests.rs` after `volas_compute::raw` became private.
 
 use volas_compute::window;
-use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, NanPolicy, ReductionOptions, Validity};
 use volas_compute::Clock;
 
 fn walk(n: usize, mut seed: u64) -> Vec<f64> {

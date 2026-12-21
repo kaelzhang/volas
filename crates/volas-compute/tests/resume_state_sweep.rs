@@ -2,23 +2,17 @@
 
 use volas_compute::metadata::{BollLine, LinregLine, SmoothingCodec, VolatilityCodec};
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::materialization::AllocSink;
-use volas_core::{Column, MemoryBudget};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::Column;
 use volas_compute::IndicatorOptions;
 
 fn restore_with_budget(
     codec: &IndicatorCodec,
     words: &[f64],
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> volas_core::Result<volas_compute::resume::IndicatorState> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("indicator checkpoint");
-    let res = codec.restore(words, &mut sink);
-    drop(sink);
-    if res.is_ok() {
-        scope.commit();
-    }
-    res
+    let mut res = budget.try_reserve(0, "indicator checkpoint")?;
+    codec.restore(words, &mut res)
 }
 
 fn sample_series(n: usize) -> Column { Column::f64((0..n).map(|i| 100.0 + (i as f64 * 0.25).sin() * 5.0).collect()) }
@@ -37,51 +31,47 @@ fn decode_state_rejects_truncated_extended_and_malformed_words() {
 
     for kernel in kernels {
         let codec = IndicatorCodec::new(kernel, options).expect("codec");
-        let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-        let mut ws_scope = ws_budget.scope();
-        let mut sink = ws_scope.sink("resume state sweep");
-        let mut budget = MemoryBudget::tracked();
-        let state = codec.capture(&[&close], 0, 0..close.len(), &mut sink).expect("capture");
+        let ws_budget = MemoryBudget::with_cap(1 << 20);
+        let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
+        let budget = MemoryBudget::tracked();
+        let state = codec.capture(&[&close], 0, 0..close.len(), &mut res).expect("capture");
         let mut valid = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut valid).expect("write words");
 
         // Truncated state must return Err, never panic.
-        if !valid.is_empty() { assert!(restore_with_budget(&codec, &valid[..valid.len() - 1], &mut budget).is_err()); }
+        if !valid.is_empty() { assert!(restore_with_budget(&codec, &valid[..valid.len() - 1], &budget).is_err()); }
         // Extended state must return Err, never panic.
         let mut extended = valid.clone();
         extended.push(0.0);
-        assert!(restore_with_budget(&codec, &extended, &mut budget).is_err());
+        assert!(restore_with_budget(&codec, &extended, &budget).is_err());
 
         // Empty state must return Err.
-        assert!(restore_with_budget(&codec, &[], &mut budget).is_err());
+        assert!(restore_with_budget(&codec, &[], &budget).is_err());
 
         // Corrupting the header/schema word must return Err.
         if !valid.is_empty() {
             let mut bad_header = valid.clone();
             bad_header[0] = f64::NAN;
-            assert!(restore_with_budget(&codec, &bad_header, &mut budget).is_err());
+            assert!(restore_with_budget(&codec, &bad_header, &budget).is_err());
         }
-        drop(sink);
-        ws_scope.commit();
+        drop(res);
     }
 
     // Multi-input codec (ATR) also rejects malformed state cleanly.
     let high = Column::f64((0..64).map(|i| 105.0 + (i as f64 * 0.2).sin()).collect());
     let low = Column::f64((0..64).map(|i| 95.0 + (i as f64 * 0.2).sin()).collect());
     let atr = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(14)), options).expect("atr codec");
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
-    let mut budget = MemoryBudget::tracked();
-    let state = atr.capture(&[&high, &low, &close], 0, 0..close.len(), &mut sink).expect("capture atr");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
+    let budget = MemoryBudget::tracked();
+    let state = atr.capture(&[&high, &low, &close], 0, 0..close.len(), &mut res).expect("capture atr");
     let mut valid = vec![0.0; state.word_len()];
     atr.write_words(&state, &mut valid).expect("write atr words");
-    assert!(restore_with_budget(&atr, &valid[..valid.len() - 1], &mut budget).is_err());
+    assert!(restore_with_budget(&atr, &valid[..valid.len() - 1], &budget).is_err());
     let mut bad = valid;
     bad[0] = -1.0;
-    assert!(restore_with_budget(&atr, &bad, &mut budget).is_err());
-    drop(sink);
-    ws_scope.commit();
+    assert!(restore_with_budget(&atr, &bad, &budget).is_err());
+    drop(res);
 }
 
 fn sweep_bars(n: usize) -> [Column; 4] {
@@ -108,9 +98,8 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
     use volas_compute::Clock;
 
     let options = IndicatorOptions::default();
-    let mut ws_budget = MemoryBudget::with_cap(1 << 22);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 22);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let kernels: Vec<(&str, IndicatorKernel, usize)> = vec![
         ("ad", IndicatorKernel::CumulativeVolume(CumulativeVolume::Ad), 4),
         ("adosc", IndicatorKernel::CumulativeVolume(CumulativeVolume::AdOsc { fast: 3, slow: 10 }), 4),
@@ -177,29 +166,28 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
         row: usize,
         vals: &[Option<f64>],
         clock: volas_compute::Clock,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> volas_core::Result<volas_compute::resume::StepOutcome> {
-        let mut state = codec.restore(words, sink)?;
-        let out = codec.advance_row(&mut state, row, vals, clock, sink)?;
+        let mut state = codec.restore(words, res)?;
+        let out = codec.advance_row(&mut state, row, vals, clock, res)?;
         codec.write_words(&state, next)?;
         Ok(out)
     }
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     for state in hostile_states() {
         let mut candidate = vec![0.0; state.len()];
         for &(name, ref codec, n_in) in &codecs {
             let vals = vec![Some(101.0); n_in];
-            let r1 = catch_unwind(AssertUnwindSafe(|| restore_with_budget(codec, &state, &mut budget)));
+            let r1 = catch_unwind(AssertUnwindSafe(|| restore_with_budget(codec, &state, &budget)));
             assert!(r1.is_ok(), "{name} panicked in restore on len={}", state.len());
             let r2 = catch_unwind(AssertUnwindSafe(|| {
-                advance_words(codec, &state, &mut candidate, 40, &vals, Clock::Observations, &mut sink)
+                advance_words(codec, &state, &mut candidate, 40, &vals, Clock::Observations, &mut res)
             }));
             assert!(r2.is_ok(), "{name} panicked in advance_words on len={}", state.len());
         }
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -210,20 +198,19 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
 
     let price = Column::f64((0..240).map(|i| 100.0 + 9.0 * (i as f64 * 0.3).sin() + (i % 5) as f64).collect(),);
     let from = 200usize;
-    let head = price.slice_in_budget(0, from, &mut MemoryBudget::tracked()).unwrap();
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
+    let head = price.slice_funded(0, from, 0, &mut res).unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Hilbert { line: HilbertLine::TrendMode, second: false },
         IndicatorOptions::default(),
     ).expect("ht_trendmode");
-    let cap = codec.capture(&[&head], 0, 0..from, &mut sink).expect("capture");
+    let cap = codec.capture(&[&head], 0, 0..from, &mut res).expect("capture");
     let mut state = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut state).expect("write");
 
-    let mut budget = MemoryBudget::tracked();
-    assert!(restore_with_budget(&codec, &state, &mut budget).is_ok());
+    let budget = MemoryBudget::tracked();
+    assert!(restore_with_budget(&codec, &state, &budget).is_ok());
 
     // Locate the days-since-crossing word (an integral non-negative word in the Hilbert state
     // where i32::MAX is still admitted while -1.0 / 0.5 / 2^31 are declined).
@@ -234,8 +221,8 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
             probe_big[idx] = 2_147_483_648.0;
             let mut probe_max = state.clone();
             probe_max[idx] = i32::MAX as f64;
-            restore_with_budget(&codec, &probe_neg, &mut budget).is_err() && restore_with_budget(&codec, &probe_big, &mut budget).is_err()
-                && restore_with_budget(&codec, &probe_max, &mut budget).is_ok()
+            restore_with_budget(&codec, &probe_neg, &budget).is_err() && restore_with_budget(&codec, &probe_big, &budget).is_err()
+                && restore_with_budget(&codec, &probe_max, &budget).is_ok()
         }).expect("days counter word in ht_trendmode state");
 
     assert!(state[days_idx] >= 0.0 && state[days_idx].fract() == 0.0);
@@ -244,8 +231,8 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
         broken[days_idx] = bad;
         let run = catch_unwind(AssertUnwindSafe(|| {
             let mut next = vec![0.0; broken.len()];
-            let mut s = codec.restore(&broken, &mut sink)?;
-            let out = codec.advance_row(&mut s, from, &[Some(price.get_f64(from))], Clock::Observations, &mut sink)?;
+            let mut s = codec.restore(&broken, &mut res)?;
+            let out = codec.advance_row(&mut s, from, &[Some(price.get_f64(from))], Clock::Observations, &mut res)?;
             codec.write_words(&s, &mut next)?;
             Ok::<_, volas_core::VolasError>(out)
         }));
@@ -255,27 +242,25 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
     longest[days_idx] = i32::MAX as f64;
     let run = catch_unwind(AssertUnwindSafe(|| {
         let mut next = vec![0.0; longest.len()];
-        let mut s = codec.restore(&longest, &mut sink)?;
-        let out = codec.advance_row(&mut s, from, &[Some(price.get_f64(from))], Clock::Observations, &mut sink)?;
+        let mut s = codec.restore(&longest, &mut res)?;
+        let out = codec.advance_row(&mut s, from, &[Some(price.get_f64(from))], Clock::Observations, &mut res)?;
         codec.write_words(&s, &mut next)?;
         Ok::<_, volas_core::VolasError>(out)
     }));
     assert!(matches!(run, Ok(Ok(_))), "days = i32::MAX: {run:?}");
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
 fn cog_declines_impossible_window_state() {
     use volas_compute::Clock;
 
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let codec = IndicatorCodec::new(IndicatorKernel::CenterOfGravity { period: 3 }, IndicatorOptions::default())
     .expect("cog");
     let head = Column::f64(vec![10.0, 20.0]);
-    let cap = codec.capture(&[&head], 0, 0..2, &mut sink).expect("capture");
+    let cap = codec.capture(&[&head], 0, 0..2, &mut res).expect("capture");
     let mut words = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut words).expect("write");
 
@@ -284,15 +269,14 @@ fn cog_declines_impossible_window_state() {
     impossible[0] = 2.0;
     if impossible.len() > 1 { impossible[1] = -1.0; }
     let mut next = vec![42.0; words.len()];
-    let res = codec.restore(&impossible, &mut sink).and_then(|mut s| {
-        let out = codec.advance_row(&mut s, 2, &[Some(30.0)], Clock::Observations, &mut sink)?;
+    let step_res = codec.restore(&impossible, &mut res).and_then(|mut s| {
+        let out = codec.advance_row(&mut s, 2, &[Some(30.0)], Clock::Observations, &mut res)?;
         codec.write_words(&s, &mut next)?;
         Ok(out)
     });
-    assert!(res.is_err());
+    assert!(step_res.is_err());
     assert!(next.iter().all(|&x| x == 42.0));
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -303,9 +287,8 @@ fn early_marks_carry_complete_rings() {
 
     let [h, l, c, o] = sweep_bars(60);
     let mark = 2usize;
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let options = IndicatorOptions::default();
 
     let cases: [(&str, IndicatorKernel, Vec<&Column>); 3] = [
@@ -314,24 +297,23 @@ fn early_marks_carry_complete_rings() {
         ("rvi", IndicatorKernel::RelativeVigor { period: 5, signal: true, }, vec![&o, &h, &l, &c]),
     ];
 
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
     for (name, kernel, inputs) in cases {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_in_budget(0, mark, &mut MemoryBudget::tracked()).unwrap()).collect();
+        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_funded(0, mark, 0, &mut res).unwrap()).collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
-        let cap = codec.capture(&head_refs, 0, 0..mark, &mut sink).expect(name);
+        let cap = codec.capture(&head_refs, 0, 0..mark, &mut res).expect(name);
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
-        let mut state = restore_with_budget(&codec, &words, &mut budget).expect(name);
+        let mut state = restore_with_budget(&codec, &words, &budget).expect(name);
         let vals: Vec<Option<f64>> = inputs.iter().map(|col| Some(col.get_f64(mark))).collect();
-        let res = codec.advance_row(&mut state, mark, &vals, Clock::Observations, &mut sink).expect(name);
+        let step_res = codec.advance_row(&mut state, mark, &vals, Clock::Observations, &mut res).expect(name);
         assert!(
-            matches!(res, StepOutcome::Value(None)) || matches!(res, StepOutcome::Value(Some(v)) if v.is_nan()),
-            "{name}: expected warm-up None/NaN at early mark, got {res:?}"
+            matches!(step_res, StepOutcome::Value(None)) || matches!(step_res, StepOutcome::Value(Some(v)) if v.is_nan()),
+            "{name}: expected warm-up None/NaN at early mark, got {step_res:?}"
         );
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -339,9 +321,8 @@ fn malformed_state_is_declined_before_a_missing_or_initial_row() {
     use volas_compute::Clock;
 
     let [h, l, c, v] = sweep_bars(40);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let options = IndicatorOptions::default();
 
     type MalformedCase<'a> = (&'a str, IndicatorKernel, Vec<&'a Column>, Vec<Option<f64>>);
@@ -358,26 +339,25 @@ fn malformed_state_is_declined_before_a_missing_or_initial_row() {
 
     for (name, kernel, inputs, vals) in cases {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_in_budget(0, 1, &mut MemoryBudget::tracked()).unwrap()).collect();
+        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_funded(0, 1, 0, &mut res).unwrap()).collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
-        let cap = codec.capture(&head_refs, 0, 0..1, &mut sink).expect(name);
+        let cap = codec.capture(&head_refs, 0, 0..1, &mut res).expect(name);
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
         words[0] = -1.0;
         let mut next = vec![42.0; words.len()];
-        let res = codec.restore(&words, &mut sink).and_then(|mut s| {
-            let out = codec.advance_row(&mut s, 0, &vals, Clock::Observations, &mut sink)?;
+        let step_res = codec.restore(&words, &mut res).and_then(|mut s| {
+            let out = codec.advance_row(&mut s, 0, &vals, Clock::Observations, &mut res)?;
             codec.write_words(&s, &mut next)?;
             Ok(out)
         });
         assert!(
-            res.is_err(),
+            step_res.is_err(),
             "{name}: invalid initial/missing-row state accepted"
         );
         assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -386,11 +366,10 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
     use volas_compute::Clock;
 
     let [h, l, c, v] = sweep_bars(60);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
 
     // Corrupted final states for mass, crsi, smi must fail restore.
     for (name, kernel, inputs) in [
@@ -399,11 +378,11 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
         ("smi", IndicatorKernel::StochasticMomentum { period: 5, smoothing: 3, signal: Some(3), }, vec![&h, &l, &c]),
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let cap = codec.capture(&inputs, 0, 0..60, &mut sink).expect(name);
+        let cap = codec.capture(&inputs, 0, 0..60, &mut res).expect(name);
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
         words[0] = f64::NAN;
-        assert!(restore_with_budget(&codec, &words, &mut budget).is_err(), "{name}: corrupted state accepted");
+        assert!(restore_with_budget(&codec, &words, &budget).is_err(), "{name}: corrupted state accepted");
     }
 
     // Missing row on malformed state for cumulative/momentum kernels declines without mutating candidate.
@@ -421,24 +400,23 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
         ("tsi", IndicatorKernel::Tsi { long: 6, short: 3 }, vec![None]),
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let start = codec.start(0, &mut sink).expect(name);
+        let start = codec.start(0, &mut res).expect(name);
         let mut bad = vec![0.0; start.word_len()];
         codec.write_words(&start, &mut bad).expect(name);
         bad[0] = -1.0;
         let mut next = vec![42.0; bad.len()];
-        let res = codec.restore(&bad, &mut sink).and_then(|mut s| {
-            let out = codec.advance_row(&mut s, 0, &vals, Clock::Observations, &mut sink)?;
+        let step_res = codec.restore(&bad, &mut res).and_then(|mut s| {
+            let out = codec.advance_row(&mut s, 0, &vals, Clock::Observations, &mut res)?;
             codec.write_words(&s, &mut next)?;
             Ok(out)
         });
         assert!(
-            res.is_err(),
+            step_res.is_err(),
             "{name}: malformed state accepted on missing row"
         );
         assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -446,33 +424,30 @@ fn smi_failure_preserves_an_existing_output_prefix() {
     use volas_compute::Clock;
 
     let [h, l, c, _] = sweep_bars(60);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::StochasticMomentum { period: 5, smoothing: 3, signal: Some(3) },
         IndicatorOptions::default(),
     ).expect("smi");
-    let mut slice_b = MemoryBudget::tracked();
-    let h40 = h.slice_in_budget(0, 40, &mut slice_b).unwrap();
-    let l40 = l.slice_in_budget(0, 40, &mut slice_b).unwrap();
-    let c40 = c.slice_in_budget(0, 40, &mut slice_b).unwrap();
-    let cap = codec.capture(&[&h40, &l40, &c40], 0, 0..40, &mut sink).expect("capture");
+    let h40 = h.slice_funded(0, 40, 0, &mut res).unwrap();
+    let l40 = l.slice_funded(0, 40, 0, &mut res).unwrap();
+    let c40 = c.slice_funded(0, 40, 0, &mut res).unwrap();
+    let cap = codec.capture(&[&h40, &l40, &c40], 0, 0..40, &mut res).expect("capture");
     let mut state = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut state).expect("write");
 
     // Corrupt a smoothing/signal count word while passing a missing close at row 40.
     state[0] = -1.0;
     let mut next = vec![42.0; state.len()];
-    let res = codec.restore(&state, &mut sink).and_then(|mut s| {
-        let out = codec.advance_row(&mut s, 40, &[Some(h.get_f64(40)), Some(l.get_f64(40)), None], Clock::Observations, &mut sink)?;
+    let step_res = codec.restore(&state, &mut res).and_then(|mut s| {
+        let out = codec.advance_row(&mut s, 40, &[Some(h.get_f64(40)), Some(l.get_f64(40)), None], Clock::Observations, &mut res)?;
         codec.write_words(&s, &mut next)?;
         Ok(out)
     });
-    assert!(res.is_err());
+    assert!(step_res.is_err());
     assert!(next.iter().all(|&x| x == 42.0));
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -482,11 +457,10 @@ fn resume_scale_markers_are_validated_before_reading() {
     use volas_numeric::scale::ScalePower;
 
     let [h, l, c, v] = sweep_bars(60);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
 
     let bad_scales = [
         ScalePower::from_exponent(-1).encode(),
@@ -513,9 +487,9 @@ fn resume_scale_markers_are_validated_before_reading() {
         ),
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_in_budget(0, 40, &mut MemoryBudget::tracked()).unwrap()).collect();
+        let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice_funded(0, 40, 0, &mut res).unwrap()).collect();
         let head_refs: Vec<&Column> = head_cols.iter().collect();
-        let cap = codec.capture(&head_refs, 0, 0..40, &mut sink).expect(name);
+        let cap = codec.capture(&head_refs, 0, 0..40, &mut res).expect(name);
         let mut valid = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut valid).expect(name);
 
@@ -525,7 +499,7 @@ fn resume_scale_markers_are_validated_before_reading() {
             let mut trial = valid.clone();
             trial[idx] = probe_invalid[0];
             trial[idx + 1] = probe_invalid[1];
-            restore_with_budget(&codec, &trial, &mut budget).is_err()
+            restore_with_budget(&codec, &trial, &budget).is_err()
         });
         if let Some(pos) = scale_pos {
             for [lo, hi] in bad_scales {
@@ -533,13 +507,13 @@ fn resume_scale_markers_are_validated_before_reading() {
                 forged[pos] = lo;
                 forged[pos + 1] = hi;
                 let mut next = vec![42.0; forged.len()];
-                let res = codec.restore(&forged, &mut sink).and_then(|mut s| {
-                    let out = codec.advance_row(&mut s, 40, &row_vals, Clock::Observations, &mut sink)?;
+                let step_res = codec.restore(&forged, &mut res).and_then(|mut s| {
+                    let out = codec.advance_row(&mut s, 40, &row_vals, Clock::Observations, &mut res)?;
                     codec.write_words(&s, &mut next)?;
                     Ok(out)
                 });
                 assert!(
-                    res.is_err(),
+                    step_res.is_err(),
                     "{name}: invalid scale marker [{lo}, {hi}] accepted"
                 );
                 assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");
@@ -549,78 +523,73 @@ fn resume_scale_markers_are_validated_before_reading() {
 
     // Negative ATR state values must be rejected.
     let atr = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(5)), options).unwrap();
-    let mut slice_b = MemoryBudget::tracked();
-    let h40 = h.slice_in_budget(0, 40, &mut slice_b).unwrap();
-    let l40 = l.slice_in_budget(0, 40, &mut slice_b).unwrap();
-    let c40 = c.slice_in_budget(0, 40, &mut slice_b).unwrap();
-    let cap = atr.capture(&[&h40, &l40, &c40], 0, 0..40, &mut sink).unwrap();
+    let h40 = h.slice_funded(0, 40, 0, &mut res).unwrap();
+    let l40 = l.slice_funded(0, 40, 0, &mut res).unwrap();
+    let c40 = c.slice_funded(0, 40, 0, &mut res).unwrap();
+    let cap = atr.capture(&[&h40, &l40, &c40], 0, 0..40, &mut res).unwrap();
     let mut atr_words = vec![0.0; cap.word_len()];
     atr.write_words(&cap, &mut atr_words).unwrap();
     // Locate the ATR value word (positive finite) and replace with negative / -MAX / -inf.
     let atr_pos = (0..atr_words.len()).find(|&idx| {
             let mut trial = atr_words.clone();
             trial[idx] = -1.0;
-            restore_with_budget(&atr, &trial, &mut budget).is_err()
+            restore_with_budget(&atr, &trial, &budget).is_err()
         }).expect("atr value word");
     for bad in [-1.0, -f64::MAX, f64::NEG_INFINITY] {
         let mut forged = atr_words.clone();
         forged[atr_pos] = bad;
         let mut next = vec![42.0; forged.len()];
-        let res = atr.restore(&forged, &mut sink).and_then(|mut s| {
-            let out = atr.advance_row(&mut s, 40, &[Some(h.get_f64(40)), Some(l.get_f64(40)), Some(c.get_f64(40))], Clock::Observations, &mut sink)?;
+        let step_res = atr.restore(&forged, &mut res).and_then(|mut s| {
+            let out = atr.advance_row(&mut s, 40, &[Some(h.get_f64(40)), Some(l.get_f64(40)), Some(c.get_f64(40))], Clock::Observations, &mut res)?;
             atr.write_words(&s, &mut next)?;
             Ok(out)
         });
         assert!(
-            res.is_err(),
+            step_res.is_err(),
             "atr: negative value {bad} accepted"
         );
         assert!(next.iter().all(|&x| x == 42.0));
-        assert!(restore_with_budget(&atr, &forged, &mut budget).is_err());
+        assert!(restore_with_budget(&atr, &forged, &budget).is_err());
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
 fn smi_empty_tail_checks_signal_stage_even_if_the_value_would_be_missing() {
     let [h, l, c, _] = sweep_bars(60);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::StochasticMomentum { period: 5, smoothing: 3, signal: Some(3) },
         IndicatorOptions::default(),
     ).expect("smi");
-    let cap = codec.capture(&[&h, &l, &c], 0, 0..60, &mut sink).expect("capture");
+    let cap = codec.capture(&[&h, &l, &c], 0, 0..60, &mut res).expect("capture");
     let mut words = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut words).expect("write");
-    let mut budget = MemoryBudget::tracked();
-    assert!(restore_with_budget(&codec, &words, &mut budget).is_ok());
+    let budget = MemoryBudget::tracked();
+    assert!(restore_with_budget(&codec, &words, &budget).is_ok());
 
     // Corrupting the signal stage word near the end of the state must fail restore.
     let mut rejected = false;
     for idx in (0..words.len()).rev() {
         let mut trial = words.clone();
         trial[idx] = -1.0;
-        if restore_with_budget(&codec, &trial, &mut budget).is_err() {
+        if restore_with_budget(&codec, &trial, &budget).is_err() {
             rejected = true;
             break;
         }
     }
     assert!(rejected, "expected signal stage corruption to be rejected");
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
 fn honest_empty_tails_preserve_their_state_and_output() {
     let [h, l, c, _] = sweep_bars(60);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::tracked();
+    let budget = MemoryBudget::tracked();
 
     let cases: [(&str, IndicatorKernel, Vec<&Column>); 3] = [
         ("crsi", IndicatorKernel::ConnorsRsi { rsi_len: 3, streak_len: 2, rank_len: 5, }, vec![&c]),
@@ -630,10 +599,10 @@ fn honest_empty_tails_preserve_their_state_and_output() {
 
     for (name, kernel, inputs) in cases {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let cap = codec.capture(&inputs, 0, 0..60, &mut sink).expect(name);
+        let cap = codec.capture(&inputs, 0, 0..60, &mut res).expect(name);
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
-        let decoded = restore_with_budget(&codec, &words, &mut budget).expect(name);
+        let decoded = restore_with_budget(&codec, &words, &budget).expect(name);
         let mut roundtrip = vec![0.0; decoded.word_len()];
         codec.write_words(&decoded, &mut roundtrip).expect(name);
         assert_eq!(
@@ -642,8 +611,7 @@ fn honest_empty_tails_preserve_their_state_and_output() {
             "{name}: round-trip state mismatch"
         );
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -654,41 +622,38 @@ fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     let high = Column::f64(vec![f64::MAX; 4]);
     let low = Column::f64(vec![-f64::MAX; 4]);
     let close = Column::f64(vec![0.0; 4]);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let codec = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(2)), IndicatorOptions::default())
     .expect("atr");
 
-    let mut slice_b = MemoryBudget::tracked();
-    let h3 = high.slice_in_budget(0, 3, &mut slice_b).unwrap();
-    let l3 = low.slice_in_budget(0, 3, &mut slice_b).unwrap();
-    let c3 = close.slice_in_budget(0, 3, &mut slice_b).unwrap();
-    let cap3 = codec.capture(&[&h3, &l3, &c3], 0, 0..3, &mut sink).expect("capture 3");
+    let h3 = high.slice_funded(0, 3, 0, &mut res).unwrap();
+    let l3 = low.slice_funded(0, 3, 0, &mut res).unwrap();
+    let c3 = close.slice_funded(0, 3, 0, &mut res).unwrap();
+    let cap3 = codec.capture(&[&h3, &l3, &c3], 0, 0..3, &mut res).expect("capture 3");
     let mut words3 = vec![0.0; cap3.word_len()];
     codec.write_words(&cap3, &mut words3).expect("write 3");
 
-    let mut budget = MemoryBudget::tracked();
-    assert!(restore_with_budget(&codec, &words3, &mut budget).is_ok());
+    let budget = MemoryBudget::tracked();
+    assert!(restore_with_budget(&codec, &words3, &budget).is_ok());
 
     let mut next = vec![0.0_f64; words3.len()];
-    let mut state3 = codec.restore(&words3, &mut sink).expect("restore lowered atr");
+    let mut state3 = codec.restore(&words3, &mut res).expect("restore lowered atr");
     let StepOutcome::Value(Some(val)) = codec
-        .advance_row(&mut state3, 3, &[Some(f64::MAX), Some(-f64::MAX), Some(0.0)], Clock::Observations, &mut sink)
+        .advance_row(&mut state3, 3, &[Some(f64::MAX), Some(-f64::MAX), Some(0.0)], Clock::Observations, &mut res)
         .expect("advance lowered atr")
     else { panic!("expected infinity from lowered ATR"); };
     codec.write_words(&state3, &mut next).expect("write lowered atr");
     assert_eq!(val, f64::INFINITY);
 
-    let cap4 = codec.capture(&[&high, &low, &close], 0, 0..4, &mut sink).expect("capture 4");
+    let cap4 = codec.capture(&[&high, &low, &close], 0, 0..4, &mut res).expect("capture 4");
     let mut words4 = vec![0.0; cap4.word_len()];
     codec.write_words(&cap4, &mut words4).expect("write 4");
     assert_eq!(
         next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         words4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
     );
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -729,9 +694,8 @@ fn raw_scalar_resumes_decline_unaligned_inputs_before_writing() {
     use volas_compute::Clock;
 
     let options = IndicatorOptions::default();
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     for (name, kernel, wrong_vals) in [
         ("pvt", IndicatorKernel::CumulativeVolume(CumulativeVolume::Pvt), vec![Some(3.0)]),
         ("nvi", IndicatorKernel::CumulativeVolume(CumulativeVolume::Nvi), vec![Some(3.0)]),
@@ -739,23 +703,22 @@ fn raw_scalar_resumes_decline_unaligned_inputs_before_writing() {
         ("asi", IndicatorKernel::AccumulativeSwing { limit: 2.0 }, vec![Some(3.0), Some(4.0)]),
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
-        let start = codec.start(0, &mut sink).expect(name);
+        let start = codec.start(0, &mut res).expect(name);
         let mut words = vec![0.0; start.word_len()];
         codec.write_words(&start, &mut words).expect(name);
         let mut next = vec![42.0; words.len()];
-        let res = codec.restore(&words, &mut sink).and_then(|mut s| {
-            let out = codec.advance_row(&mut s, 1, &wrong_vals, Clock::Observations, &mut sink)?;
+        let step_res = codec.restore(&words, &mut res).and_then(|mut s| {
+            let out = codec.advance_row(&mut s, 1, &wrong_vals, Clock::Observations, &mut res)?;
             codec.write_words(&s, &mut next)?;
             Ok(out)
         });
         assert!(
-            res.is_err(),
+            step_res.is_err(),
             "{name}: wrong input arity accepted"
         );
         assert!(next.iter().all(|&x| x == 42.0), "{name}: candidate mutated");
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }
 
 #[test]
@@ -763,19 +726,18 @@ fn stochrsi_declines_an_invalid_carried_rsi_with_an_empty_tail() {
     use volas_compute::metadata::MaStage;
 
     let close = Column::f64(vec![1.0, 2.0, 1.0, 2.0]);
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("resume state sweep");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut res = ws_budget.try_reserve(0, "resume state sweep").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Stochastic { period: 2, stages: [MaStage::new(1, 0), None], rsi_period: Some(2) },
         IndicatorOptions::default(),
     ).expect("stochrsi");
-    let cap = codec.capture(&[&close], 0, 0..close.len(), &mut sink).expect("capture");
+    let cap = codec.capture(&[&close], 0, 0..close.len(), &mut res).expect("capture");
     let mut words = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut words).expect("write");
 
-    let mut budget = MemoryBudget::tracked();
-    assert!(restore_with_budget(&codec, &words, &mut budget).is_ok());
+    let budget = MemoryBudget::tracked();
+    assert!(restore_with_budget(&codec, &words, &budget).is_ok());
 
     // Setting a carried RSI value to 101.0 (outside 0..=100) must fail restore.
     let mut rejected = false;
@@ -783,13 +745,12 @@ fn stochrsi_declines_an_invalid_carried_rsi_with_an_empty_tail() {
         if words[idx].is_finite() && (0.0..=100.0).contains(&words[idx]) {
             let mut trial = words.clone();
             trial[idx] = 101.0;
-            if restore_with_budget(&codec, &trial, &mut budget).is_err() {
+            if restore_with_budget(&codec, &trial, &budget).is_err() {
                 rejected = true;
                 break;
             }
         }
     }
     assert!(rejected, "expected out-of-range carried RSI (101.0) to be rejected");
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
 }

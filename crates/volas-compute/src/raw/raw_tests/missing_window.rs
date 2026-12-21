@@ -81,12 +81,15 @@ fn a_future_missing_value_never_changes_an_earlier_extremum() {
             let b = if is_min { rmin(&later, 3) } else { rmax(&later, 3) };
             assert_eq!(bits(&a), bits(&b[..3]), "{x:?}");
         }
-        let mut _ws_budget = volas_core::MemoryBudget::tracked();
-        let mut _ws_scope = _ws_budget.scope();
-        let mut ws = _ws_scope.sink("indicator codec test");
+        let ws_budget = volas_core::test_support::ar7_tracked_budget();
+        let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
         let (hh, ll) = kernels::rolling_max_min_in(&later, &later, 3, &mut ws, 0).unwrap();
         assert_eq!(bits(&hh[..3]), bits(&rmax(&x, 3)));
         assert_eq!(bits(&ll[..3]), bits(&rmin(&x, 3)));
+        crate::buf::drop_vec(hh, &mut ws);
+        crate::buf::drop_vec(ll, &mut ws);
+        drop(ws);
+        volas_core::test_support::assert_ar7_reclaimed(&ws_budget, 0);
     }
     // a zero extremum is +0, whichever signed zero the window holds
     assert_eq!(rmin(&[1.0, -0.0, -0.0], 3)[2].to_bits(), 0.0f64.to_bits());

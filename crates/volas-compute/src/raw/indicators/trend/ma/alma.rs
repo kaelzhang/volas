@@ -1,3 +1,4 @@
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_numeric::exact::Csum;
 use crate::missing;
 use volas_numeric::wide::Wide;
@@ -5,17 +6,17 @@ use volas_numeric::wide::Wide;
 /// Fallible workspace-admitted version of [`alma`].
 pub(crate) fn alma_in(
     close: &[f64], period: usize, offset: f64, sigma: f64,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "alma")?;
     if period == 0 || period > n {
         return Ok(out);
     }
     let m = offset * (period - 1) as f64;
     let s = period as f64 / sigma;
     let width = 2.0 * s * s;
-    let (mut w, _w_owner) = crate::buf::alloc_filled_vec(workspace, period, 0.0)?;
+    let mut w = crate::buf::alloc_filled(res, period, 0.0, "alma weights")?;
     let mut norm = Csum::default();
     for (i, wi) in w.iter_mut().enumerate() {
         let d = i as f64 - m;
@@ -39,7 +40,7 @@ pub(crate) fn alma_in(
     let smallest = w.iter().copied().fold(f64::INFINITY, f64::min);
     if smallest < f64::MIN_POSITIVE || (raw_underflow && !shifted) {
         let nearest = nearest_distance(m, period);
-        let (mut weights, _weights_owner) = workspace.vec(period)?.into_parts();
+        let mut weights = try_alloc_exact_vec::<Wide>(period, res, "alma wide weights")?;
         weights.extend(w.iter().enumerate().map(|(i, &weight)| {
             let d = i as f64 - m;
             let log = if shifted { relative_log_weight(d.abs(), nearest, s) } else { -(d * d) / width };
@@ -60,16 +61,21 @@ pub(crate) fn alma_in(
         for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
             *value = weighted_window(prices, weights.iter().copied());
         }
+        crate::buf::drop_vec(weights, res);
+        crate::buf::drop_vec(w, res);
         return Ok(out);
     }
     let floor = f64::MIN_POSITIVE / smallest;
     if close.iter().any(|x| x.abs() < floor && *x != 0.0) {
-        return Ok(tiny_prices(out, close, &w, floor));
+        let result = tiny_prices(out, close, &w, floor);
+        crate::buf::drop_vec(w, res);
+        return Ok(result);
     }
     for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
         let plain = dot(prices, &w);
         *value = if plain.is_finite() { plain } else { alma_wide(prices, &w) };
     }
+    crate::buf::drop_vec(w, res);
     Ok(out)
 }
 

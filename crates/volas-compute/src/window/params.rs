@@ -158,5 +158,5 @@ pub fn validate_rank(method: RankMethod) -> Result<()> {
 
 pub(super) fn padded_len(rows: usize, forward: usize) -> Result<usize> {
     rows.checked_add(forward)
-        .ok_or_else(|| volas_core::materialization::capacity_overflow("centered window"))
+        .ok_or_else(|| volas_core::budget::capacity_overflow("centered window"))
 }

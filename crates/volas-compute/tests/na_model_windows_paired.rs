@@ -1,6 +1,7 @@
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Reduction, ReductionOptions};
 use volas_compute::{Clock, IndicatorOptions};
 
 fn budget_with(bytes: u128) -> MemoryBudget {
@@ -9,9 +10,8 @@ fn budget_with(bytes: u128) -> MemoryBudget {
 
 #[test]
 fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() {
-    let mut ws_budget = budget_with(1 << 22);
-    let mut ws_scope = ws_budget.scope();
-    let mut workspace = ws_scope.sink("indicator test workspace");
+    let ws_budget = budget_with(1 << 22);
+    let mut workspace = ws_budget.try_reserve(0, "indicator test workspace").unwrap();
     let mut budget = MemoryBudget::tracked();
     let options = IndicatorOptions::default();
 
@@ -131,14 +131,15 @@ fn window_reduction_corr_and_cov_match_batch_for_small_and_cross_scale_inputs() 
         assert_eq!(col.get_f64(3).to_bits(), batch_orth.get_f64(3).to_bits());
     }
     drop(workspace);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }
 
 
 mod technical_indicator_participation {
     use volas_compute::indicators::{self, IchimokuLine};
     use volas_compute::kernels;
-    use volas_core::{Column, MemoryBudget, NanPolicy, Validity, VolasError};
+    use volas_core::budget::MemoryBudget;
+    use volas_core::{Column, NanPolicy, Validity, VolasError};
     use volas_compute::{Clock, IndicatorOptions};
 
     fn budget() -> MemoryBudget {
@@ -387,11 +388,10 @@ mod technical_indicator_participation {
 #[test]
 fn native_increase_compares_mixed_scalars_exactly_in_owned_and_word_states() {
     use volas_compute::{Clock, IndicatorCodec, IndicatorKernel, IndicatorOptions};
-    use volas_core::MemoryBudget;
+    use volas_core::budget::MemoryBudget;
 
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut workspace = ws_scope.sink("native increase");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut workspace = ws_budget.try_reserve(0, "native increase").unwrap();
     for window_clock in [Clock::Positions, Clock::Observations] {
         let codec = IndicatorCodec::new(
             IndicatorKernel::Increase { repeat: 1, direction: -1 },
@@ -429,5 +429,5 @@ fn native_increase_compares_mixed_scalars_exactly_in_owned_and_word_states() {
         }
     }
     drop(workspace);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }

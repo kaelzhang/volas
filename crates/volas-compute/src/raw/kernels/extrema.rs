@@ -2,6 +2,7 @@
 //! track-and-rescan tracker, and flat-run tracking).
 
 use crate::missing;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 
 /// An extremum's zero is `+0`. Two equal values with different bits are only `+0` and
 /// `−0`, and which of them a path keeps depends on the path (the van Herk sweep, the fused
@@ -80,14 +81,14 @@ fn van_herk_in(
     out: &mut [f64],
     reduce: impl Fn(f64, f64) -> f64,
     ident: f64,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     _live: u128,
 ) -> volas_core::Result<()> {
     let n = src.len();
     if period == 0 || period > n {
         return Ok(());
     }
-    let (mut suffix, _suffix_owner) = workspace.vec(period)?.into_parts();
+    let mut suffix = try_alloc_exact_vec::<f64>(period, res, "van herk suffix")?;
     suffix.resize(period, ident);
     let mut previous = &src[..period];
     let first = previous.iter().copied().fold(ident, &reduce);
@@ -111,6 +112,7 @@ fn van_herk_in(
         }
         previous = block;
     }
+    crate::buf::drop_vec(suffix, res);
     Ok(())
 }
 
@@ -125,21 +127,22 @@ pub(crate) fn rolling_max_min_in(
     high: &[f64],
     low: &[f64],
     period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     _live: u128,
 ) -> volas_core::Result<(Vec<f64>, Vec<f64>)> {
     let n = high.len();
     if n != low.len() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let (mut hh, _hh_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
-    let (mut ll, _ll_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut hh = crate::buf::alloc_filled(res, n, f64::NAN, "rolling max")?;
+    let mut ll = crate::buf::alloc_filled(res, n, f64::NAN, "rolling min")?;
     if period == 0 || period > n {
         return Ok((hh, ll));
     }
-    let (mut suffix, _suffix_owner) = workspace.vec(period)?.into_parts();
+    let mut suffix = try_alloc_exact_vec::<(f64, f64)>(period, res, "van herk suffix")?;
     suffix.resize(period, (f64::NEG_INFINITY, f64::INFINITY));
     rolling_max_min_into(high, low, period, &mut hh, &mut ll, &mut suffix);
+    crate::buf::drop_vec(suffix, res);
     Ok((hh, ll))
 }
 
@@ -216,36 +219,36 @@ fn rolling_extremum_in(
     period: usize,
     reduce: impl Fn(f64, f64) -> f64,
     ident: f64,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let (mut result, _result_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut result = crate::buf::alloc_filled(res, n, f64::NAN, "rolling extremum")?;
     if period == 0 || period > n {
         return Ok(result);
     }
     let src = data;
     let dst = &mut result;
-    van_herk_in(src, period, dst, reduce, ident, workspace, 0)?;
+    van_herk_in(src, period, dst, reduce, ident, res, 0)?;
     missing::blank_windows(dst, src, period);
     Ok(result)
 }
 
-/// Rolling minimum over `period` admitted under `workspace`.
+/// Rolling minimum over `period` admitted under `res`.
 pub(crate) fn rolling_min_in(
     data: &[f64],
     period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    rolling_extremum_in(data, period, f64::min, f64::INFINITY, workspace)
+    rolling_extremum_in(data, period, f64::min, f64::INFINITY, res)
 }
 
-/// Rolling maximum over `period` admitted under `workspace`.
+/// Rolling maximum over `period` admitted under `res`.
 pub(crate) fn rolling_max_in(
     data: &[f64],
     period: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    rolling_extremum_in(data, period, f64::max, f64::NEG_INFINITY, workspace)
+    rolling_extremum_in(data, period, f64::max, f64::NEG_INFINITY, res)
 }
 
 /// Length of the trailing run of equal finite values, capped at the window.

@@ -17,7 +17,7 @@ pub(super) trait Price:
     #[allow(clippy::too_many_arguments)]
     fn range_mean(
         range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], origin: usize,
-        mem: &mut CandleMem<'_, '_, '_>,
+        mem: &mut CandleMem<'_>,
     ) -> volas_core::Result<Vec<Self>>;
     fn candle_mean(setting: Setting, bars: [&[Self]; 4], i: usize) -> Self;
 }
@@ -61,7 +61,7 @@ impl Price for f64 {
     #[allow(clippy::too_many_arguments)]
     fn range_mean(
         range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], _: usize,
-        mem: &mut CandleMem<'_, '_, '_>,
+        mem: &mut CandleMem<'_>,
     ) -> volas_core::Result<Vec<Self>> {
         super::range_mean(range, p, o, h, l, c, mem)
     }
@@ -84,7 +84,7 @@ impl Price for Wide {
     #[allow(clippy::too_many_arguments)]
     fn range_mean(
         range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], _: usize,
-        mem: &mut CandleMem<'_, '_, '_>,
+        mem: &mut CandleMem<'_>,
     ) -> volas_core::Result<Vec<Self>> {
         let r = |i| range_at(range, o, h, l, c, i);
         let mut mean = mem.alloc::<Self>(c.len())?;
@@ -94,10 +94,10 @@ impl Price for Wide {
         }
         let warm = (p - 1).min(c.len());
         mean.resize(warm, Self::NAN);
-        let spill = mem.sink.admit_wide_spill()?;
+        let spill = crate::buf::dynamic_spill(mem.res, "candle range mean")?;
         for i in warm..c.len() {
             mean.push(try_wide_mean_in((i + 1 - p..=i).map(r), p, &spill)
-                .map_err(|_| mem.sink.over_budget_for_spill("candle range mean"))?);
+                .map_err(|_| mem.res.spill_refusal_error("candle range mean"))?);
         }
         Ok(mean)
     }

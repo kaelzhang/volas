@@ -747,9 +747,9 @@ impl FiniteComposition {
         &self,
         rows: usize,
         at: impl Fn(usize, usize) -> Option<f64>,
-        workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+        res: &mut volas_core::budget::MemoryReservation,
     ) -> volas_core::Result<Vec<f64>> {
-        let (mut values, _values_owner) = crate::buf::alloc_filled_vec(workspace, rows, f64::NAN)?;
+        let mut values = crate::buf::alloc_filled(res, rows, f64::NAN, "finite composition")?;
         let mut state = Checkpoint::empty();
         let mut second = self.base.as_ref().map(|_| Checkpoint::empty());
         for (row, out) in values.iter_mut().enumerate() {

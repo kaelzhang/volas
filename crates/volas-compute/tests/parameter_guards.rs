@@ -3,7 +3,8 @@
 //! `src/raw/indicators/parameter_guards_tests.rs`.
 
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
-use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, NanPolicy, RankMethod, ReductionOptions, VolasError};
 use volas_numeric::QuantileMethod;
 use volas_compute::Clock;
 
@@ -324,7 +325,8 @@ fn errors_are_typed_and_display_the_public_contract() {
         let typed: &dyn std::error::Error = &err;
         assert!(!typed.to_string().is_empty());
     }
-    let error = Column::na_of_in_budget(volas_core::DType::F64, usize::MAX, &mut budget).unwrap_err();
+    let mut res = budget.try_reserve(0, "na_of overflow test").unwrap();
+    let error = Column::na_of_funded(volas_core::DType::F64, usize::MAX, &mut res).unwrap_err();
     let VolasError::Overflow(ref message) = error else {
         panic!("expected VolasError::Overflow, got {error:?}");
     };

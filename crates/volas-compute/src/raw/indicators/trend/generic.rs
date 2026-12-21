@@ -147,15 +147,15 @@ impl RecursiveKind {
     pub(super) fn compute_in(
         self,
         data: &[f64],
-        period: usize, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+        period: usize, res: &mut volas_core::budget::MemoryReservation,
     ) -> volas_core::Result<Vec<f64>> {
         match self {
-            Self::Ema => super::ema_pass(data, period, workspace),
-            Self::Dema => super::dema_pass(data, period, workspace),
-            Self::Tema => super::tema_pass(data, period, workspace),
-            Self::Kama => super::kama_pass(data, period, workspace),
-            Self::Mama => crate::raw::indicators::mama_pass(data, 0.5, 0.05, false, workspace),
-            Self::T3 => super::t3_pass(data, period, 0.7, workspace),
+            Self::Ema => super::ema_pass(data, period, res),
+            Self::Dema => super::dema_pass(data, period, res),
+            Self::Tema => super::tema_pass(data, period, res),
+            Self::Kama => super::kama_pass(data, period, res),
+            Self::Mama => crate::raw::indicators::mama_pass(data, 0.5, 0.05, false, res),
+            Self::T3 => super::t3_pass(data, period, 0.7, res),
         }
     }
 }
@@ -239,9 +239,8 @@ mod tests {
         use crate::raw::indicators::MaStage;
         assert!(MaStage::new(1, 6).is_some() && MaStage::new(2, 6).is_some());
         // Recursive and finite stages publish the same continuation representation.
-        let mut _ws_budget = volas_core::MemoryBudget::tracked();
-        let mut _ws_scope = _ws_budget.scope();
-        let mut ws = _ws_scope.sink("indicator codec test");
+        let _ws_budget = volas_core::budget::MemoryBudget::tracked();
+        let mut ws = _ws_budget.try_reserve(0, "indicator codec test").unwrap();
         assert!(MaStage::new(2, 6).unwrap().pass(&[3.0, 1.5, 4.25], &mut ws).unwrap().is_some());
         assert!(MaStage::new(0, 1).is_none());
         let x = [3.0, 1.5, 4.25];

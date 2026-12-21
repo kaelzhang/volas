@@ -63,16 +63,16 @@ pub(crate) const MAMA_LOOKBACK: usize = LB_PERIOD;
 use crate::raw::smoothing::Weighted;
 use volas_numeric::scale::{ScalePower, ScaledState};
 
-/// MAMA batch values admitted under `workspace`.
+/// MAMA batch values admitted under `res`.
 pub fn mama_pass(
     price: &[f64],
     fast_limit: f64,
     slow_limit: f64,
     want_fama: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     let n = price.len();
-    let (values, _values_owner) = workspace.vec(n)?.into_parts();
+    let values = volas_core::budget::try_alloc_exact_vec::<f64>(n, res, "mama")?;
     let mut out = crate::buf::OutBuf::from_reserved(values, n, LB_PERIOD);
     if n <= PERIOD_START {
         // SAFETY: `n <= LB_PERIOD`, so `warm == n` and all slots are initialized.

@@ -3,7 +3,9 @@
 use volas_compute::indicators;
 use volas_compute::kernels;
 use volas_compute::window::{self, WindowMetric, WindowRequest};
-use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions, Validity, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::ar7_capped_budget_with_quantum;
+use volas_core::{Column, NanPolicy, RankMethod, ReductionOptions, Validity, VolasError};
 use volas_compute::IndicatorOptions;
 
 #[test]
@@ -53,10 +55,11 @@ fn sliding_reduction_variance_recovery_respects_tight_budget() {
         metric: WindowMetric::Var(1),
         options: ReductionOptions::default(),
     };
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(256);
+    let mut tight = ar7_capped_budget_with_quantum(256, 64);
     let err = request.run(&col, None, &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 }
 
 #[test]
@@ -71,40 +74,45 @@ fn accbands_ttm_squeeze_kst_dpo_respect_tight_budget_without_panic() {
     let cl = Column::f64(extreme_cl);
     let opts = IndicatorOptions::default();
 
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
+    let mut tight = ar7_capped_budget_with_quantum(512, 64);
     assert!(matches!(
         indicators::accbands_upper(&hi, &lo, 10, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
+    let mut tight = ar7_capped_budget_with_quantum(512, 64);
     assert!(matches!(
         indicators::ttm_squeeze_momentum(&hi, &lo, &cl, 10, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
+    let mut tight = ar7_capped_budget_with_quantum(512, 64);
     assert!(matches!(
         indicators::ttm_squeeze_on(&hi, &lo, &cl, 10, 1.0, 1.0, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(512);
+    let mut tight = ar7_capped_budget_with_quantum(448, 64);
     assert!(matches!(
         indicators::kst(&cl, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(256);
+    let mut tight = ar7_capped_budget_with_quantum(256, 64);
     assert!(matches!(
         indicators::dpo(&cl, 10, 0, opts, &mut tight),
         Err(VolasError::Memory(_)),
     ));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 }
 
 #[test]

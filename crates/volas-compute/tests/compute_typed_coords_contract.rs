@@ -8,7 +8,12 @@ use volas_compute::{
     IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorOptions, ObsCount, RowSpan,
     WindowSpan,
 };
-use volas_core::{Column, MemoryBudget, PhysicalRow, ReductionOptions, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{
+    ar7_capped_budget, ar7_capped_budget_with_quantum, assert_ar7_cap_bounded,
+    assert_ar7_reclaimed,
+};
+use volas_core::{Column, PhysicalRow, ReductionOptions, VolasError};
 
 #[test]
 fn window_span_fixed_and_expanding_with_obs_count_semantics() {
@@ -68,7 +73,7 @@ fn presence_nunique_refuses_under_tiny_budget_with_zero_committed_bytes() {
     };
 
     // Tiny budget cannot fund the HashMap + output buffer; must fail cleanly with zero leak.
-    let (tiny_h, mut tiny) = volas_core::test_support::capped_budget(64);
+    let mut tiny = ar7_capped_budget_with_quantum(64, 64);
     let err = request
         .run(&data, None, &mut tiny)
         .expect_err("presence nunique must refuse under a 64-byte cap");
@@ -76,16 +81,18 @@ fn presence_nunique_refuses_under_tiny_budget_with_zero_committed_bytes() {
         matches!(err, VolasError::Memory(_)),
         "expected Memory error, got {err:?}"
     );
-    assert_eq!(tiny_h.report().committed_bytes, 0);
+    assert_eq!(tiny.report().reserved_bytes, 0);
+    assert!(tiny.report().refusal_count >= 1);
 
-    // Sufficient budget succeeds and releases all committed bytes once the output drops.
-    let (ample_h, mut ample) = volas_core::test_support::capped_budget(1 << 20);
+    // Sufficient budget succeeds and releases all reserved bytes once the output drops.
+    let mut ample = ar7_capped_budget(1 << 20);
     {
         let out = request.run(&data, None, &mut ample).unwrap();
         assert_eq!(out.len(), 256);
         assert_eq!(out.get_f64(31), 32.0);
     }
-    assert_eq!(ample_h.report().committed_bytes, 0);
+    assert_ar7_cap_bounded(&ample);
+    assert_ar7_reclaimed(&ample, 1);
 }
 
 #[test]
@@ -108,8 +115,7 @@ fn mfi_batch_and_incremental_step_are_bit_identical() {
     let mut budget = MemoryBudget::tracked();
     let batch = codec.column(&cols, origin, &mut budget).unwrap();
 
-    let mut scope = budget.scope();
-    let mut ws = scope.sink("mfi incremental contract");
+    let mut ws = budget.try_reserve(0, "mfi incremental contract").unwrap();
     let mut state = codec.start(origin.0, &mut ws).unwrap();
     let input = IndicatorInput {
         columns: &cols,
@@ -133,6 +139,8 @@ fn mfi_batch_and_incremental_step_are_bit_identical() {
             }
         }
     }
+    drop(state);
     drop(ws);
-    scope.commit();
+    drop(batch);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }

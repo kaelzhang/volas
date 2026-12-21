@@ -4,10 +4,10 @@ use std::ptr;
 
 mod support;
 
-use support::{capped_budget, tracked_budget};
+use support::{ar7_capped_budget_with_quantum, assert_ar7_cap_bounded};
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
-use volas_core::materialization::{AllocLayout, VecLayout};
-use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DType, DataFrame, NanPolicy, ReductionOptions, VolasError};
 use volas_numeric::wide::{Wide, WideExpansion};
 
 thread_local! {
@@ -129,16 +129,23 @@ fn check_values(actual: &Column, expected: &[f64]) {
 fn check_exact_cap(request: WindowRequest, x: &Column, y: Option<&Column>) -> (Column, u128, u128) {
     let plan = request.planned_bytes(x, y);
     let cap = u64::try_from(plan).unwrap();
-    let (short_h, mut short) = capped_budget(cap - 1);
+    let mut short = ar7_capped_budget_with_quantum(cap - 1, 1);
     assert!(matches!(
         request.run(x, y, &mut short),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(short_h.committed(), 0);
+    assert_eq!(short.report().reserved_bytes, 0);
+    assert!(short.report().refusal_count >= 1);
 
-    let mut exact = MemoryBudget::with_cap(cap);
+    let mut exact = ar7_capped_budget_with_quantum(cap, 1);
     let (output, measured) = measure(|| request.run(x, y, &mut exact));
-    assert!(measured <= plan, "measured {measured}, planned {plan}");
+    assert_ar7_cap_bounded(&exact);
+    // M20 (AR7 §2.2): Buffer/Bitmap control blocks are excluded from `plan`.
+    const M20_CONTROL_BLOCKS: u128 = 256;
+    assert!(
+        measured <= plan + M20_CONTROL_BLOCKS,
+        "measured {measured}, planned {plan} (+ {M20_CONTROL_BLOCKS} M20 control blocks)"
+    );
     (output.unwrap(), plan, measured)
 }
 
@@ -178,7 +185,7 @@ fn spill_refusal_returns_without_unwinding() {
 
 extern "C" fn check_spill_refusal_in_child() {
     let inline = WideExpansion::INLINE_WORDS;
-    let bytes = VecLayout::<Wide>::new(2 * inline).exact_bytes().unwrap();
+    let bytes = (2 * inline * size_of::<Wide>()) as u128;
 
     let tiny = volas_numeric::SpillBudget::new(bytes - 1);
     let ample = volas_numeric::SpillBudget::new(bytes);
@@ -232,15 +239,10 @@ extern "C" fn check_spill_refusal_in_child() {
         metric: WindowMetric::Sum,
         options: window_options(),
     };
-    let (cap_h, mut cap) = tracked_budget();
-    let _resident = {
-        let mut scope = cap.scope();
-        let held = scope.sink("resident data").vec::<u8>(8).unwrap();
-        scope.commit();
-        held
-    };
-    let expected_resident = VecLayout::<u8>::new(8).exact_bytes().unwrap();
-    assert_eq!(cap_h.committed(), expected_resident);
+    let mut cap = MemoryBudget::tracked_with_quantum(1);
+    let _resident = cap.try_reserve(8, "resident data").unwrap();
+    let expected_resident = 8u64;
+    assert_eq!(cap.report().reserved_bytes, expected_resident);
     REFUSE_WIDE_SPILL.with(|refuse| refuse.set(true));
     let failure = request.run_frame(&frame, &mut cap);
     assert!(
@@ -249,7 +251,7 @@ extern "C" fn check_spill_refusal_in_child() {
     );
     assert!(matches!(failure, Err(VolasError::Memory(message))
         if message.message.contains("window expansion scratch") && message.message.contains("exceed")));
-    assert_eq!(cap_h.committed(), expected_resident);
+    assert_eq!(cap.report().reserved_bytes, expected_resident);
     check_values(&frame.columns()[0], &values);
 }
 
@@ -387,10 +389,11 @@ fn full_span_growth_fits_its_admitted_layout() {
         };
         let output_floor = (source.len() * size_of::<f64>()) as u64;
         let attempt = |cap| {
-            let (handle, mut budget) = capped_budget(cap);
+            let mut budget = ar7_capped_budget_with_quantum(cap, 1);
             let (output, measured) = measure(|| request.run(&source, right, &mut budget));
+            assert_ar7_cap_bounded(&budget);
             if output.is_err() {
-                assert_eq!(handle.committed(), 0);
+                assert_eq!(budget.report().reserved_bytes, 0);
             }
             (output, measured)
         };
@@ -487,40 +490,31 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
     };
     let resident_len = 127usize;
     let quote = request.planned_bytes(&input, None);
-    let (probe_h, mut probe) = tracked_budget();
+    let mut probe = MemoryBudget::tracked_with_quantum(1);
     let resident = {
-        let mut scope = probe.scope();
-        let _held = scope.sink("resident input").vec::<u8>(resident_len).unwrap();
-        scope.commit();
-        let r = probe_h.committed();
+        let _held = probe.try_reserve(resident_len as u128, "resident input").unwrap();
+        let r = probe.report().reserved_bytes;
         let _ = request.run(&input, None, &mut probe).unwrap();
         r
     };
-    let peak = u64::try_from(probe_h.report().peak_committed_bytes).unwrap();
+    let peak = probe.report().peak_reserved_bytes;
     let attempt = |cap| {
-        let (handle, mut budget) = capped_budget(cap);
-        let _held = {
-            let mut scope = budget.scope();
-            let held = scope.sink("resident input").vec::<u8>(resident_len)?;
-            scope.commit();
-            held
-        };
+        let mut budget = ar7_capped_budget_with_quantum(cap, 1);
+        let _held = budget.try_reserve(resident_len as u128, "resident input")?;
         let result = request.run(&input, None, &mut budget);
         if result.is_err() {
-            assert_eq!(handle.committed(), resident);
+            assert_eq!(budget.report().reserved_bytes, resident);
         }
         result
     };
     assert!(matches!(
-        attempt((quote + resident - 1) as u64),
+        attempt((quote + u128::from(resident) - 1) as u64),
         Err(VolasError::Memory(_))
     ));
     // 33 distinct finite values => 64-leaf tree; 5 extended ancestor nodes on the -2^1000 path
     // plus 1 replacement box live simultaneously during Total::join.
-    let recovery_spill = VecLayout::<volas_numeric::wide::WideExpansion<'_>>::new(6)
-        .exact_bytes()
-        .unwrap();
-    assert_eq!(peak, (quote + resident + recovery_spill) as u64);
+    let recovery_spill = (6 * size_of::<volas_numeric::wide::WideExpansion<'_>>()) as u128;
+    assert_eq!(u128::from(peak), quote + u128::from(resident) + recovery_spill);
     assert!(matches!(attempt(peak - 1), Err(VolasError::Memory(_))));
     let expected = request
         .run(&input, None, &mut MemoryBudget::tracked())
@@ -557,7 +551,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
         let mut right = others;
         left.resize(rows + forward, f64::NAN);
         right.resize(rows + forward, f64::NAN);
-        let padded = VecLayout::<f64>::new(rows + forward).exact_bytes().unwrap();
+        let padded = ((rows + forward) * size_of::<f64>()) as u128;
         for metric in [WindowMetric::Corr, WindowMetric::Cov(1)] {
             let request = WindowRequest::Trailing {
                 span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)),
@@ -595,7 +589,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
                 "measured {measured}, planned {plan}"
             );
             assert!(
-                measured >= 2 * padded + VecLayout::<f64>::new(rows).exact_bytes().unwrap(),
+                measured >= 2 * padded + (rows * size_of::<f64>()) as u128,
                 "measured {measured}, padded {padded}, rows {rows}"
             );
             check_values(&both, &payload(&expected(&right))[forward..]);
@@ -634,7 +628,7 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
             };
             let (_, narrow_plan, narrow_measured) = check_exact_cap(uncentered, &x, Some(&y));
             let (_, wide_plan, wide_measured) = check_exact_cap(uncentered, &widened, Some(&y));
-            let widening = VecLayout::<f64>::new(rows).exact_bytes().unwrap();
+            let widening = (rows * size_of::<f64>()) as u128;
             assert_eq!(narrow_plan - wide_plan, widening);
             assert!(
                 narrow_measured.abs_diff(wide_measured + widening) <= 512,
@@ -655,12 +649,13 @@ fn named_window_operations_refuse_through_the_compute_request() {
             metric,
             options: window_options(),
         };
-        let (budget_h, mut budget) = capped_budget(0);
+        let mut budget = ar7_capped_budget_with_quantum(0, 1);
         let result = request.run(&source, None, &mut budget);
         assert!(
             matches!(result, Err(VolasError::Memory(message)) if message.message.contains("windowed column bytes"))
         );
-        assert_eq!(budget_h.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
+        assert!(budget.report().refusal_count >= 1);
     }
 }
 
@@ -670,7 +665,8 @@ mod least_squares_parameters {
     use volas_compute::metadata::LinregLine;
     use volas_compute::resume::StepOutcome;
     use volas_compute::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Column, MemoryBudget, VolasError};
+    use volas_core::budget::MemoryBudget;
+    use volas_core::{Column, VolasError};
     use volas_compute::IndicatorOptions;
 
     fn budget() -> MemoryBudget {
@@ -718,9 +714,8 @@ mod least_squares_parameters {
                 );
             }
         }
-        let mut ws_budget = MemoryBudget::with_cap(64 * 1024 * 1024);
-        let mut ws_scope = ws_budget.scope();
-        let mut ws = ws_scope.sink("indicator test");
+        let ws_budget = MemoryBudget::with_cap(64 * 1024 * 1024);
+        let mut ws = ws_budget.try_reserve(0, "indicator test").unwrap();
         for (line, (_, f)) in lines.into_iter().zip(batch_fns) {
             let batch = to_opt_f64(&f(&col, 2, 0, opts, &mut b).unwrap());
             let codec = IndicatorCodec::new(IndicatorKernel::LinearRegression { period: 2, line }, opts).unwrap();
@@ -735,7 +730,8 @@ mod least_squares_parameters {
 mod extent_and_operand_admission {
     use volas_compute::indicators::{self, CdpLine};
     use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
-    use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+    use volas_core::budget::MemoryBudget;
+    use volas_core::{Column, DataFrame, NanPolicy, ReductionOptions, VolasError};
     use volas_compute::{Clock, IndicatorOptions};
 
     fn budget() -> MemoryBudget {
@@ -778,13 +774,13 @@ mod extent_and_operand_admission {
                 };
                 let out = req.run(&col, None, &mut budget()).unwrap();
                 let peak = req.planned_bytes(&col, None) as u64;
-                let (exact_h, mut exact) = super::capped_budget(peak);
+                let mut exact = super::ar7_capped_budget_with_quantum(peak, 1);
                 let exact_out = req.run(&col, None, &mut exact).unwrap();
-                assert!(exact_h.report().peak_committed_bytes <= peak as u128);
+                assert!(exact.report().peak_reserved_bytes <= peak);
                 assert!(out.equals(&exact_out));
-                let (tight_h, mut tight) = super::capped_budget(peak - 1);
+                let mut tight = super::ar7_capped_budget_with_quantum(peak - 1, 1);
                 assert!(matches!(req.run(&col, None, &mut tight), Err(VolasError::Memory(_))));
-                assert_eq!(tight_h.committed(), 0);
+                assert_eq!(tight.report().reserved_bytes, 0);
             }
         }
     }
@@ -851,9 +847,9 @@ fn centered_extent_overflow_precedes_window_allocation() {
         options: ReductionOptions::default(),
     };
     let source = Column::f64(vec![1.0, 2.0, 3.0]);
-    let (cap_h, mut cap) = capped_budget(0);
+    let mut cap = ar7_capped_budget_with_quantum(0, 1);
     assert!(matches!(invalid.run(&source, None, &mut cap), Err(VolasError::Value(_))));
-    assert_eq!(cap_h.committed(), 0);
+    assert_eq!(cap.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -867,8 +863,9 @@ fn borrowed_kurtosis_uses_the_caller_sized_normalization_buffer() {
         options: ReductionOptions::default(),
     };
     let cap = request.planned_bytes(&source, None) as u64;
-    let mut budget = MemoryBudget::with_cap(cap);
+    let mut budget = ar7_capped_budget_with_quantum(cap, 1);
     let kurt = request.run(&source, None, &mut budget).unwrap();
+    assert_ar7_cap_bounded(&budget);
     assert!((0..3).all(|row| !kurt.is_valid(row)));
     assert!(kurt.is_valid(3));
     // At this scale the first three normalized observations approach zero.

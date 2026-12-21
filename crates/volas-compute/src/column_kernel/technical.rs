@@ -1,13 +1,15 @@
 //! Position and observation layouts share the same numeric window requests.
 
-use volas_core::{Column, MemoryBudget, ReductionOptions, Result, Validity, VolasError};
+use volas_core::budget::{try_alloc_exact_vec, FundedValidityBuilder, MemoryBudget};
+use volas_core::{Column, ReductionOptions, Result, Validity, VolasError};
 use crate::{Clock, IndicatorOptions};
 
+use crate::buf::{contiguous_input, dense_batch_output, f64_column_from_vec};
 use crate::coords::{ObsCount, RowSpan, WindowSpan};
-use crate::missing::{KernelClock, KernelRow};
+use crate::missing::{is_dense_within_band, KernelClock, KernelRow};
 use crate::window::{WindowMetric, WindowRequest};
 
-use super::{output, run_scoped};
+use super::{output, run_budgeted};
 
 #[allow(clippy::too_many_arguments)]
 fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
@@ -17,7 +19,7 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
     statistics: [(usize, WindowMetric); STATISTICS],
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
     project: impl Fn([Option<f64>; STATISTICS]) -> [Option<f64>; OUTPUTS],
 ) -> Result<[Column; OUTPUTS]> {
     crate::params::validate_period(span)?;
@@ -27,21 +29,21 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
         min_count: 0,
         nan_policy: options.nan_policy,
     };
-    run_scoped(
+    run_budgeted(
         &inputs,
         origin,
         KernelClock::Window { span },
         options,
         budget,
-        |rows, scope| {
+        |rows, res, budget| {
+            let role = "indicator column bytes";
             let count = rows.observed_before(len);
             let gather = options.window_clock == Clock::Observations && count != len;
             let joint_mask = INPUTS > 1 && !gather && count != len;
             let mut compact = inputs.map(Clone::clone);
             {
-                let mut sink = scope.sink("indicator column bytes");
                 let mask = if joint_mask {
-                    let mut valid = sink.validity(len)?;
+                    let mut valid = FundedValidityBuilder::new(len, res);
                     for row in 0..len {
                         valid.push(rows.row(row) != KernelRow::Gap)?;
                     }
@@ -53,29 +55,29 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                     for (column, input) in compact.iter_mut().zip(inputs) {
                         let capacity = if gather { count } else { len };
                         let values = if gather {
-                            let mut values = sink.vec(capacity)?;
+                            let mut values = try_alloc_exact_vec::<f64>(capacity, res, role)?;
                             match rows.observations() {
                                 crate::missing::ObservationRows::Dense(range) => {
                                     for row in range {
-                                        values.try_push(input.get_f64(row), &mut sink)?;
+                                        values.push(input.get_f64(row));
                                     }
                                 }
                                 crate::missing::ObservationRows::Selected(indices) => {
                                     for &row in indices {
-                                        values.try_push(input.get_f64(row), &mut sink)?;
+                                        values.push(input.get_f64(row));
                                     }
                                 }
                             }
                             values
                         } else {
-                            let mut values = sink.vec(capacity)?;
+                            let mut values = try_alloc_exact_vec::<f64>(capacity, res, role)?;
                             for row in 0..len {
                                 let val = if mask.is_valid(row) { input.get_f64(row) } else { 0.0 };
-                                values.try_push(val, &mut sink)?;
+                                values.push(val);
                             }
                             values
                         };
-                        *column = crate::buf::f64_column_from_admitted(values, mask.clone(), &mut sink)?;
+                        *column = f64_column_from_vec(values, mask.clone(), res, role)?;
                     }
                 }
             }
@@ -90,15 +92,14 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                 };
                 request.validate_operands(&compact[input], None, 0)?;
                 let plan = crate::window::WindowPlan::build(&request, &compact[input], None)?;
-                *slot = Some(plan.execute_in(scope)?);
+                *slot = Some(plan.execute_on(budget)?);
             }
             let results = results.map(|result| result.expect("each statistic ran"));
-            let mut sink = scope.sink("indicator column bytes");
             let mut outputs: [Option<Column>; OUTPUTS] = std::array::from_fn(|_| None);
             for (index, result) in outputs.iter_mut().enumerate() {
                 let mut observed = 0;
                 *result = Some(output(
-                    &mut sink,
+                    res,
                     len,
                     (0..len).map(|row| {
                         if rows.row(row) == KernelRow::Gap {
@@ -144,7 +145,7 @@ pub(crate) fn statistic(
     kind: WindowMetric,
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> Result<Column> {
     validate_origin(origin, data.len())?;
     let request = WindowRequest::Trailing {
@@ -158,7 +159,8 @@ pub(crate) fn statistic(
             nan_policy: options.nan_policy,
         },
     };
-    let result = request.run_with_options(data, None, origin, options, budget)?;
+    let mut b = budget.clone();
+    let result = request.run_with_options(data, None, origin, options, &mut b)?;
     if matches!(kind, WindowMetric::Min | WindowMetric::Max)
         && result.as_f64().is_some_and(|values| {
             values
@@ -167,7 +169,19 @@ pub(crate) fn statistic(
                 .any(|(row, &v)| result.is_valid(row) && v.to_bits() == (-0.0f64).to_bits())
         })
     {
-        return result.math_transform(crate::raw::kernels::canonical_zero, budget);
+        let role = "canonical zero values";
+        let mut res = budget.try_reserve(0, role)?;
+        let len = result.len();
+        let src = result.as_f64().expect("f64 statistic output");
+        let mut out = try_alloc_exact_vec::<f64>(len, &mut res, role)?;
+        for (row, &v) in src.iter().enumerate() {
+            out.push(if result.is_valid(row) {
+                crate::raw::kernels::canonical_zero(v)
+            } else {
+                0.0
+            });
+        }
+        return f64_column_from_vec(out, result.validity().clone(), &mut res, role);
     }
     Ok(result)
 }
@@ -179,7 +193,7 @@ pub(crate) fn two_statistics<const N: usize>(
     kinds: [WindowMetric; 2],
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> Result<(Column, Column)> {
     let [a, b] = trailing(
         inputs,
@@ -202,7 +216,7 @@ pub(crate) fn project_pair<const N: usize>(
     kinds: [WindowMetric; 2],
     origin: usize,
     options: IndicatorOptions,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
     combine: impl Fn(f64, f64) -> f64,
 ) -> Result<Column> {
     let [result] = trailing(
@@ -223,11 +237,8 @@ pub(crate) fn ppo_dense_column(
     ppo: crate::raw::indicators::RecursivePpo,
     data: &Column,
     origin: usize,
-    budget: &mut MemoryBudget,
+    budget: &MemoryBudget,
 ) -> Result<Option<Column>> {
-    use crate::buf::{admit_f64_vec, contiguous_input, dense_batch_output};
-    use crate::missing::is_dense_within_band;
-
     // Scaled KAMA extends the dense PPO pass to finite prices outside the plain band.
     let ([_, slow], _) = ppo.stages();
     if !slow.kind().is_kama() && !is_dense_within_band(data) {
@@ -243,11 +254,11 @@ pub(crate) fn ppo_dense_column(
         len,
         lookback,
         budget,
-        |sink| {
-            let prices = contiguous_input(data, sink)?;
-            let raw = ppo.pass(&prices, origin, fact.is_bounded(), sink)?;
-            drop(prices);
-            admit_f64_vec(raw, sink)
+        |res| {
+            let prices = contiguous_input(data, res)?;
+            let raw = ppo.pass(&prices, origin, fact.is_bounded(), res)?;
+            prices.drop_in(res);
+            Ok(raw)
         },
     )
     .map(Some)

@@ -10,7 +10,8 @@ use volas_compute::indicators as ind;
 use volas_compute::metadata::{DirectionalLine, FiniteComposition};
 use volas_compute::window;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, NanPolicy, ReductionOptions};
 use volas_compute::IndicatorOptions;
 
 thread_local! {
@@ -118,10 +119,6 @@ fn prices(n: usize) -> Vec<f64> {
     (0..n).map(|i| 100.0 + (i as f64 * 0.1).sin()).collect()
 }
 
-fn test_budget(bytes: u128) -> MemoryBudget {
-    u64::try_from(bytes).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap)
-}
-
 fn checksum(x: &[f64]) -> u64 {
     x.iter().fold(0xcbf29ce484222325, |h, x| {
         (h ^ x.to_bits()).wrapping_mul(0x100000001b3)
@@ -157,10 +154,8 @@ fn low_variance_has_no_per_window_heap_allocation() {
             let data = Column::f64(data);
             let mut budget = MemoryBudget::tracked();
             {
-                let mut scope = budget.scope();
-                let sink = scope.sink("warm");
-                drop(sink);
-                scope.commit();
+                let res = budget.try_reserve(0, "warm").unwrap();
+                drop(res);
             }
             let (_, count, _) = counted(|| {
                 window::var(&data, 20, 20, 1, options(), &mut budget).unwrap()
@@ -172,9 +167,8 @@ fn low_variance_has_no_per_window_heap_allocation() {
 
 #[test]
 fn directional_capture_allocates_only_the_terminal_state() {
-    let mut ws_budget = test_budget(1 << 16);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("kernel_costs");
+    let ws_budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 16, 4096);
+    let mut ws = ws_budget.try_reserve(0, "kernel_costs").unwrap();
     for n in [100, 10_000] {
         let c = Column::f64(prices(n));
         let h = Column::f64(c.as_f64().unwrap().iter().map(|x| x + 1.0).collect());
@@ -190,7 +184,7 @@ fn directional_capture_allocates_only_the_terminal_state() {
         }
     }
     drop(ws);
-    ws_scope.commit();
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -204,9 +198,8 @@ fn an_unseeded_signal_line_publishes_no_period_sized_terminal_state() {
         ind_opts(),
     )
     .unwrap();
-    let mut ws_budget = test_budget(1 << 16);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("kernel_costs");
+    let ws_budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 16, 4096);
+    let mut ws = ws_budget.try_reserve(0, "kernel_costs").unwrap();
     let (pass, _, bytes) = counted(|| {
         codec
             .prepare_capture(volas_compute::CaptureRequest {
@@ -223,7 +216,6 @@ fn an_unseeded_signal_line_publishes_no_period_sized_terminal_state() {
             .unwrap()
     });
     drop(ws);
-    ws_scope.commit();
     assert_eq!(pass.values.len(), 3);
     assert!((0..3).all(|row| !pass.values.is_valid(row)));
     assert!(bytes < 8192 * 8, "{bytes} bytes for three rows");
@@ -359,10 +351,8 @@ fn finite_moments_borrow_the_windows() {
     for kernel in [window::skew, window::kurt] {
         let mut budget = MemoryBudget::tracked();
         {
-            let mut scope = budget.scope();
-            let sink = scope.sink("warm");
-            drop(sink);
-            scope.commit();
+            let res = budget.try_reserve(0, "warm").unwrap();
+            drop(res);
         }
         let (_, count, bytes) = counted(|| {
             kernel(&c, 2000, 2000, options(), &mut budget)

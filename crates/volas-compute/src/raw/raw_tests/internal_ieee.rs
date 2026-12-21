@@ -225,9 +225,8 @@ fn generated_typical_price_infinity_is_a_flat_mfi_term() {
     let out = values(prod::mfi(&xc, &xc, &xc, &vc, 2, 0, opt, &mut budget()).unwrap());
     assert!(out[..2].iter().all(|x| x.is_nan()));
     assert!(out[2..].iter().all(|&x| x == 0.0));
-    let mut _ws_budget = volas_core::MemoryBudget::with_cap(1 << 16);
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("raw_tests");
+    let ws_budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 16, 1);
+    let mut ws = ws_budget.try_reserve(0, "raw_tests").unwrap();
     let mfi_codec = crate::IndicatorCodec::new(
         K::MoneyFlowIndex { period: 2 },
         crate::IndicatorOptions::default(),
@@ -265,9 +264,8 @@ fn generated_kst_zero_base_ratio_infinity_matches_every_checkpoint_step() {
     let full = values(prod::kst(&col(&close), 0, prop_options(), &mut budget()).unwrap());
     assert_eq!(full[54], f64::INFINITY);
     assert_eq!(full[99].to_bits(), 0.0f64.to_bits());
-    let mut _ws_budget = volas_core::MemoryBudget::with_cap(1 << 18);
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("raw_tests");
+    let ws_budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 18, 1);
+    let mut ws = ws_budget.try_reserve(0, "raw_tests").unwrap();
     let col = volas_core::Column::f64(close.clone());
     let kst_codec = crate::IndicatorCodec::new(K::Kst, crate::IndicatorOptions::default()).unwrap();
     let mut state = kst_codec.capture(&[&col], 0, 0..45, &mut ws).unwrap();

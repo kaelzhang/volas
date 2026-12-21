@@ -8,7 +8,7 @@ use super::{MaKind, MaStage, RecursiveKind};
 use crate::raw::indicators::hilbert::{
     mama_decay_scale, mama_seed_scaled, mama_step_one_scaled, MAMA_LOOKBACK, MAMA_STATE_LEN,
 };
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{capacity_overflow, MemoryReservation};
 use volas_core::Result as VolasResult;
 use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::ieee::near_decay;
@@ -46,30 +46,37 @@ impl RecursivePpo {
         self.fast.lookback().max(self.slow.lookback())
     }
 
-    /// Evaluate the two recursive stages admitted under `workspace`.
+    /// Evaluate the two recursive stages admitted under `res`.
     pub(crate) fn pass(
         self,
         data: &[f64],
         origin: usize,
-        bounded: bool, workspace: &mut AllocSink<'_, '_>,
+        bounded: bool, res: &mut MemoryReservation,
     ) -> VolasResult<Vec<f64>> {
         if self.slow.kind().is_kama() && data.iter().copied().any(near_decay) {
-            return self.wide_pass(data, origin, workspace);
+            return self.wide_pass(data, origin, res);
         }
-        let Some(mut fast) = self.fast.pass(data, workspace)? else {
-            return crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN).map(|(v, _)| v);
+        let Some(mut fast) = self.fast.pass(data, res)? else {
+            return crate::buf::alloc_filled(res, data.len(), f64::NAN, "PPO");
         };
-        let Some(slow) = self
-            .slow
-            .pass(data, workspace)?
-        else {
-            return crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN).map(|(v, _)| v);
+        let slow = match self.slow.pass(data, res) {
+            Ok(Some(slow)) => slow,
+            Ok(None) => {
+                crate::buf::drop_vec(fast, res);
+                return crate::buf::alloc_filled(res, data.len(), f64::NAN, "PPO");
+            }
+            Err(err) => {
+                crate::buf::drop_vec(fast, res);
+                return Err(err);
+            }
         };
         if self.needs_wide(data, &fast, &slow) {
-            drop((fast, slow));
-            return self.wide_pass(data, origin, workspace);
+            crate::buf::drop_vec(fast, res);
+            crate::buf::drop_vec(slow, res);
+            return self.wide_pass(data, origin, res);
         }
         percent_oscillator_rows(&mut fast, &slow, bounded);
+        crate::buf::drop_vec(slow, res);
         Ok(fast)
     }
 
@@ -91,26 +98,55 @@ impl RecursivePpo {
     fn wide_pass(
         self,
         data: &[f64],
-        origin: usize, workspace: &mut AllocSink<'_, '_>,
+        origin: usize, res: &mut MemoryReservation,
     ) -> VolasResult<Vec<f64>> {
-        let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, data.len(), f64::NAN)?;
+        let mut out = crate::buf::alloc_filled(res, data.len(), f64::NAN, "PPO")?;
         if origin.checked_add(data.len()).is_none()
             || !self.fast.can_capture(data.len())
             || !self.slow.can_capture(data.len())
         {
             return Ok(out);
         }
-        let mut fast = PpoLeg::new(self.fast, workspace)?;
-        let mut slow = PpoLeg::new(self.slow, workspace)?;
-        let spill = workspace.admit_wide_spill()?;
-        let spill_error = |_| workspace.over_budget_for_spill("PPO stage recovery");
-        for (&price, output) in data.iter().zip(&mut out) {
-            let Some(a) = fast.preview(price, &spill).map_err(spill_error)? else { continue; };
-            let Some(b) = slow.preview(price, &spill).map_err(spill_error)? else { continue; };
-            let Some(value) = project(self.fast, a.result(), self.slow, b.result(), price) else { continue; };
-            fast.commit(a, price);
-            slow.commit(b, price);
-            *output = value;
+        let mut fast = match PpoLeg::new(self.fast, res) {
+            Ok(leg) => leg,
+            Err(err) => {
+                crate::buf::drop_vec(out, res);
+                return Err(err);
+            }
+        };
+        let mut slow = match PpoLeg::new(self.slow, res) {
+            Ok(leg) => leg,
+            Err(err) => {
+                fast.drop_in(res);
+                crate::buf::drop_vec(out, res);
+                return Err(err);
+            }
+        };
+        let spill = match crate::buf::dynamic_spill(res, "PPO stage recovery") {
+            Ok(spill) => spill,
+            Err(err) => {
+                fast.drop_in(res);
+                slow.drop_in(res);
+                crate::buf::drop_vec(out, res);
+                return Err(err);
+            }
+        };
+        let status: Result<(), SpillExhausted> = (|| {
+            for (&price, output) in data.iter().zip(&mut out) {
+                let Some(a) = fast.preview(price, &spill)? else { continue; };
+                let Some(b) = slow.preview(price, &spill)? else { continue; };
+                let Some(value) = project(self.fast, a.result(), self.slow, b.result(), price) else { continue; };
+                fast.commit(a, price);
+                slow.commit(b, price);
+                *output = value;
+            }
+            Ok(())
+        })();
+        fast.drop_in(res);
+        slow.drop_in(res);
+        if status.is_err() {
+            crate::buf::drop_vec(out, res);
+            return Err(res.spill_refusal_error("PPO stage recovery"));
         }
         Ok(out)
     }
@@ -217,7 +253,6 @@ struct PpoLeg {
     stage: MaStage,
     kind: RecursiveKind,
     prices: Vec<f64>,
-    _prices_owner: Option<volas_core::materialization::AllocationOwner>,
     head: usize,
     own: [f64; HEAD_WORDS],
     scale: ScalePower,
@@ -225,21 +260,24 @@ struct PpoLeg {
 }
 
 impl PpoLeg {
-    fn new(stage: MaStage, workspace: &mut AllocSink<'_, '_>) -> VolasResult<Self> {
+    fn new(stage: MaStage, res: &mut MemoryReservation) -> VolasResult<Self> {
         let MaKind::Recursive(kind) = stage.kind else { unreachable!("recursive PPO stage"); };
-        let (prices, _prices_owner) = if stage.period == 1 {
-            (Vec::new(), None)
+        let prices = if stage.period == 1 {
+            Vec::new()
         } else {
             let span = kind.seed_len(stage.period).checked_add(2)
                 .and_then(|span| span.checked_mul(2))
-                .ok_or_else(|| volas_core::materialization::capacity_overflow("PPO price tail"))?;
-            let (vec, owner) = crate::buf::alloc_filled_vec(workspace, span, 0.0)?;
-            (vec, Some(owner))
+                .ok_or_else(|| capacity_overflow("PPO price tail"))?;
+            crate::buf::alloc_filled(res, span, 0.0, "PPO price tail")?
         };
         Ok(Self {
-            stage, kind, prices, _prices_owner, head: 0, own: [0.0; HEAD_WORDS],
+            stage, kind, prices, head: 0, own: [0.0; HEAD_WORDS],
             scale: ScalePower::PLAIN, finite_tail: true,
         })
+    }
+
+    fn drop_in(self, res: &mut MemoryReservation) {
+        crate::buf::drop_vec(self.prices, res);
     }
 
     fn preview(&mut self, input: f64, spill: &SpillBudget) -> Result<Option<LegUpdate>, SpillExhausted> {
@@ -492,14 +530,16 @@ mod tests {
 
     #[test]
     fn ppo_pass_allocates_nothing_on_stage_oom() {
-        use volas_core::{MemoryBudget, VolasError};
+        use volas_core::VolasError;
 
         let ppo = RecursivePpo::new(4, 6, 1).unwrap();
         let data: Vec<f64> = (0..1024).map(|i| 100.0 + i as f64).collect();
-        let mut budget = MemoryBudget::with_cap(4_000);
-        let mut _workspace_scope = budget.scope();
-        let mut workspace = _workspace_scope.sink("ppo oom test");
-        let out = ppo.pass(&data, 0, false, &mut workspace);
+        let budget = volas_core::test_support::ar7_capped_budget_with_quantum(4_000, 1);
+        let mut res = budget.try_reserve(0, "ppo oom test").unwrap();
+        let out = ppo.pass(&data, 0, false, &mut res);
         assert!(matches!(out, Err(VolasError::Memory(_))));
+        drop(res);
+        assert_eq!(budget.report().reserved_bytes, 0);
+        assert!(budget.report().refusal_count >= 1);
     }
 }

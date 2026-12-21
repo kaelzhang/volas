@@ -80,14 +80,14 @@ fn unpaired_bar_columns_and_checkpoint_widths_are_rejected() {
     for (kind, codec, seeded) in owners() {
         let before = bits(codec, seeded);
         let entry = IndicatorCodec::new(IndicatorKernel::Volatility(codec), Default::default()).unwrap();
-        let (handle, mut budget) = volas_core::test_support::capped_budget(1 << 20);
+        let mut budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 20, 1);
         for slot in 0..3 {
             for odd in [&short[..], &long[..], &[][..]] {
                 let mut bars = [&rows[..]; 3];
                 bars[slot] = odd;
                 let [high, low, close] = bars.map(|source| Column::f64(source.to_vec()));
                 assert!(matches!(entry.column(&[&high, &low, &close], volas_core::PhysicalRow(0), &mut budget), Err(VolasError::Shape(_))), "{kind}: {:?}", bars.map(<[f64]>::len));
-                assert_eq!(handle.committed(), 0);
+                assert_eq!(budget.report().reserved_bytes, 0);
             }
         }
         for len in [0, 1, 3, codec.bound_words() - 1, codec.bound_words() + 1] {
@@ -244,10 +244,9 @@ fn activity_of_other_parameters_is_rejected_by_every_entry_without_writing() {
 
 fn assert_foreign_checkpoint(owner: VolatilityCodec, stranger: VolatilityCodec, label: &str) {
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Column, MemoryBudget};
-    let mut budget = MemoryBudget::with_cap(1 << 20);
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("bound volatility");
+    use volas_core::Column;
+    let budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 20, 1);
+    let mut workspace = budget.try_reserve(0, "bound volatility").unwrap();
     let owner = IndicatorCodec::new(IndicatorKernel::Volatility(owner), Default::default()).unwrap();
     let prices = Column::f64(vec![1.0, 2.0, 4.0]);
     let mut state = owner.capture(&[&prices; 3], 0, 0..3, &mut workspace).unwrap();
@@ -268,6 +267,9 @@ fn assert_foreign_checkpoint(owner: VolatilityCodec, stranger: VolatilityCodec, 
     assert_eq!(state.cursor().next_row, 3);
     owner.write_words(&state, &mut output).unwrap();
     assert!(output.iter().zip(&before).all(|(a, b)| a.to_bits() == b.to_bits()));
+    drop(state);
+    drop(workspace);
+    volas_core::test_support::assert_ar7_reclaimed(&budget, 0);
 }
 
 #[test]
@@ -279,7 +281,7 @@ fn zero_period_is_refused_by_hidden_volatility_signal_and_truth_entries() {
     let prices = Column::f64(vec![1.0, 2.0, 3.0]);
     let options = IndicatorOptions::default();
     let window_error = |error| matches!(error, VolasError::Value(message) if message == "rolling window must be >= 1");
-    let (handle, mut budget) = volas_core::test_support::tracked_budget();
+    let mut budget = volas_core::test_support::ar7_tracked_budget();
     for result in [
         indicators::atr(&prices, &prices, &prices, 0, options, &mut budget),
         indicators::natr(&prices, &prices, &prices, 0, options, &mut budget),
@@ -315,40 +317,39 @@ fn zero_period_is_refused_by_hidden_volatility_signal_and_truth_entries() {
     let before = bits(VolatilityCodec::atr(1), activity);
     assert!(window_error(VolatilityCodec::atr(0).advance(&mut activity, [3.0; 3]).unwrap_err()));
     assert_eq!(bits(VolatilityCodec::atr(1), activity), before);
-    assert_eq!(handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn atr_warmup_growth_accounts_for_the_old_and_new_price_buffers() {
     use crate::{IndicatorCodec, IndicatorKernel, IndicatorOptions, resume::StepOutcome};
-    use volas_core::MemoryBudget;
 
     let codec = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(3)), IndicatorOptions::default()).unwrap();
     let old_and_new = 3 * size_of::<[f64; 3]>() as u64;
-    let (handle, mut budget) = volas_core::test_support::capped_budget(old_and_new - 1);
-    let mut scope = budget.scope();
-    let mut tight = scope.sink("ATR warmup");
+    let budget = volas_core::test_support::ar7_capped_budget_with_quantum(old_and_new - 1, 1);
+    let mut tight = budget.try_reserve(0, "ATR warmup").unwrap();
     let mut state = codec.start(15, &mut tight).unwrap();
     let bar = [Some(3.0), Some(1.0), Some(2.0)];
     assert_eq!(codec.advance_row(&mut state, 15, &bar, codec.clock(), &mut tight).unwrap(), StepOutcome::Value(None));
-    let committed_before = handle.committed();
-    assert_eq!(committed_before, size_of::<[f64; 3]>() as u128);
+    let committed_before = budget.report().reserved_bytes;
+    assert_eq!(committed_before, size_of::<[f64; 3]>() as u64);
     let mut before = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut before).unwrap();
     assert!(matches!(codec.advance_row(&mut state, 16, &bar, codec.clock(), &mut tight), Err(VolasError::Memory(_))));
+    assert!(budget.report().refusal_count >= 1);
     let mut after = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut after).unwrap();
     assert_eq!(before, after);
     assert_eq!(state.cursor().next_row, 16);
-    assert_eq!(handle.committed(), committed_before);
+    assert_eq!(budget.report().reserved_bytes, committed_before);
 
-    let mut exact_budget = MemoryBudget::with_cap(old_and_new);
-    let mut exact_scope = exact_budget.scope();
-    let mut exact = exact_scope.sink("ATR warmup");
+    let exact_budget = volas_core::test_support::ar7_capped_budget_with_quantum(old_and_new, 1);
+    let mut exact = exact_budget.try_reserve(0, "ATR warmup").unwrap();
     assert_eq!(codec.advance_row(&mut state, 16, &bar, codec.clock(), &mut exact).unwrap(), StepOutcome::Value(None));
     assert_eq!(state.cursor().next_row, 17);
     drop(state);
     drop(tight);
-    drop(scope);
-    assert_eq!(handle.committed(), 0);
+    drop(exact);
+    volas_core::test_support::assert_ar7_reclaimed(&budget, 0);
+    volas_core::test_support::assert_ar7_reclaimed(&exact_budget, 0);
 }

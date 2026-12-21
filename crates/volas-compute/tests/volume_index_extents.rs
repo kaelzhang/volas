@@ -1,6 +1,7 @@
 use volas_compute::metadata::CumulativeVolume;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
-use volas_core::{Column, MemoryBudget};
+use volas_core::budget::MemoryBudget;
+use volas_core::Column;
 use volas_compute::{Clock, IndicatorOptions};
 
 fn cases() -> [([f64; 4], [f64; 4], [f64; 4]); 2] {
@@ -21,9 +22,8 @@ fn assert_bits(actual: &[f64], expected: &[f64]) {
 
 #[test]
 fn volume_index_recovers_after_projected_range_excursions() {
-    let mut ws_budget = MemoryBudget::with_cap(1 << 16);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("volume index extents");
+    let ws_budget = MemoryBudget::with_cap(1 << 16);
+    let mut res = ws_budget.try_reserve(0, "volume index extents").unwrap();
     let entries = [CumulativeVolume::Nvi, CumulativeVolume::Pvi];
     for ((close, volume, expected), kind) in cases().into_iter().zip(entries) {
         let codec = IndicatorCodec::new(
@@ -38,17 +38,17 @@ fn volume_index_recovers_after_projected_range_excursions() {
         assert_bits(&got_full, &expected);
 
         for cut in [2, 3] {
-            let captured = codec.capture(&[&close_col, &volume_col], 0, 0..cut, &mut sink).unwrap();
+            let captured = codec.capture(&[&close_col, &volume_col], 0, 0..cut, &mut res).unwrap();
             let mut words = vec![0.0; captured.word_len()];
             codec.write_words(&captured, &mut words).unwrap();
             for (row, &value) in expected.iter().enumerate().skip(cut) {
-                let mut live = codec.restore(&words, &mut sink).unwrap();
+                let mut live = codec.restore(&words, &mut res).unwrap();
                 let volas_compute::IndicatorStep::Value(volas_core::Scalar::F64(got)) = codec
                     .step(
                         &mut live,
                         volas_compute::IndicatorInput { columns: &[&close_col, &volume_col], origin: volas_core::PhysicalRow(0) },
                         volas_core::PhysicalRow(row),
-                        &mut sink,
+                        &mut res,
                     )
                     .unwrap()
                 else {
@@ -60,15 +60,14 @@ fn volume_index_recovers_after_projected_range_excursions() {
             }
         }
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn volume_index_wide_snapshots_replay_and_validate_atomically() {
-    let mut ws_budget = MemoryBudget::with_cap(1 << 16);
-    let mut ws_scope = ws_budget.scope();
-    let mut sink = ws_scope.sink("volume index extents");
+    let ws_budget = MemoryBudget::with_cap(1 << 16);
+    let mut res = ws_budget.try_reserve(0, "volume index extents").unwrap();
     let entries = [CumulativeVolume::Nvi, CumulativeVolume::Pvi];
     for ((close, volume, expected), kind) in cases().into_iter().zip(entries) {
         let codec = IndicatorCodec::new(
@@ -80,16 +79,16 @@ fn volume_index_wide_snapshots_replay_and_validate_atomically() {
         let volume_col = Column::f64(volume.to_vec());
 
         for cut in [2, 3] {
-            let captured = codec.capture(&[&close_col, &volume_col], 0, 0..cut, &mut sink).unwrap();
+            let captured = codec.capture(&[&close_col, &volume_col], 0, 0..cut, &mut res).unwrap();
             let mut state = vec![0.0; captured.word_len()];
             codec.write_words(&captured, &mut state).unwrap();
 
             // Restoring and advancing reproduces every remaining row and matches full terminal state.
-            let mut live = codec.restore(&state, &mut sink).unwrap();
+            let mut live = codec.restore(&state, &mut res).unwrap();
             let mut resumed = Vec::new();
             for row in cut..close.len() {
                 let StepOutcome::Value(Some(val)) = codec
-                    .advance_row(&mut live, row, &[Some(close[row]), Some(volume[row])], Clock::Observations, &mut sink)
+                    .advance_row(&mut live, row, &[Some(close[row]), Some(volume[row])], Clock::Observations, &mut res)
                     .unwrap()
                 else {
                     panic!("expected value at row {row}");
@@ -99,7 +98,7 @@ fn volume_index_wide_snapshots_replay_and_validate_atomically() {
             assert_bits(&resumed, &expected[cut..]);
             let mut terminal = vec![0.0; live.word_len()];
             codec.write_words(&live, &mut terminal).unwrap();
-            let full_state = codec.capture(&[&close_col, &volume_col], 0, 0..close.len(), &mut sink).unwrap();
+            let full_state = codec.capture(&[&close_col, &volume_col], 0, 0..close.len(), &mut res).unwrap();
             let mut full_words = vec![0.0; full_state.word_len()];
             codec.write_words(&full_state, &mut full_words).unwrap();
             assert_bits(&terminal, &full_words);
@@ -122,28 +121,28 @@ fn volume_index_wide_snapshots_replay_and_validate_atomically() {
             for (offset, malformed) in [(0, 2.0), (0, 0.0), (1, 0.5), (2, 4294967296.0)] {
                 let mut invalid = state.clone();
                 invalid[payload_start + offset] = malformed;
-                assert!(codec.restore(&invalid, &mut sink).is_err());
+                assert!(codec.restore(&invalid, &mut res).is_err());
                 let mut next = sentinel.clone();
-                let res = codec.restore(&invalid, &mut sink).and_then(|mut live| {
-                    codec.advance_row(&mut live, cut, &[Some(close[cut]), Some(volume[cut])], Clock::Observations, &mut sink)?;
+                let res_step = codec.restore(&invalid, &mut res).and_then(|mut live| {
+                    codec.advance_row(&mut live, cut, &[Some(close[cut]), Some(volume[cut])], Clock::Observations, &mut res)?;
                     codec.write_words(&live, &mut next)?;
                     Ok(())
                 });
-                assert!(res.is_err());
+                assert!(res_step.is_err());
                 assert_bits(&next, &sentinel);
             }
             let truncated = &state[..state.len() - 2];
-            assert!(codec.restore(truncated, &mut sink).is_err());
+            assert!(codec.restore(truncated, &mut res).is_err());
             let mut next = sentinel.clone();
-            let res = codec.restore(truncated, &mut sink).and_then(|mut live| {
-                codec.advance_row(&mut live, cut, &[Some(close[cut]), Some(volume[cut])], Clock::Observations, &mut sink)?;
+            let res_step = codec.restore(truncated, &mut res).and_then(|mut live| {
+                codec.advance_row(&mut live, cut, &[Some(close[cut]), Some(volume[cut])], Clock::Observations, &mut res)?;
                 codec.write_words(&live, &mut next)?;
                 Ok(())
             });
-            assert!(res.is_err());
+            assert!(res_step.is_err());
             assert_bits(&next, &sentinel);
         }
     }
-    drop(sink);
-    ws_scope.commit();
+    drop(res);
+    assert_eq!(ws_budget.report().reserved_bytes, 0);
 }

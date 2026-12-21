@@ -1,7 +1,8 @@
-use volas_core::{Column, MemoryBudget, Result};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
+use volas_core::{Column, Result};
 use crate::IndicatorOptions;
 
-use crate::buf::f64_column_from_admitted;
+use crate::buf::{f64_column_from_vec, LazyValidity};
 use crate::missing::{classify_row, validate_inputs, KernelClock, KernelRow};
 use crate::raw::indicators::hilbert::{
     mama_step, DcPhase, HilbertLine, HtCoreState, ITrend, MamaState, TrendMode, TrendModeRun,
@@ -14,7 +15,7 @@ impl HilbertLine {
         self,
         price: &Column,
         options: IndicatorOptions,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<(Column, Column)> {
         let [first, second] = self.evaluate(price, [0, 1], options, budget)?;
         Ok((first, second))
@@ -25,8 +26,9 @@ impl HilbertLine {
         price: &Column,
         lines: [usize; N],
         options: IndicatorOptions,
-        budget: &mut MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<[Column; N]> {
+        let role = "indicator column bytes";
         let len = price.len();
         validate_inputs(
             &[price],
@@ -34,32 +36,28 @@ impl HilbertLine {
             KernelClock::Recursive,
             options.nan_policy,
         )?;
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator column bytes");
+        let mut res = budget.try_reserve(0, role)?;
         let mut stage = HilbertActivity::new(self);
-        let mut values: [Option<volas_core::materialization::AdmittedVec<f64>>; N] = std::array::from_fn(|_| None);
+        let mut values: [Vec<f64>; N] = std::array::from_fn(|_| Vec::new());
         for slot in &mut values {
-            *slot = Some(sink.vec(len)?);
+            *slot = try_alloc_exact_vec(len, &mut res, role)?;
         }
-        let mut values = values.map(|slot| slot.expect("initialized Hilbert values"));
-        let mut validity = crate::buf::SinkValidity::new(len);
+        let mut validity = LazyValidity::new(len);
         for row in 0..len {
             let value = match classify_row(&[price], row, options.nan_policy) {
                 KernelRow::Gap => None,
                 _ => stage.advance(price.get_f64(row)),
             };
-            validity.push(value.is_some(), &mut sink)?;
+            validity.push(value.is_some(), &mut res)?;
             for (destination, line) in values.iter_mut().zip(lines) {
-                destination.try_push(value.map_or(0.0, |value| value[line]), &mut sink)?;
+                destination.push(value.map_or(0.0, |value| value[line]));
             }
         }
-        let validity = validity.finish(&mut sink)?;
+        let validity = validity.finish(&mut res)?;
         let mut result: [Option<Column>; N] = std::array::from_fn(|_| None);
         for (destination, values) in result.iter_mut().zip(values) {
-            *destination = Some(f64_column_from_admitted(values, validity.clone(), &mut sink)?);
+            *destination = Some(f64_column_from_vec(values, validity.clone(), &mut res, role)?);
         }
-        drop(sink);
-        scope.commit();
         Ok(result.map(|column| column.expect("each Hilbert line was written")))
     }
 }

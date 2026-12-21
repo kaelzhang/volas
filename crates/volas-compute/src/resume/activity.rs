@@ -6,7 +6,7 @@ use super::gain_loss::GainLossActivity;
 pub(crate) use super::row_input::{read_deferred, Deferred, RowInput};
 use super::{
     hilbert::HilbertActivity, volatility_channel::ChannelActivity, volume::CumulativeActivity,
-    AllocSink, IndicatorCursor, IndicatorKernel, IndicatorOptions, Result, SmoothingCodec,
+    IndicatorCursor, IndicatorKernel, IndicatorOptions, MemoryReservation, Result, SmoothingCodec,
     Stage, Words,
 };
 use crate::raw::indicators::{Parabolic, ParabolicSpec};
@@ -32,7 +32,7 @@ trait ActivityState: Sized {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        _workspace: &mut AllocSink<'_, '_>,
+        _res: &mut MemoryReservation,
     ) -> Result<(bool, Option<f64>)> {
         self.advance_stage(kernel, cursor, absolute, input, options)
     }
@@ -78,9 +78,9 @@ impl<T: ActivityState> ActivityState for Box<T> {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<(bool, Option<f64>)> {
-        (**self).advance(kernel, cursor, absolute, input, options, workspace)
+        (**self).advance(kernel, cursor, absolute, input, options, res)
     }
     fn validate_row(
         &mut self,
@@ -266,12 +266,12 @@ impl ActivityState for CumulativeActivity {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<(bool, Option<f64>)> {
         let IndicatorKernel::CumulativeVolume(kind) = *kernel else {
             unreachable!("activity matches its kernel");
         };
-        Self::advance(self, kind, cursor, absolute, input, options, workspace)
+        Self::advance(self, kind, cursor, absolute, input, options, res)
     }
     fn validate_row(
         &mut self,
@@ -714,10 +714,10 @@ macro_rules! dispatch_activity {
                 absolute: usize,
                 input: RowInput<'_>,
                 options: IndicatorOptions,
-                workspace: &mut AllocSink<'_, '_>,
+                res: &mut MemoryReservation,
             ) -> Result<(bool, Option<f64>)> {
                 match self {
-                    $( Self::$variant(s) => ActivityState::advance(s, kernel, cursor, absolute, input, options, workspace), )+
+                    $( Self::$variant(s) => ActivityState::advance(s, kernel, cursor, absolute, input, options, res), )+
                 }
             }
 

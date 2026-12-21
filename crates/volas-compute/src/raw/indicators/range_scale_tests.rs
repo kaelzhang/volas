@@ -55,9 +55,8 @@ fn resumed_boll_upper(data: &[f64], period: usize, times: f64, cut: usize) -> Ve
         crate::IndicatorOptions::default(),
     )
     .unwrap();
-    let mut budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = budget.scope();
-    let mut ws = _ws_scope.sink("range_scale boll");
+    let budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = budget.try_reserve(0, "range_scale boll").unwrap();
     let col = volas_core::Column::f64(data.to_vec());
     let mut state = codec.capture(&[&col], 0, 0..cut, &mut ws).unwrap();
     (cut..data.len())

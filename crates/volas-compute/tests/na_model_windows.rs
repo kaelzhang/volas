@@ -1,5 +1,9 @@
 use volas_compute::{indicators, kernels, window};
-use volas_core::{Column, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{
+    ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
+};
+use volas_core::{Column, DType, NanPolicy, ReductionOptions, Validity, VolasError};
 use volas_compute::{Clock, IndicatorOptions};
 use window::{WindowMetric, WindowRequest};
 
@@ -61,7 +65,7 @@ fn periodic_ema_and_wilder_seed_with_the_period_mean_and_continue_after_a_gap() 
 #[test]
 fn recursive_nan_policy_keeps_poison_separate_from_gap_and_seed() {
     let data = Column::f64(vec![1.0, f64::NAN, 3.0, 4.0]);
-    let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let options = IndicatorOptions::default();
     let actual = kernels::ema_seeded(&data, 2, options, &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(f64::NAN), Some(f64::NAN), Some(f64::NAN)]);
@@ -70,10 +74,10 @@ fn recursive_nan_policy_keeps_poison_separate_from_gap_and_seed() {
     assert_f64(&actual, &[None, None, Some(2.0), Some(10.0 / 3.0)]);
     let actual = window::ewm_mean(&data, 0.5, false, Clock::Observations, 1, NanPolicy::Propagate, &mut budget).unwrap();
     assert_f64(&actual, &[Some(1.0), Some(f64::NAN), Some(f64::NAN), Some(f64::NAN)]);
-    let committed = budget_h.committed();
+    let reserved = budget.report().reserved_bytes;
     let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..options };
     assert!(matches!(kernels::ema_seeded(&data, 2, raise, &mut budget), Err(VolasError::Value(_))));
-    assert_eq!(budget_h.committed(), committed);
+    assert_eq!(budget.report().reserved_bytes, reserved);
 }
 
 #[test]
@@ -140,7 +144,7 @@ fn ddof_counts_only_joint_participants() {
 fn finite_windows_recover_as_nan_and_infinities_leave() {
     let data = Column::f64(vec![1.0, 2.0, f64::NAN, 4.0, 5.0]);
     let options = IndicatorOptions::default();
-    let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     let actual = kernels::sma(&data, 2, 0, options, &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(1.5), Some(f64::NAN), Some(f64::NAN), Some(4.5)]);
     let omit = IndicatorOptions { nan_policy: NanPolicy::Omit, ..options };
@@ -148,10 +152,10 @@ fn finite_windows_recover_as_nan_and_infinities_leave() {
     assert_f64(&actual, &[None, Some(1.5), None, Some(3.0), Some(4.5)]);
     let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..options };
     assert!(matches!(kernels::sma(&data, 2, 0, raise, &mut budget), Err(VolasError::Value(_))));
-    let committed = budget_h.committed();
+    let reserved = budget.report().reserved_bytes;
     let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
     assert!(matches!(window::mean(&data, 2, 2, raise, &mut budget), Err(VolasError::Value(_))));
-    assert_eq!(budget_h.committed(), committed);
+    assert_eq!(budget.report().reserved_bytes, reserved);
 
     for (first, second, middle) in [
         (1.0, f64::INFINITY, f64::INFINITY),
@@ -177,10 +181,10 @@ fn exact_finite_overflow_is_a_valid_projection_and_does_not_poison_the_next_wind
 fn invalid_period_and_operand_errors_precede_budget_and_pair_masks_hide_unused_values() {
     let unreadable = Column::str(vec!["x".into()]);
     let options = IndicatorOptions::default();
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(0);
+    let mut budget = ar7_capped_budget_with_quantum(0, 1);
     assert!(matches!(kernels::ema_seeded(&unreadable, 0, options, &mut budget), Err(VolasError::Value(_))));
     assert!(matches!(kernels::ema_seeded(&unreadable, 2, options, &mut budget), Err(VolasError::DType(_))));
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 
     let x = Column::f64(vec![1.0, f64::NAN, 4.0]);
     let y = samples(&[2.0, f64::NAN, 8.0], &[true, false, true]);
@@ -188,7 +192,7 @@ fn invalid_period_and_operand_errors_precede_budget_and_pair_masks_hide_unused_v
     let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(2), center: false, metric: WindowMetric::Cov(1), options };
     assert!(matches!(request.run(&x, None, &mut budget), Err(VolasError::Value(_))));
     assert!(matches!(request.run(&x, Some(&Column::f64(vec![2.0])), &mut budget), Err(VolasError::Value(_))));
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
     assert_f64(&request.run(&x, Some(&y), &mut MemoryBudget::tracked()).unwrap(), &[None, None, Some(9.0)]);
 }
 
@@ -209,7 +213,8 @@ fn smoothing_capture_restores_every_warmup_ready_and_poison_endpoint() {
 
     let input = [Some(1.0), None, Some(3.0), Some(5.0), None, Some(9.0), Some(f64::NAN), Some(7.0)];
     let source = samples(&input.map(|x| x.unwrap_or(f64::NAN)), &input.map(|x| x.is_some()));
-    let mut _workspace_budget = u64::try_from((1 << 20) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 20);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     for clock in [Clock::Observations, Clock::Positions] {
         let options = IndicatorOptions { recursive_clock: clock, ..IndicatorOptions::default() };
         for kernel in [SmoothingCodec::ema(3), SmoothingCodec::wilder(3)] {
@@ -253,7 +258,8 @@ fn sparse_position_checkpoint_uses_the_last_actual_observation() {
     use volas_compute::metadata::SmoothingCodec;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 
-    let mut _workspace_budget = u64::try_from((1 << 20) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 20);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::ema(3)), IndicatorOptions::default()).unwrap();
     let mut state = codec.start(100, &mut workspace).unwrap();
     for (row, value) in [(100, 1.0), (102, 3.0), (105, 5.0)] {
@@ -282,7 +288,8 @@ fn every_generic_ma_uses_the_same_state_before_and_after_dropping_the_prefix() {
 
     let values: Vec<_> = (0..56).map(|row| Some(20.0 + f64::from(row % 11) * 0.125)).collect();
     let source = Column::f64(values.iter().copied().flatten().collect());
-    let mut _workspace_budget = u64::try_from((1 << 24) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 24);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     let origin = 220;
     for matype in 0..=8 {
         for clock in [Clock::Observations, Clock::Positions] {
@@ -315,7 +322,8 @@ fn every_generic_ma_uses_the_same_state_before_and_after_dropping_the_prefix() {
 fn mavp_restores_phases_that_the_selector_has_never_used() {
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 
-    let mut _workspace_budget = u64::try_from((1 << 24) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 24);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     let values = [1.0, 4.0, 2.0, 8.0, 5.0, 6.0, 9.0, 3.0, 7.0, 10.0, 2.0, 8.0, 6.0, 4.0];
     let prices = samples(&values, &std::array::from_fn::<_, 14, _>(|row| row != 3));
     let periods = Column::f64(vec![2.0, 2.0, 2.0, f64::NAN, 2.0, 2.0, 2.0, f64::INFINITY, 4.8,
@@ -365,7 +373,8 @@ fn short_mavp_records_share_only_jointly_observed_prices() {
     let codec = IndicatorCodec::new(
         IndicatorKernel::Mavp { min_period: 2, max_period: 100_000, matype: volas_compute::resume::MaKind::from_matype(3).unwrap() }, options,
     ).unwrap();
-    let mut _workspace_budget = u64::try_from(codec.peak_state_bytes_for_prefix(10).unwrap() + 4096).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = ar7_capped_budget_with_quantum((codec.peak_state_bytes_for_prefix(10).unwrap() + 4096) as u64, 1);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     let prices = Column::f64(vec![5.0; 10]);
     let selectors = Column::f64(vec![2.0; 10]);
     let initial = codec.start(40, &mut workspace).unwrap();
@@ -397,8 +406,10 @@ fn indexed_checkpoint_preflight_refuses_wrong_binding_counts_or_mask_without_a_w
     use volas_compute::metadata::MaStage;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 
-    let mut _workspace_budget = MemoryBudget::with_cap(1 << 20); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
-    let mut _thin_budget = MemoryBudget::with_cap(128); let mut _thin_scope = _thin_budget.scope(); let mut thin = _thin_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 20);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
+    let _thin_budget = ar7_capped_budget_with_quantum(128, 1);
+    let mut thin = _thin_budget.try_reserve(0, "indicator test workspace").unwrap();
     let codec_for = |period| IndicatorCodec::new(
         IndicatorKernel::MovingAverage(MaStage::new(period, 0).unwrap()), IndicatorOptions::default(),
     ).unwrap();
@@ -443,7 +454,8 @@ fn row_policy_checks_joint_operands_and_leaves_the_checkpoint_unchanged_on_raise
 
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period: 2, reduction: Reduction::Cov { ddof: 0 } }, options).unwrap();
-    let mut _workspace_budget = u64::try_from((1 << 20) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 20);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     let mut state = codec.start(100, &mut workspace).unwrap();
     assert_eq!(codec.advance_row(&mut state, 100, &[Some(f64::NAN), None], Clock::Observations, &mut workspace).unwrap(), StepOutcome::Value(None));
     let mut before = vec![0.0; state.word_len()];
@@ -461,7 +473,8 @@ fn position_clock_window_step_preserves_state_on_refusal_and_records_gap_rows() 
     use volas_compute::resume::{CaptureRequest, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorStep};
     use volas_core::Scalar;
 
-    let mut _workspace_budget = u64::try_from((1 << 21) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 21);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     let period = 65;
     let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(MaStage::new(period, 0).unwrap()), options).unwrap();
@@ -481,13 +494,17 @@ fn position_clock_window_step_preserves_state_on_refusal_and_records_gap_rows() 
         codec.step(&mut state, IndicatorInput { columns: &[&input], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(68), &mut workspace).unwrap(),
         IndicatorStep::Value(Scalar::F64(2.0)),
     );
-    let mut before = workspace.vec(0).unwrap();
-    codec.encode_state(&state, &mut before, &mut workspace).unwrap();
+    let mut before = Vec::new();
+    codec.encode_state_funded(&state, &mut before, &mut workspace).unwrap();
+    let before_cap = before.capacity() as u64;
     // Out-of-order row must fail without mutating state.
     assert!(codec.step(&mut state, IndicatorInput { columns: &[&input], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(70), &mut workspace).is_err());
-    let mut after_err = workspace.vec(0).unwrap();
-    codec.encode_state(&state, &mut after_err, &mut workspace).unwrap();
+    let mut after_err = Vec::new();
+    codec.encode_state_funded(&state, &mut after_err, &mut workspace).unwrap();
+    let after_cap = after_err.capacity() as u64;
     assert_eq!(after_err.as_slice(), before.as_slice());
+    drop(before); workspace.shrink(before_cap);
+    drop(after_err); workspace.shrink(after_cap);
     // Stepping row 69 (NA gap) under Position clock produces NA and advances cursor to 70.
     assert_eq!(
         codec.step(&mut state, IndicatorInput { columns: &[&input], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(69), &mut workspace).unwrap(),
@@ -505,7 +522,8 @@ fn atr_raise_checks_the_first_complete_bar_and_skips_an_incomplete_one() {
     let low = Column::f64(vec![f64::NAN, 2.0, 4.0, 6.0]);
     let close = Column::f64(vec![3.0, 5.0, 6.0, 8.0]);
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
-    let mut _workspace_budget = u64::try_from((1 << 20) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 20);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     let codec = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(2)), options).unwrap();
     let bad_req = volas_compute::CaptureRequest {
         input: volas_compute::IndicatorInput {
@@ -561,12 +579,10 @@ fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
     let view = volas_core::Buffer::from_shared_range(owner, 1..2).unwrap();
     let column = Column::from_f64_buffer(full, Validity::dense()).unwrap();
     let view = Column::from_f64_buffer(view, Validity::dense()).unwrap();
-    let mut _ws_budget = MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("kernel pass test");
+    let _ws_budget = MemoryBudget::tracked();
+    let mut ws = _ws_budget.try_reserve(0, "kernel pass test").unwrap();
     let mut points = KernelPoints::try_with_in(1, 3, &mut ws).unwrap();
     drop(ws);
-    _ws_scope.commit();
     points.try_capture(2, 3, |words| words.copy_from_slice(&[1.0, 2.0, 3.0])).unwrap();
     let pass = KernelPass { values: view, before: Vec::with_capacity(2), after: Vec::with_capacity(3), points };
     let bytes = pass.allocated_bytes();
@@ -588,7 +604,8 @@ fn bollinger_and_finite_composition_restore_gap_and_exact_recovery() {
 
     let values = [Some(-f64::MAX), Some(f64::MAX), None, Some(3.0), Some(f64::NAN), Some(3.0), Some(5.0)];
     let source = samples(&values.map(|v| v.unwrap_or(f64::NAN)), &values.map(|v| v.is_some()));
-    let mut _workspace_budget = u64::try_from((1 << 20) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 20);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     for clock in [Clock::Observations, Clock::Positions] {
         let options = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
         let fast = MaStage::new(2, 0).unwrap();
@@ -720,16 +737,16 @@ fn ema_and_ewm_keep_an_infinity_until_the_opposite_sign_participates() {
 #[test]
 fn ewm_omit_handles_valid_nan_as_a_gap_and_raise_leaves_the_budget_unchanged() {
     let data = Column::f64(vec![1.0, f64::NAN, 3.0, 4.0]);
-    let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     for (clock, expected) in [
         (Clock::Observations, [Some(1.0), Some(1.0), Some(2.0), Some(3.0)]),
         (Clock::Positions, [Some(1.0), Some(1.0), Some(2.5), Some(3.25)]),
     ] {
         let output = window::ewm_mean(&data, 0.5, false, clock, 1, NanPolicy::Omit, &mut budget).unwrap();
         assert_f64(&output, &expected);
-        let committed = budget_h.committed();
+        let reserved = budget.report().reserved_bytes;
         assert!(matches!(window::ewm_mean(&data, 0.5, false, clock, 1, NanPolicy::Raise, &mut budget), Err(VolasError::Value(_))));
-        assert_eq!(budget_h.committed(), committed);
+        assert_eq!(budget.report().reserved_bytes, reserved);
     }
 }
 
@@ -817,7 +834,8 @@ fn owned_stage_banks_keep_all_checkpoint_words_on_a_derived_nan_raise() {
     use volas_compute::{IndicatorCodec, IndicatorKernel};
 
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
-    let mut _workspace_budget = u64::try_from((1 << 24) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 24);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     for (kernel, paired) in [
         (IndicatorKernel::RecursivePpo(RecursivePpo::new(1, 2, 3).unwrap()), false),
         (IndicatorKernel::Mavp { min_period: 1, max_period: 2, matype: volas_compute::resume::MaKind::from_matype(3).unwrap() }, true),
@@ -847,7 +865,8 @@ fn rolling_reduction_checkpoint_restores_extrema_and_high_moments() {
     use volas_compute::{IndicatorCodec, IndicatorKernel};
     use volas_core::Reduction;
 
-    let mut _workspace_budget = u64::try_from((1 << 24) as u128).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap); let mut _workspace_scope = _workspace_budget.scope(); let mut workspace = _workspace_scope.sink("indicator test workspace");
+    let _workspace_budget = MemoryBudget::with_cap(1 << 24);
+    let mut workspace = _workspace_budget.try_reserve(0, "indicator test workspace").unwrap();
     for (reduction, expected, next) in [
         (Reduction::Min, 1.0, 2.0),
         (Reduction::Max, 4.0, 5.0),
@@ -892,12 +911,12 @@ fn dense_float32_contiguous_windows_keep_the_sliding_result_bits() {
 #[test]
 fn pairwise_windows_require_two_columns_before_reserving() {
     let source = Column::f64(vec![1.0, 2.0]);
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(0);
+    let mut budget = ar7_capped_budget_with_quantum(0, 1);
     for metric in [WindowMetric::Cov(1), WindowMetric::Corr] {
         let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(2)), min_periods: volas_compute::ObsCount(2), center: false, metric, options: ReductionOptions::default() };
         assert!(matches!(request.run(&source, None, &mut budget), Err(VolasError::Value(_))));
         assert!(matches!(request.run_with_options(&source, None, 0, IndicatorOptions::default(), &mut budget), Err(VolasError::Value(_))));
-        assert_eq!(budget_h.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }
 
@@ -910,12 +929,13 @@ fn extent_quote_bounds_the_value_based_window_quote() {
         let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)), min_periods: volas_compute::ObsCount(2), center: true, metric, options: ReductionOptions::default() };
         for (left, right) in [(&dense, paired.then_some(&sparse)), (&sparse, paired.then_some(&dense))] {
             let peak = request.planned_bytes(left, right) as u64;
-            let (exact_h, mut exact) = volas_core::test_support::capped_budget(peak);
+            let mut exact = ar7_capped_budget_with_quantum(peak, 1);
             let _ = request.run(left, right, &mut exact).unwrap();
-            assert!(exact_h.report().peak_committed_bytes <= peak as u128);
-            let (tight_h, mut tight) = volas_core::test_support::capped_budget(peak - 1);
+            assert_ar7_cap_bounded(&exact);
+            let mut tight = ar7_capped_budget_with_quantum(peak - 1, 1);
             assert!(matches!(request.run(left, right, &mut tight), Err(VolasError::Memory(_))));
-            assert_eq!(tight_h.committed(), 0);
+            assert_eq!(tight.report().reserved_bytes, 0);
+            assert!(tight.report().refusal_count >= 1);
         }
     }
 }
@@ -957,11 +977,11 @@ fn higher_moments_keep_result_bits_across_window_sizes_and_ieee_states() {
                 for metric in [WindowMetric::Skew, WindowMetric::Kurt, WindowMetric::Std(1)] {
                     for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit, NanPolicy::Raise] {
                         let request = WindowRequest::Trailing { span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(window)), min_periods: volas_compute::ObsCount(window), center: false, metric, options: ReductionOptions { nan_policy, ..ReductionOptions::default() } };
-                        let (budget_h, mut budget) = volas_core::test_support::tracked_budget();
+                        let mut budget = ar7_tracked_budget();
                         if nan_policy == NanPolicy::Raise && replacements.is_some_and(|values| values.iter().any(|value| value.is_nan())) {
                             assert!(matches!(request.run(&dense, None, &mut budget), Err(VolasError::Value(_))));
                             assert!(matches!(request.run(&sparse, None, &mut budget), Err(VolasError::Value(_))));
-                            assert_eq!(budget_h.committed(), 0);
+                            assert_eq!(budget.report().reserved_bytes, 0);
                             continue;
                         }
                         let contiguous = request.run(&dense, None, &mut budget).unwrap();

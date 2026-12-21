@@ -114,7 +114,7 @@ pub(super) fn money_flow_needs_recovery([high, low, close, volume]: [f64; 4]) ->
 #[inline]
 pub(crate) fn money_flow_volume_in(
     [high, low, close, volume]: [f64; 4],
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
     spill_cell: &std::cell::OnceCell<volas_core::Result<volas_numeric::SpillBudget>>,
 ) -> volas_core::Result<f64> {
     let (value, doubtful) = money_flow_checked(high, low, close, volume);
@@ -132,11 +132,11 @@ pub(crate) fn money_flow_volume_in(
     if location.is_empty() {
         return Ok(0.0);
     }
-    let budget = crate::buf::lazy_spill(spill_cell, workspace)?;
+    let budget = crate::buf::lazy_spill(spill_cell, res, "money flow recovery")?;
     let mut term = volas_numeric::quotient::QuotientSum::default();
     add_money_flow_quotient_in(&mut term, location, high, low, volume, budget)
         .and_then(|()| term.try_total_in(budget))
-        .map_err(|_| workspace.over_budget_for_spill("money flow recovery"))
+        .map_err(|_| res.spill_refusal_error("money flow recovery"))
 }
 
 pub(super) fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_numeric::wide::FixedWide<3> {
@@ -198,16 +198,16 @@ impl Adosc {
 /// Fallible workspace-admitted version of [`iii`].
 pub(crate) fn iii_in(
     high: &[f64], low: &[f64], close: &[f64], volume: &[f64],
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    res: &mut volas_core::budget::MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) {
-        return workspace.vec(0);
+        return Ok(Vec::new());
     }
-    let mut out = workspace.vec(close.len())?;
+    let mut out = volas_core::budget::try_alloc_exact_vec::<f64>(close.len(), res, "iii")?;
     let cell = std::cell::OnceCell::new();
     for i in 0..close.len() {
-        let mfv = money_flow_volume_in([high[i], low[i], close[i], volume[i]], workspace, &cell)?;
-        out.try_push(mfv, workspace)?;
+        let mfv = money_flow_volume_in([high[i], low[i], close[i], volume[i]], res, &cell)?;
+        out.push(mfv);
     }
     Ok(out)
 }

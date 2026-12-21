@@ -500,12 +500,14 @@ mod tests {
 
     #[test]
     fn dense_wma_reads_every_row_and_recovers_when_a_nan_expires() {
-        let mut budget = volas_core::MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("weighted window");
-        let values = crate::raw::indicators::wma_pass(&[2.0, f64::NAN, 4.0, 7.0], 2, &mut sink).unwrap();
-        assert!(values.as_slice()[..3].iter().all(|value| value.is_nan()));
-        assert_eq!(values.as_slice()[3].to_bits(), 6.0_f64.to_bits());
+        let budget = volas_core::test_support::ar7_tracked_budget();
+        let mut res = budget.try_reserve(0, "weighted window").unwrap();
+        let values = crate::raw::indicators::wma_pass(&[2.0, f64::NAN, 4.0, 7.0], 2, &mut res).unwrap();
+        assert!(values[..3].iter().all(|value| value.is_nan()));
+        assert_eq!(values[3].to_bits(), 6.0_f64.to_bits());
+        crate::buf::drop_vec(values, &mut res);
+        drop(res);
+        volas_core::test_support::assert_ar7_reclaimed(&budget, 0);
     }
 
     #[test]

@@ -52,16 +52,16 @@ pub(crate) fn project_bollinger(
     boll_project_wide(sample.mean_wide(), deviation, times, line)
 }
 
-/// Bollinger band projection admitted under `workspace`.
+/// Bollinger band projection admitted under `res`.
 pub(crate) fn boll_band_admitted(
     close: &[f64],
     period: usize,
     times: f64,
     line: BollLine,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
+    res: &mut volas_core::budget::MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
     kernels::rolling_dispersion_projected(
-        close, period, workspace,
+        close, period, res,
         |mean, std, flat, sample| project_bollinger(mean, std, times, line, flat, sample),
     )
 }
@@ -144,10 +144,10 @@ pub fn accbands_band_pass(
     period: usize,
     upper: bool,
     within_band: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     if high.len() != low.len() { return Ok(Vec::new()); }
-    let (mut raw, raw_owner) = workspace.vec::<f64>(high.len())?.into_parts();
+    let mut raw = volas_core::budget::try_alloc_exact_vec::<f64>(high.len(), res, "accbands raw")?;
     let finite = if within_band {
         accbands_raw::<true>(high, low, upper, &mut raw)
     } else {
@@ -156,12 +156,11 @@ pub fn accbands_band_pass(
     let mut out = kernels::sma_internal_pass(
         &raw,
         period,
-        workspace,
+        res,
     )?;
-    drop(raw);
-    drop(raw_owner);
+    crate::buf::drop_vec(raw, res);
     if !finite {
-        let spill = workspace.admit_wide_spill()?;
+        let spill = crate::buf::dynamic_spill(res, "accbands recovery")?;
         if volas_numeric::window::try_repair_wide_means(
             &mut out,
             period,
@@ -170,7 +169,7 @@ pub fn accbands_band_pass(
         )
         .is_err()
         {
-            return Err(workspace.over_budget_for_spill("accbands recovery"));
+            return Err(res.spill_refusal_error("accbands recovery"));
         }
     }
     Ok(out)
@@ -209,9 +208,9 @@ fn log_return_wide(now: f64, prior: f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn accbands_step_at(
     period: usize, upper: bool, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
-    budget: &volas_numeric::SpillBudget, workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    budget: &volas_numeric::SpillBudget, res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Option<f64>> {
-    let memory = |_| workspace.over_budget_for_spill("acceleration band recovery");
+    let memory = |_| res.spill_refusal_error("acceleration band recovery");
     let Some(value) = kernels::sma_step(period, row, |j| {
         let [high, low] = get(j);
         accband_edge::<false>(high, low, upper)

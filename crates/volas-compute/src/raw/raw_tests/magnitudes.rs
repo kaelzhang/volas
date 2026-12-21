@@ -93,11 +93,13 @@ fn wvad_keeps_the_smallest_close_open_difference() {
     let want = 0.25;
     let batch = values(prod::wvad(&col(&open), &col(&high), &col(&low), &col(&close), &col(&volume), 1, 0, opt, &mut budget()).unwrap());
     assert_eq!(batch, [want]);
-    let mut _ws_budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("indicator codec test");
+    let ws_budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
     let admitted = ind::wvad_pass_with(&open, &high, &low, &close, &volume, 1, Some(InputFact::Bounded), &mut ws).unwrap();
     assert_eq!(admitted, [want]);
+    crate::buf::drop_vec(admitted, &mut ws);
+    drop(ws);
+    volas_core::test_support::assert_ar7_reclaimed(&ws_budget, 0);
     let wvad_k = crate::IndicatorKernel::WilliamsVariableAccumulationDistribution { period: 1 };
     let state = capture_words_with(wvad_k.clone(), opt, &[&[], &[], &[], &[], &[]], 0).unwrap();
     assert_eq!(resume_one_with(wvad_k, opt, &[&open, &high, &low, &close, &volume], 0, 0, &state).unwrap().0, want);
@@ -115,9 +117,8 @@ fn price_volume_trend_recovers_a_finite_flow_from_a_tiny_previous_close() {
         crate::IndicatorOptions::default(),
     )
     .unwrap();
-    let mut _ws_budget = volas_core::MemoryBudget::with_cap(1 << 14);
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("raw_tests");
+    let ws_budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 14, 1);
+    let mut ws = ws_budget.try_reserve(0, "raw_tests").unwrap();
     let mut state = codec.capture(&[&cc, &vc], 0, 0..1, &mut ws).unwrap();
     assert_eq!(
         codec.advance_row(&mut state, 1, &[Some(close[1]), Some(volume[1])], crate::Clock::Observations, &mut ws).unwrap(),
@@ -130,7 +131,7 @@ fn volume_indices_recover_a_finite_value_even_when_the_growth_factor_overflows()
     let close = volas_core::Column::f64(vec![1.0, 2f64.powi(-52), 2f64.powi(1000)]);
     let expected = [1000.0, 1000.0 * 2f64.powi(-52), 1000.0 * 2f64.powi(1000)];
     let opts = crate::IndicatorOptions::default();
-    let mut b = volas_core::MemoryBudget::tracked();
+    let mut b = volas_core::test_support::ar7_tracked_budget();
     assert_eq!(super::col_to_f64(crate::indicators::nvi(&close, &volas_core::Column::f64(vec![3.0, 2.0, 1.0]), opts, &mut b).unwrap()), expected);
     assert_eq!(super::col_to_f64(crate::indicators::pvi(&close, &volas_core::Column::f64(vec![1.0, 2.0, 3.0]), opts, &mut b).unwrap()), expected);
 }
@@ -140,7 +141,7 @@ fn volume_indices_keep_empty_series_and_recover_opposite_extreme_closes() {
     let close = volas_core::Column::f64(vec![f64::MAX, -f64::MAX]);
     let empty = volas_core::Column::f64(vec![]);
     let opts = crate::IndicatorOptions::default();
-    let mut b = volas_core::MemoryBudget::tracked();
+    let mut b = volas_core::test_support::ar7_tracked_budget();
     assert!(crate::indicators::nvi(&empty, &empty, opts, &mut b).unwrap().is_empty());
     assert!(crate::indicators::pvi(&empty, &empty, opts, &mut b).unwrap().is_empty());
     assert_eq!(super::col_to_f64(crate::indicators::nvi(&close, &volas_core::Column::f64(vec![2.0, 1.0]), opts, &mut b).unwrap()), [1000.0, -1000.0]);
@@ -181,13 +182,15 @@ fn ease_of_movement_keeps_the_subnormal_flow_of_a_tiny_nonflat_bar() {
     let volume = [1.0, 1e10];
     let out = values(prod::emv(&col(&high), &col(&low), &col(&volume), 1, 0, opt, &mut budget()).unwrap());
     assert_eq!(out[1], -f64::MIN_POSITIVE / 100.0);
-    let mut _ws_budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("indicator codec test");
+    let ws_budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
     for fact in [InputFact::Bounded, InputFact::Finite] {
         let batch = ind::emv_pass_with(&high, &low, &volume, 1, Some(fact), &mut ws).unwrap();
         assert_eq!(batch[1].to_bits(), out[1].to_bits());
+        crate::buf::drop_vec(batch, &mut ws);
     }
+    drop(ws);
+    volas_core::test_support::assert_ar7_reclaimed(&ws_budget, 0);
     let emv_k = crate::IndicatorKernel::EaseOfMovement { period: 1 };
     let prev = capture_words_with(emv_k.clone(), opt, &[&high[..1], &low[..1], &volume[..1]], 0).unwrap();
     assert_eq!(resume_one_with(emv_k, opt, &[&high, &low, &volume], 0, 1, &prev).unwrap().0, out[1]);

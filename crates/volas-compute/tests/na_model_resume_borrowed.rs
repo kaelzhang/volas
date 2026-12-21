@@ -3,7 +3,8 @@
 use volas_compute::metadata::{MaStage, SmoothingCodec};
 use volas_compute::resume::{CaptureRequest, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorStep};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, DType, MemoryBudget, NanPolicy, Scalar, Validity};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DType, NanPolicy, Scalar, Validity};
 
 fn assert_same_scalar(got: Scalar, expected: Scalar, label: &str) {
     match (got, expected) {
@@ -21,9 +22,8 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
         Validity::from_valid_iter(10, [true, false, true, true, true, true, false, true, true, true]).unwrap(),
     )
     .unwrap();
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut ws = scope.sink("resume parity");
+    let budget = MemoryBudget::tracked();
+    let mut ws = budget.try_reserve(0, "resume parity").unwrap();
     let kernels = [
         ("ema3", IndicatorKernel::Smoothing(SmoothingCodec::ema(3))),
         ("sma3", IndicatorKernel::MovingAverage(MaStage::new(3, 0).unwrap())),
@@ -50,9 +50,12 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
                         .unwrap()
                         .capture(&mut ws)
                         .unwrap();
-                    let mut encoded = ws.vec(0).unwrap();
-                    codec.encode_state(&cap.end, &mut encoded, &mut ws).unwrap();
+                    let mut encoded = Vec::new();
+                    codec.encode_state_funded(&cap.end, &mut encoded, &mut ws).unwrap();
                     let mut state = codec.decode_state(encoded.as_slice(), &mut ws).unwrap();
+                    let encoded_cap = encoded.capacity() as u64;
+                    drop(encoded);
+                    ws.shrink(encoded_cap);
                     for row in cut..prices.len() {
                         let IndicatorStep::Value(got) = codec
                             .step(&mut state, IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(row), &mut ws)
@@ -72,5 +75,5 @@ fn encode_decode_and_step_match_batch_across_gaps_nans_and_clocks() {
         }
     }
     drop(ws);
-    scope.commit();
+    assert_eq!(budget.report().reserved_bytes, 0);
 }

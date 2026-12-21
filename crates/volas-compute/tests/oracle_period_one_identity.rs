@@ -4,7 +4,8 @@ use volas_compute::metadata::{
 };
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::{kernels, Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, Reduction};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Reduction};
 
 fn assert_row_eq(name: &str, mode: &str, row: usize, got: Option<f64>, want: Option<f64>) {
     match (got, want) {
@@ -29,9 +30,8 @@ fn check_codec_vs_oracle(
     let refs: Vec<&Column> = cols.iter().collect();
     let opt = IndicatorOptions::default();
     let codec = IndicatorCodec::new(kernel, opt).unwrap();
-    let mut budget = MemoryBudget::with_cap(8 << 20);
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("oracle workspace");
+    let budget = MemoryBudget::with_cap(8 << 20);
+    let mut sink = budget.try_reserve(0, "oracle workspace").unwrap();
     let n = expected.len();
     let pass = codec.prepare_capture(volas_compute::CaptureRequest {
         input: volas_compute::IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) },
@@ -58,8 +58,9 @@ fn check_codec_vs_oracle(
             assert_row_eq(name, &format!("resume@{split}"), row, got, want);
         }
     }
+    drop(pass);
     drop(sink);
-    scope.commit();
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 fn tr_oracle(h: &[f64], l: &[f64], c: &[f64]) -> Vec<Option<f64>> {

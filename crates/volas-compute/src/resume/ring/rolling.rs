@@ -6,7 +6,7 @@ use crate::raw::indicators as raw;
 use crate::raw::kernels::clock;
 use crate::resume::activity::{Deferred, RowInput, read_deferred};
 use crate::resume::{IndicatorCursor, read_optional_row, write_optional_row};
-use volas_core::materialization::AllocSink;
+use volas_core::budget::MemoryReservation;
 use volas_core::{NanPolicy, Result};
 use crate::Clock;
 
@@ -261,14 +261,14 @@ impl Rolling {
     pub(super) fn step(
         self, spec: WindowSpec, previous: Math, next: Math, newest: Sample, clock: Clock,
         history_start: usize, get: impl Fn(usize) -> Sample, current: &[f64], candidate: &mut [f64],
-        workspace: &mut AllocSink<'_, '_>, resident: u128,
+        res: &mut MemoryReservation, resident: u128,
     ) -> Result<Option<f64>> {
         volas_numeric::fma_dispatch! {
         #[allow(clippy::too_many_arguments)]
         fn step_rolling(
             rolling: Rolling, spec: WindowSpec, previous: Math, next: Math, newest: Sample, clock: Clock,
             history_start: usize, get: impl Fn(usize) -> Sample, current: &[f64], candidate: &mut [f64],
-            workspace: &mut AllocSink<'_, '_>, resident: u128,
+            res: &mut MemoryReservation, resident: u128,
         ) -> Result<Option<f64>> {
         let physical = clock == Clock::Positions && !matches!(rolling, Rolling::Beta(_));
         let row = if physical { newest.row - history_start } else { previous.seen };
@@ -293,42 +293,42 @@ impl Rolling {
             current
         };
         let value = match rolling {
-            Rolling::Chaikin(period) => raw::cmf_step_at(|j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] }, period, row, current, candidate, workspace, resident)?,
+            Rolling::Chaikin(period) => raw::cmf_step_at(|j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] }, period, row, current, candidate, res, resident)?,
             Rolling::VolumeRatio(period) => raw::vr_step_at(|j| {
                 let [close, volume, ..] = bar(j);
                 [close, volume]
-            }, period, row, current, candidate, workspace, resident)?,
+            }, period, row, current, candidate, res, resident)?,
             Rolling::Coppock { period, lags } => raw::coppock_step_at(|j| bar(j)[0],
-                period, lags, row, current, candidate, workspace, resident)?,
-            Rolling::Kst => raw::kst_step_at::<false>(|j| bar(j)[0], row, current, candidate, workspace, resident)?,
+                period, lags, row, current, candidate, res, resident)?,
+            Rolling::Kst => raw::kst_step_at::<false>(|j| bar(j)[0], row, current, candidate, res, resident)?,
             Rolling::MoneyFlow(period) => raw::mfi_step_at(|j| {
                 let [a, b, c, d, ..] = bar(j);
                 [a, b, c, d]
-            }, period, row, current, candidate, workspace, resident)?,
+            }, period, row, current, candidate, res, resident)?,
             Rolling::AccelerationBand { period, upper } => {
-                let spill = workspace.admit_wide_spill()?;
+                let spill = crate::buf::dynamic_spill(res, "acceleration band recovery")?;
                 raw::accbands_step_at(period, upper, row, |j| {
                     let [high, low, ..] = bar(j);
                     [high, low]
-                }, current, candidate, &spill, workspace)?
+                }, current, candidate, &spill, res)?
             }
             Rolling::IntradayMomentum(period) => raw::imi_step_at(period, row, |j| {
                 let [open, close, ..] = bar(j);
                 [open, close]
-            }, current, candidate, workspace, resident)?,
+            }, current, candidate, res, resident)?,
             Rolling::EaseOfMovement(period) => raw::emv_step_at(period, row, |j| {
                 let [high, low, volume, ..] = bar(j);
                 let [prior_high, prior_low, ..] = bar(j - 1);
                 [high, low, prior_high, prior_low, volume]
-            }, current, candidate, workspace, resident)?,
+            }, current, candidate, res, resident)?,
             Rolling::UltimateOscillator(periods) => raw::ultosc_step_at(periods, row + usize::from(!physical), |j| {
                 let [high, low, close, prior, ..] = bar(j - usize::from(!physical));
                 [high, low, close, prior]
-            }, current, candidate, workspace, resident)?,
+            }, current, candidate, res, resident)?,
             Rolling::WilliamsVariableAccumulationDistribution(period) => raw::wvad_step_at(period, row, |j| {
                 let [open, high, low, close, volume, ..] = bar(j);
                 [open, high, low, close, volume]
-            }, current, candidate, workspace, resident)?,
+            }, current, candidate, res, resident)?,
             Rolling::Beta(period) => {
                 let first = if clock == Clock::Positions {
                     first_matching(row + 1 - next.len, row, |j| newest.row - sample(j).row == row - j)
@@ -349,7 +349,7 @@ impl Rolling {
                     let retained = (row - previous.len).saturating_sub(first);
                     let lo = j.saturating_sub(absolute - boundary).max(retained);
                     (first_matching(lo, j, |t| position(t) >= boundary), rebuild)
-                }, workspace, resident)?
+                }, res, resident)?
             }
         };
         let extra = usize::from(physical && matches!(rolling, Rolling::UltimateOscillator(_)));
@@ -384,7 +384,7 @@ impl Rolling {
         Ok(value)
         }
         }
-        step_rolling(self, spec, previous, next, newest, clock, history_start, get, current, candidate, workspace, resident)
+        step_rolling(self, spec, previous, next, newest, clock, history_start, get, current, candidate, res, resident)
     }
 }
 
@@ -400,7 +400,7 @@ fn first_matching(mut lo: usize, mut hi: usize, matches: impl Fn(usize) -> bool)
 #[cfg(test)]
 mod tests {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::MemoryBudget;
+    use volas_core::budget::MemoryBudget;
     use crate::{Clock, IndicatorOptions};
 
     #[test]
@@ -408,9 +408,8 @@ mod tests {
         let clock = Clock::Positions;
         let options = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
         let codec = IndicatorCodec::new(IndicatorKernel::Beta { period: 2 }, options).unwrap();
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut storage = scope.sink("beta position jump");
+        let budget = MemoryBudget::tracked();
+        let mut storage = budget.try_reserve(0, "beta position jump").unwrap();
 
         let mut live = codec.start(0, &mut storage).unwrap();
         for row in 0..14 {

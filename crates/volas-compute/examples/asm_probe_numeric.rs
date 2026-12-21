@@ -5,30 +5,22 @@
 //! instructions, holding the count byte-stable against `scripts/asm_baseline.txt`.
 use std::hint::black_box;
 use volas_compute::metadata::{ema, sma_pass};
-use volas_core::MemoryBudget;
+use volas_core::budget::MemoryBudget;
 
 #[inline(never)]
 #[no_mangle]
 pub fn probe_ma(close: &[f64], period: usize) -> Vec<f64> {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("probe ma");
-    let out = sma_pass(close, period, &mut sink).expect("probe ma");
-    drop(sink);
-    scope.commit();
-    out
+    let budget = MemoryBudget::try_tracked().expect("probe ma budget");
+    let mut res = budget.try_reserve(0, "probe ma").expect("probe ma res");
+    sma_pass(close, period, &mut res).expect("probe ma")
 }
 
 #[inline(never)]
 #[no_mangle]
 pub fn probe_ema(close: &[f64], period: usize) -> Vec<f64> {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("probe ema");
-    let out = ema(close, period, &mut sink).expect("probe ema");
-    drop(sink);
-    scope.commit();
-    out
+    let budget = MemoryBudget::try_tracked().expect("probe ema budget");
+    let mut res = budget.try_reserve(0, "probe ema").expect("probe ema res");
+    ema(close, period, &mut res).expect("probe ema")
 }
 
 fn main() {

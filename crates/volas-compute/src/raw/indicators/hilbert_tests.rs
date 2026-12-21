@@ -206,9 +206,8 @@ fn dcperiod_single_row_matches_the_batch_resume_state() {
     use crate::IndicatorOptions;
     let kernel = IndicatorKernel::Hilbert { line: HilbertLine::DcPeriod, second: false };
     let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
-    let mut _ws_budget = volas_core::MemoryBudget::tracked();
-    let mut _ws_scope = _ws_budget.scope();
-    let mut ws = _ws_scope.sink("indicator codec test");
+    let ws_budget = volas_core::test_support::ar7_tracked_budget();
+    let mut ws = ws_budget.try_reserve(0, "indicator codec test").unwrap();
     for scale in [1.0, 2f64.powi(-800), 2f64.powi(1001)] {
         let prices: Vec<_> = series(120).into_iter().map(|x| x * scale).collect();
         let row = prices.len() - 1;

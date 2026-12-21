@@ -1,11 +1,16 @@
 use volas_compute::indicators;
 use volas_compute::metadata::{DirectionalLine, MaStage};
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
-use volas_core::{Column, DType, MemoryBudget, Reduction, Scalar, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::ar7_capped_budget_with_quantum;
+use volas_core::{Column, DType, Reduction, Scalar, VolasError};
 use volas_compute::Clock;
 
 fn budget_with(bytes: u128) -> MemoryBudget {
-    u64::try_from(bytes).map_or_else(|_| MemoryBudget::tracked(), MemoryBudget::with_cap)
+    u64::try_from(bytes).map_or_else(
+        |_| MemoryBudget::tracked(),
+        |cap| ar7_capped_budget_with_quantum(cap, 1),
+    )
 }
 
 #[test]
@@ -17,10 +22,9 @@ fn huge_adxr_has_no_lag_allocation_before_the_first_adx() {
         Default::default(),
     ).unwrap();
     assert_eq!(codec.peak_state_bytes_for_prefix(11).unwrap(), 0);
-    let batch = codec.column(&inputs, volas_core::PhysicalRow(0), &mut MemoryBudget::with_cap(4096)).unwrap();
-    let mut pass_budget = budget_with(4096);
-    let mut pass_scope = pass_budget.scope();
-    let mut ws_pass = pass_scope.sink("test indicator state");
+    let batch = codec.column(&inputs, volas_core::PhysicalRow(0), &mut budget_with(4096)).unwrap();
+    let pass_budget = budget_with(4096);
+    let mut ws_pass = pass_budget.try_reserve(0, "test indicator state").unwrap();
     let pass = codec
         .prepare_capture(volas_compute::CaptureRequest {
             input: volas_compute::IndicatorInput { columns: &inputs, origin: volas_core::PhysicalRow(0) },
@@ -32,24 +36,23 @@ fn huge_adxr_has_no_lag_allocation_before_the_first_adx() {
         .capture(&mut ws_pass)
         .unwrap();
     drop(ws_pass);
-    pass_scope.commit();
     assert_eq!(pass.marks.len(), 3);
     assert!(pass.end.word_len() < 100);
     for row in 0..10 {
         assert_eq!(batch.numeric_scalar_at(row).unwrap(), Scalar::NA(DType::F64));
         assert_eq!(pass.values.numeric_scalar_at(row).unwrap(), Scalar::NA(DType::F64));
     }
-    let mut storage_budget = budget_with(0);
-    let mut storage_scope = storage_budget.scope();
-    let mut storage = storage_scope.sink("test indicator state");
+    let storage_budget = budget_with(0);
+    let mut storage = storage_budget.try_reserve(0, "test indicator state").unwrap();
     let mut after = vec![0.0; pass.end.word_len()];
     codec.write_words(&pass.end, &mut after).unwrap();
     let mut state = codec.restore(&after, &mut storage).unwrap();
     assert_eq!(codec.advance_row(&mut state, 10, &[Some(3.0), Some(1.0), Some(2.0)],
         Clock::Observations, &mut storage).unwrap(), StepOutcome::Value(None));
     assert_eq!(state.cursor().next_row, 11);
+    drop(state);
     drop(storage);
-    storage_scope.commit();
+    assert_eq!(storage_budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -61,14 +64,14 @@ fn sparse_rating_never_reserves_an_unreached_lag() {
     let low = Column::f64(vec![1.0; rows]);
     let codec = IndicatorCodec::new(IndicatorKernel::Directional { line: DirectionalLine::Adxr, period: 100 },
         Default::default()).unwrap();
-    let mut storage_budget = budget_with(0);
-    let mut storage_scope = storage_budget.scope();
-    let mut storage = storage_scope.sink("test indicator state");
+    let storage_budget = budget_with(0);
+    let mut storage = storage_budget.try_reserve(0, "test indicator state").unwrap();
     let state = codec.capture(&[&high, &low, &close], 0, 0..rows, &mut storage).unwrap();
     assert_eq!(state.word_len(), codec.state_words_for_prefix(0).unwrap());
     assert_eq!(state.cursor().next_row, rows);
+    drop(state);
     drop(storage);
-    storage_scope.commit();
+    assert_eq!(storage_budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -77,9 +80,8 @@ fn rating_state_grows_only_after_adx_and_resumes_across_warmup() {
     let inputs = columns.each_ref();
     let codec = IndicatorCodec::new(IndicatorKernel::Directional { line: DirectionalLine::Adxr, period: 3 },
         Default::default()).unwrap();
-    let mut storage_budget = budget_with(16_384);
-    let mut storage_scope = storage_budget.scope();
-    let mut storage = storage_scope.sink("test indicator state");
+    let storage_budget = budget_with(16_384);
+    let mut storage = storage_budget.try_reserve(0, "test indicator state").unwrap();
     let pass = codec
         .prepare_capture(volas_compute::CaptureRequest {
             input: volas_compute::IndicatorInput { columns: &inputs, origin: volas_core::PhysicalRow(20) },
@@ -91,7 +93,6 @@ fn rating_state_grows_only_after_adx_and_resumes_across_warmup() {
         .capture(&mut storage)
         .unwrap();
     drop(storage);
-    storage_scope.commit();
     let marks: Vec<Vec<f64>> = pass.marks.as_slice().iter().map(|(_, s)| {
         let mut w = vec![0.0; s.word_len()];
         codec.write_words(s, &mut w).unwrap();
@@ -102,18 +103,13 @@ fn rating_state_grows_only_after_adx_and_resumes_across_warmup() {
     assert!(marks[2].len() < marks[3].len());
     assert_eq!(marks[3].len(), marks[4].len());
     let mut state = {
-        let mut b = budget_with(0);
-        let mut s = b.scope();
-        let mut sink = s.sink("test indicator state");
-        let st = codec.restore(&marks[0], &mut sink).unwrap();
-        drop(sink);
-        s.commit();
-        st
+        let b = budget_with(0);
+        let mut res = b.try_reserve(0, "test indicator state").unwrap();
+        codec.restore(&marks[0], &mut res).unwrap()
     };
     for local in 5..15 {
-        let mut step_budget = budget_with(codec.peak_state_bytes_for_prefix(local + 1).unwrap());
-        let mut step_scope = step_budget.scope();
-        let mut storage = step_scope.sink("test indicator state");
+        let step_budget = budget_with(codec.peak_state_bytes_for_prefix(local + 1).unwrap());
+        let mut storage = step_budget.try_reserve(0, "test indicator state").unwrap();
         let value = codec.advance_row(&mut state, 20 + local, &[Some(3.0), Some(1.0), Some(2.0)],
             Clock::Observations, &mut storage).unwrap();
         assert_eq!(value, StepOutcome::Value(pass.values.is_valid(local).then(|| pass.values.get_f64(local))));
@@ -122,7 +118,6 @@ fn rating_state_grows_only_after_adx_and_resumes_across_warmup() {
         drop(state);
         state = codec.restore(&words, &mut storage).unwrap();
         drop(storage);
-        step_scope.commit();
     }
 }
 
@@ -136,39 +131,28 @@ fn a_short_window_restores_with_its_retained_extent() {
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
         let cap = codec.peak_state_bytes_for_prefix(price.len()).unwrap();
         assert!(cap < 1024);
-        let mut storage_budget = budget_with(cap + 80);
-        let mut storage_scope = storage_budget.scope();
-        let mut storage = storage_scope.sink("test indicator state");
+        let storage_budget = budget_with(cap + 80);
+        let mut storage = storage_budget.try_reserve(0, "test indicator state").unwrap();
         let state = codec.capture(&[&price], 0, 0..price.len(), &mut storage).unwrap();
         drop(storage);
-        storage_scope.commit();
         let mut words = vec![0.0; state.word_len()];
         assert_eq!(words.len(), codec.state_words_for_prefix(price.len()).unwrap());
         assert!(words.len() < 160);
         codec.write_words(&state, &mut words).unwrap();
         drop(state);
+        assert_eq!(storage_budget.report().reserved_bytes, 0);
         let next_bytes = codec.peak_state_bytes_for_prefix(21).unwrap();
         // A restored extent is still live while the next extent is staged.
         // The fresh-prefix quote alone cannot fund that transaction.
         let try_advance = |bytes| {
-            let mut b = budget_with(bytes);
+            let b = budget_with(bytes);
             let mut state = {
-                let mut scope = b.scope();
-                let mut ws = scope.sink("test indicator state");
-                let state = codec.restore(&words, &mut ws).unwrap();
-                drop(ws);
-                scope.commit();
-                state
+                let mut ws = b.try_reserve(0, "test indicator state").unwrap();
+                codec.restore(&words, &mut ws).unwrap()
             };
-            let mut scope = b.scope();
-            let mut ws = scope.sink("test indicator state");
+            let mut ws = b.try_reserve(0, "test indicator state").unwrap();
             let result = codec.advance_row(&mut state, 20, &[Some(20.0)], codec.clock(), &mut ws);
-            if result.is_ok() {
-                drop(ws);
-                scope.commit();
-            } else {
-                drop(ws);
-            }
+            drop(ws);
             (state, result)
         };
         let (state, refused) = try_advance(next_bytes);
@@ -190,9 +174,8 @@ fn flow_state_reads_first_price_without_its_volume() {
     let wide_volume = Column::i64(vec![i64::MAX, 10, 10]);
     let volume = Column::f64(vec![f64::NAN, 10.0, 10.0]);
     let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Raise, ..Default::default() };
-    let mut storage_budget = budget_with(1 << 16);
-    let mut storage_scope = storage_budget.scope();
-    let mut storage = storage_scope.sink("test indicator state");
+    let storage_budget = budget_with(1 << 16);
+    let mut storage = storage_budget.try_reserve(0, "test indicator state").unwrap();
     let mfi = [&high, &low, &close, &volume];
     let vr = [&close, &volume];
     for (kernel, inputs, value) in [
@@ -227,7 +210,7 @@ fn flow_state_reads_first_price_without_its_volume() {
         assert_eq!(output.values.get_f64(2).to_bits(), f64::to_bits(value));
     }
     drop(storage);
-    storage_scope.commit();
+    assert_eq!(storage_budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -242,9 +225,8 @@ fn five_typed_indicators_restore_from_every_anchor_and_match_their_original_kern
     let columns = columns.each_ref();
     let period = 5;
     let marks = [4, 12, 29];
-    let mut storage_budget = budget_with(1 << 20);
-    let mut storage_scope = storage_budget.scope();
-    let mut storage = storage_scope.sink("test indicator state");
+    let storage_budget = budget_with(1 << 20);
+    let mut storage = storage_budget.try_reserve(0, "test indicator state").unwrap();
     let opts = volas_compute::IndicatorOptions::default();
     let mut ref_budget = MemoryBudget::with_cap(1 << 20);
     let expected_cases = [
@@ -320,5 +302,5 @@ fn five_typed_indicators_restore_from_every_anchor_and_match_their_original_kern
         }
     }
     drop(storage);
-    storage_scope.commit();
+    assert_eq!(storage_budget.report().reserved_bytes, 0);
 }

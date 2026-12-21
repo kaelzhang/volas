@@ -35,7 +35,7 @@ fn capture_mavp_state(
     periods: &Column,
     source: &MavpSource,
     rows: std::ops::Range<usize>,
-    ws: &mut volas_core::materialization::AllocSink<'_, '_>,
+    ws: &mut volas_core::budget::MemoryReservation,
 ) -> (Column, volas_compute::IndicatorState) {
     let mut cap = codec
         .prepare_capture(volas_compute::CaptureRequest {

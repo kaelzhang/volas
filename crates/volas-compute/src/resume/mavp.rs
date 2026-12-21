@@ -1,7 +1,8 @@
 //! Shared warm-up activity for the MAVP stage bank.
 
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{MemoryHold, MemoryReservation};
 use volas_numeric::state_words::decode_unsigned;
+use crate::buf::HeldVec;
 use super::{
     capacity_error, invalid_state, read_integer, wire, write_integer,
     Body, Clock, Column, IndicatorCursor, IndicatorOptions, MaStage, NanPolicy,
@@ -28,7 +29,8 @@ struct Observation {
 #[derive(Default)]
 pub(super) struct Warmup {
     observations: Vec<Observation>,
-    _owner: Option<volas_core::materialization::AllocationOwner>,
+    // Drop backing Vec above before refunding its MemoryHold (AR7 §5.2).
+    _hold: MemoryHold,
 }
 
 pub(super) fn parameters(specs: StageSpecs) -> (usize, usize, crate::raw::indicators::MaKind) {
@@ -87,7 +89,8 @@ pub(super) struct DenseEma<'a> {
     seeds: Vec<f64>,
     values: Vec<f64>,
     factors: Vec<f64>,
-    _owners: [volas_core::materialization::AllocationOwner; 3],
+    // Drop backing Vecs above before refunding their MemoryHolds (AR7 §5.2).
+    _holds: [MemoryHold; 3],
 }
 
 fn positive_plain(value: f64) -> bool {
@@ -103,7 +106,7 @@ impl<'a> DenseEma<'a> {
         inputs: &[&'a Column],
         origin: usize,
         rows: Range<usize>,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Option<Self>> {
         let (min, max, kind) = parameters(specs);
         if !kind.is_ema()
@@ -126,11 +129,14 @@ impl<'a> DenseEma<'a> {
             return Ok(None);
         }
         let count = max - min + 1;
-        let (mut values, v_owner) = workspace.vec(count)?.into_parts();
+        let values = HeldVec::try_alloc(count, res, "MAVP dense EMA")?;
+        let factors = HeldVec::try_alloc(count, res, "MAVP dense EMA")?;
+        let seeds = HeldVec::try_alloc(count, res, "MAVP dense EMA")?;
+        let (mut values, v_hold) = values.into_parts();
         values.resize(count, 0.0);
-        let (mut factors, f_owner) = workspace.vec(count)?.into_parts();
+        let (mut factors, f_hold) = factors.into_parts();
         factors.extend((min..=max).map(ema_k));
-        let (mut seeds, s_owner) = workspace.vec(count)?.into_parts();
+        let (mut seeds, s_hold) = seeds.into_parts();
         seeds.resize(count, 0.0);
         Ok(Some(Self {
             specs,
@@ -141,7 +147,7 @@ impl<'a> DenseEma<'a> {
             values,
             factors,
             seeds,
-            _owners: [v_owner, f_owner, s_owner],
+            _holds: [v_hold, f_hold, s_hold],
         }))
     }
 
@@ -222,12 +228,10 @@ impl<'a> DenseEma<'a> {
         )
     }
 
-    pub(super) fn into_bank(self, workspace: &mut AllocSink<'_, '_>) -> Result<Body> {
-        let _resident =
-            (self.values.capacity() + self.factors.capacity() + self.seeds.capacity()) as u128 * 8;
+    pub(super) fn into_bank(self, res: &mut MemoryReservation) -> Result<Body> {
         let mut bank = self
             .specs
-            .start_bank(usize::MAX, workspace)?;
+            .start_bank(usize::MAX, res)?;
         let Body::Bank { stages, .. } = &mut bank else {
             unreachable!("EMA stage bank")
         };
@@ -343,16 +347,28 @@ impl Warmup {
         specs: StageSpecs,
         options: IndicatorOptions,
         words: Words<'_>,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<(IndicatorCursor, Self)> {
         let (history_start, next_row, sparse, body, count) =
             Self::read_header(specs, options, words)?;
-        let (mut observations, owner) = workspace.vec(count)?.into_parts();
-        let cursor = Self::walk_observations(
+        let mut observations = volas_core::budget::try_alloc_exact_vec(
+            count,
+            res,
+            "MAVP warm-up observations",
+        )?;
+        let cursor = match Self::walk_observations(
             specs, options, body, history_start..next_row, sparse, count,
             |seen| observations.push(seen),
-        )?;
-        Ok((cursor, Self { observations, _owner: Some(owner) }))
+        ) {
+            Ok(cursor) => cursor,
+            Err(err) => {
+                crate::buf::drop_vec(observations, res);
+                return Err(err);
+            }
+        };
+        let (observations, hold) =
+            HeldVec::try_from_vec_carved(observations, res, "MAVP warm-up observations")?.into_parts();
+        Ok((cursor, Self { observations, _hold: hold }))
     }
 
     pub(super) fn word_len(&self, cursor: IndicatorCursor) -> usize {
@@ -398,7 +414,7 @@ impl Warmup {
         observed: bool,
         clock: Clock,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> StepResult<(Option<Body>, Option<f64>)> {
         let row = next.next_row - 1;
         let position = needs_position(specs);
@@ -431,17 +447,17 @@ impl Warmup {
         } else {
             0
         };
-            let mut bank = specs.start_bank(usize::MAX, workspace)?;
+            let mut bank = specs.start_bank(usize::MAX, res)?;
             let aligned = !(value.is_infinite() && can_seed_early(specs, options));
             let mut prior = IndicatorCursor::new(cursor.history_start);
             for (count, seen) in self.observations.iter().enumerate() {
-                replay_gaps(&mut bank, specs, &mut prior, seen.row, gaps, clock, options, workspace)?;
+                replay_gaps(&mut bank, specs, &mut prior, seen.row, gaps, clock, options, res)?;
                 warm_bank(
-                    &mut bank, specs, prior, seen.row, count, seen.value, clock, options, aligned, workspace,
+                    &mut bank, specs, prior, seen.row, count, seen.value, clock, options, aligned, res,
                 )?;
                 prior = prior.candidate(seen.row, true)?;
             }
-            replay_gaps(&mut bank, specs, &mut prior, row, gaps, clock, options, workspace)?;
+            replay_gaps(&mut bank, specs, &mut prior, row, gaps, clock, options, res)?;
             let output = if self.observations.len()
                 < MaStage::from_kind(max, matype).expect("MAVP stage").lookback()
             {
@@ -455,7 +471,7 @@ impl Warmup {
                     clock,
                     options,
                     aligned,
-                    workspace,
+                    res,
                 )?;
                 None
             } else {
@@ -467,7 +483,7 @@ impl Warmup {
                     clock,
                     options,
                     cursor,
-                    workspace,
+                    res,
                 )?
             };
             return Ok((Some(bank), output));
@@ -480,10 +496,12 @@ impl Warmup {
                 .saturating_mul(2)
                 .max(1)
                 .min(limit - 1);
-            let (mut replacement, owner) = workspace.vec(capacity)?.into_parts();
+            let (mut replacement, hold) =
+                HeldVec::try_alloc(capacity, res, "MAVP warm-up observations")?.into_parts();
             replacement.append(&mut self.observations);
+            // Drop old backing Vec before refunding its old MemoryHold (AR7 §5.2).
             self.observations = replacement;
-            self._owner = Some(owner);
+            self._hold = hold;
         }
         self.observations.push(Observation { row, value });
         Ok((None, None))
@@ -501,14 +519,14 @@ fn warm_bank(
     clock: Clock,
     options: IndicatorOptions,
     aligned: bool,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<()> {
     let Body::Bank { stages, .. } = bank else {
         unreachable!("MAVP warm-up bank");
     };
     for (index, stage) in stages.iter_mut().enumerate() {
         if !aligned || count >= covered::alignment(specs, index) {
-            stage.advance(specs.at(index), cursor, row, Some(price), clock, options, workspace)?;
+            stage.advance(specs.at(index), cursor, row, Some(price), clock, options, res)?;
         }
     }
     Ok(())
@@ -547,7 +565,7 @@ fn replay_gaps(
     gap_limit: usize,
     clock: Clock,
     options: IndicatorOptions,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> StepResult<()> {
     for row in prior.next_row.max(until.saturating_sub(gap_limit))..until {
         bank.advance_bank(
@@ -558,7 +576,7 @@ fn replay_gaps(
             clock,
             options,
             *prior,
-            workspace,
+            res,
         )?;
         *prior = prior.candidate(row, false)?;
     }
@@ -569,7 +587,7 @@ fn replay_gaps(
 mod tests {
     use super::*;
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::MemoryBudget;
+    use volas_core::budget::MemoryBudget;
 
     #[test]
     fn dense_ema_captures_the_same_words_as_each_owned_transition() {
@@ -583,9 +601,8 @@ mod tests {
             options,
         )
         .unwrap();
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut workspace = scope.sink("EMA bank comparison");
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "EMA bank comparison").unwrap();
 
         let prices = [2.0, 2.5, 2.7, 4.5, 2.3, 3.8, 2.9, 4.9];
         let selectors = [3.0, 2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 3.0];
@@ -595,7 +612,7 @@ mod tests {
         let rows = 0..prices.len();
         let cols = [&data, &periods];
         let marks: Vec<_> = (1..=prices.len()).map(|m| volas_core::PhysicalRow(start + m)).collect();
-        let initial = codec.start(start, &mut workspace).unwrap();
+        let initial = codec.start(start, &mut res).unwrap();
         let captured_pass = codec
             .prepare_capture(crate::CaptureRequest {
                 input: crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(start) },
@@ -604,16 +621,16 @@ mod tests {
                 initial: Some(&initial),
             })
             .unwrap()
-            .capture(&mut workspace)
+            .capture(&mut res)
             .unwrap();
-        let mut owned = codec.start(start, &mut workspace).unwrap();
+        let mut owned = codec.start(start, &mut res).unwrap();
         for (row, (end, mark_state)) in rows.zip(captured_pass.marks.as_slice().iter()) {
             let step = codec
                 .step(
                     &mut owned,
                     crate::IndicatorInput { columns: &cols, origin: volas_core::PhysicalRow(start) },
                     volas_core::PhysicalRow(start + row),
-                    &mut workspace,
+                    &mut res,
                 )
                 .unwrap();
             let _ = step;
@@ -627,9 +644,9 @@ mod tests {
         }
         let mut last_words = vec![0.0; captured_pass.end.word_len()];
         codec.write_words(&captured_pass.end, &mut last_words).unwrap();
-        let mut restored = codec.restore(&last_words, &mut workspace).unwrap();
+        let mut restored = codec.restore(&last_words, &mut res).unwrap();
         let mut captured = codec
-            .capture(&cols, start, 0..prices.len(), &mut workspace)
+            .capture(&cols, start, 0..prices.len(), &mut res)
             .unwrap();
         for (offset, price) in [5.1, -2.4, 10.1].into_iter().enumerate() {
             let ext_data = Column::f64(vec![price]);
@@ -642,7 +659,7 @@ mod tests {
                         state,
                         crate::IndicatorInput { columns: &ext_cols, origin: row },
                         row,
-                        &mut workspace,
+                        &mut res,
                     )
                     .unwrap()
                 {
@@ -674,12 +691,11 @@ mod tests {
             options,
         )
         .unwrap();
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut workspace = scope.sink("MAVP decode validation");
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "MAVP decode validation").unwrap();
 
         // Warmup record (fewer than max_period - 1 rows).
-        let mut state = codec.start(10, &mut workspace).unwrap();
+        let mut state = codec.start(10, &mut res).unwrap();
         for (i, price) in [10.0, 11.0, 12.0].into_iter().enumerate() {
             codec
                 .advance_row(
@@ -687,19 +703,19 @@ mod tests {
                     10 + i,
                     &[Some(price), Some(3.0)],
                     codec.clock(),
-                    &mut workspace,
+                    &mut res,
                 )
                 .unwrap();
         }
         let mut warmup_words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut warmup_words).unwrap();
-        assert!(codec.restore(&warmup_words, &mut workspace).is_ok());
+        assert!(codec.restore(&warmup_words, &mut res).is_ok());
 
         // Corrupt warmup record: NaN observation under Raise policy.
         let mut bad_warmup = warmup_words.clone();
         bad_warmup[HEADER] = f64::NAN;
         assert!(matches!(
-            codec.restore(&bad_warmup, &mut workspace),
+            codec.restore(&bad_warmup, &mut res),
             Err(VolasError::Value(_))
         ));
 
@@ -707,14 +723,14 @@ mod tests {
         let prices = Column::f64(vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
         let selectors = Column::f64(vec![2.0, 2.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
         let source = MavpSource::new(&prices, &selectors, 0..7, 3).unwrap();
-        let pass = covered::extent_tests::capture_mavp_test(&codec, &source, 0..7, &[], &mut workspace).unwrap();
-        assert!(codec.restore_mavp(&pass.after, &source, &mut workspace).is_ok());
+        let pass = covered::extent_tests::capture_mavp_test(&codec, &source, 0..7, &[], &mut res).unwrap();
+        assert!(codec.restore_mavp(&pass.after, &source, &mut res).is_ok());
 
         // Corrupt covered record: truncate trailing lane word.
         let mut bad_covered = pass.after.clone();
         bad_covered.pop();
         assert!(matches!(
-            codec.restore_mavp(&bad_covered, &source, &mut workspace),
+            codec.restore_mavp(&bad_covered, &source, &mut res),
             Err(VolasError::Value(_))
         ));
     }

@@ -1,12 +1,12 @@
 mod support;
 
-use support::{assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget};
+use support::{
+    ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+};
 use volas_compute::{
     IndicatorCodec, IndicatorKernel, indicators as prod, metadata::LinregLine,
 };
-use volas_core::materialization::{
-    AllocLayout, AllocSink, BufferLayout, DirectWideSpillLayout, MemoryBudget, VecLayout,
-};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
 use volas_core::{Column, NanPolicy, ReductionOptions, VolasError};
 use volas_compute::indicators::{IchimokuLine, MikeLine};
 use volas_compute::window::{WindowMetric, WindowRequest};
@@ -20,32 +20,58 @@ fn prop_options() -> IndicatorOptions {
     IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() }
 }
 
-fn with_sink<R>(cap: u64, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let (handle, mut budget) = capped_budget(cap);
+fn with_res<R>(cap: u64, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = ar7_capped_budget_with_quantum(cap, 1);
     let result = {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("recovery budget test");
-        f(&mut sink)
+        let mut res = budget
+            .try_reserve(0, "recovery budget test")
+            .expect("zero reserve");
+        f(&mut res)
     };
-    assert_eq!(handle.committed(), 0, "memory budget leaked debit");
+    assert_eq!(budget.report().reserved_bytes, 0, "memory budget leaked debit");
+    assert_ar7_cap_bounded(&budget);
     result
 }
 
-fn measure_sink_peak(f: impl FnOnce(&mut AllocSink<'_, '_>)) -> u64 {
-    let (handle, mut budget) = tracked_budget();
+fn measure_res_peak(f: impl FnOnce(&mut MemoryReservation)) -> u64 {
+    let budget = MemoryBudget::tracked_with_quantum(1);
     {
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("recovery peak probe");
-        f(&mut sink);
+        let mut res = budget
+            .try_reserve(0, "recovery peak probe")
+            .expect("zero reserve");
+        f(&mut res);
     }
-    assert_eq!(handle.committed(), 0, "tracked probe leaked debit");
-    u64::try_from(handle.report().peak_committed_bytes).expect("peak fits u64")
+    assert_eq!(budget.report().reserved_bytes, 0, "tracked probe leaked debit");
+    budget.report().peak_reserved_bytes
 }
 
 fn measure_budget_peak(f: impl FnOnce(&mut MemoryBudget)) -> u64 {
-    let (handle, mut budget) = tracked_budget();
+    let mut budget = MemoryBudget::tracked_with_quantum(1);
     f(&mut budget);
-    u64::try_from(handle.report().peak_committed_bytes).expect("peak fits u64")
+    budget.report().peak_reserved_bytes
+}
+
+fn assert_ar7_cap_boundary<T>(op: impl Fn(&mut MemoryBudget) -> volas_core::Result<T>) {
+    let mut probe = MemoryBudget::tracked_with_quantum(1);
+    let out = op(&mut probe).expect("tracked probe");
+    let peak = probe.report().peak_reserved_bytes;
+    drop(out);
+    assert_ar7_reclaimed(&probe, 1);
+
+    let mut exact = ar7_capped_budget_with_quantum(peak, 1);
+    let out = op(&mut exact).expect("exact cap should succeed");
+    assert_ar7_cap_bounded(&exact);
+    drop(out);
+    assert_ar7_reclaimed(&exact, peak);
+
+    if peak > 0 {
+        let mut short = ar7_capped_budget_with_quantum(peak - 1, 1);
+        let err = op(&mut short).err().expect("cap - 1 must refuse");
+        assert!(matches!(err, VolasError::Memory(_)), "expected Memory refusal, got {err:?}");
+        assert_eq!(short.report().reserved_bytes, 0);
+        assert_ar7_cap_bounded(&short);
+        assert!(short.report().refusal_count >= 1);
+    }
 }
 
 fn wide_binade_prices(len: usize) -> Vec<f64> {
@@ -60,9 +86,9 @@ fn emv_resume_recovery_respects_tight_workspace() {
     let ord_h = col(&[2.0, 3.0, 4.0, 5.0]);
     let ord_l = col(&[1.0, 2.0, 3.0, 4.0]);
     let ord_v = col(&[10.0; 4]);
-    let cap = with_sink(1 << 20, |ample| {
+    let cap = with_res(1 << 20, |ample| {
         let st = codec.capture(&[&ord_h, &ord_l, &ord_v], 0, 0..3, ample).unwrap();
-        measure_sink_peak(|ws| {
+        measure_res_peak(|ws| {
             let mut st = st;
             codec.advance_row(&mut st, 3, &[Some(5.0), Some(4.0), Some(10.0)], Clock::Observations, ws).unwrap();
         })
@@ -73,13 +99,13 @@ fn emv_resume_recovery_respects_tight_workspace() {
     let low = col(&[0.0; 4]);
     let volume = col(&[f64::MIN_POSITIVE; 4]);
     let bar = [Some(f64::MAX / 2.0), Some(0.0), Some(f64::MIN_POSITIVE)];
-    with_sink(1 << 20, |ample| {
+    with_res(1 << 20, |ample| {
         let mut state = codec.capture(&[&high, &low, &volume], 0, 0..3, ample).unwrap();
-        let res = with_sink(cap, |tight| {
+        let res = with_res(cap, |tight| {
             codec.advance_row(&mut state, 3, &bar, Clock::Observations, tight)
         });
         assert!(matches!(res, Err(VolasError::Memory(_))));
-        let recovery_peak = measure_sink_peak(|ws| {
+        let recovery_peak = measure_res_peak(|ws| {
             let mut state = state;
             codec.advance_row(&mut state, 3, &bar, Clock::Observations, ws).unwrap();
         });
@@ -93,9 +119,9 @@ fn beta_resume_recovery_respects_tight_workspace() {
     let codec = IndicatorCodec::new(IndicatorKernel::Beta { period }, prop_options()).unwrap();
     let ord_x = col(&[1.0, 2.0, 3.0, 4.0]);
     let ord_y = col(&[1.0, 3.0, 2.0, 5.0]);
-    let cap = with_sink(1 << 20, |ample| {
+    let cap = with_res(1 << 20, |ample| {
         let st = codec.capture(&[&ord_x, &ord_y], 0, 0..3, ample).unwrap();
-        measure_sink_peak(|ws| {
+        measure_res_peak(|ws| {
             let mut st = st;
             codec.advance_row(&mut st, 3, &[Some(4.0), Some(5.0)], Clock::Observations, ws).unwrap();
         })
@@ -103,13 +129,13 @@ fn beta_resume_recovery_respects_tight_workspace() {
     let x = col(&[1.0, 2.0, 1.0, 2.0]);
     let y = col(&[f64::MIN_POSITIVE, f64::MAX, f64::MIN_POSITIVE, f64::MAX]);
     let bar = [Some(2.0), Some(f64::MAX)];
-    with_sink(1 << 20, |ample| {
+    with_res(1 << 20, |ample| {
         let mut state = codec.capture(&[&x, &y], 0, 0..3, ample).unwrap();
-        let res = with_sink(cap, |tight| {
+        let res = with_res(cap, |tight| {
             codec.advance_row(&mut state, 3, &bar, Clock::Observations, tight)
         });
         assert!(matches!(res, Err(VolasError::Memory(_))));
-        let recovery_peak = measure_sink_peak(|ws| {
+        let recovery_peak = measure_res_peak(|ws| {
             let mut state = state;
             codec.advance_row(&mut state, 3, &bar, Clock::Observations, ws).unwrap();
         });
@@ -125,9 +151,9 @@ fn wvad_resume_recovery_respects_tight_workspace() {
         prop_options(),
     ).unwrap();
     let ord = [col(&[1.0; 3]), col(&[2.0; 3]), col(&[0.5; 3]), col(&[1.5; 3]), col(&[10.0; 3])];
-    let cap = with_sink(1 << 20, |ample| {
+    let cap = with_res(1 << 20, |ample| {
         let mut st = codec.capture(&[&ord[0], &ord[1], &ord[2], &ord[3], &ord[4]], 0, 0..2, ample).unwrap();
-        measure_sink_peak(|ws| {
+        measure_res_peak(|ws| {
             codec.advance_row(&mut st, 2, &[Some(1.0), Some(2.0), Some(0.5), Some(1.5), Some(10.0)], Clock::Observations, ws).unwrap();
         })
     });
@@ -137,13 +163,13 @@ fn wvad_resume_recovery_respects_tight_workspace() {
     let close = col(&[1.0; 3]);
     let volume = col(&[f64::MAX; 3]);
     let bar = [Some(0.0), Some(f64::MAX), Some(-f64::MAX), Some(1.0), Some(f64::MAX)];
-    with_sink(1 << 20, |ample| {
+    with_res(1 << 20, |ample| {
         let mut state = codec.capture(&[&open, &high, &low, &close, &volume], 0, 0..2, ample).unwrap();
-        let res = with_sink(cap, |tight| {
+        let res = with_res(cap, |tight| {
             codec.advance_row(&mut state, 2, &bar, Clock::Observations, tight)
         });
         assert!(matches!(res, Err(VolasError::Memory(_))));
-        let recovery_peak = measure_sink_peak(|ws| {
+        let recovery_peak = measure_res_peak(|ws| {
             codec.advance_row(&mut state, 2, &bar, Clock::Observations, ws).unwrap();
         });
         assert!(recovery_peak > cap);
@@ -163,9 +189,9 @@ fn rvi_batch_and_resume_recovery_respect_tight_budget() {
         IndicatorKernel::RelativeVigor { period: n, signal: true },
         prop_options(),
     ).unwrap();
-    let resume_cap = with_sink(1 << 20, |ample| {
+    let resume_cap = with_res(1 << 20, |ample| {
         let mut st = codec.capture(&[&ord, &ord_h, &ord, &ord_c], 0, 0..len - 1, ample).unwrap();
-        measure_sink_peak(|ws| {
+        measure_res_peak(|ws| {
             codec.advance_row(&mut st, len - 1, &[Some(1.0), Some(2.0), Some(1.0), Some(1.5)], Clock::Observations, ws).unwrap();
         })
     });
@@ -177,13 +203,13 @@ fn rvi_batch_and_resume_recovery_respect_tight_budget() {
     let high: Vec<f64> = (0..len).map(|i| 2.0_f64.powi(-1020 + ((i * 7) % 35) as i32 * 5)).collect();
     let (oc, hc, lc, cc) = (col(&open), col(&high), col(&low), col(&close));
     let bar = [Some(open[len - 1]), Some(high[len - 1]), Some(low[len - 1]), Some(close[len - 1])];
-    with_sink(1 << 20, |ample| {
+    with_res(1 << 20, |ample| {
         let mut state = codec.capture(&[&oc, &hc, &lc, &cc], 0, 0..len - 1, ample).unwrap();
-        let res = with_sink(resume_cap, |tight| {
+        let res = with_res(resume_cap, |tight| {
             codec.advance_row(&mut state, len - 1, &bar, Clock::Observations, tight)
         });
         assert!(matches!(res, Err(VolasError::Memory(_))));
-        let recovery_peak = measure_sink_peak(|ws| {
+        let recovery_peak = measure_res_peak(|ws| {
             codec.advance_row(&mut state, len - 1, &bar, Clock::Observations, ws).unwrap();
         });
         assert!(recovery_peak > resume_cap);
@@ -193,12 +219,14 @@ fn rvi_batch_and_resume_recovery_respect_tight_budget() {
     let batch_cap = measure_budget_peak(|b| {
         let _ = prod::relative_vigor_signal(&ord, &ord_h, &ord, &ord_c, n, 0, prop_options(), b).unwrap();
     });
-    let (tight_h, mut tight) = capped_budget(batch_cap);
+    let mut tight = ar7_capped_budget_with_quantum(batch_cap, 1);
     assert!(matches!(
         prod::relative_vigor_signal(&oc, &hc, &lc, &cc, n, 0, prop_options(), &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert_ar7_cap_bounded(&tight);
+    assert!(tight.report().refusal_count >= 1);
 }
 
 #[test]
@@ -207,43 +235,44 @@ fn iii_batch_recovery_respects_tight_budget() {
     let ordinary_peak = measure_budget_peak(|b| {
         let _ = prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), b).unwrap();
     });
-    assert_eq!(ordinary_peak, BufferLayout::<f64>::new(2).exact_bytes().unwrap() as u64);
-    // Ordinary inputs succeed at their exact output-buffer peak and refuse below it.
-    let (_, mut exact) = capped_budget(ordinary_peak);
-    assert!(prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), &mut exact).is_ok());
-    let (below_h, mut below) = capped_budget(ordinary_peak.saturating_sub(1));
+    assert_eq!(ordinary_peak, (2 * size_of::<f64>()) as u64);
+    // Ordinary inputs succeed at their exact peak and refuse below it.
+    let mut exact = ar7_capped_budget_with_quantum(ordinary_peak, 1);
+    let out = prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), &mut exact).unwrap();
+    assert_ar7_cap_bounded(&exact);
+    drop(out);
+    assert_ar7_reclaimed(&exact, ordinary_peak);
+    let mut below = ar7_capped_budget_with_quantum(ordinary_peak.saturating_sub(1), 1);
     assert!(matches!(
         prod::iii(&ord[0], &ord[1], &ord[2], &ord[3], 0, prop_options(), &mut below),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(below_h.committed(), 0);
+    assert_eq!(below.report().reserved_bytes, 0);
+    assert!(below.report().refusal_count >= 1);
 
-    // Recovery-triggering inputs admit a lazy direct-sink spill header (`LedgerSpill`) during
-    // `iii_in` and drop it before publishing the output buffer. Derive the direct spill header
-    // from `DirectWideSpillLayout` and verify the exact peak, recovered values, and both caps.
-    let direct_spill_header = DirectWideSpillLayout::new().exact_bytes().unwrap();
+    // Recovery-triggering inputs admit dynamic spill during `iii_in` and drop it before
+    // publishing the output buffer. Verify the recovery peak, recovered values, and cap boundary.
     let high = 2.0_f64.powi(400);
     let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
     let (hc, lc, cc, vc) = (col(&[high; 2]), col(&[-high; 2]), col(&close), col(&[high; 2]));
-    let expected_recovery_peak = BufferLayout::<f64>::new(2)
-        .exact_bytes()
-        .unwrap()
-        .max(VecLayout::<f64>::new(2).exact_bytes().unwrap() + direct_spill_header)
-        as u64;
     let recovery_peak = measure_budget_peak(|b| {
         let _ = prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), b).unwrap();
     });
-    assert_eq!(recovery_peak, expected_recovery_peak);
-    let (_, mut exact_recovery) = capped_budget(expected_recovery_peak);
+    assert_eq!(recovery_peak, ordinary_peak + 56);
+    let mut exact_recovery = ar7_capped_budget_with_quantum(recovery_peak, 1);
     let recovered = prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut exact_recovery).unwrap();
     assert_eq!(recovered.get_f64(0).to_bits(), close[0].to_bits());
     assert_eq!(recovered.get_f64(1).to_bits(), close[1].to_bits());
-    let (below_rec_h, mut below_recovery) = capped_budget(expected_recovery_peak.saturating_sub(1));
+    assert_ar7_cap_bounded(&exact_recovery);
+    drop(recovered);
+    assert_ar7_reclaimed(&exact_recovery, recovery_peak);
+    let mut below_recovery = ar7_capped_budget_with_quantum(recovery_peak.saturating_sub(1), 1);
     assert!(matches!(
         prod::iii(&hc, &lc, &cc, &vc, 0, prop_options(), &mut below_recovery),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(below_rec_h.committed(), 0);
+    assert_eq!(below_recovery.report().reserved_bytes, 0);
+    assert!(below_recovery.report().refusal_count >= 1);
 }
 
 #[test]
@@ -256,12 +285,14 @@ fn wma_batch_careful_recovery_respects_tight_budget() {
     let mut wide_vals = wide_binade_prices(96);
     wide_vals[1] = f64::NAN;
     let prices = col(&wide_vals);
-    let (tight_h, mut tight) = capped_budget(cap);
+    let mut tight = ar7_capped_budget_with_quantum(cap, 1);
     assert!(matches!(
         prod::hma(&prices, 36, 0, prop_options(), &mut tight),
         Err(VolasError::Memory(_))
     ));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert_ar7_cap_bounded(&tight);
+    assert!(tight.report().refusal_count >= 1);
 }
 
 #[test]
@@ -272,22 +303,22 @@ fn linreg_resume_recovery_respects_tight_workspace() {
         prop_options(),
     ).unwrap();
     let ord = col(&vec![1.0; 72]);
-    let cap = with_sink(1 << 20, |ample| {
+    let cap = with_res(1 << 20, |ample| {
         let st = codec.capture(&[&ord], 0, 0..period - 1, ample).unwrap();
-        measure_sink_peak(|ws| {
+        measure_res_peak(|ws| {
             let mut st = st;
             codec.advance_row(&mut st, period - 1, &[Some(1.0)], Clock::Observations, ws).unwrap();
         })
     });
     let prices = wide_binade_prices(72);
     let pc = col(&prices);
-    with_sink(1 << 20, |ample| {
+    with_res(1 << 20, |ample| {
         let mut state = codec.capture(&[&pc], 0, 0..period - 1, ample).unwrap();
-        let res = with_sink(cap, |tight| {
+        let res = with_res(cap, |tight| {
             codec.advance_row(&mut state, period - 1, &[Some(prices[period - 1])], Clock::Observations, tight)
         });
         assert!(matches!(res, Err(VolasError::Memory(_))));
-        let recovery_peak = measure_sink_peak(|ws| {
+        let recovery_peak = measure_res_peak(|ws| {
             let mut state = state;
             codec.advance_row(&mut state, period - 1, &[Some(prices[period - 1])], Clock::Observations, ws).unwrap();
         });
@@ -299,12 +330,12 @@ fn linreg_resume_recovery_respects_tight_workspace() {
 fn repeat_column_entry_matches_expected_truths_and_enforces_memory_budget() {
     let truths = vec![Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)];
     let bool_col = Column::bool_from_options(truths);
-    let (zero_h, mut zero) = tracked_budget();
+    let mut zero = ar7_tracked_budget();
     assert!(matches!(
         prod::repeat(&bool_col, 0, &mut zero),
         Err(VolasError::Value(message)) if message == "rolling window must be >= 1"
     ));
-    assert_eq!(zero_h.committed(), 0);
+    assert_eq!(zero.report().reserved_bytes, 0);
     let cases: &[(usize, &[Option<bool>])] = &[
         (1, &[Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)]),
         (2, &[None, Some(true), None, None, Some(false), Some(false), Some(true)]),
@@ -341,10 +372,11 @@ fn repeat_column_entry_matches_expected_truths_and_enforces_memory_budget() {
         assert_eq!(actual.is_valid(row).then_some(val), floats.truth_at(row), "f64 row={row}");
     }
 
-    let (tight_h, mut tight) = capped_budget(0);
+    let mut tight = ar7_capped_budget_with_quantum(0, 1);
     let err = prod::repeat(&bool_col, 2, &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 }
 
 #[test]
@@ -355,33 +387,35 @@ fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
     let close = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
     let options = IndicatorOptions::default();
 
-    let payload_cap = u64::try_from(VecLayout::<f64>::new(n).exact_bytes().unwrap()).unwrap();
+    let payload_cap = (n * size_of::<f64>()) as u64;
 
     for line in [MikeLine::WeakR, MikeLine::MidR, MikeLine::StrongR] {
-        let (tight_h, mut tight) = capped_budget(payload_cap);
+        let mut tight = ar7_capped_budget_with_quantum(payload_cap, 1);
         let err = prod::mike(&high, &low, &close, 5, line, 0, options, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "mike {line:?}: expected Memory error, got {err:?}");
-        assert_eq!(tight_h.committed(), 0);
+        assert_eq!(tight.report().reserved_bytes, 0);
+        assert!(tight.report().refusal_count >= 1);
 
-        let (_, mut ok_budget) = tracked_budget();
+        let mut ok_budget = ar7_tracked_budget();
         let col = prod::mike(&high, &low, &close, 5, line, 0, options, &mut ok_budget).expect("mike ok");
         assert_eq!(col.len(), n);
 
-        assert_exact_cap_boundary(|budget| prod::mike(&high, &low, &close, 5, line, 0, options, budget));
+        assert_ar7_cap_boundary(|budget| prod::mike(&high, &low, &close, 5, line, 0, options, budget));
     }
 
     for line in [IchimokuLine::SenkouA, IchimokuLine::SenkouB] {
-        let (tight_h, mut tight) = capped_budget(payload_cap);
+        let mut tight = ar7_capped_budget_with_quantum(payload_cap, 1);
         let err = prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut tight).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "ichimoku {line:?}: expected Memory error, got {err:?}");
-        assert_eq!(tight_h.committed(), 0);
+        assert_eq!(tight.report().reserved_bytes, 0);
+        assert!(tight.report().refusal_count >= 1);
 
-        let (_, mut ok_budget) = tracked_budget();
+        let mut ok_budget = ar7_tracked_budget();
         let col = prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut ok_budget)
             .expect("ichimoku ok");
         assert_eq!(col.len(), n);
 
-        assert_exact_cap_boundary(|budget| {
+        assert_ar7_cap_boundary(|budget| {
             prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, budget)
         });
     }
@@ -405,12 +439,12 @@ fn required_history_uses_caller_budget_for_observation_clock() {
         columns: &[&close],
         origin: volas_core::PhysicalRow(0),
     };
-    let (handle, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     let need = codec
         .required_history(input, volas_core::PhysicalRow(16), None, &mut budget)
         .unwrap();
     assert!(need.earliest_exact_row.is_some());
-    assert_eq!(handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 /// Regression test (V-07 cascade): `t3` polynomial spill is funded through the caller's
@@ -418,7 +452,7 @@ fn required_history_uses_caller_budget_for_observation_clock() {
 #[test]
 fn t3_polynomial_spill_uses_caller_budget() {
     let prices = col(&(0..64).map(|i| 100.0 + (i as f64) * 1e-12).collect::<Vec<_>>());
-    assert_exact_cap_boundary(|budget| {
+    assert_ar7_cap_boundary(|budget| {
         prod::t3(&prices, 5, 1e-40, prop_options(), budget)
     });
 }
@@ -433,10 +467,10 @@ fn raw_indicator_admitted_outputs_enforce_exact_cap_boundary() {
     let close = col(&(0..n).map(|i| 100.0 + i as f64).collect::<Vec<_>>());
     let options = IndicatorOptions::default();
 
-    assert_exact_cap_boundary(|budget| prod::swma(&close, 0, options, budget));
-    assert_exact_cap_boundary(|budget| prod::kst(&close, 0, options, budget));
-    assert_exact_cap_boundary(|budget| prod::trima(&close, 5, 0, options, budget));
-    assert_exact_cap_boundary(|budget| prod::chop(&high, &low, &close, 14, 0, options, budget));
+    assert_ar7_cap_boundary(|budget| prod::swma(&close, 0, options, budget));
+    assert_ar7_cap_boundary(|budget| prod::kst(&close, 0, options, budget));
+    assert_ar7_cap_boundary(|budget| prod::trima(&close, 5, 0, options, budget));
+    assert_ar7_cap_boundary(|budget| prod::chop(&high, &low, &close, 14, 0, options, budget));
 }
 
 /// Regression test (V-16 ring): `Window::stage_extent` -> `install_extent` retains its
@@ -453,23 +487,18 @@ fn ring_stage_extent_retains_foreign_resident_hold_until_install() {
     .unwrap();
 
     // Capture an initial prefix on a foreign ledger so the ring's extent is smaller than `period`.
-    let (foreign_h, mut foreign_budget) = tracked_budget();
+    let foreign_budget = ar7_tracked_budget();
     let state = {
-        let mut scope = foreign_budget.scope();
-        let mut ws = scope.sink("foreign ring capture");
-        let st = codec.capture(&[&col_prices], 0, 0..4, &mut ws).unwrap();
-        drop(ws);
-        scope.commit();
-        st
+        let mut ws = foreign_budget.try_reserve(0, "foreign ring capture").unwrap();
+        codec.capture(&[&col_prices], 0, 0..4, &mut ws).unwrap()
     };
-    assert!(foreign_h.committed() > 0);
+    assert!(foreign_budget.report().reserved_bytes > 0);
 
     // Advancing across the extent growth boundary on a separate caller ledger must
     // keep the foreign resident hold until install_extent and reclaim both ledgers to 0.
-    let (caller_h, mut caller_budget) = tracked_budget();
+    let caller_budget = ar7_tracked_budget();
     {
-        let mut scope = caller_budget.scope();
-        let mut ws = scope.sink("caller ring growth");
+        let mut ws = caller_budget.try_reserve(0, "caller ring growth").unwrap();
         let mut st = state;
         for (row, &price) in prices.iter().enumerate().take(20).skip(4) {
             let _ = codec
@@ -477,11 +506,10 @@ fn ring_stage_extent_retains_foreign_resident_hold_until_install() {
                 .unwrap();
         }
         drop(ws);
-        scope.commit();
         drop(st);
     }
-    assert_reclaimed(&caller_h, 1);
-    assert_eq!(foreign_h.committed(), 0);
+    assert_ar7_reclaimed(&caller_budget, 1);
+    assert_eq!(foreign_budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -497,10 +525,11 @@ fn mfi_dense_path_respects_budget_through_value_sink() {
     let close = Column::f64(close_v);
     let volume = Column::f64(vol_v);
 
-    let (tight_h, mut tight) = capped_budget(0);
+    let mut tight = ar7_capped_budget_with_quantum(0, 1);
     let err = prod::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
     let mut ok_budget = MemoryBudget::tracked();
     let col = prod::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut ok_budget)

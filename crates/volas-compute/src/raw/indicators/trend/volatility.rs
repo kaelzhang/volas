@@ -6,14 +6,14 @@ use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{Magnitude, ScalePower, ScaledState, lower, raise, widened};
 use volas_numeric::wide::Wide;
 
-/// Fallible workspace-admitted version of [`tr_with`].
+/// Fallible reservation-admitted version of [`tr_with`].
 pub(crate) fn tr_in(
     high: &[f64], low: &[f64], close: &[f64], complete: bool,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>, _live: u128,
-) -> volas_core::Result<volas_core::materialization::AdmittedVec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return workspace.vec(0); }
+    res: &mut volas_core::budget::MemoryReservation, _live: u128,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     missing::map_terms_in(
-        high.len(), 1, complete, workspace,
+        high.len(), 1, complete, res,
         |i| [high[i], low[i], close[i - 1]], |_, inputs| tr_value(inputs),
     )
 }

@@ -3,7 +3,8 @@
 //! moved to inner unit tests in `src/raw/indicators/numerics_tests.rs`.
 
 use volas_compute::{indicators, window};
-use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, NanPolicy, ReductionOptions};
 use volas_compute::{Clock, IndicatorOptions};
 
 fn assert_same_bits(actual: &[f64], expected: &[f64]) {
@@ -46,9 +47,9 @@ fn brar_ar_recovers_both_sides_of_a_wide_cancellation() {
     let mut budget = MemoryBudget::tracked();
     let full = col_to_f64(&indicators::brar_ar(&open, &high, &low, 3, 0, opts, &mut budget).unwrap());
     assert_same_bits(&full[..3], &[f64::NAN, f64::NAN, 100.0]);
-    let open_s = open.slice_in_budget(0, 3, &mut budget).unwrap();
-    let high_s = high.slice_in_budget(0, 3, &mut budget).unwrap();
-    let low_s = low.slice_in_budget(0, 3, &mut budget).unwrap();
+    let open_s = open.take(&[0, 1, 2]).unwrap();
+    let high_s = high.take(&[0, 1, 2]).unwrap();
+    let low_s = low.take(&[0, 1, 2]).unwrap();
     let head = col_to_f64(
         &indicators::brar_ar(
             &open_s,

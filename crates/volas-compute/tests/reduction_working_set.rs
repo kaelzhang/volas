@@ -3,13 +3,16 @@
 use volas_compute::metadata::BollLine;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::{MemoryBudget, Reduction, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{
+    ar7_capped_budget, ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+};
+use volas_core::{Reduction, VolasError};
 
 #[test]
 fn bollinger_restore_authenticates_the_narrow_square_sum() {
-    let mut budget = MemoryBudget::with_cap(1 << 20);
-    let mut scope = budget.scope();
-    let mut storage = scope.sink("Bollinger checkpoint");
+    let budget = MemoryBudget::with_cap(1 << 20);
+    let mut storage = budget.try_reserve(0, "Bollinger checkpoint").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Bollinger { period: 3, times: 2.0, line: BollLine::Upper },
         Default::default(),
@@ -44,32 +47,27 @@ fn extreme_variance_reads_fixed_moments_at_the_resident_tail_budget() {
         IndicatorKernel::WindowReduction { period: 33, reduction: Reduction::Var { ddof: 0 } },
         Default::default(),
     ).unwrap();
-    let mut ample_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ample_scope = ample_budget.scope();
-    let mut ample = ample_scope.sink("seed variance");
+    let ample_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ample = ample_budget.try_reserve(0, "seed variance").unwrap();
     let mut state = codec.start(0, &mut ample).unwrap();
     for i in 0..33 {
         let price = 2.0_f64.powi(1000 - 60 * i as i32);
         codec.advance_row(&mut state, i, &[Some(price)], codec.clock(), &mut ample).unwrap();
     }
-    let resident = {
-        use volas_core::materialization::{AllocLayout, VecLayout};
-        VecLayout::<usize>::new(33).exact_bytes().unwrap()
-            + VecLayout::<Option<f64>>::new(33).exact_bytes().unwrap()
-    };
-    let (bound_h, mut bound) = volas_core::test_support::capped_budget(resident as u64);
+    let resident = 33 * size_of::<usize>() + 33 * size_of::<Option<f64>>();
+    let bound = ar7_capped_budget_with_quantum(resident as u64, 1);
     let maximum = 2.0_f64.powi(1000);
     // One term is of order 2^1000, and the remaining terms do not affect
     // whether the variance is beyond the finite binary64 range.
     {
-        let mut bound_scope = bound.scope();
-        let mut bound_sink = bound_scope.sink("variance tail");
+        let mut bound_res = bound.try_reserve(0, "variance tail").unwrap();
         assert_eq!(
-            codec.advance_row(&mut state, 33, &[Some(maximum)], codec.clock(), &mut bound_sink).unwrap(),
+            codec.advance_row(&mut state, 33, &[Some(maximum)], codec.clock(), &mut bound_res).unwrap(),
             StepOutcome::Value(Some(f64::INFINITY))
         );
     }
-    assert_eq!(bound_h.committed(), 0);
+    assert_ar7_reclaimed(&bound, 0);
+    assert_ar7_cap_bounded(&bound);
 }
 
 #[cfg(volas_test_work)]
@@ -78,9 +76,7 @@ fn wide_owned_variance_and_covariance_visit_only_entering_and_expiring_pairs() {
     const ROWS: usize = 1_024;
     let high = 2.0_f64.powi(512);
     let variance = 2.0_f64.powi(1022);
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(1 << 20);
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("removable moments");
+    let budget = ar7_capped_budget(1 << 20);
     for period in [32, 256] {
         let reduction = |reduction| IndicatorKernel::WindowReduction { period, reduction };
         for (kernel, expected, paired) in [
@@ -90,6 +86,7 @@ fn wide_owned_variance_and_covariance_visit_only_entering_and_expiring_pairs() {
             (IndicatorKernel::Correlation { period }, -1.0, true),
         ] {
             let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
+            let mut workspace = budget.try_reserve(0, "removable moments").unwrap();
             let mut state = codec.start(0, &mut workspace).unwrap();
             for row in 0..ROWS {
                 let prices = if row % 2 == 0 { [Some(high), Some(1.0)] } else { [Some(1.0), Some(high)] };
@@ -99,7 +96,8 @@ fn wide_owned_variance_and_covariance_visit_only_entering_and_expiring_pairs() {
                 assert_eq!(actual, StepOutcome::Value((row + 1 >= period).then_some(expected)));
             }
             drop(state);
-            assert_eq!(budget_h.report().committed_bytes, 0);
+            drop(workspace);
+            assert_eq!(budget.report().reserved_bytes, 0);
         }
     }
 }
@@ -114,9 +112,8 @@ fn extreme_reductions_preserve_validity_and_exact_successor_values() {
     let half_square = 2.0_f64.powi(1022);
     let price = |row| if row % 2 == 0 { big } else { 1.0 };
     let opposite = |row| if row % 2 == 0 { 1.0 } else { big };
-    let mut budget = MemoryBudget::with_cap(1 << 20);
-    let mut scope = budget.scope();
-    let mut storage = scope.sink("extreme reductions");
+    let budget = MemoryBudget::with_cap(1 << 20);
+    let mut storage = budget.try_reserve(0, "extreme reductions").unwrap();
     let prices = Column::f64((0..2 * PERIOD).map(price).collect());
     let reflected = Column::f64((0..2 * PERIOD).map(opposite).collect());
     let reduction = |reduction| IndicatorKernel::WindowReduction { period: PERIOD, reduction };
@@ -137,9 +134,12 @@ fn extreme_reductions_preserve_validity_and_exact_successor_values() {
             .capture(&mut storage)
             .unwrap();
         assert!(!cap.values.is_valid(PERIOD - 2));
-        let mut encoded = storage.vec(0).unwrap();
-        codec.encode_state(&cap.end, &mut encoded, &mut storage).unwrap();
+        let mut encoded = Vec::new();
+        codec.encode_state_funded(&cap.end, &mut encoded, &mut storage).unwrap();
         let mut state = codec.decode_state(encoded.as_slice(), &mut storage).unwrap();
+        let enc_cap = encoded.capacity() as u64;
+        drop(encoded);
+        storage.shrink(enc_cap);
         for row in PERIOD - 1..2 * PERIOD {
             let actual = codec.step(&mut state, input, volas_core::PhysicalRow(row), &mut storage).unwrap();
             assert_eq!(actual, IndicatorStep::Value(Scalar::F64(expected)));
@@ -152,15 +152,14 @@ fn extreme_reductions_preserve_validity_and_exact_successor_values() {
 #[test]
 fn owned_exponent_staircases_expire_without_reading_the_retained_window() {
     const PERIOD: usize = 16;
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(1 << 20);
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("owned moment work");
+    let budget = ar7_capped_budget(1 << 20);
     for (reduction, paired) in [
         (Reduction::Var { ddof: 0 }, false),
         (Reduction::Cov { ddof: 0 }, true),
         (Reduction::Corr, true),
     ] {
         let codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period: PERIOD, reduction }, Default::default()).unwrap();
+        let mut workspace = budget.try_reserve(0, "owned moment work").unwrap();
         let mut state = codec.start(0, &mut workspace).unwrap();
         for row in 0..24 {
             let price = 2.0_f64.powi(470 - 60 * row as i32);
@@ -177,7 +176,8 @@ fn owned_exponent_staircases_expire_without_reading_the_retained_window() {
             assert_eq!(value.unwrap(), StepOutcome::Value(expected));
         }
         drop(state);
-        assert_eq!(budget_h.report().committed_bytes, 0);
+        drop(workspace);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }
 
@@ -187,9 +187,7 @@ fn overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
     use volas_compute::resume::{CaptureRequest, IndicatorInput, IndicatorStep};
     use volas_core::{Column, PhysicalRow, Scalar};
 
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(1 << 20);
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("moment work");
+    let budget = ar7_capped_budget(1 << 20);
     for period in [32, 256] {
         let price = |i| if i == 1 { 2.0_f64.powi(512) } else { 1.0 + (i % 3) as f64 };
         let input_col = Column::f64((0..=2 * period).map(price).collect());
@@ -197,6 +195,7 @@ fn overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
             let codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period, reduction }, Default::default()).unwrap();
             let cols = [&input_col, &input_col];
             let input = IndicatorInput { columns: &cols[..1 + usize::from(paired)], origin: PhysicalRow(0) };
+            let mut workspace = budget.try_reserve(0, "moment work").unwrap();
             let cap = codec
                 .prepare_capture(CaptureRequest {
                     input,
@@ -220,7 +219,8 @@ fn overflow_expiry_and_block_anchors_read_only_the_ring_edges() {
             drop(state);
             drop(cap.values);
             drop(cap.marks);
-            assert_eq!(budget_h.report().committed_bytes, 0);
+            drop(workspace);
+            assert_eq!(budget.report().reserved_bytes, 0);
         }
     }
 }

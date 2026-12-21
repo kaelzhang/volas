@@ -1,17 +1,14 @@
 use volas_compute::indicators;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
-use volas_core::materialization::AllocSink;
-use volas_core::{Column, MemoryBudget, NanPolicy, Validity, VolasError};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::test_support::ar7_capped_budget_with_quantum;
+use volas_core::{Column, NanPolicy, Validity, VolasError};
 use volas_compute::{Clock, IndicatorOptions};
 
-fn with_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let mut budget = MemoryBudget::with_cap(bytes as u64);
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("typed indicator checkpoint test");
-    let out = f(&mut sink);
-    drop(sink);
-    scope.commit();
-    out
+fn with_res<R>(bytes: u128, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = ar7_capped_budget_with_quantum(bytes as u64, 1);
+    let mut res = budget.try_reserve(0, "typed indicator checkpoint test").unwrap();
+    f(&mut res)
 }
 
 fn bits(value: Option<f64>) -> Option<u64> {
@@ -34,9 +31,8 @@ fn col_to_f64(col: Column) -> Vec<f64> {
 fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], expected: &[f64]) {
     const ORIGIN: usize = 17;
     let rows = expected.len();
-    let mut storage_budget = MemoryBudget::with_cap(1 << 20);
-    let mut storage_scope = storage_budget.scope();
-    let mut storage = storage_scope.sink("typed indicator checkpoint test");
+    let storage_budget = MemoryBudget::with_cap(1 << 20);
+    let mut storage = storage_budget.try_reserve(0, "typed indicator checkpoint test").unwrap();
     let marks = [1, 3, 12, 29, 44, 45, 58];
     let phys_marks: Vec<_> = marks.iter().map(|&m| volas_core::PhysicalRow(ORIGIN + m)).collect();
     let pass = codec.prepare_capture(volas_compute::CaptureRequest {
@@ -67,22 +63,20 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
         let cap = codec.peak_state_bytes_for_prefix(mark).unwrap();
         assert_eq!(words.len(), codec.state_words_for_prefix(mark).unwrap());
         if cap > 0 {
-            assert!(matches!(with_sink(cap - 1, |s| codec.restore(words, s)), Err(VolasError::Memory(_))));
+            assert!(matches!(with_res(cap - 1, |s| codec.restore(words, s)), Err(VolasError::Memory(_))));
         }
-        let mut live = with_sink(cap, |s| codec.restore(words, s)).unwrap();
+        let mut live = with_res(cap, |s| codec.restore(words, s)).unwrap();
         assert_eq!(live.cursor().next_row, absolute);
         assert_eq!(live.cursor().history_start, ORIGIN);
         {
-            let mut step_budget = MemoryBudget::with_cap(if cap == 0 { 0 } else { 1 << 20 });
-            let mut step_scope = step_budget.scope();
-            let mut step_sink = step_scope.sink("typed indicator checkpoint test");
-            let mut single = codec.restore(words, &mut step_sink).unwrap();
+            let step_budget = MemoryBudget::with_cap(if cap == 0 { 0 } else { 1 << 20 });
+            let mut step_res = step_budget.try_reserve(0, "typed indicator checkpoint test").unwrap();
+            let mut single = codec.restore(words, &mut step_res).unwrap();
             let values: Vec<_> = inputs.iter().map(|col| col.is_valid(mark).then(|| col.get_f64(mark))).collect();
             let value = unwrap_value(
-                codec.advance_row(&mut single, absolute, &values, codec.clock(), &mut step_sink).unwrap(),
+                codec.advance_row(&mut single, absolute, &values, codec.clock(), &mut step_res).unwrap(),
             );
-            drop(step_sink);
-            step_scope.commit();
+            drop(step_res);
             let mut next = vec![0.0; single.word_len()];
             codec.write_words(&single, &mut next).unwrap();
             let fresh = codec.capture(inputs, ORIGIN, 0..mark + 1, &mut storage).unwrap();
@@ -93,10 +87,13 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
             assert_eq!(bits(value), bits(pass.values.is_valid(mark).then(|| pass.values.get_f64(mark))), "{name} at {mark}");
         }
         {
-            let mut record = storage.vec::<u8>(0).unwrap();
-            codec.encode_state(&live, &mut record, &mut storage).unwrap();
+            let mut record = Vec::new();
+            codec.encode_state_funded(&live, &mut record, &mut storage).unwrap();
             let decoded = codec.decode_state(record.as_slice(), &mut storage).unwrap();
             assert_eq!(decoded.cursor().next_row, absolute, "{name} at {mark}");
+            let rec_cap = record.capacity() as u64;
+            drop(record);
+            storage.shrink(rec_cap);
         }
         for row in mark..rows {
             let values: Vec<_> = inputs.iter().map(|col| col.is_valid(row).then(|| col.get_f64(row))).collect();
@@ -114,7 +111,6 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
         assert!(codec.restore(&corrupted, &mut storage).is_err());
     }
     drop(storage);
-    storage_scope.commit();
 }
 
 #[test]
@@ -158,7 +154,7 @@ fn ema_oscillators_keep_a_fixed_record_while_unseeded() {
         assert_eq!(codec.peak_state_bytes_for_prefix(8).unwrap(), 0);
         assert_eq!(codec.state_words_for_prefix(0).unwrap(), codec.state_words_for_prefix(8).unwrap());
         let marks = [volas_core::PhysicalRow(20), volas_core::PhysicalRow(23), volas_core::PhysicalRow(26)];
-        let pass = with_sink(8192, |s| codec.prepare_capture(volas_compute::CaptureRequest {
+        let pass = with_res(8192, |s| codec.prepare_capture(volas_compute::CaptureRequest {
             input: volas_compute::IndicatorInput { columns: &[&column], origin: volas_core::PhysicalRow(19) },
             rows: volas_core::PhysicalRow(19)..volas_core::PhysicalRow(27),
             marks: &marks,
@@ -167,19 +163,17 @@ fn ema_oscillators_keep_a_fixed_record_while_unseeded() {
         assert_eq!(pass.values.null_count(), 8);
         let mut pass_after = vec![0.0; pass.end.word_len()];
         codec.write_words(&pass.end, &mut pass_after).unwrap();
-        let mut zero_budget = MemoryBudget::with_cap(0);
-        let mut zero_scope = zero_budget.scope();
-        let mut zero_sink = zero_scope.sink("typed indicator checkpoint test");
-        let mut live = codec.restore(&pass_after, &mut zero_sink).unwrap();
+        let zero_budget = MemoryBudget::with_cap(0);
+        let mut zero_res = zero_budget.try_reserve(0, "typed indicator checkpoint test").unwrap();
+        let mut live = codec.restore(&pass_after, &mut zero_res).unwrap();
         assert_eq!(
-            codec.advance_row(&mut live, 27, &[Some(2.0)], Clock::Observations, &mut zero_sink).unwrap(),
+            codec.advance_row(&mut live, 27, &[Some(2.0)], Clock::Observations, &mut zero_res).unwrap(),
             StepOutcome::Value(None),
         );
         let mut corrupted = pass_after;
         *corrupted.last_mut().unwrap() = f64::INFINITY;
-        assert!(codec.restore(&corrupted, &mut zero_sink).is_err());
-        drop(zero_sink);
-        zero_scope.commit();
+        assert!(codec.restore(&corrupted, &mut zero_res).is_err());
+        drop(zero_res);
     }
 }
 
@@ -192,7 +186,7 @@ fn recursive_oscillator_state_distinguishes_na_and_valid_nan() {
         for (policy, participates) in [(NanPolicy::Propagate, true), (NanPolicy::Omit, false)] {
             let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions { nan_policy: policy, ..Default::default() }).unwrap();
             let marks = [volas_core::PhysicalRow(10), volas_core::PhysicalRow(12), volas_core::PhysicalRow(13)];
-            let pass = with_sink(10000, |s| codec.prepare_capture(volas_compute::CaptureRequest {
+            let pass = with_res(10000, |s| codec.prepare_capture(volas_compute::CaptureRequest {
                 input: volas_compute::IndicatorInput { columns: &[&column], origin: volas_core::PhysicalRow(5) },
                 rows: volas_core::PhysicalRow(5)..volas_core::PhysicalRow(14),
                 marks: &marks,
@@ -205,7 +199,7 @@ fn recursive_oscillator_state_distinguishes_na_and_valid_nan() {
             for (_, st) in pass.marks.into_parts().0 {
                 let mut words = vec![0.0; st.word_len()];
                 codec.write_words(&st, &mut words).unwrap();
-                with_sink(0, |s| codec.restore(&words, s)).unwrap();
+                with_res(0, |s| codec.restore(&words, s)).unwrap();
             }
         }
     }
@@ -231,21 +225,19 @@ fn ema_oscillators_resume_decay_and_scale_changes_with_their_batch_bits() {
     ] {
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
         let column = Column::f64(input.clone());
-        let mut zero_budget = MemoryBudget::with_cap(0);
-        let mut zero_scope = zero_budget.scope();
-        let mut zero_sink = zero_scope.sink("typed indicator checkpoint test");
-        let mut live = codec.capture(&[&column], 0, 0..from, &mut zero_sink).unwrap();
+        let zero_budget = MemoryBudget::with_cap(0);
+        let mut zero_res = zero_budget.try_reserve(0, "typed indicator checkpoint test").unwrap();
+        let mut live = codec.capture(&[&column], 0, 0..from, &mut zero_res).unwrap();
         let mut words = vec![0.0; live.word_len()];
         codec.write_words(&live, &mut words).unwrap();
-        live = codec.restore(&words, &mut zero_sink).unwrap();
+        live = codec.restore(&words, &mut zero_res).unwrap();
         for row in from..input.len() {
             let value = unwrap_value(
-                codec.advance_row(&mut live, row, &[Some(input[row])], Clock::Observations, &mut zero_sink).unwrap(),
+                codec.advance_row(&mut live, row, &[Some(input[row])], Clock::Observations, &mut zero_res).unwrap(),
             );
             assert_eq!(bits(value), bits(Some(expected[row])), "row {row}");
         }
-        drop(zero_sink);
-        zero_scope.commit();
+        drop(zero_res);
     }
 }
 
@@ -255,9 +247,8 @@ fn trix_uses_the_carried_denominator_at_the_maximum_decay_scale() {
 
     let input = Column::f64((1..=90).map(f64::from).collect());
     let codec = IndicatorCodec::new(IndicatorKernel::Trix { period: 3 }, Default::default()).unwrap();
-    let mut zero_budget = MemoryBudget::with_cap(0);
-    let mut zero_scope = zero_budget.scope();
-    let mut storage = zero_scope.sink("typed indicator checkpoint test");
+    let zero_budget = MemoryBudget::with_cap(0);
+    let mut storage = zero_budget.try_reserve(0, "typed indicator checkpoint test").unwrap();
     let current = codec.capture(&[&input], 0, 0..90, &mut storage).unwrap();
     let mut words = vec![0.0; current.word_len()];
     codec.write_words(&current, &mut words).unwrap();
@@ -277,5 +268,4 @@ fn trix_uses_the_carried_denominator_at_the_maximum_decay_scale() {
     words[body + 5] += f64::from(ScalePower::BLOCK);
     assert!(codec.restore(&words, &mut storage).is_err());
     drop(storage);
-    zero_scope.commit();
 }

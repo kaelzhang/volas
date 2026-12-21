@@ -4,8 +4,9 @@ use volas_numeric::state_words::decode_unsigned;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use volas_core::materialization::{AllocSink, AllocationOwner};
+use volas_core::budget::{MemoryHold, MemoryReservation};
 use volas_core::{Reduction, Result};
+use crate::buf::{HeldDeque, HeldVec};
 use crate::Clock;
 use volas_numeric::exact::Csum;
 use volas_numeric::wide::Wide;
@@ -211,20 +212,21 @@ pub(super) struct WindowUpdate {
 }
 
 struct Rows {
+    // Field drop order is load-bearing (AR7 §5.2): `positions` drops before `_positions_hold`.
     positions: VecDeque<usize>,
-    _positions_owner: AllocationOwner,
+    _positions_hold: MemoryHold,
     values: RowValues,
     slots: usize,
 }
 
 enum RowValues {
-    Optional { values: VecDeque<Option<f64>>, _owner: AllocationOwner },
+    Optional { values: VecDeque<Option<f64>>, _hold: MemoryHold },
     Packed {
         payload: Vec<f64>,
         validity: Vec<u64>,
         head: usize,
         len: usize,
-        _owners: [AllocationOwner; 2],
+        _holds: [MemoryHold; 2],
     },
 }
 
@@ -275,8 +277,8 @@ impl RowValues {
 }
 
 enum Auxiliary {
-    Fixed { words: Vec<f64>, _owner: Option<AllocationOwner> },
-    ScalarCapture { queues: [Vec<f64>; 2], _owners: [AllocationOwner; 2] },
+    Fixed { words: Vec<f64>, _hold: MemoryHold },
+    ScalarCapture { queues: [Vec<f64>; 2], _holds: [MemoryHold; 2] },
 }
 
 impl Auxiliary {
@@ -323,7 +325,7 @@ pub(super) struct Window {
     math: Math,
     auxiliary: Auxiliary,
     composition: Vec<f64>,
-    _composition_owner: AllocationOwner,
+    _composition_hold: MemoryHold,
     width: usize,
     extent: usize,
     prior_close: [f64; Rolling::CLOSE_WORDS],
@@ -419,11 +421,11 @@ impl Rows {
 
 pub(super) struct WindowGrowth {
     extent: usize,
-    positions: Option<(VecDeque<usize>, AllocationOwner)>,
+    positions: Option<(VecDeque<usize>, MemoryHold)>,
     values: Option<RowValues>,
     auxiliary: Option<Auxiliary>,
     bytes: u128,
-    _resident_hold: Option<volas_core::materialization::MemoryReservation>,
+    _resident_hold: Option<MemoryReservation>,
 }
 
 impl WindowGrowth {
@@ -431,23 +433,25 @@ impl WindowGrowth {
 }
 
 impl Window {
-    pub(super) fn new(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
-        Self::allocate(spec, composition, workspace, false)
+    pub(super) fn new(spec: WindowSpec, composition: Option<&FiniteComposition>, res: &mut MemoryReservation) -> Result<Self> {
+        Self::allocate(spec, composition, res, false)
     }
 
-    pub(super) fn scalar_capture(spec: WindowSpec, workspace: &mut AllocSink<'_, '_>) -> Result<Self> {
+    pub(super) fn scalar_capture(spec: WindowSpec, res: &mut MemoryReservation) -> Result<Self> {
         debug_assert!(matches!(spec.kind, WindowKind::ScalarExtrema));
-        Self::allocate(spec, None, workspace, true)
+        Self::allocate(spec, None, res, true)
     }
 
-    fn allocate(spec: WindowSpec, composition: Option<&FiniteComposition>, workspace: &mut AllocSink<'_, '_>,
+    fn allocate(spec: WindowSpec, composition: Option<&FiniteComposition>, res: &mut MemoryReservation,
         packed: bool,
     ) -> Result<Self> {
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
-        let (positions, _positions_owner) = crate::buf::alloc_deque::<usize>(spec.extent, workspace)?;
+        let positions = HeldDeque::<usize>::try_alloc(spec.extent, res, "window entries")?;
         let values = if packed {
-            let (mut data, data_owner) = workspace.vec(payload)?.into_parts();
-            let (mut validity, validity_owner) = workspace.vec(payload.div_ceil(64))?.into_parts();
+            let data = HeldVec::try_alloc(payload, res, "window entries")?;
+            let validity = HeldVec::try_alloc(payload.div_ceil(64), res, "window entries")?;
+            let (mut data, data_hold) = data.into_parts();
+            let (mut validity, validity_hold) = validity.into_parts();
             data.resize(payload, 0.0);
             validity.resize(payload.div_ceil(64), 0);
             RowValues::Packed {
@@ -455,34 +459,39 @@ impl Window {
                 validity,
                 head: 0,
                 len: 0,
-                _owners: [data_owner, validity_owner],
+                _holds: [data_hold, validity_hold],
             }
         } else {
-            let (vals, vals_owner) = crate::buf::alloc_deque(payload, workspace)?;
-            RowValues::Optional { values: vals, _owner: vals_owner }
+            let (vals, vals_hold) = crate::buf::alloc_deque(payload, res)?;
+            RowValues::Optional { values: vals, _hold: vals_hold }
         };
         let width = composition.map_or(0, FiniteComposition::state_words);
         let auxiliary = if packed {
             let width = spec.queue_words();
-            let (mut high, high_owner) = workspace.vec(width)?.into_parts();
-            let (mut low, low_owner) = workspace.vec(width)?.into_parts();
+            let high = HeldVec::try_alloc(width, res, "window auxiliary")?;
+            let low = HeldVec::try_alloc(width, res, "window auxiliary")?;
+            let (mut high, high_hold) = high.into_parts();
+            let (mut low, low_hold) = low.into_parts();
             high.extend([0.0; 2]);
             low.extend([0.0; 2]);
-            Auxiliary::ScalarCapture { queues: [high, low], _owners: [high_owner, low_owner] }
+            Auxiliary::ScalarCapture { queues: [high, low], _holds: [high_hold, low_hold] }
         } else {
-            let (mut words, words_owner) = workspace.vec(spec.auxiliary_width())?.into_parts();
+            let (mut words, words_hold) =
+                HeldVec::try_alloc(spec.auxiliary_width(), res, "window auxiliary")?.into_parts();
             words.resize(spec.auxiliary_width(), 0.0);
-            Auxiliary::Fixed { words, _owner: Some(words_owner) }
+            Auxiliary::Fixed { words, _hold: words_hold }
         };
-        let (mut composition, _composition_owner) = workspace.vec(width)?.into_parts();
+        let (mut composition, _composition_hold) =
+            HeldVec::try_alloc(width, res, "window composition")?.into_parts();
         composition.resize(width, 0.0);
-        let rows = Rows { positions, _positions_owner, values, slots: spec.slots };
+        let (positions, _positions_hold) = positions.into_parts();
+        let rows = Rows { positions, _positions_hold, values, slots: spec.slots };
         Ok(Self {
             rows,
             math: Math { exact: ExactMath::for_window(spec), ..Math::default() },
             auxiliary,
             composition,
-            _composition_owner,
+            _composition_hold,
             width,
             extent: spec.extent,
             prior_close: [0.0; Rolling::CLOSE_WORDS],
@@ -497,12 +506,17 @@ impl Window {
     }
 
     pub(super) fn stage_extent(
-        &self, spec: WindowSpec, workspace: &mut AllocSink<'_, '_>, resident: u128,
+        &self, spec: WindowSpec, res: &mut MemoryReservation, resident: u128,
     ) -> Result<Option<WindowGrowth>> {
         if spec.extent <= self.extent { return Ok(None); }
-        let resident_hold = (resident > 0 && !self.rows._positions_owner.shares_ledger(workspace))
-            .then(|| workspace.reserve(self.extent.max(1), resident))
-            .transpose()?;
+        let resident_hold = if resident > 0 && self.rows._positions_hold.ledger_id() != res.ledger_id() {
+            let budget = res
+                .budget()
+                .ok_or_else(|| volas_core::VolasError::allocator_failure(1, "window extent"))?;
+            Some(budget.try_reserve(resident, "window extent")?)
+        } else {
+            None
+        };
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
         let mut growth = WindowGrowth {
             extent: spec.extent,
@@ -513,25 +527,27 @@ impl Window {
             _resident_hold: resident_hold,
         };
         if spec.extent > self.rows.positions.capacity() {
-            let (mut next, owner) = crate::buf::alloc_deque::<usize>(spec.extent, workspace)?;
+            let (mut next, hold) = crate::buf::alloc_deque::<usize>(spec.extent, res)?;
             next.extend(self.rows.positions.iter().copied());
             growth.bytes += next.capacity() as u128 * size_of::<usize>() as u128;
-            growth.positions = Some((next, owner));
+            growth.positions = Some((next, hold));
         }
         match &self.rows.values {
             RowValues::Optional { values, .. } => {
                 if payload > values.capacity() {
-                    let (mut next, owner) = crate::buf::alloc_deque::<Option<f64>>(payload, workspace)?;
+                    let (mut next, hold) = crate::buf::alloc_deque::<Option<f64>>(payload, res)?;
                     next.extend(values.iter().copied());
                     growth.bytes += next.capacity() as u128 * size_of::<Option<f64>>() as u128;
-                    growth.values = Some(RowValues::Optional { values: next, _owner: owner });
+                    growth.values = Some(RowValues::Optional { values: next, _hold: hold });
                 }
             }
             RowValues::Packed { len, .. } => {
-                let (mut next_payload, p_owner) = workspace.vec(payload)?.into_parts();
-                let payload_bytes = next_payload.capacity() as u128 * size_of::<f64>() as u128;
+                let next_payload = HeldVec::try_alloc(payload, res, "window entries")?;
                 let validity_words = payload.div_ceil(64);
-                let (mut next_validity, v_owner) = workspace.vec(validity_words)?.into_parts();
+                let next_validity = HeldVec::try_alloc(validity_words, res, "window entries")?;
+                let (mut next_payload, p_hold) = next_payload.into_parts();
+                let (mut next_validity, v_hold) = next_validity.into_parts();
+                let payload_bytes = next_payload.capacity() as u128 * size_of::<f64>() as u128;
                 let validity_bytes = next_validity.capacity() as u128 * size_of::<u64>() as u128;
                 growth.bytes += payload_bytes + validity_bytes;
                 next_payload.resize(payload, 0.0);
@@ -547,7 +563,7 @@ impl Window {
                     validity: next_validity,
                     head: 0,
                     len: *len,
-                    _owners: [p_owner, v_owner],
+                    _holds: [p_hold, v_hold],
                 });
             }
         }
@@ -556,7 +572,7 @@ impl Window {
                 let words = spec.auxiliary_width();
                 if words > current.len() {
                     std::alloc::Layout::array::<f64>(words).map_err(|_| capacity_error())?;
-                    let (mut next, owner) = workspace.vec(words)?.into_parts();
+                    let (mut next, hold) = HeldVec::try_alloc(words, res, "window auxiliary")?.into_parts();
                     growth.bytes += next.capacity() as u128 * size_of::<f64>() as u128;
                     next.resize(words, 0.0);
                     if spec.kind.has_extrema_pair() {
@@ -566,15 +582,17 @@ impl Window {
                     } else {
                         next[..current.len()].copy_from_slice(current);
                     }
-                    growth.auxiliary = Some(Auxiliary::Fixed { words: next, _owner: Some(owner) });
+                    growth.auxiliary = Some(Auxiliary::Fixed { words: next, _hold: hold });
                 }
             }
             Auxiliary::ScalarCapture { queues: [high, low], .. } => {
                 let queue_words = spec.queue_words();
                 std::alloc::Layout::array::<f64>(queue_words).map_err(|_| capacity_error())?;
-                let (mut next_high, h_owner) = workspace.vec(queue_words)?.into_parts();
+                let next_high = HeldVec::try_alloc(queue_words, res, "window auxiliary")?;
+                let next_low = HeldVec::try_alloc(queue_words, res, "window auxiliary")?;
+                let (mut next_high, h_hold) = next_high.into_parts();
+                let (mut next_low, l_hold) = next_low.into_parts();
                 let high_bytes = next_high.capacity() as u128 * size_of::<f64>() as u128;
-                let (mut next_low, l_owner) = workspace.vec(queue_words)?.into_parts();
                 let low_bytes = next_low.capacity() as u128 * size_of::<f64>() as u128;
                 growth.bytes += high_bytes + low_bytes;
                 for (dst, src) in [(&mut next_high, high), (&mut next_low, low)] {
@@ -585,7 +603,7 @@ impl Window {
                         dst.push(src[2 + (head + offset) % self.extent]);
                     }
                 }
-                growth.auxiliary = Some(Auxiliary::ScalarCapture { queues: [next_high, next_low], _owners: [h_owner, l_owner] });
+                growth.auxiliary = Some(Auxiliary::ScalarCapture { queues: [next_high, next_low], _holds: [h_hold, l_hold] });
             }
         }
         Ok(Some(growth))
@@ -601,9 +619,10 @@ impl Window {
             bytes: _,
             _resident_hold,
         } = growth;
-        if let Some((positions, owner)) = positions {
+        if let Some((positions, hold)) = positions {
+            // Drop old positions storage strictly before refunding its old MemoryHold (AR7 §5.2).
             self.rows.positions = positions;
-            self.rows._positions_owner = owner;
+            self.rows._positions_hold = hold;
         }
         if let Some(values) = values { self.rows.values = values; }
         if let Some(auxiliary) = auxiliary { self.auxiliary = auxiliary; }
@@ -654,13 +673,13 @@ impl Window {
     pub(super) fn advance_ultimate(
         &mut self, spec: WindowSpec, cursor: IndicatorCursor, absolute: usize,
         input: super::activity::RowInput<'_>, options: crate::IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<(IndicatorCursor, Option<f64>)> {
         cursor.candidate(absolute, false)?;
         let clock = options.window_clock;
         let (values, close) = Rolling::ultimate_input(absolute, input, clock, options.nan_policy, &self.prior_close)?;
         let next = cursor.candidate(absolute, values[0].is_some())?;
-        let result = self.advance(spec, None, cursor, absolute, &values, clock, clock, workspace)?;
+        let result = self.advance(spec, None, cursor, absolute, &values, clock, clock, res)?;
         self.prior_close = close;
         Ok((next, result))
     }
@@ -690,33 +709,33 @@ impl Window {
     pub(super) fn preview(
         &self, spec: WindowSpec, cursor: IndicatorCursor, absolute: usize, values: &[Option<f64>],
         clock: Clock, recursive_clock: Clock, budget: &volas_numeric::SpillBudget,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Option<WindowUpdate>> {
         let clock = spec.clock(clock);
         if clock == Clock::Observations && values.iter().any(Option::is_none) { return Ok(None); }
         if decode_unsigned(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
         let newest = Sample::new(absolute, values);
         let (math, expired) = spec.advance(self.math, cursor, newest, clock, recursive_clock, |i| self.rows.sample(i), true, budget)
-            .map_err(|_| workspace.over_budget_for_spill("window recovery"))?;
+            .map_err(|_| res.spill_refusal_error("window recovery"))?;
         Ok(Some(WindowUpdate { math, expired, newest }))
     }
 
     pub(super) fn project_update(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>,
+        budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation,
     ) -> Result<Option<super::pipeline::Projection>> {
         let WindowUpdate { math, expired, newest } = *update;
-        spec.projection(math, newest, spec.clock(clock), history_start, self.auxiliary.fixed(), budget, workspace, |i| {
+        spec.projection(math, newest, spec.clock(clock), history_start, self.auxiliary.fixed(), budget, res, |i| {
             if i == math.len - 1 { newest } else { self.rows.sample(expired + i) }
         })
     }
 
     pub(super) fn project_pending(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-        budget: &volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>,
+        budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation,
     ) -> Result<Option<super::pipeline::Projection>> {
         if !spec.kind.has_extrema_pair() {
-            return self.project_update(spec, update, clock, history_start, budget, workspace);
+            return self.project_update(spec, update, clock, history_start, budget, res);
         }
         let WindowUpdate { math, expired, newest } = *update;
         let first = self.rows.positions.get(expired).copied().unwrap_or(newest.row);
@@ -764,24 +783,24 @@ impl Window {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(&mut self, spec: WindowSpec, kernel: Option<&FiniteComposition>, cursor: IndicatorCursor,
         absolute: usize, values: &[Option<f64>], clock: Clock, recursive_clock: Clock,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Option<f64>> {
         let resident = self.allocated_bytes();
         let inline_spill = volas_numeric::SpillBudget::new(0);
         let mut spill = None;
-        let update = match self.preview(spec, cursor, absolute, values, clock, recursive_clock, &inline_spill, workspace) {
+        let update = match self.preview(spec, cursor, absolute, values, clock, recursive_clock, &inline_spill, res) {
             Ok(Some(update)) => update,
             Ok(None) => return Ok(None),
             Err(volas_core::VolasError::Memory(_)) if inline_spill.report().refusal_count > 0 => {
-                let admitted = spill.insert(workspace.admit_wide_spill()?);
-                let Some(update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, admitted, workspace)? else {
+                let admitted = spill.insert(crate::buf::dynamic_spill(res, "window recovery")?);
+                let Some(update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, admitted, res)? else {
                     return Ok(None);
                 };
                 update
             }
             Err(err) => return Err(err),
         };
-        let mut growth = self.stage_extent(spec.for_prefix(absolute + 1 - cursor.history_start), workspace, resident)?;
+        let mut growth = self.stage_extent(spec.for_prefix(absolute + 1 - cursor.history_start), res, resident)?;
         let storage = spec.for_prefix(growth.as_ref().map_or(self.extent, |growth| growth.extent));
         let resident = resident + growth.as_ref().map_or(0, WindowGrowth::allocated_bytes);
         let value = if let Some(kernel) = kernel {
@@ -795,21 +814,21 @@ impl Window {
             let mut next = [0.0; Rolling::MAX_WORDS];
             let next = &mut next[..rolling.words()];
             let value = rolling.step(spec, self.math, update.math, update.newest, clock, cursor.history_start,
-                |i| self.rows.sample(i), self.auxiliary.fixed(), next, workspace, resident)?;
+                |i| self.rows.sample(i), self.auxiliary.fixed(), next, res, resident)?;
             self.auxiliary.fixed_mut().copy_from_slice(next);
             value
         } else if spec.kind.bar_window() {
-            let run = |budget: &volas_numeric::SpillBudget, ws: &mut AllocSink<'_, '_>| {
-                spec.project_bars(update.math, update.newest, clock, budget, ws, |i| {
+            let run = |budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation| {
+                spec.project_bars(update.math, update.newest, clock, budget, res, |i| {
                     if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
                 })
             };
-            match run(spill.as_ref().unwrap_or(&inline_spill), workspace) {
+            match run(spill.as_ref().unwrap_or(&inline_spill), res) {
                 Err(volas_core::VolasError::Memory(_))
                     if spill.is_none() && inline_spill.report().refusal_count > 0 =>
                 {
-                    let admitted = spill.insert(workspace.admit_wide_spill()?);
-                    run(admitted, workspace)?
+                    let admitted = spill.insert(crate::buf::dynamic_spill(res, "window recovery")?);
+                    run(admitted, res)?
                 }
                 other => other?,
             }
@@ -817,17 +836,17 @@ impl Window {
             let auxiliary = growth.as_mut().and_then(|growth| growth.auxiliary.as_mut().map(Auxiliary::fixed_mut))
                 .unwrap_or_else(|| self.auxiliary.fixed_mut());
             storage.advance_auxiliary(auxiliary, self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
-            let run = |budget: &volas_numeric::SpillBudget, ws: &mut AllocSink<'_, '_>| {
-                storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, budget, ws, |i| {
+            let run = |budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation| {
+                storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, budget, res, |i| {
                     if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
                 })
             };
-            match run(spill.as_ref().unwrap_or(&inline_spill), workspace) {
+            match run(spill.as_ref().unwrap_or(&inline_spill), res) {
                 Err(volas_core::VolasError::Memory(_))
                     if spill.is_none() && inline_spill.report().refusal_count > 0 =>
                 {
-                    let admitted = spill.insert(workspace.admit_wide_spill()?);
-                    run(admitted, workspace)?
+                    let admitted = spill.insert(crate::buf::dynamic_spill(res, "window recovery")?);
+                    run(admitted, res)?
                 }
                 other => other?,
             }

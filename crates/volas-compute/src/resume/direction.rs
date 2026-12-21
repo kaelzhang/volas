@@ -1,19 +1,20 @@
 //! Directional Wilder activity and the ADXR output lag.
 
-use volas_core::materialization::AdmittedVec;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_numeric::state_words::decode_unsigned;
 
+use crate::buf::{drop_vec, HeldVec};
 use super::activity::RowInput;
 use super::directional::DirectionalStage;
 use super::{
-    capacity_error, invalid_state, read_integer, write_integer, AllocSink,
+    capacity_error, invalid_state, read_integer, write_integer,
     Clock, IndicatorCursor, IndicatorOptions, Result, Words,
 };
 use crate::raw::indicators::DirectionalLine;
 
 pub(super) struct Direction {
     core: DirectionalStage,
-    lag: Option<AdmittedVec<(usize, f64)>>,
+    lag: Option<HeldVec<(usize, f64)>>,
     period: usize,
     scan_lag_bound: usize,
     next: usize,
@@ -150,7 +151,7 @@ impl Direction {
         period: usize,
         words: Words<'_>,
         cursor: IndicatorCursor,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<Self> {
         let parsed = Self::parse_header(line, period, words, cursor)?;
         let Some((lag_view, count)) = parsed.lag else {
@@ -162,10 +163,14 @@ impl Direction {
                 next: 0,
             });
         };
-        let mut lag = workspace.vec(count)?;
-        Self::walk_lag(lag_view, count, cursor, |row, value| {
-            let _ = lag.try_push((row, value), workspace);
-        })?;
+        let mut lag = try_alloc_exact_vec(count, res, "ADXR lag")?;
+        if let Err(err) = Self::walk_lag(lag_view, count, cursor, |row, value| {
+            lag.push((row, value));
+        }) {
+            drop_vec(lag, res);
+            return Err(err);
+        }
+        let lag = HeldVec::try_from_vec_carved(lag, res, "ADXR lag")?;
         Ok(Self {
             core: parsed.core,
             lag: Some(lag),
@@ -180,7 +185,7 @@ impl Direction {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<(bool, Option<f64>)> {
         let mut core = self.core;
         let (observed, mut value) = core.advance(absolute, input, options)?;
@@ -190,7 +195,7 @@ impl Direction {
             }
             let lag = match &mut self.lag {
                 Some(lag) => lag,
-                None => self.lag.insert(workspace.vec(1)?),
+                None => self.lag.insert(HeldVec::try_alloc(1, res, "ADXR lag")?),
             };
             if lag.len() < self.period {
                 if lag.len() == lag.capacity() {
@@ -200,9 +205,9 @@ impl Direction {
                         .saturating_mul(2)
                         .min(self.scan_lag_bound)
                         .max(needed);
-                    lag.try_reserve_exact(capacity - lag.len(), workspace)?;
+                    lag.try_grow(capacity, res, "ADXR lag")?;
                 }
-                lag.try_push((absolute, adx), workspace)?;
+                lag.try_push((absolute, adx), res, "ADXR lag")?;
             } else {
                 lag.as_mut_slice()[self.next] = (absolute, adx);
                 self.next = (self.next + 1) % self.period;
@@ -216,7 +221,7 @@ impl Direction {
     }
 
     pub(super) fn word_len(&self) -> usize {
-        let count = self.lag.as_ref().map_or(0, AdmittedVec::len);
+        let count = self.lag.as_ref().map_or(0, HeldVec::len);
         DirectionalStage::WORDS
             + if self.period == 0 {
                 0
@@ -228,7 +233,7 @@ impl Direction {
     pub(super) fn write(&self, words: &mut [f64]) {
         let (core, lag_words_out) = words.split_at_mut(DirectionalStage::WORDS);
         self.core.write(core);
-        let lag = self.lag.as_ref().map_or(&[][..], AdmittedVec::as_slice);
+        let lag = self.lag.as_ref().map_or(&[][..], HeldVec::as_slice);
         let count = lag.len();
         if self.period != 0 {
             write_lag(lag_words_out, count, |i| lag[(self.next + i) % count]);
@@ -297,16 +302,16 @@ fn rating(prior: (usize, f64), row: usize, value: f64, period: usize, clock: Clo
 mod tests {
     use super::*;
     use crate::resume::IndicatorKernel;
-    use volas_core::{MemoryBudget, VolasError};
+    use volas_core::budget::{MemoryBudget, MemoryReservation};
+    use volas_core::VolasError;
 
-    fn with_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-        let mut budget = match u64::try_from(bytes) {
-            Ok(cap) => MemoryBudget::with_cap(cap),
+    fn with_res<R>(bytes: u128, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+        let budget = match u64::try_from(bytes) {
+            Ok(cap) => MemoryBudget::with_cap_and_quantum(cap, 64),
             Err(_) => MemoryBudget::tracked(),
         };
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("direction decode test");
-        f(&mut sink)
+        let mut res = budget.try_reserve(0, "direction decode test").unwrap();
+        f(&mut res)
     }
 
     fn capture_directional_words(
@@ -319,13 +324,13 @@ mod tests {
             IndicatorOptions::default(),
         )
         .unwrap();
-        let words = with_sink(64 * 1024, |workspace| {
-            let mut state = codec.start(0, workspace).unwrap();
+        let words = with_res(64 * 1024, |res| {
+            let mut state = codec.start(0, res).unwrap();
             for row in 0..rows {
                 let base = 100.0 + row as f64;
                 let values = [Some(base + 2.0), Some(base - 1.0), Some(base + 0.5)];
                 codec
-                    .advance_row(&mut state, row, &values, codec.clock(), workspace)
+                    .advance_row(&mut state, row, &values, codec.clock(), res)
                     .unwrap();
             }
             let mut words = vec![0.0; state.word_len()];
@@ -339,10 +344,9 @@ mod tests {
     fn directional_decode_rejects_corrupt_core_without_panicking() {
         let (codec, mut words) = capture_directional_words(DirectionalLine::Adx, 3, 8);
         words[super::super::HEADER] = f64::NAN;
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator checkpoint");
-        let err = codec.restore(&words, &mut sink).err();
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "indicator checkpoint").unwrap();
+        let err = codec.restore(&words, &mut res).err();
         assert!(matches!(err, Some(VolasError::Value(_))));
     }
 
@@ -356,15 +360,14 @@ mod tests {
             "need populated ADXR lag for regression coverage"
         );
 
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("indicator checkpoint");
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "indicator checkpoint").unwrap();
 
         // 1. Invalid rating position word must return Err instead of panicking in .expect.
         let mut bad_pos = valid.clone();
         bad_pos[lag_start + COUNT] = -1.0;
         assert!(matches!(
-            codec.restore(&bad_pos, &mut sink),
+            codec.restore(&bad_pos, &mut res),
             Err(VolasError::Value(_))
         ));
 
@@ -372,7 +375,7 @@ mod tests {
         let mut truncated = valid[..lag_start + COUNT].to_vec();
         write_integer(0, &mut truncated[lag_start..lag_start + COUNT]);
         assert!(matches!(
-            codec.restore(&truncated, &mut sink),
+            codec.restore(&truncated, &mut res),
             Err(VolasError::Value(_))
         ));
 
@@ -380,7 +383,7 @@ mod tests {
         let mut bad_count = valid.clone();
         write_integer(count - 1, &mut bad_count[lag_start..lag_start + COUNT]);
         assert!(matches!(
-            codec.restore(&bad_count, &mut sink),
+            codec.restore(&bad_count, &mut res),
             Err(VolasError::Value(_))
         ));
 
@@ -388,7 +391,7 @@ mod tests {
         let mut non_mono = valid.clone();
         non_mono[lag_start + COUNT + 1] = non_mono[lag_start + COUNT];
         assert!(matches!(
-            codec.restore(&non_mono, &mut sink),
+            codec.restore(&non_mono, &mut res),
             Err(VolasError::Value(_))
         ));
 
@@ -396,7 +399,7 @@ mod tests {
         let mut bad_latest = valid.clone();
         bad_latest[lag_start + COUNT + 2 * count - 1] += 1.0;
         assert!(matches!(
-            codec.restore(&bad_latest, &mut sink),
+            codec.restore(&bad_latest, &mut res),
             Err(VolasError::Value(_))
         ));
 
@@ -404,11 +407,11 @@ mod tests {
         let mut bad_bitmap = valid.clone();
         *bad_bitmap.last_mut().unwrap() = 0.0;
         assert!(matches!(
-            codec.restore(&bad_bitmap, &mut sink),
+            codec.restore(&bad_bitmap, &mut res),
             Err(VolasError::Value(_))
         ));
 
         // Sanity: valid checkpoint still decodes cleanly.
-        assert!(codec.restore(&valid, &mut sink).is_ok());
+        assert!(codec.restore(&valid, &mut res).is_ok());
     }
 }

@@ -54,13 +54,16 @@ mod publication_tests {
 
     #[test]
     fn crsi_reports_when_only_one_rsi_line_fits() {
-        use volas_core::{MemoryBudget, VolasError};
+        use volas_core::test_support::ar7_capped_budget_with_quantum;
+        use volas_core::VolasError;
         let close = [1.0, 2.0, 3.0];
-        let mut tight = MemoryBudget::with_cap(3 * size_of_val(&close) as u64);
+        let mut tight = ar7_capped_budget_with_quantum(3 * size_of_val(&close) as u64, 1);
         assert!(matches!(
             crate::indicators::crsi(&col(&close), 1, 1, 1, prop_options(), &mut tight),
             Err(VolasError::Memory(_))
         ));
+        assert_eq!(tight.report().reserved_bytes, 0);
+        assert!(tight.report().refusal_count >= 1);
         assert_eq!(
             values(crate::indicators::crsi(&col(&close), 1, 1, 1, prop_options(), &mut budget()).unwrap())[2],
             200.0 / 3.0

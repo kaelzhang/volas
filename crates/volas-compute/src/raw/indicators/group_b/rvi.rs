@@ -3,22 +3,22 @@
 use super::resume;
 use crate::guard::Slide;
 use crate::raw::kernels::SMA_STATE;
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_numeric::algebra::{ratio_needs_recovery, WEIGHTED_FLOOR};
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
-/// Batch computation admitted under `workspace`.
+/// Batch computation admitted under `res`.
 pub fn relative_vigor_pass(
     open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     n: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    relative_vigor_pass_with(open, high, low, close, n, false, workspace)
+    relative_vigor_pass_with(open, high, low, close, n, false, res)
 }
 
 /// Batch pass whose original prices are inside the magnitude band when `bounded` is true.
@@ -30,14 +30,14 @@ pub fn relative_vigor_pass_with(
     close: &[f64],
     n: usize,
     bounded: bool,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_batch(
         [open, high, low, close],
         n,
         Some(bounded),
         false,
-        workspace,
+        res,
     )
 }
 
@@ -47,14 +47,14 @@ pub fn relative_vigor_batch(
     n: usize,
     band: Option<bool>,
     signal: bool,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&prices) {
         return Ok(Vec::new());
     }
     let rows = close.len();
     if n == 0 {
-        return crate::buf::alloc_filled_vec(workspace, rows, f64::NAN).map(|(v, _)| v);
+        return crate::buf::alloc_filled(res, rows, f64::NAN, "rvi");
     }
     let slide = Slide::<1>::at(0);
     let mut previous = [0.0; 2 * SMA_STATE + 3];
@@ -63,15 +63,15 @@ pub fn relative_vigor_batch(
         slide.write_state(leg);
     }
     let words = resume::rvi_state_len(signal);
-    let (mut out, _out_owner) = workspace.vec(rows)?.into_parts();
+    let mut out = try_alloc_exact_vec::<f64>(rows, res, "rvi")?;
     for row in 0..rows {
         let value = if band == Some(true) {
             resume::relative_vigor_row::<true>(
-                open, high, low, close, n, signal, row, &previous[..words], &mut next[..words], workspace, 0,
+                open, high, low, close, n, signal, row, &previous[..words], &mut next[..words], res, 0,
             )?
         } else {
             resume::relative_vigor_row::<false>(
-                open, high, low, close, n, signal, row, &previous[..words], &mut next[..words], workspace, 0,
+                open, high, low, close, n, signal, row, &previous[..words], &mut next[..words], res, 0,
             )?
         }
         .unwrap_or(f64::NAN);
@@ -87,15 +87,15 @@ pub(super) fn rvi_ratio(
     prices: [&[f64]; 4],
     n: usize,
     row: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &MemoryReservation,
     _live: u128,
 ) -> volas_core::Result<f64> {
     if n == 0 || row < n.saturating_add(2) {
         return Ok(f64::NAN);
     }
     rvi_project_ratio([num, den], || {
-        let spill = workspace.admit_wide_spill()?;
-        let memory = |_| workspace.over_budget_for_spill("rvi quotient recovery");
+        let spill = crate::buf::dynamic_spill(res, "rvi quotient recovery")?;
+        let memory = |_| res.spill_refusal_error("rvi quotient recovery");
         let Some((w_num, w_den)) = rvi_wide_parts_with(|i| prices.map(|values| values[i]), n, row, &spill).map_err(memory)? else {
             return Ok(None);
         };
@@ -150,14 +150,14 @@ pub(super) fn rvi_signal_wide(
     prices: [&[f64]; 4],
     n: usize,
     row: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &MemoryReservation,
     _live: u128,
 ) -> volas_core::Result<f64> {
     if rows.iter().all(|v| v.is_finite()) {
         return Ok(resume::swma4_wide(rows));
     }
-    let spill = workspace.admit_wide_spill()?;
-    rvi_signal_wide_with(rows, n, row, |i| prices.map(|values| values[i]), &spill, workspace)
+    let spill = crate::buf::dynamic_spill(res, "rvi quotient recovery")?;
+    rvi_signal_wide_with(rows, n, row, |i| prices.map(|values| values[i]), &spill, res)
 }
 
 #[cold]
@@ -167,12 +167,12 @@ fn rvi_signal_wide_with(
     row: usize,
     bar: impl Fn(usize) -> [f64; 4],
     spill: &SpillBudget,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &MemoryReservation,
 ) -> volas_core::Result<f64> {
     if rows.iter().all(|v| v.is_finite()) {
         return Ok(resume::swma4_wide(rows));
     }
-    let memory = |_| workspace.over_budget_for_spill("rvi quotient recovery");
+    let memory = |_| res.spill_refusal_error("rvi quotient recovery");
     let mut sum = QuotientSum::default();
     for (lag, (value, weight)) in rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).enumerate() {
         let weight = Wide::of(weight);
@@ -196,11 +196,11 @@ pub(crate) fn rvi_borrowed(
     signal: bool,
     bar: impl Fn(usize) -> [f64; 4],
     budget: &SpillBudget,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<f64> {
     use volas_numeric::exact::Csum;
 
-    let memory = |_| workspace.over_budget_for_spill("rvi quotient recovery");
+    let memory = |_| res.spill_refusal_error("rvi quotient recovery");
     let line = |row| -> volas_core::Result<f64> {
         let differences = |index| {
             let [open, high, low, close] = bar(index);
@@ -232,20 +232,20 @@ pub(crate) fn rvi_borrowed(
         *slot = line(row - lag)?;
     }
     let value = resume::swma4_at(|i| rows[row - i], row);
-    if value.is_finite() { Ok(value) } else { rvi_signal_wide_with(rows, n, row, bar, budget, workspace) }
+    if value.is_finite() { Ok(value) } else { rvi_signal_wide_with(rows, n, row, bar, budget, res) }
 }
 }
 
-/// Batch computation admitted under `workspace`.
+/// Batch computation admitted under `res`.
 pub fn relative_vigor_signal_pass(
     open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     n: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    relative_vigor_signal_pass_with(open, high, low, close, n, false, workspace)
+    relative_vigor_signal_pass_with(open, high, low, close, n, false, res)
 }
 
 /// Batch pass with its original prices known bounded when `bounded` is true.
@@ -257,13 +257,13 @@ pub fn relative_vigor_signal_pass_with(
     close: &[f64],
     n: usize,
     bounded: bool,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_batch(
         [open, high, low, close],
         n,
         Some(bounded),
         true,
-        workspace,
+        res,
     )
 }

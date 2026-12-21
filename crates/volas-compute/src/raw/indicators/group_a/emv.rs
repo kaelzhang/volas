@@ -1,18 +1,18 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
 use crate::raw::kernels;
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_numeric::algebra::{midpoint_diff_for_ratio, midpoint_diff_wide};
 use volas_numeric::wide::Wide;
 
-/// Batch computation admitted under `workspace`.
+/// Batch computation admitted under `res`.
 pub fn emv_pass(
     high: &[f64],
     low: &[f64],
     volume: &[f64],
     n: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    emv_pass_with(high, low, volume, n, None, workspace)
+    emv_pass_with(high, low, volume, n, None, res)
 }
 
 /// Batch pass using the caller’s numeric input fact.
@@ -23,28 +23,27 @@ pub fn emv_pass_with(
     volume: &[f64],
     n: usize,
     _fact: Option<volas_core::missing::InputFact>,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, volume]) {
         return Ok(Vec::new());
     }
-    let (mut terms, _terms_owner) = workspace.vec::<f64>(high.len())?.into_parts();
+    let mut terms = try_alloc_exact_vec::<f64>(high.len(), res, "emv terms")?;
     let finite = emv_terms_with_recovery(high, low, volume, &mut terms);
     let mut out = kernels::sma_internal_pass(
         &terms,
         n,
-        workspace,
+        res,
     )?;
-    drop((terms, _terms_owner));
+    crate::buf::drop_vec(terms, res);
     if !finite && n != 0 {
-        let spill = workspace.admit_wide_spill()?;
-        let workspace_cell = std::cell::RefCell::new(workspace);
+        let spill = crate::buf::dynamic_spill(res, "emv quotient recovery")?;
         let err = std::cell::RefCell::new(None);
         volas_numeric::algebra::settle(&mut out, n - 1, |row| {
             if err.borrow().is_some() {
                 return f64::NAN;
             }
-            match emv_window_wide(high, low, volume, row, n, &spill, &mut workspace_cell.borrow_mut()) {
+            match emv_window_wide(high, low, volume, row, n, &spill, res) {
                 Ok(value) => value,
                 Err(e) => {
                     *err.borrow_mut() = Some(e);
@@ -147,14 +146,14 @@ fn emv_window_wide(
     row: usize,
     n: usize,
     spill: &volas_numeric::SpillBudget,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &MemoryReservation,
 ) -> volas_core::Result<f64> {
     emv_window_wide_at(
         |i| [high[i], low[i], high[i - 1], low[i - 1], volume[i]],
         row,
         n,
         spill,
-        workspace,
+        res,
     )
 }
 
@@ -163,11 +162,11 @@ fn emv_window_wide_at(
     row: usize,
     n: usize,
     spill: &volas_numeric::SpillBudget,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &MemoryReservation,
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::FixedWide;
-    let memory = |_| workspace.over_budget_for_spill("emv quotient recovery");
+    let memory = |_| res.spill_refusal_error("emv quotient recovery");
     let mut sum = QuotientSum::default();
     for i in row + 1 - n..=row {
         if i == 0 {
@@ -245,10 +244,10 @@ pub(crate) fn emv_step_at(
     bar: impl Fn(usize) -> [f64; 5],
     state: &[f64],
     next: &mut [f64],
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "emv quotient recovery")?;
     let Some(value) = kernels::sma_step(
         period,
         row,
@@ -262,12 +261,12 @@ pub(crate) fn emv_step_at(
         state,
         next,
         &spill,
-    ).map_err(|_| workspace.over_budget_for_spill("emv quotient recovery"))? else {
+    ).map_err(|_| res.spill_refusal_error("emv quotient recovery"))? else {
         return Ok(None);
     };
     Ok(Some(if value.is_finite() || row + 1 < period {
         value
     } else {
-        emv_window_wide_at(bar, row, period, &spill, workspace)?
+        emv_window_wide_at(bar, row, period, &spill, res)?
     }))
 }

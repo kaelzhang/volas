@@ -23,59 +23,327 @@
 //! running the suite, and `cargo miri test` in CI, for three independent,
 //! luck-free guards against an unwritten slot.
 
-use volas_core::materialization::{AdmittedVec, AllocSink, capacity_overflow, reservation_error};
-use volas_core::{Buffer, Column, Result, Validity, VolasError};
-use volas_numeric::{SpillBudget, window::WideWindowError};
+use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 
-/// Allocate a `VecDeque<T>` with exact admitted capacity and its paired [`AllocationOwner`].
-pub(crate) fn alloc_deque<T>(
-    count: usize,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<(std::collections::VecDeque<T>, volas_core::materialization::AllocationOwner)> {
-    let exact_bytes = std::alloc::Layout::array::<T>(count)
-        .map_err(|_| capacity_overflow("window entries"))?
-        .size() as u128;
-    let reservation = sink.reserve(count, exact_bytes)?;
-    let mut deque = std::collections::VecDeque::new();
-    deque
-        .try_reserve_exact(count)
-        .map_err(|_| reservation_error(count, "window entries"))?;
-    let actual = std::alloc::Layout::array::<T>(deque.capacity())
-        .map_err(|_| capacity_overflow("window entries"))?
-        .size() as u128;
-    let owner = reservation.into_owner(actual)?;
-    Ok((deque, owner))
+use volas_core::budget::{
+    capacity_overflow, reservation_error, try_alloc_exact_deque, try_alloc_exact_vec,
+    try_grow_exact_deque, MemoryBudget, MemoryHold, MemoryReservation,
+};
+#[allow(unused_imports)]
+pub(crate) use volas_core::budget::{
+    try_extend_exact_vec, try_grow_exact_vec, try_push_exact_vec,
+};
+use volas_core::{Buffer, Column, Element, Result, Validity, VolasError};
+use volas_numeric::{window::WideWindowError, SpillBudget};
+
+#[inline]
+pub(crate) fn exact_array_bytes<T>(cap: usize) -> u64 {
+    (cap as u128)
+        .saturating_mul(std::mem::size_of::<T>() as u128)
+        .min(u64::MAX as u128) as u64
 }
 
-/// Allocate an `AdmittedVec<f64>` of `len` elements filled with `fill`.
+/// Drop `vec` strictly BEFORE shrinking `res` by its allocated capacity (AR7 §5.2).
+#[inline]
+pub(crate) fn drop_vec<T>(vec: Vec<T>, res: &mut MemoryReservation) {
+    let bytes = exact_array_bytes::<T>(vec.capacity());
+    drop(vec);
+    res.shrink(bytes);
+}
+
+/// Drop `deque` strictly BEFORE shrinking `res` by its allocated capacity (AR7 §5.2).
+#[inline]
+pub(crate) fn drop_deque<T>(deque: VecDeque<T>, res: &mut MemoryReservation) {
+    let bytes = exact_array_bytes::<T>(deque.capacity());
+    drop(deque);
+    res.shrink(bytes);
+}
+
+/// Carve an immutable [`MemoryHold`] matching `vec.capacity() * size_of::<T>()` from `res`.
+#[inline]
+pub(crate) fn carve_vec_hold<T>(
+    vec: &Vec<T>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<MemoryHold> {
+    let bytes = exact_array_bytes::<T>(vec.capacity());
+    if bytes == 0 {
+        return Ok(MemoryHold::empty());
+    }
+    res.carve_retained(bytes, role)?.into_hold()
+}
+
+/// Carve an immutable [`MemoryHold`] matching `deque.capacity() * size_of::<T>()` from `res`.
+#[inline]
+pub(crate) fn carve_deque_hold<T>(
+    deque: &VecDeque<T>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<MemoryHold> {
+    let bytes = exact_array_bytes::<T>(deque.capacity());
+    if bytes == 0 {
+        return Ok(MemoryHold::empty());
+    }
+    res.carve_retained(bytes, role)?.into_hold()
+}
+
+/// Exact-capacity `Vec<T>` paired with its AR7 [`MemoryHold`].
+///
+/// Field order is load-bearing (AR7 §5.2): `data` drops strictly BEFORE `_hold` refunds.
+#[derive(Debug)]
+pub struct HeldVec<T> {
+    data: Vec<T>,
+    _hold: MemoryHold,
+}
+
+impl<T> Default for HeldVec<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T> HeldVec<T> {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            data: Vec::new(),
+            _hold: MemoryHold::empty(),
+        }
+    }
+
+    pub(crate) fn try_alloc(
+        cap: usize,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Self> {
+        let data = try_alloc_exact_vec::<T>(cap, res, role)?;
+        Self::try_from_vec_carved(data, res, role)
+    }
+
+    pub(crate) fn try_from_vec_carved(
+        data: Vec<T>,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Self> {
+        let bytes = exact_array_bytes::<T>(data.capacity());
+        let hold = match carve_vec_hold(&data, res, role) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(data);
+                res.shrink(bytes);
+                return Err(err);
+            }
+        };
+        Ok(Self { data, _hold: hold })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        self.data.as_slice()
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.data.as_mut_slice()
+    }
+
+    #[inline]
+    pub fn into_parts(self) -> (Vec<T>, MemoryHold) {
+        (self.data, self._hold)
+    }
+
+    /// Grow capacity to exact `new_cap`, covering both old and new storage simultaneously
+    /// on `res` until the old buffer is dropped and refunded (AR7 §2.1, §5.2).
+    pub(crate) fn try_grow(
+        &mut self,
+        new_cap: usize,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<()> {
+        if new_cap <= self.data.capacity() || std::mem::size_of::<T>() == 0 {
+            return Ok(());
+        }
+        let mut replacement = try_alloc_exact_vec::<T>(new_cap, res, role)?;
+        replacement.append(&mut self.data);
+        let next = Self::try_from_vec_carved(replacement, res, role)?;
+        let old = std::mem::replace(self, next);
+        drop(old);
+        Ok(())
+    }
+
+    pub(crate) fn try_push(
+        &mut self,
+        value: T,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<()> {
+        if self.data.len() == self.data.capacity() && std::mem::size_of::<T>() > 0 {
+            let needed = self
+                .data
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| capacity_overflow(role))?;
+            let next_cap = needed.max(self.data.capacity().saturating_mul(2));
+            self.try_grow(next_cap, res, role)?;
+        }
+        self.data.push(value);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        self.data.clear();
+    }
+}
+
+/// Owning iterator over [`HeldVec<T>`] keeping its [`MemoryHold`] live until
+/// the backing buffer drops strictly before the hold (AR7 §5.2).
+pub struct HeldVecIntoIter<T> {
+    iter: std::vec::IntoIter<T>,
+    _hold: MemoryHold,
+}
+
+impl<T> Iterator for HeldVecIntoIter<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+}
+
+impl<T> ExactSizeIterator for HeldVecIntoIter<T> {}
+
+impl<T> IntoIterator for HeldVec<T> {
+    type Item = T;
+    type IntoIter = HeldVecIntoIter<T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        HeldVecIntoIter {
+            iter: self.data.into_iter(),
+            _hold: self._hold,
+        }
+    }
+}
+
+/// Exact-capacity `VecDeque<T>` paired with its AR7 [`MemoryHold`].
+///
+/// Field order is load-bearing (AR7 §5.2): `data` drops strictly BEFORE `_hold` refunds.
+#[derive(Debug)]
+pub(crate) struct HeldDeque<T> {
+    data: VecDeque<T>,
+    _hold: MemoryHold,
+}
+
+impl<T> HeldDeque<T> {
+    pub(crate) fn try_alloc(
+        cap: usize,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Self> {
+        let data = try_alloc_exact_deque::<T>(cap, res, role)?;
+        let bytes = exact_array_bytes::<T>(data.capacity());
+        let hold = match carve_deque_hold(&data, res, role) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(data);
+                res.shrink(bytes);
+                return Err(err);
+            }
+        };
+        Ok(Self { data, _hold: hold })
+    }
+
+    pub(crate) fn into_parts(self) -> (VecDeque<T>, MemoryHold) {
+        (self.data, self._hold)
+    }
+}
+
+impl<T> Deref for HeldDeque<T> {
+    type Target = VecDeque<T>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl<T> DerefMut for HeldDeque<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+/// Allocate a `VecDeque<T>` with exact admitted capacity and its paired [`MemoryHold`].
+pub(crate) fn alloc_deque<T>(
+    count: usize,
+    res: &mut MemoryReservation,
+) -> Result<(VecDeque<T>, MemoryHold)> {
+    Ok(HeldDeque::try_alloc(count, res, "window entries")?.into_parts())
+}
+
+/// Allocate a `Vec<f64>` of `len` elements filled with `fill`, admitted on `res`.
 #[inline]
 pub(crate) fn alloc_filled(
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     len: usize,
     fill: f64,
-) -> Result<AdmittedVec<f64>> {
-    let mut values = sink.vec(len)?;
-    for _ in 0..len {
-        values.try_push(fill, sink)?;
-    }
+    role: &'static str,
+) -> Result<Vec<f64>> {
+    let mut values = try_alloc_exact_vec::<f64>(len, res, role)?;
+    values.resize(len, fill);
     Ok(values)
 }
 
-/// Allocate a `Vec<f64>` of `len` elements filled with `fill`, keeping its owner paired.
+/// Push onto a `VecDeque<T>` backed by `res`, growing with exact-capacity accounting.
 #[inline]
-pub(crate) fn alloc_filled_vec(
-    sink: &mut AllocSink<'_, '_>,
-    len: usize,
-    fill: f64,
-) -> Result<(Vec<f64>, volas_core::materialization::AllocationOwner)> {
-    Ok(alloc_filled(sink, len, fill)?.into_parts())
+pub(crate) fn try_push_back_exact_deque<T>(
+    deque: &mut VecDeque<T>,
+    value: T,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<()> {
+    if deque.len() == deque.capacity() && std::mem::size_of::<T>() > 0 {
+        let needed = deque
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| capacity_overflow(role))?;
+        let next_cap = needed.max(deque.capacity().saturating_mul(2)).max(4);
+        try_grow_exact_deque(deque, next_cap, res, role)?;
+    }
+    deque.push_back(value);
+    Ok(())
 }
 
 /// Admit and construct `N` compact `SlidingWideSum` rings under `spill`.
 pub(crate) fn admit_wide_rings<'a, const N: usize>(
     period: usize,
     spill: &'a SpillBudget,
-    sink: &AllocSink<'_, '_>,
+    res: &MemoryReservation,
     role: &'static str,
 ) -> Result<[volas_numeric::window::SlidingWideSum<'a>; N]> {
     crate::params::validate_period(period)?;
@@ -87,7 +355,7 @@ pub(crate) fn admit_wide_rings<'a, const N: usize>(
     let mut rings: [Option<volas_numeric::window::SlidingWideSum<'a>>; N] = [const { None }; N];
     for ring in &mut rings {
         let next = volas_numeric::window::SlidingWideSum::try_new(period, per_ring, spill)
-            .map_err(|err| wide_window_error(sink, role, err))?;
+            .map_err(|err| wide_window_error(res, role, err))?;
         *ring = Some(next);
     }
     Ok(rings.map(|ring| ring.expect("initialized ring")))
@@ -95,70 +363,109 @@ pub(crate) fn admit_wide_rings<'a, const N: usize>(
 
 pub(crate) static INLINE_SPILL: SpillBudget = SpillBudget::new(0);
 
-/// Lazily attach a sink-backed spill budget on first wide recovery.
+/// Create a dynamic AR7 [`SpillBudget`] backed by `res`'s shared ledger.
+pub(crate) fn dynamic_spill(res: &MemoryReservation, role: &'static str) -> Result<SpillBudget> {
+    let budget = res
+        .budget()
+        .ok_or_else(|| VolasError::allocator_failure(1, role))?;
+    budget.try_spill_budget(role)
+}
+
+/// Lazily attach a ledger-backed dynamic spill budget on first wide recovery.
 pub(crate) fn lazy_spill<'a>(
     slot: &'a std::cell::OnceCell<Result<SpillBudget>>,
-    sink: &mut AllocSink<'_, '_>,
+    res: &MemoryReservation,
+    role: &'static str,
 ) -> Result<&'a SpillBudget> {
-    slot.get_or_init(|| sink.admit_wide_spill())
+    slot.get_or_init(|| dynamic_spill(res, role))
         .as_ref()
         .map_err(Clone::clone)
 }
 
 /// Map a [`WideWindowError`] failure to a [`VolasError`], reporting the
-/// sink's real parent budget cap and cap source on spill exhaustion.
+/// reservation's parent budget cap and origin on spill exhaustion.
 #[cold]
 #[inline(never)]
 pub(crate) fn wide_window_error(
-    sink: &AllocSink<'_, '_>,
+    res: &MemoryReservation,
     role: &str,
     err: WideWindowError,
 ) -> VolasError {
     match err {
-        WideWindowError::Memory => sink.over_budget_for_spill(role),
+        WideWindowError::Memory => res.spill_refusal_error(role),
         WideWindowError::Invalid => VolasError::Value(format!("invalid {role} window")),
         WideWindowError::Capacity => capacity_overflow(role),
         WideWindowError::Allocation(count) => reservation_error(count, role),
     }
 }
 
-pub(crate) fn missing_prefix_validity(
-    len: usize,
-    missing: usize,
-    _sink: &AllocSink<'_, '_>,
-) -> Result<Validity> {
-    Ok(Validity::missing_prefix(len, missing))
+pub(crate) fn missing_prefix_validity(len: usize, missing: usize) -> Validity {
+    if missing == 0 {
+        Validity::dense()
+    } else {
+        Validity::missing_prefix(len, missing.min(len))
+    }
 }
 
-pub(crate) fn f64_column_from_admitted(
-    values: AdmittedVec<f64>,
+/// Atomically publish a `Vec<T>` already admitted on `res` into a [`Buffer<T>`].
+pub(crate) fn finish_vec_buffer<T: Element>(
+    vec: Vec<T>,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<Buffer<T>> {
+    let bytes = exact_array_bytes::<T>(vec.capacity());
+    let carved = match res.carve_retained(bytes, role) {
+        Ok(c) => c,
+        Err(err) => {
+            drop(vec);
+            res.shrink(bytes);
+            return Err(err);
+        }
+    };
+    Buffer::try_from_vec_with_reservation(vec, carved)
+}
+
+pub(crate) fn f64_column_from_vec(
+    values: Vec<f64>,
     validity: Validity,
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
+    role: &'static str,
 ) -> Result<Column> {
-    let buffer = Buffer::from_admitted(values, sink)?;
+    let buffer = finish_vec_buffer(values, res, role)?;
     Column::from_f64_buffer(buffer, validity)
 }
 
-pub(crate) fn bool_column_from_admitted(
-    values: AdmittedVec<bool>,
+pub(crate) fn bool_column_from_vec(
+    values: Vec<bool>,
     validity: Validity,
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
+    role: &'static str,
 ) -> Result<Column> {
-    let buffer = Buffer::from_admitted(values, sink)?;
+    let buffer = finish_vec_buffer(values, res, role)?;
     Column::from_bool_buffer(buffer, validity)
 }
 
-/// Lifetime-free validity accumulator for loops that also borrow `&mut AllocSink`
+pub(crate) fn i64_column_from_vec(
+    values: Vec<i64>,
+    validity: Validity,
+    res: &mut MemoryReservation,
+    role: &'static str,
+) -> Result<Column> {
+    let buffer = finish_vec_buffer(values, res, role)?;
+    Column::from_i64_buffer(buffer, validity)
+}
+
+/// Lifetime-free validity accumulator for loops that also borrow `&mut MemoryReservation`
 /// between row pushes. Allocates a packed word bitmap lazily on the first interior null.
-pub(crate) struct SinkValidity {
+pub(crate) struct LazyValidity {
     len: usize,
     seen: usize,
     saw_valid: bool,
     prefix_missing: usize,
-    words: Option<AdmittedVec<u64>>,
+    words: Option<Vec<u64>>,
 }
 
-impl SinkValidity {
+impl LazyValidity {
     #[inline]
     pub(crate) fn new(len: usize) -> Self {
         Self {
@@ -171,12 +478,12 @@ impl SinkValidity {
     }
 
     #[inline]
-    pub(crate) fn push(&mut self, valid: bool, sink: &mut AllocSink<'_, '_>) -> Result<()> {
+    pub(crate) fn push(&mut self, valid: bool, res: &mut MemoryReservation) -> Result<()> {
         let row = self.seen;
         self.seen += 1;
         if let Some(bits) = &mut self.words {
             if valid {
-                bits.as_mut_slice()[row / 64] |= 1u64 << (row % 64);
+                bits[row / 64] |= 1u64 << (row % 64);
             }
         } else if valid {
             self.saw_valid = true;
@@ -184,22 +491,28 @@ impl SinkValidity {
             self.prefix_missing += 1;
         } else {
             let word_count = self.len.div_ceil(64);
-            let mut words_sink = sink.with_role("validity words");
-            let mut bits = words_sink.vec::<u64>(word_count)?;
-            for _ in 0..word_count {
-                bits.try_push(0u64, &mut words_sink)?;
-            }
+            let mut bits = try_alloc_exact_vec::<u64>(word_count, res, "validity words")?;
+            bits.resize(word_count, 0u64);
             for prev in self.prefix_missing..row {
-                bits.as_mut_slice()[prev / 64] |= 1u64 << (prev % 64);
+                bits[prev / 64] |= 1u64 << (prev % 64);
             }
             self.words = Some(bits);
         }
         Ok(())
     }
 
-    pub(crate) fn finish(self, sink: &mut AllocSink<'_, '_>) -> Result<Validity> {
+    pub(crate) fn finish(self, res: &mut MemoryReservation) -> Result<Validity> {
         if let Some(bits) = self.words {
-            Validity::from_admitted_words(bits, self.len, sink)
+            let bytes = exact_array_bytes::<u64>(bits.capacity());
+            let carved = match res.carve_retained(bytes, "validity words") {
+                Ok(c) => c,
+                Err(err) => {
+                    drop(bits);
+                    res.shrink(bytes);
+                    return Err(err);
+                }
+            };
+            Validity::from_words_funded(bits, self.len, carved)
         } else if self.prefix_missing == 0 {
             Ok(Validity::dense())
         } else {
@@ -211,7 +524,16 @@ impl SinkValidity {
 /// Contiguous f64 slice either borrowed from a column or materialized into an admitted buffer.
 pub(crate) enum ContiguousSlice<'a> {
     Borrowed(&'a [f64]),
-    Owned(AdmittedVec<f64>),
+    Owned(Vec<f64>),
+}
+
+impl ContiguousSlice<'_> {
+    #[inline]
+    pub(crate) fn drop_in(self, res: &mut MemoryReservation) {
+        if let Self::Owned(vec) = self {
+            drop_vec(vec, res);
+        }
+    }
 }
 
 impl std::ops::Deref for ContiguousSlice<'_> {
@@ -226,16 +548,25 @@ impl std::ops::Deref for ContiguousSlice<'_> {
     }
 }
 
+pub(crate) fn drop_contiguous_array<const N: usize>(
+    slices: [ContiguousSlice<'_>; N],
+    res: &mut MemoryReservation,
+) {
+    for slice in slices {
+        slice.drop_in(res);
+    }
+}
+
 pub(crate) fn contiguous_input<'a>(
     input: &'a Column,
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<ContiguousSlice<'a>> {
     if let Some(data) = input.as_f64() {
         return Ok(ContiguousSlice::Borrowed(data));
     }
-    let mut data = sink.vec(input.len())?;
+    let mut data = try_alloc_exact_vec::<f64>(input.len(), res, "contiguous input")?;
     for row in 0..input.len() {
-        data.try_push(input.get_f64(row), sink)?;
+        data.push(input.get_f64(row));
     }
     Ok(ContiguousSlice::Owned(data))
 }
@@ -243,75 +574,59 @@ pub(crate) fn contiguous_input<'a>(
 fn stage_into<'a>(
     inputs: &[&'a Column],
     staged: &mut [ContiguousSlice<'a>],
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<()> {
     for (destination, input) in staged.iter_mut().zip(inputs) {
-        *destination = contiguous_input(input, sink)?;
+        *destination = contiguous_input(input, res)?;
     }
     Ok(())
 }
 
 pub(crate) fn stage_contiguous_inputs<'a, const N: usize>(
     inputs: [&'a Column; N],
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<[ContiguousSlice<'a>; N]> {
     let mut staged: [ContiguousSlice<'a>; N] =
         std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
-    stage_into(&inputs, &mut staged, sink)?;
+    stage_into(&inputs, &mut staged, res)?;
     Ok(staged)
 }
 
 pub(crate) fn stage_contiguous_slice<'a>(
     inputs: &[&'a Column],
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<[ContiguousSlice<'a>; 8]> {
     let mut staged: [ContiguousSlice<'a>; 8] =
         std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
-    stage_into(inputs, &mut staged, sink)?;
+    stage_into(inputs, &mut staged, res)?;
     Ok(staged)
 }
 
-/// Copy a plain `Vec<f64>` produced by a raw kernel into a budget-admitted vector.
-pub(crate) fn admit_f64_vec(
-    values: Vec<f64>,
-    sink: &mut AllocSink<'_, '_>,
-) -> Result<AdmittedVec<f64>> {
-    let mut out = sink.vec(values.len())?;
-    out.try_extend_from_slice(&values, sink)?;
-    Ok(out)
-}
-
-/// Publish a contiguous batch kernel whose result is allocated in `AdmittedVec<f64>`.
+/// Publish a contiguous batch kernel whose result is allocated on `res`.
 pub(crate) fn dense_batch_output(
     rows: usize,
     lookback: usize,
-    budget: &mut volas_core::MemoryBudget,
-    calculate: impl FnOnce(&mut AllocSink<'_, '_>) -> Result<AdmittedVec<f64>>,
+    budget: &MemoryBudget,
+    calculate: impl FnOnce(&mut MemoryReservation) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    try_dense_batch_output(rows, lookback, budget, |sink| {
-        calculate(sink).map(Some)
-    })
-    .map(|column| column.expect("the batch calculation provides its output"))
+    try_dense_batch_output(rows, lookback, budget, |res| calculate(res).map(Some))
+        .map(|column| column.expect("the batch calculation provides its output"))
 }
 
 /// Release the output reservation if a value-only kernel needs recovery.
 pub(crate) fn try_dense_batch_output(
     rows: usize,
     lookback: usize,
-    budget: &mut volas_core::MemoryBudget,
-    calculate: impl FnOnce(&mut AllocSink<'_, '_>) -> Result<Option<AdmittedVec<f64>>>,
+    budget: &MemoryBudget,
+    calculate: impl FnOnce(&mut MemoryReservation) -> Result<Option<Vec<f64>>>,
 ) -> Result<Option<Column>> {
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("contiguous indicator column bytes");
+    let role = "contiguous indicator column bytes";
+    let mut res = budget.try_reserve(0, role)?;
     let missing = lookback.min(rows);
     let mut values = if rows <= lookback {
-        let mut v = sink.vec(rows)?;
-        for _ in 0..rows {
-            v.try_push(0.0, &mut sink)?;
-        }
-        v
+        alloc_filled(&mut res, rows, 0.0, role)?
     } else {
-        let Some(values) = calculate(&mut sink)? else {
+        let Some(values) = calculate(&mut res)? else {
             return Ok(None);
         };
         if values.len() != rows {
@@ -319,11 +634,9 @@ pub(crate) fn try_dense_batch_output(
         }
         values
     };
-    values.as_mut_slice()[..missing].fill(0.0);
-    let validity = missing_prefix_validity(rows, missing, &sink)?;
-    let column = f64_column_from_admitted(values, validity, &mut sink)?;
-    drop(sink);
-    scope.commit();
+    values[..missing].fill(0.0);
+    let validity = missing_prefix_validity(rows, missing);
+    let column = f64_column_from_vec(values, validity, &mut res, role)?;
     Ok(Some(column))
 }
 

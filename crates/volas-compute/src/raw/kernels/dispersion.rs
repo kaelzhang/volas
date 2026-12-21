@@ -1,14 +1,14 @@
 //! Dense rolling dispersion and Bollinger readouts.
 
-use volas_core::materialization::{AdmittedVec, AllocSink};
+use volas_core::budget::MemoryReservation;
 use volas_core::Result as VolasResult;
 use volas_numeric::moments::{CertifiedMoments, Dispersion, FixedVariance};
 
 pub(crate) fn rolling_dispersion_projected(
-    data: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>,
+    data: &[f64], period: usize, res: &mut MemoryReservation,
     project: impl Fn(f64, f64, bool, Option<&CertifiedMoments>) -> f64,
-) -> VolasResult<AdmittedVec<f64>> {
-    let mut out = crate::buf::alloc_filled(workspace, data.len(), f64::NAN)?;
+) -> VolasResult<Vec<f64>> {
+    let mut out = crate::buf::alloc_filled(res, data.len(), f64::NAN, "rolling dispersion")?;
     if period == 0 || period > data.len() {
         return Ok(out);
     }
@@ -51,9 +51,9 @@ pub(crate) fn rolling_dispersion_projected(
 pub(crate) fn rolling_population_deviation(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
-) -> VolasResult<AdmittedVec<f64>> {
-    rolling_dispersion_projected(data, period, workspace, |_, deviation, _, _| deviation)
+    res: &mut MemoryReservation,
+) -> VolasResult<Vec<f64>> {
+    rolling_dispersion_projected(data, period, res, |_, deviation, _, _| deviation)
 }
 
 pub(crate) use volas_numeric::certified_absolute_deviations;

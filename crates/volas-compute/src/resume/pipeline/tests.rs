@@ -1,5 +1,6 @@
 use super::*;
-use volas_core::{MemoryBudget, NanPolicy, Validity};
+use volas_core::budget::MemoryBudget;
+use volas_core::{NanPolicy, Validity};
 
 #[test]
 fn packed_scalar_capture_matches_owned_history_across_wrap_and_missing_values() {
@@ -10,9 +11,8 @@ fn packed_scalar_capture_matches_owned_history_across_wrap_and_missing_values() 
         Validity::from_valid_iter(rows, (0..rows).map(|row| !matches!(row, 10 | 81))).unwrap();
     let input = Column::f64_with(values, validity).unwrap();
     let inputs = [&input];
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("packed scalar checkpoint");
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "packed scalar checkpoint").unwrap();
     let origin = 200;
     let marks = [64, 65, 66, 126];
     for rsi_period in [1, 2] {
@@ -38,13 +38,13 @@ fn packed_scalar_capture_matches_owned_history_across_wrap_and_missing_values() 
                         initial: None,
                     })
                     .unwrap()
-                    .capture(&mut workspace)
+                    .capture(&mut res)
                     .unwrap();
                 for (end, mark_state) in captured.marks.as_slice() {
                     let mut actual = vec![0.0; mark_state.word_len()];
                     codec.write_words(mark_state, &mut actual).unwrap();
                     let fresh = codec
-                        .capture(&inputs, origin, 0..*end - origin, &mut workspace)
+                        .capture(&inputs, origin, 0..*end - origin, &mut res)
                         .unwrap();
                     let mut expected = vec![0.0; fresh.word_len()];
                     codec.write_words(&fresh, &mut expected).unwrap();
@@ -70,9 +70,8 @@ fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
     let inputs = [&input];
     let options = IndicatorOptions::default();
 
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("pipeline causal decode");
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "pipeline causal decode").unwrap();
 
     let diff_kernel = IndicatorKernel::MovingAverageDifference {
         fast: MaStage::ema(3),
@@ -81,8 +80,8 @@ fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
         histogram: false,
     };
     let diff = super::super::IndicatorCodec::new(diff_kernel.clone(), options).unwrap();
-    let state_full = diff.capture(&inputs, 0, 0..rows, &mut workspace).unwrap();
-    let state_prev = diff.capture(&inputs, 0, 0..rows - 1, &mut workspace).unwrap();
+    let state_full = diff.capture(&inputs, 0, 0..rows, &mut res).unwrap();
+    let state_prev = diff.capture(&inputs, 0, 0..rows - 1, &mut res).unwrap();
     let mut words = vec![0.0; state_full.word_len()];
     let mut prev_words = vec![0.0; state_prev.word_len()];
     diff.write_words(&state_full, &mut words).unwrap();
@@ -104,7 +103,7 @@ fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
         "inspect_words must reject stage 0 mismatch"
     );
     assert!(
-        diff.restore(&bad_s0, &mut workspace).is_err(),
+        diff.restore(&bad_s0, &mut res).is_err(),
         "restore must reject stage 0 mismatch"
     );
 
@@ -116,7 +115,7 @@ fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
         "inspect_words must reject stage 1 mismatch"
     );
     assert!(
-        diff.restore(&bad_s1, &mut workspace).is_err(),
+        diff.restore(&bad_s1, &mut res).is_err(),
         "restore must reject stage 1 mismatch"
     );
 
@@ -126,8 +125,8 @@ fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
         rsi_period: Some(2),
     };
     let stoch = super::super::IndicatorCodec::new(stoch_kernel.clone(), options).unwrap();
-    let s_full = stoch.capture(&inputs, 0, 0..rows, &mut workspace).unwrap();
-    let s_prev = stoch.capture(&inputs, 0, 0..rows - 1, &mut workspace).unwrap();
+    let s_full = stoch.capture(&inputs, 0, 0..rows, &mut res).unwrap();
+    let s_prev = stoch.capture(&inputs, 0, 0..rows - 1, &mut res).unwrap();
     let mut s_words = vec![0.0; s_full.word_len()];
     let mut s_prev_words = vec![0.0; s_prev.word_len()];
     stoch.write_words(&s_full, &mut s_words).unwrap();
@@ -148,7 +147,7 @@ fn pipeline_decode_rejects_non_causal_stage_observations_matching_inspect() {
         "inspect_words must reject downstream > upstream"
     );
     assert!(
-        stoch.restore(&bad_monotone, &mut workspace).is_err(),
+        stoch.restore(&bad_monotone, &mut res).is_err(),
         "restore must reject downstream > upstream"
     );
 }

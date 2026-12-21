@@ -1,18 +1,24 @@
 //! Observable contracts of the checked indicator entry points.
 
 use volas_compute::{IndicatorOptions, indicators};
-use volas_core::{Column, DType, MemoryBudget, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{
+    ar7_capped_budget, ar7_capped_budget_with_quantum, assert_ar7_cap_bounded,
+};
+use volas_core::{Column, DType, VolasError};
 
 #[test]
 fn native_truth_output_respects_the_callers_allocation_budget() {
     let column = Column::i64(vec![0, (1_i64 << 53) + 1]);
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(0);
+    let mut tight = ar7_capped_budget_with_quantum(0, 1);
     assert!(matches!(indicators::repeat(&column, 1, &mut tight),
         Err(VolasError::Memory(_))));
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
-    let mut room = MemoryBudget::with_cap(4096);
+    let mut room = ar7_capped_budget_with_quantum(4096, 64);
     let output = indicators::repeat(&column, 1, &mut room).unwrap();
+    assert_ar7_cap_bounded(&room);
     assert_eq!(output.dtype(), DType::Bool);
     assert_eq!(output.as_bool(), Some(&[false, true][..]));
     assert!(output.is_valid(0) && output.is_valid(1));
@@ -62,12 +68,12 @@ fn squeeze_applies_nan_policy_to_generated_true_range_under_both_clocks() {
     let close = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
     for window_clock in [Clock::Positions, Clock::Observations] {
         for nan_policy in [NanPolicy::Raise, NanPolicy::Omit, NanPolicy::Propagate] {
-            let (budget_h, mut budget) = volas_core::test_support::capped_budget(1 << 20);
+            let mut budget = ar7_capped_budget(1 << 20);
             let options = IndicatorOptions { window_clock, nan_policy, ..Default::default() };
             let output = ttm_squeeze_on(&high, &low, &close, 2, 1.0, 1.0, 0, options, &mut budget);
             if nan_policy == NanPolicy::Raise {
                 assert!(matches!(output, Err(VolasError::Value(_))));
-                assert_eq!(budget_h.committed(), 0);
+                assert_eq!(budget.report().reserved_bytes, 0);
                 continue;
             }
             let output = output.unwrap();
@@ -106,12 +112,14 @@ fn mavp_clips_fractional_and_extreme_selectors_across_a_checkpoint() {
         assert_eq!(actual.get_f64(row).to_bits(), expected.get_f64(row).to_bits());
     }
 
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("MAVP checkpoint test");
+    let mut workspace = budget.try_reserve(0, "MAVP checkpoint test").unwrap();
     let checkpoint = codec.capture(&[&prices, &selectors], 20, 0..5, &mut workspace).unwrap();
-    let mut record = workspace.vec::<u8>(0).unwrap();
-    codec.encode_state(&checkpoint, &mut record, &mut workspace).unwrap();
+    let mut record = Vec::new();
+    codec.encode_state_funded(&checkpoint, &mut record, &mut workspace).unwrap();
     let mut state = codec.decode_state(record.as_slice(), &mut workspace).unwrap();
+    let record_cap = record.capacity() as u64;
+    drop(record);
+    workspace.shrink(record_cap);
     let step_input = volas_compute::IndicatorInput { columns: &[&prices, &selectors], origin: volas_core::PhysicalRow(20) };
     for row in 5..prices.len() {
         assert_eq!(state.next_row(), 20 + row);
@@ -137,7 +145,7 @@ fn ttm_squeeze_capture_history_and_replay_required_preserve_state_and_budget() {
         IndicatorOptions::default(),
     ).unwrap();
 
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget_with_quantum(1 << 20, 1);
     let batch = codec.column(&[&high, &low, &close], volas_core::PhysicalRow(10), &mut budget).unwrap();
 
     let input = IndicatorInput { columns: &[&high, &low, &close], origin: volas_core::PhysicalRow(10) };
@@ -146,8 +154,7 @@ fn ttm_squeeze_capture_history_and_replay_required_preserve_state_and_budget() {
     assert_eq!(need.retain_from, 13);
     assert_eq!(need.first_mark, Some(11));
 
-    let mut scope = budget.scope();
-    let mut ws = scope.sink("ttm squeeze capture");
+    let mut ws = budget.try_reserve(0, "ttm squeeze capture").unwrap();
     let plan = codec.prepare_capture(CaptureRequest {
         input,
         rows: volas_core::PhysicalRow(10)..volas_core::PhysicalRow(15),
@@ -164,16 +171,23 @@ fn ttm_squeeze_capture_history_and_replay_required_preserve_state_and_budget() {
         }
     }
 
-    let mut before = ws.vec::<u8>(0).unwrap();
-    codec.encode_state(&capture.end, &mut before, &mut ws).unwrap();
-    let committed_before = budget_h.committed();
+    let mut before = Vec::new();
+    codec.encode_state_funded(&capture.end, &mut before, &mut ws).unwrap();
+    let before_cap = before.capacity() as u64;
+    let reserved_before = budget.report().reserved_bytes;
     let step = codec.step(&mut capture.end, input, volas_core::PhysicalRow(15), &mut ws).unwrap();
     assert_eq!(step, IndicatorStep::ReplayRequired);
     assert_eq!(capture.end.next_row(), 15);
-    assert_eq!(budget_h.committed(), committed_before);
-    let mut after = ws.vec::<u8>(0).unwrap();
-    codec.encode_state(&capture.end, &mut after, &mut ws).unwrap();
+    assert_eq!(budget.report().reserved_bytes, reserved_before);
+    let mut after = Vec::new();
+    codec.encode_state_funded(&capture.end, &mut after, &mut ws).unwrap();
+    let after_cap = after.capacity() as u64;
     assert_eq!(before.as_slice(), after.as_slice());
+    drop(before);
+    ws.shrink(before_cap);
+    drop(after);
+    ws.shrink(after_cap);
+    assert_ar7_cap_bounded(&budget);
 }
 
 #[test]
@@ -211,9 +225,8 @@ fn replay_required_on_rescale_decline_leaves_state_and_budget_unchanged() {
 
     let prices = Column::f64(series);
     let input = IndicatorInput { columns: &[&prices], origin: volas_core::PhysicalRow(0) };
-    let (budget_h, mut budget) = volas_core::test_support::capped_budget(1 << 20);
-    let mut scope = budget.scope();
-    let mut ws = scope.sink("rescale decline test");
+    let budget = ar7_capped_budget_with_quantum(1 << 20, 1);
+    let mut ws = budget.try_reserve(0, "rescale decline test").unwrap();
 
     let mut state = codec.prepare_capture(CaptureRequest {
         input,
@@ -222,16 +235,23 @@ fn replay_required_on_rescale_decline_leaves_state_and_budget_unchanged() {
         initial: None,
     }).unwrap().capture(&mut ws).unwrap().end;
 
-    let mut before = ws.vec::<u8>(0).unwrap();
-    codec.encode_state(&state, &mut before, &mut ws).unwrap();
-    let committed_before = budget_h.committed();
+    let mut before = Vec::new();
+    codec.encode_state_funded(&state, &mut before, &mut ws).unwrap();
+    let before_cap = before.capacity() as u64;
+    let reserved_before = budget.report().reserved_bytes;
     let outcome = codec.step(&mut state, input, volas_core::PhysicalRow(step_row), &mut ws).unwrap();
     assert_eq!(outcome, IndicatorStep::ReplayRequired);
     assert_eq!(state.next_row(), step_row);
-    assert_eq!(budget_h.committed(), committed_before);
-    let mut after = ws.vec::<u8>(0).unwrap();
-    codec.encode_state(&state, &mut after, &mut ws).unwrap();
+    assert_eq!(budget.report().reserved_bytes, reserved_before);
+    let mut after = Vec::new();
+    codec.encode_state_funded(&state, &mut after, &mut ws).unwrap();
+    let after_cap = after.capacity() as u64;
     assert_eq!(before.as_slice(), after.as_slice());
+    drop(before);
+    ws.shrink(before_cap);
+    drop(after);
+    ws.shrink(after_cap);
+    assert_ar7_cap_bounded(&budget);
 }
 
 #[test]
@@ -258,17 +278,17 @@ fn mixed_ordinary_and_spill_allocation_rolls_back_atomically_on_budget_cap() {
     prices.push(2.0_f64.powi(-1000));
     let input = Column::f64(prices.clone());
 
-    use volas_core::materialization::{AllocLayout, VecLayout, WideSpillLayout};
-    let tight_cap = VecLayout::<f64>::new(prices.len()).exact_bytes().unwrap()
-        + WideSpillLayout::new().exact_bytes().unwrap();
-    let (tight_h, mut tight) = volas_core::test_support::capped_budget(tight_cap as u64);
+    let tight_cap = (prices.len() * size_of::<f64>() + 256) as u64;
+    let mut tight = ar7_capped_budget_with_quantum(tight_cap, 1);
     let err = codec.column(&[&input], volas_core::PhysicalRow(0), &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight_h.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
-    let mut ample = MemoryBudget::with_cap(1 << 20);
+    let mut ample = ar7_capped_budget(1 << 20);
     let ok = codec.column(&[&input], volas_core::PhysicalRow(0), &mut ample).unwrap();
     assert_eq!(ok.len(), prices.len());
+    assert_ar7_cap_bounded(&ample);
 }
 
 #[test]
@@ -290,9 +310,8 @@ fn mavp_required_history_and_step_track_dormant_periods() {
         IndicatorOptions::default(),
     ).unwrap();
 
-    let mut budget = MemoryBudget::with_cap(1 << 20);
-    let mut scope = budget.scope();
-    let mut ws = scope.sink("mavp history and step");
+    let budget = ar7_capped_budget(1 << 20);
+    let mut ws = budget.try_reserve(0, "mavp history and step").unwrap();
     let input = IndicatorInput { columns: &[&prices, &periods], origin: volas_core::PhysicalRow(100) };
     let mut capture = codec.prepare_capture(CaptureRequest {
         input,

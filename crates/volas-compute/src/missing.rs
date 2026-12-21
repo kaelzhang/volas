@@ -6,9 +6,11 @@ use volas_core::Validity;
 use crate::IndicatorOptions;
 use std::ops::Range;
 
-use volas_core::materialization::{AdmittedVec, AllocSink};
+use volas_core::budget::{try_alloc_exact_vec, FundedValidityBuilder, MemoryReservation};
 use volas_core::missing::{CellFact, JointCellFact, joint_cell_fact};
 use volas_core::{Column, NanPolicy, Result, VolasError};
+
+use crate::buf::{drop_vec, f64_column_from_vec};
 
 /// Whether a generated range advances the observation-clock ATR under Omit.
 #[inline]
@@ -64,8 +66,19 @@ pub(crate) enum ObservationRows<'a> {
 pub(crate) struct ObservationPlan {
     rows: Range<usize>,
     participating: Range<usize>,
-    selected: Option<AdmittedVec<usize>>,
-    classes: Option<AdmittedVec<KernelRow>>,
+    selected: Option<Vec<usize>>,
+    classes: Option<Vec<KernelRow>>,
+}
+
+impl ObservationPlan {
+    pub(crate) fn drop_in(self, res: &mut MemoryReservation) {
+        if let Some(selected) = self.selected {
+            drop_vec(selected, res);
+        }
+        if let Some(classes) = self.classes {
+            drop_vec(classes, res);
+        }
+    }
 }
 
 pub(crate) fn validate_inputs(
@@ -240,119 +253,10 @@ pub fn observation_end(
         .map_or(usize::MAX, |row| row + 1)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ObservationPlanTokens {
-    classes: Option<volas_core::materialization::LayoutToken<volas_core::materialization::VecLayout<KernelRow>>>,
-    selected: Option<volas_core::materialization::LayoutToken<volas_core::materialization::VecLayout<usize>>>,
-}
-
-impl ObservationPlanTokens {
-    pub(crate) fn release(&self, plan: &mut volas_core::materialization::AllocPlan) {
-        if let Some(classes) = &self.classes {
-            plan.release_scratch(classes);
-        }
-        if let Some(selected) = &self.selected {
-            plan.release_scratch(selected);
-        }
-    }
-}
-
-pub(crate) struct FundedObservationPlan<'f> {
-    rows: Range<usize>,
-    classes: Option<volas_core::materialization::ScratchGuard<'f, AdmittedVec<KernelRow>>>,
-    _selected: Option<volas_core::materialization::ScratchGuard<'f, AdmittedVec<usize>>>,
-}
-
-impl FundedObservationPlan<'_> {
-    pub(crate) fn row(&self, absolute: usize) -> KernelRow {
-        if !self.rows.contains(&absolute) {
-            KernelRow::Gap
-        } else if let Some(classes) = &self.classes {
-            classes.as_slice()[absolute - self.rows.start]
-        } else {
-            KernelRow::Value
-        }
-    }
-}
-
 impl ObservationPlan {
-    pub(crate) fn plan_scratch(
-        rows: Range<usize>,
-        plan: &mut volas_core::materialization::AllocPlan,
-        classify: impl Fn(usize) -> KernelRow,
-    ) -> Result<ObservationPlanTokens> {
-        if rows.is_empty() {
-            return Ok(ObservationPlanTokens {
-                classes: None,
-                selected: None,
-            });
-        }
-        let mut count = 0usize;
-        let mut participating = rows.end..rows.end;
-        let mut all_values = true;
-        for absolute in rows.clone() {
-            let class = classify(absolute);
-            all_values &= class == KernelRow::Value;
-            if class != KernelRow::Gap {
-                if count == 0 {
-                    participating.start = absolute;
-                }
-                count += 1;
-                participating.end = absolute + 1;
-            }
-        }
-        let classes = if all_values {
-            None
-        } else {
-            Some(plan.scratch(volas_core::materialization::VecLayout::<KernelRow>::new(rows.len()))?)
-        };
-        let selected = if count == participating.len() {
-            None
-        } else {
-            Some(plan.scratch(volas_core::materialization::VecLayout::<usize>::new(count))?)
-        };
-        Ok(ObservationPlanTokens { classes, selected })
-    }
-
-    pub(crate) fn classify_funded<'f>(
-        rows: Range<usize>,
-        tokens: ObservationPlanTokens,
-        funded: &'f volas_core::materialization::FundedPlan<'_, '_>,
-        aux_sink: &mut AllocSink<'_, '_>,
-        classify: impl Fn(usize) -> KernelRow,
-    ) -> Result<FundedObservationPlan<'f>> {
-        let classes = if let Some(token) = tokens.classes {
-            let mut classes = funded.alloc_scratch(token)?;
-            for row in rows.clone() {
-                classes.try_push(classify(row), aux_sink)?;
-            }
-            Some(classes)
-        } else {
-            None
-        };
-        let selected = if let Some(token) = tokens.selected {
-            let mut selected = funded.alloc_scratch(token)?;
-            if let Some(classes) = &classes {
-                for (offset, class) in classes.as_slice().iter().enumerate() {
-                    if *class != KernelRow::Gap {
-                        selected.try_push(rows.start + offset, aux_sink)?;
-                    }
-                }
-            }
-            Some(selected)
-        } else {
-            None
-        };
-        Ok(FundedObservationPlan {
-            rows,
-            classes,
-            _selected: selected,
-        })
-    }
-
     pub(crate) fn classify(
         rows: Range<usize>,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
         classify: impl Fn(usize) -> KernelRow,
     ) -> Result<Self> {
         let mut count = 0usize;
@@ -373,20 +277,20 @@ impl ObservationPlan {
         let classes = if all_values {
             None
         } else {
-            let mut classes = sink.vec(rows.len())?;
+            let mut classes = try_alloc_exact_vec(rows.len(), res, "observation classes")?;
             for row in rows.clone() {
-                classes.try_push(classify(row), sink)?;
+                classes.push(classify(row));
             }
             Some(classes)
         };
         let selected = if dense_participating {
             None
         } else {
-            let mut selected = sink.vec(count)?;
+            let mut selected = try_alloc_exact_vec(count, res, "observation rows")?;
             if let Some(classes) = &classes {
-                for (offset, class) in classes.as_slice().iter().enumerate() {
+                for (offset, class) in classes.iter().enumerate() {
                     if *class != KernelRow::Gap {
-                        selected.try_push(rows.start + offset, sink)?;
+                        selected.push(rows.start + offset);
                     }
                 }
             }
@@ -399,7 +303,7 @@ impl ObservationPlan {
         if !self.rows.contains(&absolute) {
             KernelRow::Gap
         } else if let Some(classes) = &self.classes {
-            classes.as_slice()[absolute - self.rows.start]
+            classes[absolute - self.rows.start]
         } else {
             KernelRow::Value
         }
@@ -425,21 +329,21 @@ pub(crate) fn scatter_f64_column(
     len: usize,
     positions: &[usize],
     compact: &Column,
-    sink: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<Column> {
-    let mut values = sink.vec(len)?;
+    let mut values = try_alloc_exact_vec::<f64>(len, res, "windowed column bytes")?;
     let mut obs = 0usize;
     for row in 0..len {
         if obs < positions.len() && positions[obs] == row {
             let ok = compact.is_valid(obs);
-            values.try_push(if ok { compact.get_f64(obs) } else { 0.0 }, sink)?;
+            values.push(if ok { compact.get_f64(obs) } else { 0.0 });
             obs += 1;
         } else {
-            values.try_push(0.0, sink)?;
+            values.push(0.0);
         }
     }
     let validity = {
-        let mut valid = sink.validity(len)?;
+        let mut valid = FundedValidityBuilder::new(len, res);
         let mut obs = 0usize;
         for row in 0..len {
             if obs < positions.len() && positions[obs] == row {
@@ -451,7 +355,7 @@ pub(crate) fn scatter_f64_column(
         }
         valid.finish()?
     };
-    crate::buf::f64_column_from_admitted(values, validity, sink)
+    f64_column_from_vec(values, validity, res, "windowed column bytes")
 }
 
 /// Whether every input has the same length — the shape a multi-input kernel that reads
@@ -542,10 +446,10 @@ mod tests {
         rows: Range<usize>,
         clock: KernelClock,
         options: IndicatorOptions,
-        sink: &mut AllocSink<'_, '_>,
+        res: &mut MemoryReservation,
     ) -> Result<ObservationPlan> {
         validate_inputs(inputs, &rows, clock, options.nan_policy)?;
-        ObservationPlan::classify(rows, sink, |row| classify_row(inputs, row, options.nan_policy))
+        ObservationPlan::classify(rows, res, |row| classify_row(inputs, row, options.nan_policy))
     }
 
     impl ObservationPlan {
@@ -553,7 +457,7 @@ mod tests {
             &self,
             values: Vec<f64>,
             validity: Validity,
-            sink: &mut AllocSink<'_, '_>,
+            res: &mut MemoryReservation,
         ) -> Result<Column> {
             let count = self.observed_before(self.rows.end);
             if values.len() != count || !validity.covers(count) {
@@ -563,19 +467,19 @@ mod tests {
                 return Column::f64_with(values, validity);
             }
             let len = self.rows.len();
-            let mut output = sink.vec(len)?;
+            let mut output = try_alloc_exact_vec::<f64>(len, res, "observation output")?;
             let mut observed = 0;
             for absolute in self.rows.clone() {
                 if self.row(absolute) != KernelRow::Gap {
                     let ok = validity.is_valid(observed);
-                    output.try_push(if ok { values[observed] } else { 0.0 }, sink)?;
+                    output.push(if ok { values[observed] } else { 0.0 });
                     observed += 1;
                 } else {
-                    output.try_push(0.0, sink)?;
+                    output.push(0.0);
                 }
             }
             let out_validity = {
-                let mut out_validity = sink.validity(len)?;
+                let mut out_validity = FundedValidityBuilder::new(len, res);
                 let mut observed = 0;
                 for absolute in self.rows.clone() {
                     if self.row(absolute) != KernelRow::Gap {
@@ -587,7 +491,7 @@ mod tests {
                 }
                 out_validity.finish()?
             };
-            crate::buf::f64_column_from_admitted(output, out_validity, sink)
+            f64_column_from_vec(output, out_validity, res, "observation output")
         }
     }
 
@@ -595,25 +499,24 @@ mod tests {
 
     #[test]
     fn publication_scatter_keeps_absolute_rows_and_distinguishes_nan_from_warmup() {
-        use volas_core::MemoryBudget;
+        use volas_core::budget::MemoryBudget;
 
         let source = Column::f64_with(
             vec![0.0, f64::INFINITY, NAN, NAN, 4.0],
             Validity::from_valid_iter(5, [true, true, false, true, true]).unwrap(),
         ).unwrap();
-        let mut budget = MemoryBudget::tracked();
-        let mut scope = budget.scope();
-        let mut sink = scope.sink("observation test workspace");
-        let rows = plan_observations(&[&source], 1..5, KernelClock::Recursive, IndicatorOptions::default(), &mut sink).unwrap();
+        let budget = MemoryBudget::tracked();
+        let mut res = budget.try_reserve(0, "observation test workspace").unwrap();
+        let rows = plan_observations(&[&source], 1..5, KernelClock::Recursive, IndicatorOptions::default(), &mut res).unwrap();
         assert!(matches!(rows.observations(), ObservationRows::Selected([1, 3, 4])));
         assert_eq!(rows.observed_before(3), 1);
         assert_eq!(rows.row(1), KernelRow::Value);
         assert_eq!(rows.row(2), KernelRow::Gap);
         assert_eq!(rows.row(3), KernelRow::NaN);
         let validity = Validity::from_valid_iter(3, [true, true, false]).unwrap();
-        let output = rows.publish(vec![f64::INFINITY, NAN, 0.0], validity, &mut sink).unwrap();
-        drop(sink);
-        scope.commit();
+        let output = rows.publish(vec![f64::INFINITY, NAN, 0.0], validity, &mut res).unwrap();
+        rows.drop_in(&mut res);
+        drop(res);
         assert_eq!(output.validity_mask(true).unwrap(), [true, false, true, false]);
         assert_eq!(output.get_f64(0), f64::INFINITY);
         assert!(output.get_f64(2).is_nan());

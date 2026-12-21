@@ -3,8 +3,8 @@
 use crate::resume::mavp::covered::MavpSource;
 use crate::resume::MaKind;
 use crate::{CaptureRequest, Clock, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorOptions};
-use volas_core::materialization::AllocSink;
-use volas_core::{Column, MemoryBudget, PhysicalRow, Result, Validity, VolasError};
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::{Column, PhysicalRow, Result, Validity, VolasError};
 
 pub(crate) struct MavpPassFixture {
     pub(crate) values: Column,
@@ -23,7 +23,7 @@ pub(crate) fn capture_mavp_test(
     source: &MavpSource,
     rows: std::ops::Range<usize>,
     marks: &[usize],
-    ws: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<MavpPassFixture> {
     let phys_marks: Vec<PhysicalRow> = marks.iter().copied().map(PhysicalRow).collect();
     let cols = [&source.prices, &source.selectors];
@@ -33,16 +33,16 @@ pub(crate) fn capture_mavp_test(
         marks: &phys_marks,
         initial: None,
     })?;
-    let mut cap = plan.capture(ws)?;
+    let mut cap = plan.capture(res)?;
     if source.keep_from > source.coverage.start {
-        codec.retain_mavp_prefix(&mut cap.end, source, ws)?;
+        codec.retain_mavp_prefix(&mut cap.end, source, res)?;
     }
     let mut after = vec![0.0; cap.end.word_len()];
     codec.write_words(&cap.end, &mut after)?;
     let mut points = Vec::with_capacity(cap.marks.len());
     for (end, mut st) in cap.marks.into_parts().0 {
         if source.keep_from > source.coverage.start {
-            codec.retain_mavp_prefix(&mut st, source, ws)?;
+            codec.retain_mavp_prefix(&mut st, source, res)?;
         }
         let mut words = vec![0.0; st.word_len()];
         codec.write_words(&st, &mut words)?;
@@ -51,21 +51,19 @@ pub(crate) fn capture_mavp_test(
     Ok(MavpPassFixture { values: cap.values, after, points })
 }
 
-fn with_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let mut budget = match u64::try_from(bytes) {
+fn with_res<R>(bytes: u128, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = match u64::try_from(bytes) {
         Ok(cap) => MemoryBudget::with_cap(cap),
         Err(_) => MemoryBudget::tracked(),
     };
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("test indicator state");
-    f(&mut sink)
+    let mut res = budget.try_reserve(0, "test indicator state").unwrap();
+    f(&mut res)
 }
 
 #[test]
 fn mavp_covered_decode_state_admits_retained_prefix_memory() {
-    let mut b = MemoryBudget::tracked();
-    let mut b_scope = b.scope();
-    let mut b_sink = b_scope.sink("indicator checkpoint");
+    let b = MemoryBudget::tracked();
+    let mut b_res = b.try_reserve(0, "indicator checkpoint").unwrap();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(1).unwrap() },
         IndicatorOptions::default(),
@@ -75,14 +73,13 @@ fn mavp_covered_decode_state_admits_retained_prefix_memory() {
     let prices = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
     let selectors = Column::f64(vec![2.0; n]);
     let source = MavpSource::new(&prices, &selectors, 0..n, 500).unwrap();
-    let mut ws_budget = MemoryBudget::with_cap(64 * 1024 * 1024);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("resume window test");
+    let ws_budget = MemoryBudget::with_cap(64 * 1024 * 1024);
+    let mut ws = ws_budget.try_reserve(0, "resume window test").unwrap();
     let pass = capture_mavp_test(&codec, &source, 0..n, &[], &mut ws).unwrap();
     let original = source.with_keep_from(0).unwrap();
     let base = capture_mavp_test(&codec, &original, 0..n, &[], &mut ws).unwrap();
     assert_eq!(pass.after.len(), base.after.len() + 3 * 500);
-    let decoded = codec.restore_mavp(&pass.after, &source, &mut b_sink);
+    let decoded = codec.restore_mavp(&pass.after, &source, &mut b_res);
     assert!(
         decoded.is_ok(),
         "MAVP covered checkpoint must decode under host budget: {:?}",
@@ -92,7 +89,7 @@ fn mavp_covered_decode_state_admits_retained_prefix_memory() {
 
 #[test]
 fn activated_mavp_keeps_fixed_checkpoint_and_resident_capacity() {
-    with_sink(1 << 20, |room| {
+    with_res(1 << 20, |room| {
         for clock in [Clock::Observations, Clock::Positions] {
             let codec = IndicatorCodec::new(
                 IndicatorKernel::Mavp { min_period: 2, max_period: 2, matype: MaKind::from_matype(1).unwrap() },
@@ -131,7 +128,7 @@ fn activated_mavp_keeps_fixed_checkpoint_and_resident_capacity() {
 
 #[test]
 fn dormant_finite_mavp_reads_the_original_trailing_observations_after_eviction() {
-    with_sink(1 << 20, |room| {
+    with_res(1 << 20, |room| {
         let price = Column::f64_with(
             vec![100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 0.0, 108.0, 109.0, 110.0],
             Validity::from_valid_iter(11, (0..11).map(|i| i != 7)).unwrap(),
@@ -161,7 +158,7 @@ fn dormant_finite_mavp_reads_the_original_trailing_observations_after_eviction()
 
 #[test]
 fn visible_observations_displace_evicted_prices_before_a_finite_period_is_selected() {
-    with_sink(1 << 20, |room| {
+    with_res(1 << 20, |room| {
         let codec = IndicatorCodec::new(
             IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(0).unwrap() },
             IndicatorOptions { window_clock: Clock::Observations, ..Default::default() },
@@ -182,13 +179,9 @@ fn visible_observations_displace_evicted_prices_before_a_finite_period_is_select
             assert_eq!(codec.restore_mavp(words, &source, room).unwrap().cursor().next_row, end);
         }
         let mut state = codec.restore_mavp(&evicted.after, &source, room).unwrap();
-        let mut slice_budget = MemoryBudget::tracked();
-        let mut slice_scope = slice_budget.scope();
-        let mut slice_sink = slice_scope.sink("mavp test slice");
-        let tail_prices = prices.slice_in(5, 9, &mut slice_sink).unwrap();
-        let tail_selectors = selectors.slice_in(5, 9, &mut slice_sink).unwrap();
-        drop(slice_sink);
-        slice_scope.commit();
+        let slice_budget = MemoryBudget::tracked();
+        let tail_prices = prices.slice_in_ar7_budget(5, 9, &slice_budget).unwrap();
+        let tail_selectors = selectors.slice_in_ar7_budget(5, 9, &slice_budget).unwrap();
         let tail = MavpSource::new(&tail_prices, &tail_selectors, 5..9, 5).unwrap();
         assert_eq!(
             codec.advance_mavp(&mut state, &tail, room).unwrap(),
@@ -208,21 +201,20 @@ fn a_covered_mavp_checkpoint_must_match_the_visible_observation_count() {
         IndicatorKernel::Mavp { min_period: 2, max_period: 6, matype: MaKind::from_matype(0).unwrap() },
         Default::default(),
     ).unwrap();
-    let (handle, mut budget) = volas_core::test_support::tracked_budget();
-    let mut scope = budget.scope();
-    let mut workspace = scope.sink("covered MAVP observation count");
-    let pass = capture_mavp_test(&codec, &source, 0..12, &[], &mut workspace).unwrap();
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "covered MAVP observation count").unwrap();
+    let pass = capture_mavp_test(&codec, &source, 0..12, &[], &mut res).unwrap();
 
-    let mut clean = codec.restore_mavp(&pass.after, &source, &mut workspace).unwrap();
-    let output = codec.advance_mavp(&mut clean, &source, &mut workspace).unwrap();
+    let mut clean = codec.restore_mavp(&pass.after, &source, &mut res).unwrap();
+    let output = codec.advance_mavp(&mut clean, &source, &mut res).unwrap();
     assert_eq!(output.map(f64::to_bits), Some((570.0_f64 / 6.0).to_bits()));
 
-    let mut state = codec.restore_mavp(&pass.after, &source, &mut workspace).unwrap();
+    let mut state = codec.restore_mavp(&pass.after, &source, &mut res).unwrap();
     let changed_prices = Column::i64_from_options((0..13).map(|row| {
         (!matches!(row, 6..=9)).then_some(10 * (row + 1))
     }));
     let replacement = MavpSource::new(&changed_prices, &selectors, 0..13, 10).unwrap();
-    assert!(matches!(codec.retain_mavp_prefix(&mut state, &replacement, &mut workspace), Err(VolasError::Value(_))));
+    assert!(matches!(codec.retain_mavp_prefix(&mut state, &replacement, &mut res), Err(VolasError::Value(_))));
     let mut unchanged = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut unchanged).unwrap();
     assert!(unchanged.iter().zip(&pass.after).all(|(a, b)| a.to_bits() == b.to_bits()));
@@ -235,10 +227,9 @@ fn a_covered_mavp_checkpoint_must_match_the_visible_observation_count() {
     forged[39] = 5.0;
     forged.drain(41..47);
     assert!(codec.inspect_words(forged.len(), |i| forged[i]).is_ok());
-    assert!(matches!(codec.restore_mavp(&forged, &source, &mut workspace), Err(VolasError::Value(_))));
+    assert!(matches!(codec.restore_mavp(&forged, &source, &mut res), Err(VolasError::Value(_))));
     drop(clean);
     drop(state);
-    drop(workspace);
-    drop(scope);
-    assert_eq!(handle.committed(), 0);
+    drop(res);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }

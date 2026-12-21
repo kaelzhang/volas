@@ -8,7 +8,7 @@ use crate::guard::{ring_push, Slide};
 use crate::missing;
 use crate::raw::indicators::{wma_row_in, WMA_STATE};
 use crate::raw::kernels::{self, SMA_STATE};
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 
 /// The 4-bar symmetric weighted average of `x` at `i`, weights `[1, 2, 2, 1] / 6`
 /// (NaN until 3 prior bars exist).
@@ -74,22 +74,22 @@ pub(super) fn wvad_plain<const WITHIN_BAND: bool>([o, h, l, c, v]: [f64; 5]) -> 
 pub(super) fn wvad_term(
     [open, high, low, close, volume]: [&[f64]; 5],
     i: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     live: u128,
 ) -> volas_core::Result<f64> {
-    wvad_term_at([open[i], high[i], low[i], close[i], volume[i]], workspace, live)
+    wvad_term_at([open[i], high[i], low[i], close[i], volume[i]], res, live)
 }
 
 fn wvad_term_at(
     reads: [f64; 5],
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     live: u128,
 ) -> volas_core::Result<f64> {
     let value = wvad_plain::<false>(reads);
     if value.is_finite() {
         Ok(missing::term(&reads, value))
     } else {
-        wvad_wide(reads, workspace, live)
+        wvad_wide(reads, res, live)
     }
 }
 
@@ -97,7 +97,7 @@ fn wvad_term_at(
 #[inline(never)]
 pub(super) fn wvad_wide(
     [o, h, l, c, v]: [f64; 5],
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     _live: u128,
 ) -> volas_core::Result<f64> {
     use volas_numeric::wide::Wide;
@@ -107,8 +107,8 @@ pub(super) fn wvad_wide(
     if h <= l {
         return Ok(0.0);
     }
-    let spill = workspace.admit_wide_spill()?;
-    let memory = |_| workspace.over_budget_for_spill("wvad quotient recovery");
+    let spill = crate::buf::dynamic_spill(res, "wvad quotient recovery")?;
+    let memory = |_| res.spill_refusal_error("wvad quotient recovery");
     let mut term = volas_numeric::quotient::QuotientSum::default();
     let (location, range) = wvad_exact_terms(o, h, l, c);
     term.try_add_weighted_expansion_ratio_in(location.as_expansion(), range.as_expansion(), Wide::of(v), &spill)
@@ -164,7 +164,7 @@ pub(super) fn coppock_row<const COMPLETE: bool>(
     state: &[f64],
     next: &mut [f64],
     recovery: &mut Option<SlidingQuotientSum<true>>,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     live: u128,
 ) -> volas_core::Result<Option<f64>> {
     if row >= close.len() || state.len() != WMA_STATE || next.len() != WMA_STATE {
@@ -176,7 +176,7 @@ pub(super) fn coppock_row<const COMPLETE: bool>(
         row,
         state,
         next,
-        workspace,
+        res,
         live,
         |lag, j| crate::raw::indicators::momentum::unguarded_roc::<COMPLETE>(close, lag, j),
         |ws| super::coppock_recover(close, w, lags, row, recovery, ws, live),
@@ -191,7 +191,7 @@ pub(crate) fn coppock_step_at(
     row: usize,
     state: &[f64],
     next: &mut [f64],
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     live: u128,
 ) -> volas_core::Result<Option<f64>> {
     coppock_step_from(
@@ -200,7 +200,7 @@ pub(crate) fn coppock_step_at(
         row,
         state,
         next,
-        workspace,
+        res,
         live,
         |lag, j| coppock_roc(&close, lag, j),
         |ws| {
@@ -208,9 +208,11 @@ pub(crate) fn coppock_step_at(
             // its current operand window, and only after the WMA detects recovery.
             let span = w + lags[0].max(lags[1]);
             let start = row + 1 - span;
-            let (mut retained, _retained_owner) = ws.vec(span)?.into_parts();
+            let mut retained = try_alloc_exact_vec::<f64>(span, ws, "coppock retained")?;
             retained.extend((start..=row).map(&close));
-            super::coppock_recover(&retained, w, lags, span - 1, &mut None, ws, 0)
+            let val = super::coppock_recover(&retained, w, lags, span - 1, &mut None, ws, 0);
+            crate::buf::drop_vec(retained, ws);
+            val
         },
     )
 }
@@ -289,16 +291,16 @@ fn coppock_step_from(
     row: usize,
     state: &[f64],
     next: &mut [f64],
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     _live: u128,
     roc: impl Fn(usize, usize) -> f64,
-    recover: impl FnOnce(&mut AllocSink<'_, '_>) -> volas_core::Result<f64>,
+    recover: impl FnOnce(&mut MemoryReservation) -> volas_core::Result<f64>,
 ) -> volas_core::Result<Option<f64>> {
     let sum = |j| coppock_term(&roc, lags, j);
     let mut staged = [0.0; WMA_STATE];
-    let budget = workspace.admit_wide_spill()?;
+    let budget = crate::buf::dynamic_spill(res, "weighted moving average recovery")?;
     let value = wma_row_in(w, row, &sum, state, &mut staged, &budget)
-        .map_err(|_| workspace.over_budget_for_spill("weighted moving average recovery"))?;
+        .map_err(|_| res.spill_refusal_error("weighted moving average recovery"))?;
     let Some(value) = value else {
         return Ok(None);
     };
@@ -306,7 +308,7 @@ fn coppock_step_from(
     let value = if value.is_finite() || row < first {
         value
     } else {
-        recover(workspace)?
+        recover(res)?
     };
     next.copy_from_slice(&staged);
     Ok(Some(value))
@@ -322,7 +324,7 @@ volas_numeric::fma_dispatch! {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     open: &[f64], high: &[f64], low: &[f64], close: &[f64], n: usize, signal: bool,
-    row: usize, state: &[f64], next: &mut [f64], workspace: &mut AllocSink<'_, '_>, live: u128,
+    row: usize, state: &[f64], next: &mut [f64], res: &mut MemoryReservation, live: u128,
 ) -> volas_core::Result<Option<f64>> {
     if !crate::missing::same_len(&[open, high, low, close]) { return Ok(None); }
     const S: usize = SMA_STATE;
@@ -335,12 +337,12 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     let mut staged = [0.0; 2 * S];
     let (n_num, rest) = staged.split_at_mut(S);
     let n_den = rest;
-    let spill = workspace.admit_wide_spill()?;
-    let memory = |_| workspace.over_budget_for_spill("rvi recovery");
+    let spill = crate::buf::dynamic_spill(res, "rvi recovery")?;
+    let memory = |_| res.spill_refusal_error("rvi recovery");
     let Some(num) = kernels::sma_step(n, row, |j| swma4_at(co, j), &state[..S], n_num, &spill).map_err(memory)? else { return Ok(None); };
     let Some(den) = kernels::sma_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den, &spill).map_err(memory)? else { return Ok(None); };
     next[..2 * S].copy_from_slice(&staged);
-    let rvi = super::rvi::rvi_ratio([num, den], [open, high, low, close], n, row, workspace, live)?;
+    let rvi = super::rvi::rvi_ratio([num, den], [open, high, low, close], n, row, res, live)?;
     if !signal {
         return Ok(Some(rvi));
     }
@@ -351,7 +353,7 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     let value = if value.is_finite() || row < n.saturating_add(5) {
         value
     } else {
-        super::rvi::rvi_signal_wide(swma4_rows(at, row), [open, high, low, close], n, row, workspace, live)?
+        super::rvi::rvi_signal_wide(swma4_rows(at, row), [open, high, low, close], n, row, res, live)?
     };
     ring_push(ring, rvi, &mut next[2 * S..]);
     Ok(Some(value))
@@ -364,7 +366,7 @@ pub(crate) fn wvad_step_at(
     bar: impl Fn(usize) -> [f64; 5],
     state: &[f64],
     next: &mut [f64],
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
     resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let scratch = std::cell::OnceCell::new();
@@ -374,8 +376,8 @@ pub(crate) fn wvad_step_at(
         |j, ws| wvad_term_at(bar(j), ws, resident),
         state,
         next,
-        workspace,
-        |ws| crate::buf::lazy_spill(&scratch, ws),
+        res,
+        |ws| crate::buf::lazy_spill(&scratch, ws, "wvad recovery"),
     )
 }
 
@@ -386,7 +388,7 @@ volas_numeric::fma_dispatch! {
 pub(super) fn vr_row['a, const COMPLETE: bool]::[COMPLETE](
     close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64],
     wide: &mut Option<[volas_numeric::window::SlidingWideSum<'a>; 2]>,
-    spill: &'a volas_numeric::SpillBudget, workspace: &mut AllocSink<'_, '_>,
+    spill: &'a volas_numeric::SpillBudget, res: &mut MemoryReservation,
 ) -> volas_core::Result<Option<f64>> {
     if close.len() != volume.len() { return Ok(None); }
     const S: usize = SMA_STATE;
@@ -401,11 +403,11 @@ pub(super) fn vr_row['a, const COMPLETE: bool]::[COMPLETE](
             return Ok(None);
         };
         let Some(value) = slide.try_sma_internal_step(
-            n, row, term, &mut staged[k * S..(k + 1) * S], workspace, 0,
+            n, row, term, &mut staged[k * S..(k + 1) * S], res, 0,
         )? else { return Ok(None); };
         *mean = value;
     }
-    let value = super::vr_of(means, n, row, close, volume, wide, spill, workspace)?;
+    let value = super::vr_of(means, n, row, close, volume, wide, spill, res)?;
     next.copy_from_slice(&staged);
     Ok(Some(value))
 }
@@ -415,7 +417,7 @@ volas_numeric::fma_dispatch! {
 /// Volume-ratio slide over retained observations, with recovery charged only when used.
 pub(crate) fn vr_step_at(
     at: impl Fn(usize) -> [f64; 2], n: usize, row: usize, state: &[f64], next: &mut [f64],
-    workspace: &mut AllocSink<'_, '_>, resident: u128,
+    res: &mut MemoryReservation, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     use volas_numeric::wide::Wide;
     use crate::buf::admit_wide_rings;
@@ -426,7 +428,7 @@ pub(crate) fn vr_step_at(
         let source = &state[channel * SMA_STATE..(channel + 1) * SMA_STATE];
         let slide = Slide::<1>::from_state(source).expect("validated volume-ratio slide");
         let Some(value) = slide.try_sma_internal_step(n, row, |j| bar(j)[channel],
-            destination, workspace, resident)? else { return Ok(None); };
+            destination, res, resident)? else { return Ok(None); };
         *mean = value;
     }
     if row < n { return Ok(None); }
@@ -434,13 +436,13 @@ pub(crate) fn vr_step_at(
     if num.is_finite() && den.is_finite() && !super::ratio_operands_need_tail_recovery(num, den) {
         return Ok(Some(volas_numeric::algebra::ratio_product(num, den, 100.0)));
     }
-    let spill = workspace.admit_wide_spill()?;
-    let mut rings = admit_wide_rings::<2>(n, &spill, workspace, "volume ratio recovery")?;
+    let spill = crate::buf::dynamic_spill(res, "volume ratio recovery")?;
+    let mut rings = admit_wide_rings::<2>(n, &spill, res, "volume ratio recovery")?;
     let value = super::read_ratio(&mut rings, row, 100.0, |i| {
         let [up, down, flat] = bar(i);
         let half = Wide::new(flat, -1);
         [Wide::of(up) + half, Wide::of(down) + half]
-    }).map_err(|err| crate::buf::wide_window_error(workspace, "volume ratio recovery", err))?;
+    }).map_err(|err| crate::buf::wide_window_error(res, "volume ratio recovery", err))?;
     Ok(Some(value))
 }
 }

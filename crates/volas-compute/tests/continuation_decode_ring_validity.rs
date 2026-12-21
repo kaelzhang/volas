@@ -19,7 +19,8 @@ use support::{assert_invalid_state, capture_record, encode_record, f64_with_mask
 use volas_compute::metadata::MaStage;
 use volas_compute::resume::{IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorStep};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, DType, MemoryBudget, Scalar};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DType, Scalar};
 
 const PERIOD: usize = 40;
 const PREFIX_LEN: usize = 56;

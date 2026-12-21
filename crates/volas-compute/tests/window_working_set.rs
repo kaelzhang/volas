@@ -4,12 +4,37 @@ use std::ptr;
 
 mod support;
 
-use support::{assert_exact_cap_boundary, assert_reclaimed, capped_budget, tracked_budget};
+use support::{
+    ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+};
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowPlan, WindowRequest};
-use volas_core::materialization::{AllocLayout, BufferLayout, VecLayout};
-use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, DataFrame, DType, NanPolicy, ReductionOptions, Validity, VolasError};
 use volas_compute::Clock;
 use volas_numeric::wide::{Wide, WideExpansion};
+
+fn assert_ar7_cap_boundary<T>(op: impl Fn(&mut MemoryBudget) -> volas_core::Result<T>) {
+    let mut probe = MemoryBudget::tracked_with_quantum(1);
+    let out = op(&mut probe).expect("tracked probe");
+    let peak = probe.report().peak_reserved_bytes;
+    drop(out);
+    assert_ar7_reclaimed(&probe, 1);
+
+    let mut exact = ar7_capped_budget_with_quantum(peak, 1);
+    let out = op(&mut exact).expect("exact cap should succeed");
+    assert_ar7_cap_bounded(&exact);
+    drop(out);
+    assert_ar7_reclaimed(&exact, peak);
+
+    if peak > 0 {
+        let mut short = ar7_capped_budget_with_quantum(peak - 1, 1);
+        let err = op(&mut short).err().expect("cap - 1 must refuse");
+        assert!(matches!(err, VolasError::Memory(_)), "expected Memory refusal, got {err:?}");
+        assert_eq!(short.report().reserved_bytes, 0);
+        assert_ar7_cap_bounded(&short);
+        assert!(short.report().refusal_count >= 1);
+    }
+}
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -83,15 +108,17 @@ fn check(
 ) {
     let peak = request.planned_bytes(x, y);
     let cap = u64::try_from(peak).unwrap();
-    let (short_h, mut short) = capped_budget(cap - 1);
+    let mut short = ar7_capped_budget_with_quantum(cap - 1, 1);
     let (refused, refusal_peak) = measure(|| request.run(x, y, &mut short));
     assert!(matches!(refused, Err(VolasError::Memory(_))));
-    assert_eq!(short_h.committed(), 0);
+    assert_eq!(short.report().reserved_bytes, 0);
+    assert!(short.report().refusal_count >= 1);
     assert!(refusal_peak < 4096, "refusal allocated {refusal_peak} bytes");
 
-    let mut exact = MemoryBudget::with_cap(cap);
+    let mut exact = ar7_capped_budget_with_quantum(cap, 1);
     let (output, measured) = measure(|| request.run(x, y, &mut exact));
     let output = output.unwrap();
+    assert_ar7_cap_bounded(&exact);
     assert!(measured <= peak + 640 && peak * 10 <= (measured + 640) * 12, "peak {peak}, measured {measured}");
     assert_eq!(output.dtype(), dtype);
     for (i, (&actual, &want)) in output.to_f64_vec().unwrap().iter().zip(expected).enumerate() {
@@ -99,6 +126,8 @@ fn check(
         assert!(actual.is_nan() && want.is_nan() || actual.to_bits() == want.to_bits(), "row {i}: {actual} vs {want}");
     }
     assert_eq!(output.len(), expected.len());
+    drop(output);
+    assert_ar7_reclaimed(&exact, 1);
 }
 
 #[test]
@@ -245,37 +274,35 @@ fn frame_admission_counts_all_results_before_materializing_a_column() {
         span: volas_compute::WindowSpan::Expanding, min_periods: volas_compute::ObsCount(1), center: false, metric: WindowMetric::Median, options: ReductionOptions::default(),
     };
     let single = request.planned_bytes(&source, None) as u64;
-    let (budget_h, mut budget) = capped_budget(single);
+    let mut budget = ar7_capped_budget_with_quantum(single, 1);
     let (refusal, allocated) = measure(|| request.run_frame(&frame, &mut budget));
     assert!(matches!(refusal, Err(VolasError::Memory(_))));
-    assert_eq!(budget_h.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
+    assert!(budget.report().refusal_count >= 1);
     assert!(allocated < 4096, "allocated {allocated} bytes before refusal");
 
     let planned_frame = request.planned_frame_bytes(&frame).unwrap();
     let expected_frame = single as u128
-        + BufferLayout::<f64>::new(rows).exact_bytes().unwrap()
-        + VecLayout::<Column>::new(2).exact_bytes().unwrap();
+        + (rows * size_of::<f64>()) as u128
+        + (2 * size_of::<Column>()) as u128;
     assert_eq!(planned_frame, expected_frame);
     let cap = u64::try_from(planned_frame).unwrap();
-    let (below_h, mut below_frame) = capped_budget(cap - 1);
+    let mut below_frame = ar7_capped_budget_with_quantum(cap - 1, 1);
     assert!(matches!(request.run_frame(&frame, &mut below_frame), Err(VolasError::Memory(_))));
-    assert_eq!(below_h.committed(), 0);
-    let (out_h, mut out_budget) = capped_budget(cap);
+    assert_eq!(below_frame.report().reserved_bytes, 0);
+    assert!(below_frame.report().refusal_count >= 1);
+    let mut out_budget = ar7_capped_budget_with_quantum(cap, 1);
     let output = request.run_frame(&frame, &mut out_budget).unwrap();
+    assert_ar7_cap_bounded(&out_budget);
     assert_eq!(output.columns()[0], output.columns()[1]);
     // V-05: frame's admitted column directory owner stays live until output drops.
-    assert!(out_h.committed() >= VecLayout::<Column>::new(2).exact_bytes().unwrap());
+    assert!(u128::from(out_budget.report().reserved_bytes) >= (2 * size_of::<Column>()) as u128);
     drop(output);
-    assert_reclaimed(&out_h, planned_frame);
+    assert_ar7_reclaimed(&out_budget, cap);
 }
 
 #[test]
 fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
-    use volas_core::index::SharedIndex;
-    use volas_core::materialization::{
-        AdmissionsLayout, DequeLayout, LedgerEntryLayout, PendingAdmissionLayout,
-        ServingLeasesLayout, ValidityLayout, WideSpillLayout,
-    };
     use volas_core::missing::JointCellFact;
     use volas_core::Scalar;
 
@@ -309,44 +336,35 @@ fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
         metric: WindowMetric::Mean,
         options: ReductionOptions::default(),
     };
-    let dir_bytes = VecLayout::<Column>::new(1).exact_bytes().unwrap();
-    let retained_col = BufferLayout::<f64>::new(rows).exact_bytes().unwrap()
-        + ValidityLayout::new(rows).exact_bytes().unwrap();
-    let work_col = retained_col
-        + WideSpillLayout::new().exact_bytes().unwrap()
-        + DequeLayout::<SlidingEntryLayout>::new(3).exact_bytes().unwrap();
-    // V-02/V-03: `run_frame` leases 4 foreign owners (names vec, names payload, schema directory,
-    // shared index) on `same_schema_admitted`.
-    let foreign_owner_bookkeeping = AdmissionsLayout::new().exact_bytes().unwrap()
-        + LedgerEntryLayout::new().exact_bytes().unwrap();
-    let schema_index_lease = DataFrame::schema_storage_bytes(1, 1)
-        + SharedIndex::BYTES
-        + 4 * foreign_owner_bookkeeping
-        + PendingAdmissionLayout::new(4).exact_bytes().unwrap()
-        + ServingLeasesLayout::new(4).exact_bytes().unwrap();
+    let dir_bytes = size_of::<Column>() as u128;
+    let retained_col = (rows * size_of::<f64>() + rows.div_ceil(64) * size_of::<u64>()) as u128;
+    let work_col = retained_col + (3 * size_of::<SlidingEntryLayout>()) as u128;
 
     let sample = input();
     let plan = WindowPlan::build(&request, &sample, None).unwrap();
     assert_eq!(plan.planned_bytes(), work_col);
     assert_eq!(plan.retained_bytes(), retained_col);
 
+    let short_frame = DataFrame::new(vec!["x".into()], vec![input()], None).unwrap();
+    let schema_index_lease = u128::from(short_frame.schema_storage_bytes_ar7());
     let work_peak = work_col + dir_bytes;
     let publish_peak = retained_col + dir_bytes + schema_index_lease;
     let cap = u64::try_from(work_peak.max(publish_peak)).unwrap();
-    let short_frame = DataFrame::new(vec!["x".into()], vec![input()], None).unwrap();
-    let (short_h, mut short_budget) = capped_budget(cap - 1);
+    let mut short_budget = ar7_capped_budget_with_quantum(cap - 1, 1);
     assert!(matches!(request.run_frame(&short_frame, &mut short_budget), Err(VolasError::Memory(_))));
-    assert_eq!(short_h.committed(), 0);
+    assert_eq!(short_budget.report().reserved_bytes, 0);
+    assert!(short_budget.report().refusal_count >= 1);
     let source = input();
     assert!(source.known_input_fact().is_none());
     let frame = DataFrame::new(vec!["x".into()], vec![source], None).unwrap();
-    let (exact_h, mut exact_budget) = capped_budget(cap);
+    let mut exact_budget = ar7_capped_budget_with_quantum(cap, 1);
     let result = request.run_frame(&frame, &mut exact_budget).unwrap();
+    assert_ar7_cap_bounded(&exact_budget);
     let output = &result.columns()[0];
     assert_eq!(output.get_f64(2).to_bits(), 2.0_f64.to_bits());
     assert!(output.is_valid(rows / 2) && output.get_f64(rows / 2).is_nan());
     drop(result);
-    assert_reclaimed(&exact_h, u128::from(cap));
+    assert_ar7_reclaimed(&exact_budget, cap);
 }
 
 #[test]
@@ -379,10 +397,11 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
         };
         let quote = request.planned_bytes(&source, right) as u64;
         let attempt = |cap| {
-            let (handle, mut budget) = capped_budget(cap);
+            let mut budget = ar7_capped_budget_with_quantum(cap, 1);
             let (output, measured) = measure(|| request.run(&source, right, &mut budget));
+            assert_ar7_cap_bounded(&budget);
             if output.is_err() {
-                assert_eq!(handle.committed(), 0);
+                assert_eq!(budget.report().reserved_bytes, 0);
             }
             (output, measured)
         };
@@ -408,8 +427,8 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
 #[test]
 fn spill_grant_covers_clones_and_releases_finished_expansions() {
     let words = WideExpansion::INLINE_WORDS + 1;
-    let initial_spill = VecLayout::<Wide>::new(2 * WideExpansion::INLINE_WORDS).exact_bytes().unwrap();
-    let copy = VecLayout::<Wide>::new(words).exact_bytes().unwrap();
+    let initial_spill = (2 * WideExpansion::INLINE_WORDS * size_of::<Wide>()) as u128;
+    let copy = (words * size_of::<Wide>()) as u128;
     let kernel = |bytes| -> Result<_, volas_numeric::SpillExhausted> {
         use volas_numeric::SpillBudget;
         use volas_numeric::wide::WideExpansion;
@@ -460,12 +479,15 @@ fn sem_borrowed_sliding_reduction_uses_zero_extra_workspace() {
     let actual = sem.planned_bytes(&source, None);
     assert_eq!(actual, guessed, "ordinary SEM over an F64 column needs zero workspace beyond output");
     let cap = u64::try_from(actual).unwrap();
-    let (refused, refusal_peak) = measure(|| sem.run(&source, None, &mut MemoryBudget::with_cap(cap - 1)));
+    let (refused, refusal_peak) = measure(|| {
+        sem.run(&source, None, &mut ar7_capped_budget_with_quantum(cap - 1, 1))
+    });
     assert!(matches!(refused, Err(VolasError::Memory(_))));
     assert!(refusal_peak < guessed, "refusal must precede the output allocation");
-    let mut exact = MemoryBudget::with_cap(cap);
+    let mut exact = ar7_capped_budget_with_quantum(cap, 1);
     let (result, measured) = measure(|| sem.run(&source, None, &mut exact));
     let result = result.unwrap();
+    assert_ar7_cap_bounded(&exact);
     assert!(measured <= actual + 640, "measured {measured} > actual {actual} + 640");
     assert!((0..PERIOD - 1).chain(40..40 + PERIOD).all(|row| !result.is_valid(row)));
 }
@@ -477,7 +499,7 @@ fn centered_dense_var_and_std_refuse_before_kernel_execution() {
     let forward = (WINDOW - WINDOW / 2 - 1).min(N);
     let padded = N + forward;
     let source = Column::f64((0..N).map(|i| (i as f64) * 0.25).collect());
-    let short_cap = (VecLayout::<f64>::new(padded).exact_bytes().unwrap() + 1) as u64;
+    let short_cap = (padded * size_of::<f64>() + 1) as u64;
 
     for metric in [WindowMetric::Var(1), WindowMetric::Std(1)] {
         let request = WindowRequest::Trailing {
@@ -490,17 +512,19 @@ fn centered_dense_var_and_std_refuse_before_kernel_execution() {
         let planned = request.planned_bytes(&source, None);
         assert!(planned > u128::from(short_cap));
 
-        let (short_h, mut short) = capped_budget(short_cap);
+        let mut short = ar7_capped_budget_with_quantum(short_cap, 1);
         let (refused, refusal_peak) = measure(|| request.run(&source, None, &mut short));
         assert!(matches!(refused, Err(VolasError::Memory(_))), "{metric:?}: expected refusal");
-        assert_eq!(short_h.committed(), 0);
+        assert_eq!(short.report().reserved_bytes, 0);
+        assert!(short.report().refusal_count >= 1);
         assert!(
             refusal_peak < 4096,
             "{metric:?}: refusal must precede kernel execution, allocated {refusal_peak} bytes"
         );
 
-        let mut exact = MemoryBudget::with_cap(u64::try_from(planned).unwrap());
+        let mut exact = ar7_capped_budget_with_quantum(u64::try_from(planned).unwrap(), 1);
         let out = request.run(&source, None, &mut exact).unwrap();
+        assert_ar7_cap_bounded(&exact);
         assert_eq!(out.len(), N);
     }
 }
@@ -511,7 +535,7 @@ fn utf8_first_and_last_refuse_before_gather_copy() {
     const WINDOW: usize = 5;
     let payload = "x".repeat(512);
     let source = Column::str((0..N).map(|_| payload.clone()).collect());
-    let offsets_only_cap = BufferLayout::<i64>::new(N + 1).exact_bytes().unwrap() as u64;
+    let offsets_only_cap = ((N + 1) * size_of::<i64>()) as u64;
 
     for metric in [WindowMetric::First, WindowMetric::Last] {
         let request = WindowRequest::Trailing {
@@ -524,24 +548,26 @@ fn utf8_first_and_last_refuse_before_gather_copy() {
         let planned = request.planned_bytes(&source, None);
         assert!(planned > u128::from(offsets_only_cap));
 
-        let (short_h, mut short) = capped_budget(offsets_only_cap);
+        let mut short = ar7_capped_budget_with_quantum(offsets_only_cap, 1);
         let (refused, refusal_peak) = measure(|| request.run(&source, None, &mut short));
         assert!(matches!(refused, Err(VolasError::Memory(_))), "{metric:?}: expected refusal");
-        assert_eq!(short_h.committed(), 0);
+        assert_eq!(short.report().reserved_bytes, 0);
+        assert!(short.report().refusal_count >= 1);
         assert!(
             refusal_peak < 4096,
             "{metric:?}: refusal must precede gather copy, allocated {refusal_peak} bytes"
         );
 
-        let mut exact = MemoryBudget::with_cap(u64::try_from(planned).unwrap());
+        let mut exact = ar7_capped_budget_with_quantum(u64::try_from(planned).unwrap(), 1);
         let out = request.run(&source, None, &mut exact).unwrap();
+        assert_ar7_cap_bounded(&exact);
         assert_eq!(out.len(), N);
         assert_eq!(out.str_at(0), Some(payload.as_str()));
     }
 }
 
 /// Critical test (V-04): `WindowPlan::build` binds operands into a non-`Copy` plan so
-/// `execute_in(&mut scope)` cannot mismatch or panic on paired or dense routes.
+/// `execute_in(&mut budget)` cannot mismatch or panic on paired or dense routes.
 #[test]
 fn window_plan_owns_validated_operands_without_panic() {
     let x = Column::f64(vec![1.0, 2.0, 4.0, 8.0, 16.0]);
@@ -577,48 +603,71 @@ fn window_plan_owns_validated_operands_without_panic() {
     };
     let ewm_plan = WindowPlan::build(&ewm_req, &x, None).unwrap();
 
-    let (handle, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     {
-        let mut scope = budget.scope();
-        let cov = paired_plan.execute_in(&mut scope).unwrap();
-        let var = dense_plan.execute_in(&mut scope).unwrap();
-        let ewm = ewm_plan.execute_in(&mut scope).unwrap();
+        let cov = paired_plan.execute_in(&mut budget).unwrap();
+        let var = dense_plan.execute_in(&mut budget).unwrap();
+        let ewm = ewm_plan.execute_in(&mut budget).unwrap();
         assert_eq!(cov.len(), x.len());
         assert_eq!(var.len(), x.len());
         assert_eq!(ewm.len(), x.len());
-        scope.commit();
         drop((cov, var, ewm));
     }
-    assert_reclaimed(&handle, 1);
+    assert_ar7_reclaimed(&budget, 1);
 }
 
 /// Critical test (V-02 compute): `WindowRequest::run_frame` admits foreign schema and
-/// index storage onto the caller's scope and retains `ServingLeases` until drop.
+/// index storage onto the caller's ledger and retains leases until drop.
 #[test]
 fn window_run_frame_leases_foreign_schema_and_index_until_drop() {
-    let (foreign_h, mut foreign_budget) = tracked_budget();
+    let foreign_budget = ar7_tracked_budget();
     let frame = {
-        let mut scope = foreign_budget.scope();
-        let mut sink = scope.sink("foreign frame columns");
-        let mut x = sink.vec::<f64>(16).unwrap();
-        let mut y = sink.vec::<f64>(16).unwrap();
+        let mut res = foreign_budget
+            .try_reserve(0, "foreign frame columns")
+            .unwrap();
+        let mut x = volas_core::budget::try_alloc_exact_vec::<f64>(
+            16,
+            &mut res,
+            "foreign frame columns",
+        )
+        .unwrap();
+        let mut y = volas_core::budget::try_alloc_exact_vec::<f64>(
+            16,
+            &mut res,
+            "foreign frame columns",
+        )
+        .unwrap();
         for i in 0..16 {
-            x.try_push(i as f64, &mut sink).unwrap();
-            y.try_push((i * 2) as f64, &mut sink).unwrap();
+            x.push(i as f64);
+            y.push((i * 2) as f64);
         }
-        let col_x = Column::from_f64_buffer(sink.buffer(x).unwrap(), Validity::dense()).unwrap();
-        let col_y = Column::from_f64_buffer(sink.buffer(y).unwrap(), Validity::dense()).unwrap();
-        drop(sink);
-        scope.commit();
-        DataFrame::new_in_budget(
+        let x_res = res
+            .carve_retained((x.capacity() * size_of::<f64>()) as u64, "foreign frame columns")
+            .unwrap();
+        let y_res = res
+            .carve_retained((y.capacity() * size_of::<f64>()) as u64, "foreign frame columns")
+            .unwrap();
+        let col_x = Column::from_f64_buffer(
+            volas_core::Buffer::try_from_vec_with_reservation(x, x_res).unwrap(),
+            Validity::dense(),
+        )
+        .unwrap();
+        let col_y = Column::from_f64_buffer(
+            volas_core::Buffer::try_from_vec_with_reservation(y, y_res).unwrap(),
+            Validity::dense(),
+        )
+        .unwrap();
+        drop(res);
+        DataFrame::try_new_funded(
             vec!["alpha_col".into(), "beta_col".into()],
             vec![col_x, col_y],
-            volas_core::Index::positional(16).unwrap(),
-            &mut foreign_budget,
+            Some(volas_core::Index::positional(16).unwrap()),
+            None,
+            &foreign_budget,
         )
         .unwrap()
     };
-    assert!(foreign_h.committed() > 0);
+    assert!(foreign_budget.report().reserved_bytes > 0);
 
     let request = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
@@ -627,23 +676,31 @@ fn window_run_frame_leases_foreign_schema_and_index_until_drop() {
         metric: WindowMetric::Mean,
         options: ReductionOptions::default(),
     };
-    let (caller_h, mut caller_budget) = tracked_budget();
+    let mut caller_budget = ar7_tracked_budget();
     let derived = request.run_frame(&frame, &mut caller_budget).unwrap();
     // Dropping the source frame must not drop foreign schema/index leases while derived lives.
     drop(frame);
     assert!(
-        foreign_h.committed() > 0,
+        foreign_budget.report().reserved_bytes > 0,
         "foreign ledger must stay debited while derived window frame holds shared schema/index"
     );
     assert_eq!(derived.width(), 2);
     assert_eq!(derived.height(), 16);
     drop(derived);
-    assert_eq!(foreign_h.committed(), 0, "foreign ledger must reclaim to 0 on derived drop");
-    assert_eq!(caller_h.committed(), 0, "caller ledger must reclaim to 0 on derived drop");
+    assert_eq!(
+        foreign_budget.report().reserved_bytes,
+        0,
+        "foreign ledger must reclaim to 0 on derived drop"
+    );
+    assert_eq!(
+        caller_budget.report().reserved_bytes,
+        0,
+        "caller ledger must reclaim to 0 on derived drop"
+    );
 }
 
 /// Regression test (V-05 observation): `run_with_options` on observation clock holds a live
-/// `FundedPlan` capability and enforces exact cap boundaries without check-and-drop gaps.
+/// reservation capability and enforces exact cap boundaries without check-and-drop gaps.
 #[test]
 fn observation_window_holds_budget_capability_and_enforces_exact_cap() {
     let request = WindowRequest::Trailing {
@@ -665,7 +722,7 @@ fn observation_window_holds_budget_capability_and_enforces_exact_cap() {
         Validity::missing_prefix(64, 64),
     )
     .unwrap();
-    assert_exact_cap_boundary(|budget| {
+    assert_ar7_cap_boundary(|budget| {
         request.run_with_options(&all_missing, None, 0, options, budget)
     });
 
@@ -673,7 +730,7 @@ fn observation_window_holds_budget_capability_and_enforces_exact_cap() {
     let values: Vec<f64> = (0..64).map(|i| (i + 1) as f64).collect();
     let valid = Validity::from_valid_iter(64, (0..64).map(|i| i % 3 != 0)).unwrap();
     let gapped = Column::f64_with(values, valid).unwrap();
-    assert_exact_cap_boundary(|budget| {
+    assert_ar7_cap_boundary(|budget| {
         request.run_with_options(&gapped, None, 0, options, budget)
     });
 }

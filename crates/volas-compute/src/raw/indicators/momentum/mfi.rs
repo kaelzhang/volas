@@ -38,7 +38,7 @@ fn step_mfi_slide(
     })
 }
 
-/// MFI batch pass admitted under `workspace`.
+/// MFI batch pass admitted under `res`.
 pub fn mfi_pass(
     high: &[f64],
     low: &[f64],
@@ -46,19 +46,19 @@ pub fn mfi_pass(
     volume: &[f64],
     period: usize,
     origin: usize,
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) {
         return Ok(Vec::new());
     }
     let n = close.len();
-    let (mut values, _owner) = crate::buf::alloc_filled(workspace, n, f64::NAN)?.into_parts();
+    let mut values = crate::buf::alloc_filled(res, n, f64::NAN, "mfi")?;
     if period == 0 || period >= n {
         return Ok(values);
     }
-    let spill = workspace.admit_wide_spill()?;
+    let spill = crate::buf::dynamic_spill(res, "money flow index recovery")?;
     let budget = &spill;
-    let memory = || workspace.over_budget_for_spill("money flow index recovery");
+    let memory = || res.spill_refusal_error("money flow index recovery");
     let mut slide = Slide::<2>::at(origin);
     let mut wide: Option<WideFlows<'_>> = None;
     let mut slide_recovery = None;
@@ -93,7 +93,7 @@ pub(crate) fn mfi_step_at(
     row: usize,
     state: &[f64],
     next: &mut [f64],
-    workspace: &mut volas_core::materialization::AllocSink<'_, '_>,
+    res: &mut volas_core::budget::MemoryReservation,
     _resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     if row == 0 {
@@ -108,8 +108,8 @@ pub(crate) fn mfi_step_at(
     let mut slide = Slide::<2>::from_state_for(Order::DropAdd, period, state)
         .and_then(|slide| slide.counting(Order::DropAdd, period, row - 1, |i| terms(i).1))
         .ok_or_else(|| volas_core::VolasError::Value("invalid indicator state".into()))?;
-    let scratch = workspace.admit_wide_spill()?;
-    let memory = |_| workspace.over_budget_for_spill("money flow index recovery");
+    let scratch = crate::buf::dynamic_spill(res, "money flow index recovery")?;
+    let memory = |_| res.spill_refusal_error("money flow index recovery");
     let value = step_mfi_slide(&mut slide, period, row - 1, terms, |rows| {
         Csum::try_of_rows(
             rows.filter_map(|i| {

@@ -1,4 +1,5 @@
 use super::*;
+use volas_core::budget::MemoryBudget;
 
 type Values = volas_core::Result<Vec<f64>>;
 
@@ -738,6 +739,7 @@ fn window_admission_precedes_operand_read_and_allocation() {
         let mut budget = MemoryBudget::with_cap(64);
         let err = request.run(&col, other, &mut budget).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "{request:?}: expected Memory, got {err:?}");
+        assert_eq!(budget.report().reserved_bytes, 0);
         assert!(col.known_input_fact().is_none(), "{request:?}: scanned column before admission");
 
         if other.is_none() {
@@ -745,6 +747,7 @@ fn window_admission_precedes_operand_read_and_allocation() {
             let mut frame_budget = MemoryBudget::with_cap(64);
             let err = request.run_frame(&df, &mut frame_budget).unwrap_err();
             assert!(matches!(err, VolasError::Memory(_)), "run_frame {request:?}: expected Memory, got {err:?}");
+            assert_eq!(frame_budget.report().reserved_bytes, 0);
             assert!(col.known_input_fact().is_none(), "run_frame {request:?}: scanned column before admission");
         }
     }
@@ -768,5 +771,6 @@ fn window_admission_precedes_operand_read_and_allocation() {
     let mut budget = MemoryBudget::with_cap(64);
     let err = obs_req.run_with_options(&col, None, 0, obs_opts, &mut budget).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "obs: expected Memory, got {err:?}");
+    assert_eq!(budget.report().reserved_bytes, 0);
     assert!(col.known_input_fact().is_none(), "obs: scanned column before admission");
 }

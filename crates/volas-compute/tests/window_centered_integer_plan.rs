@@ -4,11 +4,13 @@ use std::ptr;
 
 use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{ObsCount, RowSpan, WindowSpan};
-use volas_core::materialization::{AllocLayout, ValidityLayout, VecLayout};
-use volas_core::{Column, MemoryBudget, ReductionOptions, VolasError};
+use volas_core::test_support::{
+    ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+};
+use volas_core::{Column, ReductionOptions, VolasError};
 
-fn validity_bytes(n: usize) -> u128 { ValidityLayout::new(n).exact_bytes().unwrap() }
-fn vec_bytes<T>(n: usize) -> u128 { VecLayout::<T>::new(n).exact_bytes().unwrap() }
+fn validity_bytes(n: usize) -> u128 { n.div_ceil(64) as u128 * size_of::<u64>() as u128 }
+fn vec_bytes<T>(n: usize) -> u128 { n as u128 * size_of::<T>() as u128 }
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -80,35 +82,42 @@ fn assert_plan_bounds_peak(label: &str, request: WindowRequest, source: &Column)
     let plan = request.planned_bytes(source, None);
 
     let cap = u64::try_from(plan).unwrap();
-    let (short_h, mut short) = volas_core::test_support::capped_budget(cap - 1);
+    let mut short = ar7_capped_budget_with_quantum(cap - 1, 1);
     let (refused, refusal_peak) = measure(|| request.run(source, None, &mut short));
     assert!(
         matches!(refused, Err(VolasError::Memory(_))),
         "{label}: expected refusal at cap {}",
         cap - 1
     );
-    assert_eq!(short_h.committed(), 0);
+    assert_eq!(short.report().reserved_bytes, 0);
+    assert_ar7_cap_bounded(&short);
+    assert!(short.report().refusal_count >= 1);
     assert!(
         refusal_peak < 4096,
         "{label}: refusal allocated {refusal_peak} bytes"
     );
 
-    let (exact_h, mut exact) = volas_core::test_support::capped_budget(cap);
+    let mut exact = ar7_capped_budget_with_quantum(cap, 1);
     let (output, measured_peak) = measure(|| request.run(source, None, &mut exact));
     assert!(output.is_ok(), "{label}: run failed at plan cap {plan}");
-    let admitted_peak = exact_h.report().peak_committed_bytes;
+    assert_ar7_cap_bounded(&exact);
+    let admitted_peak = u128::from(exact.report().peak_reserved_bytes);
     assert!(
         admitted_peak <= plan,
         "{label}: admitted peak {admitted_peak} exceeds plan {plan}"
     );
+    // M20 (AR7 §2.2): Buffer/Bitmap/Spill control blocks are excluded from `plan`.
+    const M20_CONTROL_BLOCKS: u128 = 512;
     assert!(
-        measured_peak <= plan,
-        "{label}: measured heap peak {measured_peak} exceeds plan {plan}"
+        measured_peak <= plan + M20_CONTROL_BLOCKS,
+        "{label}: measured heap peak {measured_peak} exceeds plan {plan} + {M20_CONTROL_BLOCKS}"
     );
     assert!(
         plan * 100 <= (measured_peak + 1024) * 105,
         "{label}: plan {plan} is not tight against measured heap peak {measured_peak}"
     );
+    drop(output);
+    assert_ar7_reclaimed(&exact, 1);
 }
 
 fn dense_float_column(n: usize) -> Column {
@@ -213,6 +222,9 @@ fn centered_nunique_all_nan_succeeds_at_its_exact_admitted_peak() {
     };
 
     let planned = request.planned_bytes(&source, None);
-    let mut exact = MemoryBudget::with_cap(u64::try_from(planned).unwrap());
-    assert!(request.run(&source, None, &mut exact).is_ok());
+    let mut exact = ar7_capped_budget_with_quantum(u64::try_from(planned).unwrap(), 1);
+    let out = request.run(&source, None, &mut exact).unwrap();
+    assert_ar7_cap_bounded(&exact);
+    drop(out);
+    assert_ar7_reclaimed(&exact, 1);
 }

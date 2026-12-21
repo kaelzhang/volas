@@ -4,7 +4,8 @@ use volas_compute::metadata::{
     KdjLine, LinregLine, MaStage, Momentum, RecursivePpo, SmoothingCodec, VolatilityCodec,
 };
 use volas_compute::resume::{CaptureRequest, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorStep, StepOutcome};
-use volas_core::{Column, MemoryBudget, Reduction};
+use volas_core::budget::MemoryBudget;
+use volas_core::{Column, Reduction};
 use volas_compute::IndicatorOptions;
 
 /// Exhaustive compile-time witness: every `IndicatorKernel` variant must be
@@ -249,8 +250,7 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
             let mut budget = MemoryBudget::tracked();
             let batch = codec.column(&refs, volas_core::PhysicalRow(0), &mut budget).unwrap();
 
-            let mut scope = budget.scope();
-            let mut ws = scope.sink("ieee infinity conformance");
+            let mut ws = budget.try_reserve(0, "ieee infinity conformance").unwrap();
 
             if matches!(kernel, IndicatorKernel::TtmSqueeze { .. }) {
                 let cap = codec
@@ -269,8 +269,9 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
                     codec.step(&mut st, IndicatorInput { columns: &refs, origin: volas_core::PhysicalRow(0) }, volas_core::PhysicalRow(split), &mut ws).unwrap(),
                     IndicatorStep::ReplayRequired
                 );
+                drop(st);
+                drop(cap);
                 drop(ws);
-                scope.commit();
                 continue;
             }
 
@@ -295,8 +296,9 @@ fn every_indicator_kernel_matches_batch_and_resume_on_signed_infinities() {
                     assert_bits_equal(batch.get_f64(i), v, &format!("{name}/{scen_name} row {i}"));
                 }
             }
+            drop(state);
+            drop(captured);
             drop(ws);
-            scope.commit();
 
             if scen_name == "pos_inf" && preserves_single_pos_inf && batch.is_valid(12) {
                 let v = batch.get_f64(12);
@@ -353,9 +355,8 @@ fn non_kernel_indicator_entries_propagate_signed_infinities() {
 
 #[test]
 fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
-    let mut budget = MemoryBudget::tracked();
-    let mut scope = budget.scope();
-    let mut ws = scope.sink("malformed state");
+    let budget = MemoryBudget::tracked();
+    let mut ws = budget.try_reserve(0, "malformed state").unwrap();
 
     // 1. Table of malformed carried state blobs passed to IndicatorCodec::restore.
     let codecs = [

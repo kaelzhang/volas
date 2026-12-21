@@ -1,6 +1,6 @@
 //! Amortized O(n) careful pass for weighted moving average (`wma`).
 
-use volas_core::materialization::{AdmittedVec, AllocSink};
+use volas_core::budget::MemoryReservation;
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
 use volas_numeric::{SpillBudget, SpillExhausted};
@@ -13,12 +13,12 @@ volas_numeric::fma_dispatch! {
 pub(super) fn wma_careful(
     data: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
-) -> VolasResult<AdmittedVec<f64>> {
+    res: &mut MemoryReservation,
+) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let mut out = crate::buf::alloc_filled(workspace, n, f64::NAN)?;
-    let spill = workspace.admit_wide_spill()?;
-    let memory = || workspace.over_budget_for_spill("weighted moving average recovery");
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "wma")?;
+    let spill = crate::buf::dynamic_spill(res, "weighted moving average recovery")?;
+    let memory = || res.spill_refusal_error("weighted moving average recovery");
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut bad = 0usize;

@@ -1,15 +1,15 @@
 //! Typed column entry points for candlestick pattern recognizers.
 
 
-use volas_core::materialization::AllocSink;
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::budget::{BudgetArg, MemoryBudget, MemoryReservation};
+use volas_core::{Column, Result, VolasError};
 use crate::IndicatorOptions;
 
 use crate::column_kernel::batch::evaluate;
 use crate::raw::indicators as raw;
 
-type Plain = fn(&Column, &Column, &Column, &Column, usize, IndicatorOptions, &mut MemoryBudget) -> Result<Column>;
-type Penetration = fn(&Column, &Column, &Column, &Column, f64, usize, IndicatorOptions, &mut MemoryBudget) -> Result<Column>;
+type Plain = fn(&Column, &Column, &Column, &Column, usize, IndicatorOptions, &mut dyn BudgetArg) -> Result<Column>;
+type Penetration = fn(&Column, &Column, &Column, &Column, f64, usize, IndicatorOptions, &mut dyn BudgetArg) -> Result<Column>;
 
 /// Typed candle entry and, where applicable, its default penetration.
 pub enum CandleColumnPattern {
@@ -19,8 +19,8 @@ pub enum CandleColumnPattern {
 
 fn evaluate_candle(
     inputs: [&Column; 4], reach: usize, origin: usize, options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; 4], &mut AllocSink<'_, '_>) -> Result<Vec<f64>>,
+    budget: &MemoryBudget,
+    kernel: impl FnOnce([&[f64]; 4], &mut MemoryReservation) -> Result<Vec<f64>>,
 ) -> Result<Column> {
     evaluate(inputs, reach, origin, options, budget, kernel)
 }
@@ -29,10 +29,11 @@ macro_rules! candle_column {
     ($entry:ident, $reach:literal) => {
         pub fn $entry(
             o: &Column, h: &Column, l: &Column, c: &Column, origin: usize,
-            options: IndicatorOptions, budget: &mut MemoryBudget,
+            options: IndicatorOptions, budget: &mut impl BudgetArg,
         ) -> Result<Column> {
-            evaluate_candle([o, h, l, c], $reach, origin, options, budget, |[o, h, l, c], sink| {
-                raw::$entry(o, h, l, c, origin, sink)
+            let budget = budget.ar7_budget();
+            evaluate_candle([o, h, l, c], $reach, origin, options, &budget, |[o, h, l, c], res| {
+                raw::$entry(o, h, l, c, origin, res)
             })
         }
     };
@@ -40,21 +41,35 @@ macro_rules! candle_column {
         #[allow(clippy::too_many_arguments)]
         pub fn $entry(
             o: &Column, h: &Column, l: &Column, c: &Column, pen: f64, origin: usize,
-            options: IndicatorOptions, budget: &mut MemoryBudget,
+            options: IndicatorOptions, budget: &mut impl BudgetArg,
         ) -> Result<Column> {
             if !pen.is_finite() {
                 return Err(VolasError::Value("indicator parameters must be finite".into()));
             }
-            evaluate_candle([o, h, l, c], $reach, origin, options, budget, |[o, h, l, c], sink| {
-                raw::$entry(o, h, l, c, pen, origin, sink)
+            let budget = budget.ar7_budget();
+            evaluate_candle([o, h, l, c], $reach, origin, options, &budget, |[o, h, l, c], res| {
+                raw::$entry(o, h, l, c, pen, origin, res)
             })
         }
     };
 }
 
 macro_rules! candle_column_pattern {
-    ($entry:ident) => { CandleColumnPattern::Plain($entry) };
-    ($entry:ident, $default:literal) => { CandleColumnPattern::Penetration { f: $entry, default: $default } };
+    ($entry:ident) => {
+        CandleColumnPattern::Plain(|o, h, l, c, origin, options, budget| {
+            let mut b = budget.ar7_budget();
+            $entry(o, h, l, c, origin, options, &mut b)
+        })
+    };
+    ($entry:ident, $default:literal) => {
+        CandleColumnPattern::Penetration {
+            f: |o, h, l, c, pen, origin, options, budget| {
+                let mut b = budget.ar7_budget();
+                $entry(o, h, l, c, pen, origin, options, &mut b)
+            },
+            default: $default,
+        }
+    };
 }
 
 macro_rules! candle_column_registry {

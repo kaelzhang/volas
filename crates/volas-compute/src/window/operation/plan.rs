@@ -1,19 +1,14 @@
-//! Single-owner window execution plan driving both `planned_bytes` and funded execution.
+//! Single-owner window execution plan driving both `planned_bytes` and AR7 funded execution.
 
 mod native;
 mod numeric;
 
-use volas_core::materialization::{
-    AllocPlan, AllocSink, BudgetScope, BufferLayout, FundedPlan, LayoutToken, ScratchGuard,
-    ValidityLayout, VecLayout, WideSpillLayout,
-};
+use volas_core::budget::{BudgetArg, MemoryBudget, MemoryReservation};
 use volas_core::{Column, Reduction, Result};
 use volas_numeric::SpillBudget;
 
-use crate::missing::ObservationPlanTokens;
-use super::super::sliding_reduction::SlidingTokens;
-use super::execute::{converted_pair, dense_reduction_operands, MetricWorkspaceTokens};
-use super::presence::GatherOutputToken;
+use super::execute::{converted_pair, dense_reduction_operands};
+use super::presence::{gather_output_bytes, possible_validity_bytes};
 use super::{forward_padding, span_rows, WindowMetric, WindowRequest};
 
 #[derive(Debug)]
@@ -22,85 +17,52 @@ pub(super) enum WindowRoute<'a> {
     EwmDense {
         x: &'a [f64],
         y: Option<&'a [f64]>,
-        out_token: LayoutToken<BufferLayout<f64>>,
     },
-    EwmGeneral {
-        obs_tokens: ObservationPlanTokens,
-        x_token: Option<LayoutToken<VecLayout<f64>>>,
-        y_token: Option<LayoutToken<VecLayout<f64>>>,
-        out_token: LayoutToken<BufferLayout<f64>>,
-    },
+    EwmGeneral,
     FirstLast {
         window: usize,
         forward: usize,
         last: bool,
-        values_token: GatherOutputToken,
-        validity_token: Option<LayoutToken<ValidityLayout>>,
     },
     Count {
         window: usize,
         forward: usize,
-        values_token: LayoutToken<BufferLayout<i64>>,
-        validity_token: Option<LayoutToken<ValidityLayout>>,
     },
     Nunique {
         window: usize,
         forward: usize,
-        out_token: LayoutToken<BufferLayout<i64>>,
-        counts_token: LayoutToken<VecLayout<(u64, usize)>>,
-        validity_token: Option<LayoutToken<ValidityLayout>>,
     },
     BorrowedStatistic {
         data: &'a [f64],
         window: usize,
         minimum: usize,
-        out_token: LayoutToken<BufferLayout<f64>>,
     },
     DenseReduction {
         right: &'a Column,
         window: usize,
         forward: usize,
         minimum: usize,
-        x_token: Option<LayoutToken<VecLayout<f64>>>,
-        y_token: Option<LayoutToken<VecLayout<f64>>>,
-        padded_out_token: Option<LayoutToken<VecLayout<f64>>>,
-        workspace_tokens: MetricWorkspaceTokens,
-        validity_token: Option<LayoutToken<ValidityLayout>>,
-        out_token: LayoutToken<BufferLayout<f64>>,
     },
     SlidingReduction {
         window: usize,
         forward: usize,
         reduction: Reduction,
         effective_min: usize,
-        spill_token: Option<LayoutToken<WideSpillLayout>>,
-        sliding_tokens: SlidingTokens,
-        out_token: LayoutToken<BufferLayout<f64>>,
-        validity_token: Option<LayoutToken<ValidityLayout>>,
     },
     GeneralTrailing {
         forward: usize,
-        obs_tokens: ObservationPlanTokens,
-        x_token: Option<LayoutToken<VecLayout<f64>>>,
-        y_token: Option<LayoutToken<VecLayout<f64>>>,
-        padded_out_token: Option<LayoutToken<VecLayout<f64>>>,
-        workspace_tokens: MetricWorkspaceTokens,
-        validity_token: Option<LayoutToken<ValidityLayout>>,
-        out_token: LayoutToken<BufferLayout<f64>>,
     },
 }
 
 /// Validated, single-owner execution plan for a [`WindowRequest`] bound to its operands.
-///
-/// Both [`WindowPlan::planned_bytes`] and funded execution dispatch from the same
-/// resolved route and typed [`AllocPlan`] tokens so pricing and execution cannot drift.
 #[derive(Debug)]
 pub struct WindowPlan<'a> {
     request: WindowRequest,
     source: &'a Column,
     other: Option<&'a Column>,
     route: WindowRoute<'a>,
-    alloc_plan: AllocPlan,
+    peak_bytes: u128,
+    retained_bytes: u128,
 }
 
 impl<'a> WindowPlan<'a> {
@@ -127,15 +89,16 @@ impl<'a> WindowPlan<'a> {
                 source,
                 other,
                 route: WindowRoute::Empty,
-                alloc_plan: AllocPlan::empty(),
+                peak_bytes: 0,
+                retained_bytes: 0,
             });
         }
-        let (route, alloc_plan) = match request {
+        let (route, peak_bytes, retained_bytes) = match request {
             WindowRequest::Ewm { metric, nan_policy, .. } => {
-                if let Some(dense) = native::plan_ewm_dense(source, other, metric)? {
+                if let Some(dense) = native::plan_ewm_dense(source, other, metric) {
                     dense
                 } else {
-                    numeric::plan_ewm_general(source, other, metric.paired(), nan_policy)?
+                    numeric::plan_ewm_general(source, other, metric.paired(), nan_policy)
                 }
             }
             WindowRequest::Trailing { span, min_periods, center, metric, options } => {
@@ -149,12 +112,12 @@ impl<'a> WindowPlan<'a> {
                         forward,
                         matches!(metric, WindowMetric::Last),
                         options,
-                    )?,
+                    ),
                     WindowMetric::Count => {
-                        native::plan_count(source, window, min_periods.0, forward, options)?
+                        native::plan_count(source, window, min_periods.0, forward, options)
                     }
                     WindowMetric::Nunique => {
-                        native::plan_nunique(source, window, min_periods.0, forward, options)?
+                        native::plan_nunique(source, window, min_periods.0, forward, options)
                     }
                     _ => {
                         if let Some(borrowed) = native::plan_borrowed_statistic(
@@ -164,7 +127,7 @@ impl<'a> WindowPlan<'a> {
                             min_periods.0,
                             metric,
                             options,
-                        )? {
+                        ) {
                             borrowed
                         } else if let Some(reduction) =
                             metric.reduction().filter(|_| !converted_pair(metric, source, other))
@@ -186,8 +149,7 @@ impl<'a> WindowPlan<'a> {
                                         window,
                                         forward,
                                         effective_min,
-                                        options,
-                                    )?
+                                    )
                                 }
                             } else {
                                 numeric::plan_sliding_reduction(
@@ -197,8 +159,7 @@ impl<'a> WindowPlan<'a> {
                                     window,
                                     forward,
                                     effective_min,
-                                    options,
-                                )?
+                                )
                             }
                         } else {
                             numeric::plan_general_trailing(
@@ -219,23 +180,24 @@ impl<'a> WindowPlan<'a> {
             source,
             other,
             route,
-            alloc_plan,
+            peak_bytes,
+            retained_bytes,
         })
     }
 
-    /// Scan-free lower bound on both `planned_bytes` and `retained_bytes`,
-    /// derived strictly from column metadata so admission precedes value reads (`M16`).
-    pub(super) fn admission_floor_plan(
+    /// Scan-free lower bound `(peak_bytes, retained_bytes)` derived strictly from
+    /// column metadata so admission precedes value reads (`M16`).
+    pub(super) fn admission_floor_bytes(
         request: WindowRequest,
         source: &Column,
         other: Option<&Column>,
-    ) -> Result<AllocPlan> {
+    ) -> Result<(u128, u128)> {
         let n = source.len();
         if n == 0 {
-            return Ok(AllocPlan::empty());
+            return Ok((0, 0));
         }
-        let mut plan = AllocPlan::empty();
-        match request {
+        let n_u128 = n as u128;
+        let (out_bytes, validity_bytes) = match request {
             WindowRequest::Trailing {
                 span,
                 min_periods,
@@ -245,103 +207,82 @@ impl<'a> WindowPlan<'a> {
             } => {
                 let window = span_rows(span);
                 let forward = forward_padding(n, window, center);
-                let (required_min, right) = match metric {
-                    WindowMetric::First | WindowMetric::Last => {
-                        GatherOutputToken::plan_output(source, 0, &mut plan)?;
-                        (min_periods.0.max(options.min_count).max(1), None)
-                    }
-                    WindowMetric::Count | WindowMetric::Nunique => {
-                        plan.output(BufferLayout::<i64>::new(n))?;
-                        (min_periods.0.max(options.min_count), None)
-                    }
-                    _ => {
-                        plan.output(BufferLayout::<f64>::new(n))?;
-                        (
-                            metric
-                                .mathematical_minimum()
-                                .max(min_periods.0.max(options.min_count)),
-                            other.filter(|_| metric.paired()),
-                        )
-                    }
+                let (out_bytes, required_min, right) = match metric {
+                    WindowMetric::First | WindowMetric::Last => (
+                        gather_output_bytes(source, 0),
+                        min_periods.0.max(options.min_count).max(1),
+                        None,
+                    ),
+                    WindowMetric::Count | WindowMetric::Nunique => (
+                        n_u128.saturating_mul(8),
+                        min_periods.0.max(options.min_count),
+                        None,
+                    ),
+                    _ => (
+                        n_u128.saturating_mul(8),
+                        metric
+                            .mathematical_minimum()
+                            .max(min_periods.0.max(options.min_count)),
+                        other.filter(|_| metric.paired()),
+                    ),
                 };
-                super::presence::plan_possible_validity(
-                    &mut plan,
-                    n,
-                    window,
-                    forward,
-                    required_min,
-                    source,
-                    right,
-                )?;
+                let val_bytes =
+                    possible_validity_bytes(n, window, forward, required_min, source, right);
+                (out_bytes, val_bytes)
             }
-            WindowRequest::Ewm { .. } => {
-                plan.output(BufferLayout::<f64>::new(n))?;
-            }
-        }
-        Ok(plan)
+            WindowRequest::Ewm { .. } => (n_u128.saturating_mul(8), 0),
+        };
+        let total = out_bytes.saturating_add(validity_bytes);
+        Ok((total, total))
     }
 
-    /// Underlying composable [`AllocPlan`] for this window execution.
-    #[inline]
-    pub fn alloc_plan(&self) -> &AllocPlan {
-        &self.alloc_plan
-    }
-
-    /// Exact structural working-set peak in bytes for this plan.
+    /// Structural working-set peak estimate in bytes for this plan.
     #[inline]
     pub fn planned_bytes(&self) -> u128 {
-        self.alloc_plan.peak_bytes()
+        self.peak_bytes
     }
 
-    /// Retained output column bytes for this plan.
+    /// Retained output column bytes estimate for this plan.
     #[inline]
     pub fn retained_bytes(&self) -> u128 {
-        self.alloc_plan.retained_bytes()
+        self.retained_bytes
     }
 
-    /// Fund this plan on `scope` and execute every scratch and output allocation through it.
-    pub fn execute_in(&self, scope: &mut BudgetScope<'_>) -> Result<Column> {
-        let ledger = scope.ledger();
-        let funded = self
-            .alloc_plan
-            .fund(scope, "windowed column bytes", self.source.len())?;
-        let mut aux_budget = ledger.open_budget();
-        let mut aux_scope = aux_budget.scope();
-        let mut aux_sink = aux_scope.sink("windowed column bytes");
-        self.execute_funded(&funded, &mut aux_sink)
-    }
-
-    /// Extract the resolved execution route, releasing the builder's `AllocPlan` storage.
-    #[inline]
-    pub(super) fn into_route(self) -> WindowRoute<'a> {
-        self.route
-    }
-
-    pub(super) fn execute_funded(
-        &self,
-        funded: &FundedPlan<'_, '_>,
-        aux_sink: &mut AllocSink<'_, '_>,
-    ) -> Result<Column> {
+    /// Execute this plan on an AR7 [`MemoryBudget`].
+    pub fn execute_on(&self, budget: &MemoryBudget) -> Result<Column> {
+        let role = "windowed column bytes";
+        let mut res = budget.try_reserve(self.peak_bytes, role)?;
+        res.free();
         let mut shared_spill = None;
         Self::execute_route(
             self.request,
             self.source,
             self.other,
             &self.route,
-            funded,
-            aux_sink,
+            &mut res,
+            role,
             &mut shared_spill,
         )
     }
 
-    pub(super) fn execute_route<'f>(
+    /// Execute this plan on any [`BudgetArg`] (AR7 or M26 compat).
+    pub fn execute_in(&self, budget: &mut impl BudgetArg) -> Result<Column> {
+        self.execute_on(&budget.ar7_budget())
+    }
+
+    #[inline]
+    pub(super) fn into_route(self) -> WindowRoute<'a> {
+        self.route
+    }
+
+    pub(super) fn execute_route(
         request: WindowRequest,
         source: &Column,
         other: Option<&Column>,
         route: &WindowRoute<'_>,
-        funded: &'f FundedPlan<'_, '_>,
-        aux_sink: &mut AllocSink<'_, '_>,
-        shared_spill: &mut Option<ScratchGuard<'f, SpillBudget>>,
+        res: &mut MemoryReservation,
+        role: &'static str,
+        shared_spill: &mut Option<SpillBudget>,
     ) -> Result<Column> {
         match route {
             WindowRoute::Empty
@@ -350,9 +291,9 @@ impl<'a> WindowPlan<'a> {
             | WindowRoute::Count { .. }
             | WindowRoute::Nunique { .. }
             | WindowRoute::BorrowedStatistic { .. } => {
-                native::execute_native(request, source, route, funded, aux_sink)
+                native::execute_native(request, source, route, res, role)
             }
-            WindowRoute::EwmGeneral { .. }
+            WindowRoute::EwmGeneral
             | WindowRoute::DenseReduction { .. }
             | WindowRoute::SlidingReduction { .. }
             | WindowRoute::GeneralTrailing { .. } => numeric::execute_numeric(
@@ -360,8 +301,8 @@ impl<'a> WindowPlan<'a> {
                 source,
                 other,
                 route,
-                funded,
-                aux_sink,
+                res,
+                role,
                 shared_spill,
             ),
         }
@@ -386,46 +327,37 @@ mod tests {
 
     #[test]
     fn admission_floor_includes_metadata_guaranteed_validity_for_centered_windows() {
-        let n = 1024;
+        let n: usize = 1024;
         let col = Column::f64((0..n).map(|i| i as f64).collect());
-        let mut expected_f64 = AllocPlan::empty();
-        expected_f64.output(BufferLayout::<f64>::new(n)).unwrap();
-        expected_f64.output(ValidityLayout::new(n)).unwrap();
-        let mut expected_i64 = AllocPlan::empty();
-        expected_i64.output(BufferLayout::<i64>::new(n)).unwrap();
-        expected_i64.output(ValidityLayout::new(n)).unwrap();
+        let expected_with_validity = (n as u128) * 8 + (n.div_ceil(64) as u128) * 8;
 
         let cases = [
-            (trailing_req(3, 3, true, WindowMetric::Mean), None, expected_f64.peak_bytes()),
-            (trailing_req(4, 4, true, WindowMetric::Count), None, expected_i64.peak_bytes()),
-            (trailing_req(3, 3, true, WindowMetric::Nunique), None, expected_i64.peak_bytes()),
-            (trailing_req(3, 3, true, WindowMetric::Corr), Some(&col), expected_f64.peak_bytes()),
-            (trailing_req(3, 3, true, WindowMetric::First), None, expected_f64.peak_bytes()),
+            (trailing_req(3, 3, true, WindowMetric::Mean), None, expected_with_validity),
+            (trailing_req(4, 4, true, WindowMetric::Count), None, expected_with_validity),
+            (trailing_req(3, 3, true, WindowMetric::Nunique), None, expected_with_validity),
+            (trailing_req(3, 3, true, WindowMetric::Corr), Some(&col), expected_with_validity),
+            (trailing_req(3, 3, true, WindowMetric::First), None, expected_with_validity),
         ];
 
         for (req, other, expected_floor) in cases {
-            let floor = WindowPlan::admission_floor_plan(req, &col, other).unwrap();
+            let (floor_peak, floor_retained) = WindowPlan::admission_floor_bytes(req, &col, other).unwrap();
             let full = WindowPlan::build(&req, &col, other).unwrap();
-            assert_eq!(floor.peak_bytes(), expected_floor, "{req:?}");
+            assert_eq!(floor_peak, expected_floor, "{req:?}");
             assert!(
-                floor.peak_bytes() <= full.planned_bytes(),
-                "floor {} exceeded full plan {} for {req:?}",
-                floor.peak_bytes(),
+                floor_peak <= full.planned_bytes(),
+                "floor {floor_peak} exceeded full plan {} for {req:?}",
                 full.planned_bytes(),
             );
             assert!(
-                floor.retained_bytes() <= full.retained_bytes(),
-                "floor retained {} exceeded full retained {} for {req:?}",
-                floor.retained_bytes(),
+                floor_retained <= full.retained_bytes(),
+                "floor retained {floor_retained} exceeded full retained {} for {req:?}",
                 full.retained_bytes(),
             );
         }
 
         // Uncentered dense windows do not over-charge a validity bitmap.
-        let mut expected_dense = AllocPlan::empty();
-        expected_dense.output(BufferLayout::<f64>::new(n)).unwrap();
         let dense_req = trailing_req(3, 3, false, WindowMetric::Mean);
-        let dense_floor = WindowPlan::admission_floor_plan(dense_req, &col, None).unwrap();
-        assert_eq!(dense_floor.peak_bytes(), expected_dense.peak_bytes());
+        let (dense_floor, _) = WindowPlan::admission_floor_bytes(dense_req, &col, None).unwrap();
+        assert_eq!(dense_floor, (n as u128) * 8);
     }
 }

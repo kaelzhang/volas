@@ -1,4 +1,4 @@
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
 use volas_core::Result;
 use volas_numeric::exact::{Center, Csum};
 use volas_numeric::wide::{FixedWide, Wide, WideExpansion};
@@ -9,29 +9,29 @@ fn cci_low_limit(period: usize) -> f64 {
     (f64::MIN_POSITIVE / 0.015) * period as f64
 }
 
-/// CCI batch pass admitted under `workspace`.
+/// CCI batch pass admitted under `res`.
 pub fn cci_pass(
     high: &[f64],
     low: &[f64],
     close: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<Vec<f64>> {
-    cci_pass_with(high, low, close, period, false, workspace)
+    cci_pass_with(high, low, close, period, false, res)
 }
 
 volas_numeric::fma_dispatch! {
 /// CCI batch pass. `bounded` requires all three inputs to be finite and within
 /// the input magnitude limit.
-pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool, workspace: &mut AllocSink<'_, '_>) -> Result<Vec<f64>> {
+pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool, res: &mut MemoryReservation) -> Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let n = close.len();
     if period == 0 || period > n {
-        return crate::buf::alloc_filled_vec(workspace, n, f64::NAN).map(|(v, _)| v);
+        return crate::buf::alloc_filled(res, n, f64::NAN, "cci");
     }
     let bars = [high, low, close];
     let prices = |i: usize| [high[i], low[i], close[i]];
-    let (mut tp, _tp_owner) = workspace.vec::<f64>(n)?.into_parts();
+    let mut tp = try_alloc_exact_vec::<f64>(n, res, "cci tp")?;
     tp.extend((0..n).map(|i| {
         let bar = prices(i);
         let value = typical_of(bar);
@@ -40,7 +40,9 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bo
     if high.iter().chain(low).chain(close).any(|&x| x < 0.0) {
         settle_mixed_typical(&mut tp, bars);
     }
-    cci_slide(bars, &tp, period, workspace)
+    let out = cci_slide(bars, &tp, period, res)?;
+    crate::buf::drop_vec(tp, res);
+    Ok(out)
 }
 }
 
@@ -50,15 +52,15 @@ fn cci_slide(
     bars: [&[f64]; 3],
     tp: &[f64],
     period: usize,
-    workspace: &mut AllocSink<'_, '_>,
+    res: &mut MemoryReservation,
 ) -> Result<Vec<f64>> {
     let n = tp.len();
     let mut sum = Csum::default();
     for &x in &tp[..period - 1] {
         sum.add(x);
     }
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
-    let spill = workspace.admit_wide_spill()?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "cci")?;
+    let spill = crate::buf::dynamic_spill(res, "deviation recovery")?;
     let mut clean = true;
     for i in (period - 1)..n {
         sum.add(tp[i]);
@@ -68,7 +70,7 @@ fn cci_slide(
             clean = false;
             break;
         }
-        let Some(value) = cci_parts(prices, center, period, &spill, workspace)? else {
+        let Some(value) = cci_parts(prices, center, period, &spill, res)? else {
             clean = false;
             break;
         };
@@ -78,23 +80,23 @@ fn cci_slide(
     if clean && sum.value().is_finite() {
         return Ok(out);
     }
-    drop(out);
-    drop(_out_owner);
-    cci_nonfinite(bars, tp, period, workspace)
+    drop(spill);
+    crate::buf::drop_vec(out, res);
+    cci_nonfinite(bars, tp, period, res)
 }
 
 volas_numeric::fma_dispatch! {
 #[cold]
 #[inline(never)]
-fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &mut AllocSink<'_, '_>) -> Result<Vec<f64>> {
+fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, res: &mut MemoryReservation) -> Result<Vec<f64>> {
     let n = tp.len();
-    let (mut out, _out_owner) = crate::buf::alloc_filled_vec(workspace, n, f64::NAN)?;
+    let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "cci")?;
     let mut sum = Csum::default();
     let mut bad = 0usize;
     let row = |j: usize| tp[j];
     let pf = period as f64;
-    let spill = workspace.admit_wide_spill()?;
-    let memory = |_| workspace.over_budget_for_spill("deviation recovery");
+    let spill = crate::buf::dynamic_spill(res, "deviation recovery")?;
+    let memory = |_| res.spill_refusal_error("deviation recovery");
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     for i in 0..n {
         let x = tp[i];
@@ -123,7 +125,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &mut A
             if bad == 0 {
                 let prices = tp[i + 1 - period..=i].iter().copied();
                 let cur_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state()).map_err(memory)?;
-                out[i] = cci_value_with(prices, period, &cur_sum, &spill, workspace, |unit| {
+                out[i] = cci_value_with(prices, period, &cur_sum, &spill, res, |unit| {
                     if amort.is_none() {
                         let mut fresh = volas_numeric::window::SlidingSumState::with_budget(&spill);
                         fresh.try_step(i, period, n, &row).map_err(memory)?;
@@ -131,7 +133,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &mut A
                     }
                     amort.as_ref().expect("recovery was initialized").try_scaled_center_at(unit, pf).map_err(memory)
                 }, || {
-                    cci_exact_window(bars, i + 1 - period..=i, workspace, &spill)
+                    cci_exact_window(bars, i + 1 - period..=i, res, &spill)
                 })?;
             }
             if leaving.is_finite() {
@@ -185,13 +187,13 @@ fn cci_value_with(
     period: usize,
     sum: &Csum,
     budget: &SpillBudget,
-    workspace: &AllocSink<'_, '_>,
+    res: &MemoryReservation,
     scaled_center: impl FnOnce(i32) -> Result<Center>,
     exact: impl FnOnce() -> Result<f64>,
 ) -> Result<f64> {
     let center = Center::from_sum(sum.words(), period as f64);
     if center.high().is_finite() && sum.is_exact() {
-        if let Some(value) = cci_parts(prices.clone(), center, period, budget, workspace)? {
+        if let Some(value) = cci_parts(prices.clone(), center, period, budget, res)? {
             return Ok(value);
         }
     }
@@ -208,7 +210,7 @@ fn cci_value_with(
             center,
             period,
             budget,
-            workspace,
+            res,
         )? {
             return Ok(value);
         }
@@ -223,14 +225,14 @@ fn cci_parts(
     center: Center,
     period: usize,
     budget: &SpillBudget,
-    workspace: &AllocSink<'_, '_>,
+    res: &MemoryReservation,
 ) -> Result<Option<f64>> {
     let num = center
         .exact_deviation(prices.clone().next_back().unwrap())
         .value();
     let Some(sum) = crate::raw::kernels::certified_absolute_deviations(
         prices, center, None, budget,
-    ).map_err(|_| workspace.over_budget_for_spill("deviation recovery"))? else {
+    ).map_err(|_| res.spill_refusal_error("deviation recovery"))? else {
         return Ok(None);
     };
     let total = sum.value();
@@ -279,7 +281,7 @@ pub(crate) fn cci_borrowed(
     period: usize,
     bar: impl Fn(usize) -> [f64; 3],
     budget: &SpillBudget,
-    workspace: &volas_core::materialization::AllocSink<'_, '_>,
+    res: &MemoryReservation,
 ) -> Result<f64> {
     let rows = 0..=period - 1;
     let tp = |i| typical_checked(bar(i));
@@ -287,13 +289,13 @@ pub(crate) fn cci_borrowed(
     if prices.clone().any(|price| !price.is_finite()) {
         return Ok(f64::NAN);
     }
-    let memory = |_| workspace.over_budget_for_spill("deviation recovery");
+    let memory = |_| res.spill_refusal_error("deviation recovery");
     let sum = Csum::try_of(prices.clone(), budget).map_err(memory)?;
-    cci_value_with(prices, period, &sum, budget, workspace, |unit| {
+    cci_value_with(prices, period, &sum, budget, res, |unit| {
         let mut slider = volas_numeric::window::SlidingSumState::with_budget(budget);
         slider.try_step(period - 1, period, period, &tp).map_err(memory)?;
         slider.try_scaled_center_at(unit, period as f64).map_err(memory)
-    }, || cci_exact_window_with(&bar, rows, workspace, budget))
+    }, || cci_exact_window_with(&bar, rows, res, budget))
 }
 }
 
@@ -305,16 +307,16 @@ pub(crate) fn cci_borrowed(
 fn cci_exact_window(
     [high, low, close]: [&[f64]; 3],
     rows: std::ops::RangeInclusive<usize>,
-    workspace: &volas_core::materialization::AllocSink<'_, '_>,
+    res: &MemoryReservation,
     budget: &SpillBudget,
 ) -> Result<f64> {
-    cci_exact_window_with(|j| [high[j], low[j], close[j]], rows, workspace, budget)
+    cci_exact_window_with(|j| [high[j], low[j], close[j]], rows, res, budget)
 }
 
 fn cci_exact_window_with(
     bar: impl Fn(usize) -> [f64; 3],
     rows: std::ops::RangeInclusive<usize>,
-    workspace: &volas_core::materialization::AllocSink<'_, '_>,
+    res: &MemoryReservation,
     budget: &SpillBudget,
 ) -> Result<f64> {
     if rows
@@ -328,7 +330,7 @@ fn cci_exact_window_with(
         return Ok(0.0);
     }
     cci_exact_deviation(bar, rows, budget)
-        .map_err(|_| workspace.over_budget_for_spill("deviation recovery"))
+        .map_err(|_| res.spill_refusal_error("deviation recovery"))
 }
 
 fn cci_exact_deviation(

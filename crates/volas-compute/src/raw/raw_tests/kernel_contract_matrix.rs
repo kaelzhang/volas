@@ -16,11 +16,8 @@ fn moving_average_checkpoints_reject_wrong_width_and_resume_the_seeded_value() {
     use crate::{IndicatorCodec, IndicatorKernel, resume::StepOutcome};
     use volas_core::{Column, VolasError};
 
-    let mut _workspace_budget = volas_core::MemoryBudget::with_cap(1 << 20);
-
-    let mut _workspace_scope = _workspace_budget.scope();
-
-    let mut workspace = _workspace_scope.sink("moving-average checkpoint");
+    let workspace_budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 20, 1);
+    let mut workspace = workspace_budget.try_reserve(0, "moving-average checkpoint").unwrap();
     let prices = Column::f64(vec![8.0; 128]);
     for kind in [0, 1, 3, 4, 6, 7, 8] {
         let stage = MaStage::new(4, kind).unwrap();
@@ -46,13 +43,10 @@ fn small_finite_average_divisors_weights_and_checkpoint_values() {
     use crate::raw::exact_average::average_factors;
     use crate::raw::indicators::FiniteKind;
     use crate::{IndicatorCodec, IndicatorKernel, resume::StepOutcome};
-    use volas_core::{Column, MemoryBudget};
+    use volas_core::Column;
 
-    let mut _workspace_budget = volas_core::MemoryBudget::with_cap(1 << 20);
-
-    let mut _workspace_scope = _workspace_budget.scope();
-
-    let mut workspace = _workspace_scope.sink("exact finite averages");
+    let workspace_budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 20, 1);
+    let mut workspace = workspace_budget.try_reserve(0, "exact finite averages").unwrap();
     let price = Column::f64(vec![1.0, 2.0, 4.0]);
     // Independent formulas for periods 2 and 3:
     // SMA is the uniform mean, WMA uses 1,2 or 1,2,3 and
@@ -66,7 +60,7 @@ fn small_finite_average_divisors_weights_and_checkpoint_values() {
             assert_eq!(average_factors(kind, period), factors[i]);
             let stage = MaStage::new(period, matype).unwrap();
             let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), Default::default()).unwrap();
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = volas_core::test_support::ar7_tracked_budget();
             let column = codec.column(&[&price], volas_core::PhysicalRow(0), &mut budget).unwrap();
             assert_eq!(column.get_f64(2), expected[i]);
             let mut state = codec.capture(&[&price], 0, 0..2, &mut workspace).unwrap();
@@ -91,12 +85,12 @@ fn stochastic_proof_counts_stage_participation_even_for_dense_bars() {
         rsi_period: None,
     };
     let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() };
-    let (handle, mut budget) = volas_core::test_support::capped_budget(1 << 20);
+    let mut budget = volas_core::test_support::ar7_capped_budget_with_quantum(1 << 20, 1);
     assert_eq!(
         kernel.earliest_exact_row(&[&high, &low, &high], 0..5, 4, options, &mut budget).unwrap(),
         usize::MAX,
     );
-    assert_eq!(handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 /// Raw continuation fixture with the caller's prior input tail staged beside

@@ -3,9 +3,10 @@
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 use volas_compute::window::{self, WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::materialization::AllocSink;
+use volas_core::budget::{MemoryBudget, MemoryReservation};
+use volas_core::test_support::{ar7_capped_budget_with_quantum, assert_ar7_cap_bounded};
 use volas_core::{
-    Column, MemoryBudget, NanPolicy, Reduction, ReductionOptions, Validity, VolasError,
+    Column, NanPolicy, Reduction, ReductionOptions, Validity, VolasError,
 };
 
 #[test]
@@ -62,28 +63,29 @@ fn observation_clock_i64_sum_min_max_with_trailing_na_preserves_exact_integers()
     let mut budget = MemoryBudget::tracked();
 
     let run_exact = |req: WindowRequest, col: &Column, label: &str| {
-        use volas_core::materialization::{AllocLayout, BufferLayout, ValidityLayout, VecLayout};
         let n = col.len();
         let valid_count = n - col.null_count();
         let compact = Column::i64(vec![0; valid_count]);
-        let phase1 = VecLayout::<usize>::new(valid_count).exact_bytes().unwrap()
-            + BufferLayout::<i64>::new(valid_count).exact_bytes().unwrap()
+        let phase1 = (valid_count * size_of::<usize>()) as u128
+            + (valid_count * size_of::<i64>()) as u128
             + req.planned_bytes(&compact, None);
-        let phase2 = VecLayout::<usize>::new(valid_count).exact_bytes().unwrap()
-            + BufferLayout::<f64>::new(valid_count).exact_bytes().unwrap()
-            + BufferLayout::<f64>::new(n).exact_bytes().unwrap()
-            + ValidityLayout::new(n).exact_bytes().unwrap();
+        let phase2 = (valid_count * size_of::<usize>()) as u128
+            + (valid_count * size_of::<f64>()) as u128
+            + (n * size_of::<f64>()) as u128
+            + (n.div_ceil(64) * size_of::<u64>()) as u128;
         let cap = u64::try_from(phase1.max(phase2)).unwrap();
-        let mut exact = MemoryBudget::with_cap(cap);
+        let mut exact = ar7_capped_budget_with_quantum(cap, 1);
         let exact_out = req
             .run_with_options(col, None, 0, obs, &mut exact)
             .unwrap_or_else(|e| panic!("planned cap ({cap}) must admit {label}: {e:?}"));
-        let (tight_h, mut tight) = volas_core::test_support::capped_budget(BufferLayout::<f64>::new(n).exact_bytes().unwrap() as u64 - 1);
+        assert_ar7_cap_bounded(&exact);
+        let mut tight = ar7_capped_budget_with_quantum((n * size_of::<f64>()) as u64 - 1, 1);
         assert!(
             matches!(req.run_with_options(col, None, 0, obs, &mut tight), Err(VolasError::Memory(_))),
             "below output floor must refuse {label}"
         );
-        assert_eq!(tight_h.committed(), 0);
+        assert_eq!(tight.report().reserved_bytes, 0);
+        assert!(tight.report().refusal_count >= 1);
         exact_out
     };
 
@@ -171,7 +173,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
 
     let sample = Column::f64(vec![1.0; 10]);
     let mut budget = MemoryBudget::tracked();
-    let (zero_h, mut zero) = volas_core::test_support::capped_budget(0);
+    let mut zero = ar7_capped_budget_with_quantum(0, 1);
 
     let centered = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
@@ -184,7 +186,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
         centered.run_with_options(&sample, None, 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
-    assert_eq!(zero_h.committed(), 0);
+    assert_eq!(zero.report().reserved_bytes, 0);
     assert!(centered
         .run_with_options(&sample, None, 0, pos, &mut budget)
         .is_ok());
@@ -200,7 +202,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
         count.run_with_options(&sample, None, 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
-    assert_eq!(zero_h.committed(), 0);
+    assert_eq!(zero.report().reserved_bytes, 0);
     assert!(count
         .run_with_options(&sample, None, 0, pos, &mut budget)
         .is_ok());
@@ -216,7 +218,7 @@ fn peak_bytes_for_extent_with_options_rejects_unsupported_observation_windows() 
         cov.run_with_options(&sample, Some(&sample), 0, obs, &mut zero),
         Err(VolasError::Value(_)),
     ));
-    assert_eq!(zero_h.committed(), 0);
+    assert_eq!(zero.report().reserved_bytes, 0);
     assert!(cov
         .run_with_options(&sample, Some(&sample), 0, pos, &mut budget)
         .is_ok());
@@ -307,10 +309,10 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
         options: ReductionOptions::default(),
     };
     let text = Column::str(vec!["a".into(), "b".into(), "c".into()]);
-    let (zero_h, mut zero) = volas_core::test_support::capped_budget(0);
+    let mut zero = ar7_capped_budget_with_quantum(0, 1);
     let err_col = first.run_with_options(&text, None, 0, obs, &mut zero).unwrap_err();
     assert!(matches!(err_col, VolasError::Value(_)), "expected Value, got {err_col:?}");
-    assert_eq!(zero_h.committed(), 0);
+    assert_eq!(zero.report().reserved_bytes, 0);
     // Numeric-requiring unsupported observation metric rejects DType before observation-clock check.
     let count = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(3)),
@@ -321,7 +323,7 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
     };
     let err_dtype = count.run_with_options(&text, None, 0, obs, &mut zero).unwrap_err();
     assert!(matches!(err_dtype, VolasError::DType(_)), "expected DType, got {err_dtype:?}");
-    assert_eq!(zero_h.committed(), 0);
+    assert_eq!(zero.report().reserved_bytes, 0);
     // Parameter validation precedes both operand shape and observation-clock checks.
     let bad_param = WindowRequest::Trailing {
         span: volas_compute::WindowSpan::Fixed(volas_compute::RowSpan(0)),
@@ -355,14 +357,15 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
     }
 }
 
-fn with_test_sink<R>(bytes: u128, f: impl FnOnce(&mut AllocSink<'_, '_>) -> R) -> R {
-    let mut budget = match u64::try_from(bytes) {
+fn with_test_res<R>(bytes: u128, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
+    let budget = match u64::try_from(bytes) {
         Ok(cap) => MemoryBudget::with_cap(cap),
         Err(_) => MemoryBudget::tracked(),
     };
-    let mut scope = budget.scope();
-    let mut sink = scope.sink("window precision and observation contracts");
-    f(&mut sink)
+    let mut res = budget
+        .try_reserve(0, "window precision and observation contracts")
+        .unwrap();
+    f(&mut res)
 }
 
 #[test]
@@ -413,7 +416,7 @@ fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_rin
     assert_eq!(max_batch.get_f64(4).to_bits(), 19.0_f64.to_bits());
 
     // Production ring WindowReduction (Min/Max) rejects unrepresentable I64 inputs (> 2^53).
-    with_test_sink(1 << 20, |ws| {
+    with_test_res(1 << 20, |ws| {
         for reduction in [Reduction::Min, Reduction::Max] {
             let codec = IndicatorCodec::new(
                 IndicatorKernel::WindowReduction {
@@ -460,7 +463,7 @@ fn ring_window_reduction_reports_true_origin_on_nan_raise() {
         raise,
     )
     .unwrap();
-    with_test_sink(1 << 20, |ws| {
+    with_test_res(1 << 20, |ws| {
         // Batch capture with non-zero origin reports true absolute row.
         let prefix = Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
         let cap = codec
@@ -547,9 +550,10 @@ fn period_above_2_53_and_positions_ring_tail_validation() {
 
     // Ring WindowReduction under Clock::Positions validates retained tail state words
     // and rejects corrupted tail rows or truncated/altered state.
-    let mut ws_budget = MemoryBudget::with_cap(1 << 20);
-    let mut ws_scope = ws_budget.scope();
-    let mut ws = ws_scope.sink("window precision and observation contracts");
+    let ws_budget = MemoryBudget::with_cap(1 << 20);
+    let mut ws = ws_budget
+        .try_reserve(0, "window precision and observation contracts")
+        .unwrap();
     let pos = IndicatorOptions {
         window_clock: Clock::Positions,
         ..IndicatorOptions::default()

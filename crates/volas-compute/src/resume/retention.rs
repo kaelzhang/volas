@@ -1,6 +1,7 @@
 //! Participation proofs shared by indicator execution and continuation.
 
-use volas_core::{Column, MemoryBudget, NanPolicy, PhysicalRow, Result, VolasError};
+use volas_core::budget::BudgetArg;
+use volas_core::{Column, NanPolicy, PhysicalRow, Result, VolasError};
 
 use super::{
     Body, Clock, IndicatorCodec, IndicatorInput, IndicatorKernel, IndicatorOptions, IndicatorState,
@@ -104,8 +105,9 @@ impl IndicatorCodec {
         input: IndicatorInput<'_>,
         row: PhysicalRow,
         state: Option<&IndicatorState>,
-        budget: &mut MemoryBudget,
+        budget: &mut impl BudgetArg,
     ) -> Result<HistoryNeed> {
+        let mut budget = budget.ar7_budget(); // M26 compat
         let origin = input.origin.0;
         let row = row.0;
         if input.columns.len() != self.kernel.inputs() {
@@ -220,7 +222,7 @@ impl IndicatorCodec {
             } else if !self.kernel.uses_observation_clock(self.options) {
                 (local_end >= lb).then(|| origin + lb)
             } else {
-                let rel = self.kernel.earliest_exact_row(input.columns, 0..local_end, lb, self.options, budget)?;
+                let rel = self.kernel.earliest_exact_row(input.columns, 0..local_end, lb, self.options, &mut budget)?;
                 (rel != usize::MAX).then(|| origin + rel)
             };
             let retain_from = if lb == 0 {
