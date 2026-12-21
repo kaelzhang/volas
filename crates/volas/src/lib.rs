@@ -7,17 +7,18 @@
 mod chinese_readme {}
 
 pub use volas_core::{
-    ArithOp, BinOp, Bitmap, BitmapView, BoolOp, BoolReduction, BudgetScope, Buffer, CastTarget,
-    CellKey, CellReplacement, CellWrite, ClipBound, CmpOp, Column, ColumnExport, ColumnView,
-    CombineOp, DType, DataFrame, DatetimeField, DatetimeName, DatetimePredicate, DuplicateKeep,
-    Element, FloatFacts, FloatNaNMode, Index, IndexKind, IntBound, Label, MembershipInput,
-    MembershipValue, MemoryBudget, MemoryFailure, NanPolicy, NumericSlice, Operand,
-    PeriodGranularity, PeriodRows, PhysicalRow, Placement, QuantileMethod, RangeLabels, RankMethod,
-    Reduction, ReductionOptions, Replacement, Result, RowGroups, Scalar, Series, SliceBound,
-    SliceMode, SortOptions, StagedCellWrites, StrBuffer, Tz, UnaryOp, Validity, VolasError,
-    ZoneRules,
+    ArithOp, BinOp, Bitmap, BitmapView, BoolOp, BoolReduction, Buffer, CastTarget, CellKey,
+    CellReplacement, CellWrite, ClipBound, CmpOp, Column, ColumnExport, ColumnView, CombineOp,
+    DType, DataFrame, DatetimeField, DatetimeName, DatetimePredicate, DuplicateKeep, Element,
+    FloatFacts, FloatNaNMode, Index, IndexKind, IntBound, Label, MembershipInput, MembershipValue,
+    MemoryFailure, MemoryRefusalOrigin, NanPolicy, NumericSlice, Operand, PeriodGranularity,
+    PeriodRows, PhysicalRow, Placement, QuantileMethod, RangeLabels, RankMethod, Reduction,
+    ReductionOptions, Replacement, Result, RowGroups, Scalar, Series, SliceBound, SliceMode,
+    SortOptions, StagedCellWrites, StrBuffer, Tz, UnaryOp, Validity, VolasError, ZoneRules,
 };
-pub use volas_core::materialization::{BudgetLedgerHandle, MemoryReport, ServingLeases};
+pub use volas_core::budget::{
+    HeldString, MemoryBudget, MemoryHold, MemoryReport, MemoryReservation,
+};
 pub use volas_compute::{Clock, IndicatorOptions};
 pub use volas_core::datetime::{Civil, EpochUnit, Rounding};
 pub use volas_core::index::{RowStride, SharedIndex};
@@ -25,9 +26,10 @@ pub use volas_core::missing::{CellFact, InputFact};
 pub use volas_core::tz::TzCursor;
 pub use volas_directive::LiveFrame;
 pub use volas_io::{
-    frame_to_csv_string, read_csv, read_csv_path_in, read_csv_reader_in, write_csv, write_csv_in,
-    write_csv_path, write_csv_path_in, CsvIndexOptions, CsvIndexSelector, CsvReadSelection,
-    DateParse, FloatFormat, IoError, ReadCsvOptions, WriteCsvOptions,
+    frame_to_csv_string, frame_to_csv_string_funded, read_csv, read_csv_path_in,
+    read_csv_reader_in, write_csv, write_csv_in, write_csv_path, write_csv_path_in,
+    CsvIndexOptions, CsvIndexSelector, CsvReadSelection, DateParse, FloatFormat, IoError,
+    ReadCsvOptions, WriteCsvOptions,
 };
 pub use volas_time::TimeFrame;
 

@@ -2,11 +2,12 @@ mod support;
 
 use std::mem::size_of;
 
-use support::{capped_budget, tracked_budget};
+use support::{ar7_capped_budget, ar7_capped_budget_with_quantum, ar7_tracked_budget};
 use volas::directive::{execute, parse, ServiceError};
 use volas::time::{cumulate, AggSpec, Cumulator};
 use volas::{
-    Column, DataFrame, Index, IndexKind, IndicatorOptions, NanPolicy, TimeFrame, Tz, VolasError,
+    frame_to_csv_string_funded, Column, DataFrame, HeldString, Index, IndexKind, IndicatorOptions,
+    NanPolicy, TimeFrame, Tz, VolasError, WriteCsvOptions,
 };
 
 fn utc_index(labels: Vec<i64>) -> Index {
@@ -48,32 +49,34 @@ fn batch_and_budgeted_cumulation_produce_utc_five_minute_ohlcv() {
     let batch = cumulate(&fine, TimeFrame::Min5, &spec).unwrap();
     assert_utc_five_minute_bars(&batch);
 
-    let (budget_handle, mut budget) = capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget_with_quantum(1 << 20, 4096);
     let live = Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, spec, &mut budget).unwrap();
     // The open bucket alone holds two rows of five f64 values each.
-    let retained = budget_handle.committed();
-    assert!(retained >= 2 * 5 * size_of::<f64>() as u128);
+    let retained = budget.report().reserved_bytes;
+    assert!(u128::from(retained) >= 2 * 5 * size_of::<f64>() as u128);
 
-    let (tight_handle, mut tight) = capped_budget(1);
+    let mut tight = ar7_capped_budget(1);
     assert!(matches!(live.frame(&mut tight), Err(VolasError::Memory(_))));
-    assert_eq!((budget_handle.committed(), tight_handle.committed()), (retained, 0));
+    assert_eq!((budget.report().reserved_bytes, tight.report().reserved_bytes), (retained, 0));
+    assert!(tight.report().refusal_count >= 1);
 
     let streamed = live.into_frame(&mut budget).unwrap();
     assert_utc_five_minute_bars(&streamed);
-    assert!(budget_handle.committed() > 0);
+    assert!(budget.report().reserved_bytes > 0);
     drop(streamed);
-    assert_eq!(budget_handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn cumulation_reports_memory_refusal_and_integer_overflow_separately() {
     let fine = utc_minute_bars();
-    let (tight_handle, mut tight) = capped_budget(1);
+    let mut tight = ar7_capped_budget(1);
     assert!(matches!(
         Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, AggSpec::ohlcv(), &mut tight),
         Err(volas::time::TimeError::Core(VolasError::Memory(_)))
     ));
-    assert_eq!(tight_handle.committed(), 0);
+    assert_eq!(tight.report().reserved_bytes, 0);
+    assert!(tight.report().refusal_count >= 1);
 
     // The first bucket closes with a mathematical volume of i64::MAX + 1.
     let overflowing = DataFrame::new(
@@ -81,12 +84,12 @@ fn cumulation_reports_memory_refusal_and_integer_overflow_separately() {
         vec![Column::i64(vec![i64::MAX, 1, 0])],
         Some(utc_index(vec![0, 60_000_000_000, 300_000_000_000])),
     ).unwrap();
-    let (budget_handle, mut budget) = capped_budget(1 << 20);
+    let mut budget = ar7_capped_budget_with_quantum(1 << 20, 4096);
     assert!(matches!(
         Cumulator::from_frame_in_budget(&overflowing, TimeFrame::Min5, AggSpec::ohlcv(), &mut budget),
         Err(volas::time::TimeError::Core(VolasError::Overflow(_)))
     ));
-    assert_eq!(budget_handle.committed(), 0);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -125,7 +128,7 @@ fn directive_execute_reports_missing_operand_dtype_precision_and_nan_errors() {
 
 #[test]
 fn empty_cumulation_seeds_the_first_published_coarse_row() {
-    let (budget_handle, mut budget) = tracked_budget();
+    let mut budget = ar7_tracked_budget();
     for rollover in [false, true] {
         let empty = DataFrame::new(
             vec!["x".into()], vec![Column::i64(vec![])], Some(utc_index(vec![])),
@@ -153,13 +156,31 @@ fn empty_cumulation_seeds_the_first_published_coarse_row() {
         assert_eq!(labels.as_slice(), &[0]);
         assert!(row.columns()[0].is_valid(0));
         assert_eq!(row.columns()[0].as_i64().unwrap(), [42]);
-        assert!(budget_handle.committed() > 0);
+        assert!(budget.report().reserved_bytes > 0);
         drop(closed);
         drop(forming);
-        assert!(budget_handle.committed() > 0);
+        assert!(budget.report().reserved_bytes > 0);
         drop(row);
         drop(empty);
         drop(fine);
-        assert_eq!(budget_handle.committed(), 0);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
+}
+
+#[test]
+fn held_csv_string_stays_charged_across_competing_reservation_and_refunds_on_drop() {
+    let frame = utc_minute_bars();
+    let budget = ar7_capped_budget_with_quantum(1 << 16, 64);
+    let csv: HeldString =
+        frame_to_csv_string_funded(&frame, &WriteCsvOptions::default(), &budget).unwrap();
+    assert!(csv.as_str().contains("open,high,low,close,volume"));
+    let csv_reserved = budget.report().reserved_bytes;
+    assert!(csv_reserved >= csv.len() as u64);
+
+    let competing = budget.try_reserve(1024, "competing reservation").unwrap();
+    assert!(budget.report().reserved_bytes >= csv_reserved + 1024);
+    drop(competing);
+    assert_eq!(budget.report().reserved_bytes, csv_reserved);
+    drop(csv);
+    assert_eq!(budget.report().reserved_bytes, 0);
 }

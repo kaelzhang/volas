@@ -154,12 +154,12 @@ can produce through row selection. Inspect it via `RangeLabels::parts` and use
 ```rust
 use volas::{Column, Index, IndexKind, MemoryBudget, Series, SharedIndex, Tz};
 
-let mut budget = MemoryBudget::tracked();
+let budget = MemoryBudget::tracked();
 let index = Index::new(Some("time".into()), IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap();
 let series = Series::new(Some("close".into()), Column::f64(vec![10.0, 11.0]), SharedIndex::try_new(index).unwrap()).unwrap();
 assert_eq!(series.name(), Some("close"));
 assert_eq!(series.data().len(), series.index().len());
-assert!(series.index().take_in_budget(&[1, 0], &mut budget).is_err());
+assert!(series.index().take_funded(&[1, 0], &budget).is_err());
 assert!(Index::new(None, IndexKind::Int64(vec![1, 1].into())).is_err());
 ```
 
@@ -411,52 +411,48 @@ functions, `volas::LiveFrame`, `volas::time::FormingBar`, and
 `volas::time::Cumulator` streaming methods) check covered allocations against
 a ceiling and return `VolasError::Memory` before exceeding it.
 
-- `MemoryBudget::tracked()` — host-bounded budget with live accounting (inspect
-  committed and peak bytes through its `BudgetLedgerHandle`).
-- `MemoryBudget::with_cap(max_bytes: u64)` — caps allocations at
-  `min(max_bytes, host_memory)` (never exceeding host physical memory).
-- `BudgetLedgerHandle` — `MemoryBudget` is not `Clone`; construct or share a
-  ledger across threads or concurrent transactions via
-  `BudgetLedgerHandle::with_cap(max_bytes)`, `BudgetLedgerHandle::tracked()`,
-  or `budget.ledger()`, then call `handle.open_budget()`.
-- `handle.limit()`, `handle.committed()`, `handle.report()`, and
-  `handle.reset_peak()` — inspect the effective ceiling, currently committed
-  bytes, peak/refusal `MemoryReport`, and reset the recorded peak on a
-  `BudgetLedgerHandle`.
+- `MemoryBudget::tracked()` — host-bounded shared ledger with live quantized
+  accounting (clone to share the same ledger across threads or operations).
+- `MemoryBudget::with_cap(max_bytes: u64)` — caps reservations at
+  `min(max_bytes, host_memory)` (never exceeding host physical memory); use
+  `MemoryBudget::with_cap_and_quantum(max_bytes, quantum)` to choose a custom
+  quantization granularity.
+- `budget.limit()`, `budget.quantum()`, `budget.report()`, and
+  `budget.reset_peak()` — inspect the effective ceiling, immutable quantum,
+  reserved/peak/refusal `MemoryReport`, and reset the recorded peak.
 
 In streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), resident bytes
 are the allocated capacity of data and state buffers, including spare capacity
-in column, index, and continuation buffers. `handle.committed()` tracks that
-capacity for objects attached to the ledger. Each live object, including derived
-objects from `try_clone`, `slice_rows`, `bounded`, and `Cumulator::into_parts`,
-holds its own reservation. Shared copy-on-write buffers are charged
-conservatively at full capacity per holder. When head compaction or period
-rollover releases capacity, the released bytes reduce `handle.committed()` and
-become available again under the cap. Dropping an object refunds its
-reservation.
+in column, index, and continuation buffers. `budget.report().reserved_bytes`
+tracks quantized reservations attached to the ledger. Each live object,
+including derived objects from `try_clone`, `slice_rows`, `bounded`, and
+`Cumulator::into_parts`, holds its own reservation or serving lease. When head
+compaction or period rollover releases capacity, the released bytes reduce
+`reserved_bytes` and become available again under the cap. Dropping an object
+refunds its reservation or lease.
 
-Fixed per-object metadata, such as directive syntax trees, name tables, and
-cached column descriptors, falls outside the reservation. Total heap use can
-exceed the budget ceiling because it also includes those allocations.
+Fixed per-object metadata, such as directive syntax trees, reservation control
+blocks, and cached column descriptors, falls outside the reservation. Total
+heap use can exceed the budget ceiling because it also includes those
+allocations.
 
 Returned snapshots (`Cumulator::frame`, `Cumulator::last`, `Cumulator::into_frame`,
 and emitted `FormingBar` rows) retain their charge on the supplied budget until
 the last view of their storage drops. Shared backing capacity counts once per
 ledger. Reservations are admitted before publishing state changes, so a failed
 operation — including `LiveFrame::refresh_cached(None, budget)` — leaves both
-the live object and `handle.committed()` unchanged.
+the live object and `budget.report().reserved_bytes` unchanged.
 
 ```rust
-use volas::BudgetLedgerHandle;
+use volas::MemoryBudget;
 
-let handle = BudgetLedgerHandle::with_cap(64 * 1024 * 1024);
-let _budget = handle.open_budget();
-assert!(handle.limit() <= 64 * 1024 * 1024);
-assert_eq!(handle.committed(), 0);
-let report = handle.report();
-assert_eq!(report.limit_bytes, handle.limit());
-assert_eq!(report.committed_bytes, 0);
-assert_eq!(report.peak_committed_bytes, 0);
+let budget = MemoryBudget::with_cap(64 * 1024 * 1024);
+let _shared = budget.clone();
+assert!(budget.limit() <= 64 * 1024 * 1024);
+let report = budget.report();
+assert_eq!(report.limit_bytes, u128::from(budget.limit()));
+assert_eq!(report.reserved_bytes, 0);
+assert_eq!(report.peak_reserved_bytes, 0);
 assert_eq!(report.refusal_count, 0);
 ```
 
@@ -543,7 +539,7 @@ let fine = DataFrame::new(
 
 let spec = AggSpec::ohlcv();
 let batch = cumulate(&fine, TimeFrame::Min5, &spec).unwrap();
-let mut budget = MemoryBudget::with_cap(1 << 20);
+let mut budget = MemoryBudget::with_cap(4 << 20);
 let live = Cumulator::from_frame_in_budget(&fine, TimeFrame::Min5, spec, &mut budget).unwrap();
 let streamed = live.into_frame(&mut budget).unwrap();
 
@@ -661,7 +657,8 @@ assert!(matches!(parse("ma:)"), Err(DirectiveError::Parse(_))));
 
 - top level — the data model (`DataFrame`, `Series`, `Column`, `Index`,
   `RangeLabels`, `DType`, `Element`, `Scalar`, `Tz`, `ZoneRules`, `Validity`,
-  `RowGroups`, `CombineOp`, `MemoryBudget`, `BudgetLedgerHandle`,
+  `RowGroups`, `CombineOp`, `MemoryBudget`, `MemoryReservation`, `MemoryHold`,
+  `MemoryReport`, `MemoryFailure`, `MemoryRefusalOrigin`, `HeldString`,
   `MemoryReport`, `IndicatorOptions`, `Clock`,
   `NanPolicy`, `ReductionOptions`, `LiveFrame`, `Result`, `VolasError`,
   `IoFailure`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
