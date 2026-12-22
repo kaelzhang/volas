@@ -60,8 +60,11 @@ pub(crate) fn boll_band_admitted(
     line: BollLine,
     res: &mut volas_core::budget::MemoryReservation,
 ) -> volas_core::Result<Vec<f64>> {
-    kernels::rolling_dispersion_projected(
-        close, period, res,
+    kernels::rolling_dispersion_try_projected(
+        close,
+        period,
+        res,
+        |mean, std| (!boll_needs_wide(mean, std, times, line)).then(|| boll_project(mean, std, times, line)),
         |mean, std, flat, sample| project_bollinger(mean, std, times, line, flat, sample),
     )
 }

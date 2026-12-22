@@ -833,7 +833,7 @@ impl IndicatorKernel {
 
     pub(super) fn sizes(&self) -> Result<(usize, u128)> {
         if self.smoothing().is_some() {
-            return Ok((smoothing::WORDS, 0));
+            return Ok((smoothing::WORDS, StageSpec::smooth_live_bytes()));
         }
         let (words, bytes) = self.prefix_body_sizes(usize::MAX)?;
         let words = words.checked_add(HEADER).ok_or_else(capacity_error)?;

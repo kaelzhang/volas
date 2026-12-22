@@ -21,7 +21,6 @@ pub use batch::{CapturePlan, CaptureRequest, IndicatorCapture, IndicatorInput};
 pub use retention::HistoryNeed;
 
 pub use crate::missing::{input_error_at_row, observation_end};
-pub use crate::pass::{KernelPass, KernelPoints};
 pub use crate::raw::indicators::{FiniteKind, MaKind, RecursiveKind};
 use crate::raw::indicators::{BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, HilbertLine, KdjLine, MaStage,
     RecursivePpo, VolatilityCodec,
@@ -301,8 +300,8 @@ enum Body {
 
 #[allow(clippy::large_enum_variant, reason = "retain inline storage without an additional heap allocation")]
 enum StageState {
-    Smooth(Box<[Stage; 6]>),
-    Mama(Box<HilbertActivity>),
+    Smooth(stage::HeldBox<[Stage; 6]>),
+    Mama(stage::HeldBox<HilbertActivity>),
     Initialized(Stage),
     Streak(Streak),
     GainLoss(GainLossActivity),
@@ -389,7 +388,7 @@ impl IndicatorCodec {
         if let Some(codec) = self.kernel.smoothing() {
             let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
             let (cursor, stage) = smoothing::read(spec, codec, self.options, reader)?;
-            return Ok(self.assemble(cursor, Body::Stage(Box::new(StageState::Smooth(Box::new([stage; 6]))))));
+            return Ok(self.assemble(cursor, Body::Stage(Box::new(StageState::smooth([stage; 6], res)?))));
         }
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
             if mavp::covered::Covered::is_record(reader) {

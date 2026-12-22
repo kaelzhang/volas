@@ -398,7 +398,6 @@ pub(super) fn execute_dense_reduction(
     metric: WindowMetric,
     source: &Column,
     right: &Column,
-    forward: usize,
     window: usize,
     minimum: usize,
     res: &mut MemoryReservation,
@@ -409,74 +408,34 @@ pub(super) fn execute_dense_reduction(
     if n == 0 {
         return Ok(Column::f64(Vec::new()));
     }
-    let padded = n + forward;
     let minimum = metric.mathematical_minimum().max(minimum);
-    if forward == 0 {
-        let mut out = try_alloc_exact_vec::<f64>(n, res, role)?;
-        out.resize(n, 0.0);
-        {
-            let x = dense_input_funded(source, 0, res, role)?;
-            let y = (!std::ptr::eq(source, right))
-                .then(|| dense_input_funded(right, 0, res, role))
-                .transpose()?;
-            let right_values: &[f64] = y.as_deref().unwrap_or(&x);
-            metric.execute_funded(
-                &x,
-                right_values,
-                n,
-                window,
-                minimum,
-                out.as_mut_slice(),
-                res,
-                shared_spill,
-                true,
-            )?;
-            if let Some(y) = y {
-                y.drop_in(res);
-            }
-            x.drop_in(res);
+    let mut out = try_alloc_exact_vec::<f64>(n, res, role)?;
+    out.resize(n, 0.0);
+    {
+        let x = dense_input_funded(source, res, role)?;
+        let y = (!std::ptr::eq(source, right))
+            .then(|| dense_input_funded(right, res, role))
+            .transpose()?;
+        let right_values: &[f64] = y.as_deref().unwrap_or(&x);
+        metric.execute_funded(
+            &x,
+            right_values,
+            n,
+            window,
+            minimum,
+            out.as_mut_slice(),
+            res,
+            shared_spill,
+            true,
+        )?;
+        if let Some(y) = y {
+            y.drop_in(res);
         }
-        let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
-        let validity = missing_prefix_validity_inline(n, missing);
-        f64_column_from_vec(out, validity, res, role)
-    } else {
-        let mut padded_out = try_alloc_exact_vec::<f64>(padded, res, role)?;
-        padded_out.resize(padded, 0.0);
-        {
-            let x = dense_input_funded(source, forward, res, role)?;
-            let y = (!std::ptr::eq(source, right))
-                .then(|| dense_input_funded(right, forward, res, role))
-                .transpose()?;
-            let right_values: &[f64] = y.as_deref().unwrap_or(&x);
-            metric.execute_funded(
-                &x,
-                right_values,
-                n,
-                window,
-                minimum,
-                padded_out.as_mut_slice(),
-                res,
-                shared_spill,
-                false,
-            )?;
-            if let Some(y) = y {
-                y.drop_in(res);
-            }
-            x.drop_in(res);
-        }
-        let validity = {
-            let mut valid = FundedValidityBuilder::new(n, res);
-            for row in 0..n {
-                let end = row + forward + 1;
-                valid.push(end.min(n) - end.saturating_sub(window) >= minimum)?;
-            }
-            valid.finish()?
-        };
-        let mut values = try_alloc_exact_vec::<f64>(n, res, role)?;
-        values.extend_from_slice(&padded_out[forward..forward + n]);
-        drop_vec(padded_out, res);
-        f64_column_from_vec(values, validity, res, role)
+        x.drop_in(res);
     }
+    let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
+    let validity = missing_prefix_validity_inline(n, missing);
+    f64_column_from_vec(out, validity, res, role)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,25 +518,17 @@ pub(super) fn reduction_needs_spill(reduction: Reduction) -> bool {
 
 fn dense_input_funded<'a>(
     source: &'a Column,
-    forward: usize,
     res: &mut MemoryReservation,
     role: &'static str,
 ) -> Result<ContiguousSlice<'a>> {
-    if forward == 0 {
-        if let Some(data) = source.as_f64() {
-            return Ok(ContiguousSlice::Borrowed(data));
-        }
-    }
-    let rows = source.len() + forward;
-    let mut values = try_alloc_exact_vec::<f64>(rows, res, role)?;
     if let Some(data) = source.as_f64() {
-        values.extend_from_slice(data);
-    } else {
-        for row in 0..source.len() {
-            values.push(source.get_f64(row));
-        }
+        return Ok(ContiguousSlice::Borrowed(data));
     }
-    values.resize(rows, f64::NAN);
+    let rows = source.len();
+    let mut values = try_alloc_exact_vec::<f64>(rows, res, role)?;
+    for row in 0..rows {
+        values.push(source.get_f64(row));
+    }
     Ok(ContiguousSlice::Owned(values))
 }
 
@@ -639,13 +590,52 @@ impl WindowMetric {
                     .map_err(|_| res.spill_refusal_error("window expansion scratch"))
             }
             Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
-                let spill = ensure_spill(res, shared_spill)?;
+                let is_mode = matches!(self, Self::Mode);
+                if order::uses_small_sorted(rows, window, is_mode) {
+                    return match self {
+                        Self::Median => order::small_sorted_slide_into(
+                            x,
+                            window,
+                            minimum,
+                            |sorted, _| order::sorted_median(sorted),
+                            out,
+                            res,
+                        ),
+                        Self::Quantile { q, interpolation } => order::small_sorted_slide_into(
+                            x,
+                            window,
+                            minimum,
+                            |sorted, _| {
+                                interpolation.project_sorted(sorted.len(), q, |rank| sorted[rank])
+                            },
+                            out,
+                            res,
+                        ),
+                        Self::Rank { method, ascending, pct } => order::small_sorted_slide_into(
+                            x,
+                            window,
+                            1,
+                            |sorted, i| {
+                                super::super::rank_value_sorted(
+                                    sorted,
+                                    x[i.min(labels.saturating_sub(1))],
+                                    method,
+                                    ascending,
+                                    pct,
+                                )
+                            },
+                            out,
+                            res,
+                        ),
+                        _ => unreachable!("uses_small_sorted excludes Mode"),
+                    };
+                }
                 let mut storage = order::Order::try_new(
                     rows,
                     window,
-                    matches!(self, Self::Mode),
+                    is_mode,
                     res,
-                    spill,
+                    &crate::buf::INLINE_SPILL,
                 )?;
                 match self {
                     Self::Median => order::slide_into(

@@ -1,8 +1,6 @@
 //! Round-1 correctness regression tests for `volas-compute` (`P2-C1`, `P2-I1`, `P2-I5`).
 
-use volas_compute::resume::{
-    CaptureRequest, IndicatorCodec, IndicatorInput, IndicatorKernel, KernelPoints,
-};
+use volas_compute::resume::{CaptureRequest, IndicatorCodec, IndicatorInput, IndicatorKernel};
 use volas_compute::window::{WindowMetric, WindowPlan, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions, ObsCount, RowSpan, WindowSpan};
 use volas_core::budget::MemoryBudget;
@@ -205,39 +203,8 @@ fn p2_i1_window_plan_execute_on_validates_operands() {
 }
 
 #[test]
-fn p2_i5_capture_and_kernel_points_error_refunds_reservation() {
-    // Sub-case 1: KernelPoints::try_with_in partial allocation failure must refund `res`.
-    {
-        let budget = MemoryBudget::with_cap_and_quantum(128, 1);
-        let mut res = budget.try_reserve(0, "p2_i5 kernel points").unwrap();
-        assert!(
-            KernelPoints::try_with_in(2, 1000, &mut res).is_err(),
-            "expected budget refusal for 1000-word KernelPoints under 128B cap"
-        );
-        assert_eq!(
-            res.logical_bytes(),
-            0,
-            "KernelPoints::try_with_in leaked logical bytes on error"
-        );
-        assert_eq!(
-            budget.report().reserved_bytes,
-            0,
-            "KernelPoints::try_with_in leaked reserved bytes on error"
-        );
-    }
-
-    // Sub-case 1b: small KernelPoints must fit inside a single 64 KiB quantum cap.
-    {
-        let budget = MemoryBudget::with_cap(65_536);
-        let mut res = budget.try_reserve(0, "p2_i5 single quantum").unwrap();
-        let points = KernelPoints::try_with_in(10, 100, &mut res)
-            .expect("1 KiB KernelPoints must fit in single 64 KiB quantum cap");
-        assert_eq!(budget.report().reserved_bytes, 65_536);
-        drop((points, res));
-        assert_eq!(budget.report().reserved_bytes, 0);
-    }
-
-    // Sub-case 2: TtmSqueeze capture failure under NanPolicy::Raise must refund `res`.
+fn p2_i5_capture_error_refunds_reservation() {
+    // TtmSqueeze capture failure under NanPolicy::Raise must refund `res`.
     {
         let valid = Validity::from_valid_iter(4, [false, true, true, true]).unwrap();
         let high = Column::f64_with(vec![0.0, 1.0, f64::INFINITY, 2.0], valid.clone()).unwrap();

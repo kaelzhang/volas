@@ -2,13 +2,14 @@
 
 use std::ops::Range;
 
+mod capture;
+
 use super::directional::DirectionalStage;
 use super::ring::Rolling;
 use super::{
     activity::RowInput, invalid_state, mavp,
-    pipeline::{Pipeline, PipelineSpec, Projection},
-    Activity, Body, IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState,
-    StageSpecs,
+    pipeline::{PipelineSpec, Projection},
+    Activity, IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState, StageSpecs,
 };
 use crate::buf::{
     alloc_filled, bool_column_from_vec, contiguous_input, dense_batch_output,
@@ -16,10 +17,12 @@ use crate::buf::{
     stage_contiguous_slice, try_dense_batch_output, HeldVec, LazyValidity,
 };
 use crate::missing::{validate_inputs_at, KernelClock};
-use crate::raw::indicators::MaStage;
+use crate::raw::indicators::{DirectionalLine, MaStage};
+use crate::Clock;
 use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
 use volas_core::{Column, DType, NanPolicy, PhysicalRow, Reduction, Result, VolasError};
-use crate::Clock;
+use volas_numeric::moments::{Dispersion, SlidingDispersion};
+use volas_numeric::wide::Wide;
 
 /// Bound column operands anchored at an absolute `origin` row.
 #[derive(Clone, Copy)]
@@ -52,125 +55,6 @@ pub struct CapturePlan<'a> {
 impl CapturePlan<'_> {
     pub fn capture(self, res: &mut MemoryReservation) -> Result<IndicatorCapture> {
         self.capture_in(res)
-    }
-
-    fn capture_in(self, res: &mut MemoryReservation) -> Result<IndicatorCapture> {
-        let role = "indicator column bytes";
-        let request = self.request;
-        let origin = request.input.origin.0;
-        let row_start = request.rows.start.0;
-        let row_end = request.rows.end.0;
-        let out_len = row_end - row_start;
-        let local_start = row_start - origin;
-        let local_end = row_end - origin;
-        let local_rows = local_start..local_end;
-        let mut marks_out = HeldVec::try_alloc(request.marks.len(), res, "indicator capture marks")?;
-
-        if let IndicatorKernel::TtmSqueeze { period, bb_mult, kc_mult, on } = self.codec.kernel {
-            return self.codec.capture_ttm_squeeze(
-                request, period, bb_mult, kc_mult, on, marks_out, res,
-            );
-        }
-
-        if matches!(self.codec.kernel, IndicatorKernel::Mavp { .. })
-            && request.initial.is_none_or(|s| matches!(s.body, Body::MavpCovered(_)))
-        {
-            return self.codec.capture_mavp_covered(request, marks_out, res);
-        }
-
-        let out_dtype = self.codec.output_dtype();
-        let mut f64_values = if out_dtype == DType::F64 {
-            try_alloc_exact_vec::<f64>(out_len, res, role)?
-        } else {
-            Vec::new()
-        };
-        let mut bool_values = if out_dtype == DType::Bool {
-            match try_alloc_exact_vec::<bool>(out_len, res, role) {
-                Ok(v) => v,
-                Err(err) => {
-                    drop_vec(f64_values, res);
-                    return Err(err);
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        let mut validity = LazyValidity::new(out_len);
-
-        let step_result = (|| -> Result<IndicatorState> {
-            let scalar_tail = PipelineSpec::of(&self.codec.kernel).filter(|spec| spec.can_finish_from_scalar_tail());
-            let fresh_mavp_warmup = request.initial.is_some_and(|initial| {
-                matches!(&initial.body, Body::MavpWarmup(w) if w.is_empty())
-                    && initial.cursor == IndicatorCursor::new(row_start)
-            });
-            let mut state = if let Some(initial) = request.initial.filter(|_| !fresh_mavp_warmup) {
-                CaptureState::Owned(initial.fork_in(res)?)
-            } else if let Some(dense) = self.codec.dense_mavp(
-                request.input.columns, origin, local_rows.clone(), res,
-            )? {
-                CaptureState::DenseMavp(dense)
-            } else if let Some(initial) = request.initial {
-                CaptureState::Owned(initial.fork_in(res)?)
-            } else if let Some(spec) = scalar_tail {
-                let pipeline = Pipeline::start_scalar_capture(spec, out_len, res)?;
-                CaptureState::Owned(self.codec.assemble(
-                    IndicatorCursor::new(row_start),
-                    Body::Pipeline(Box::new(pipeline)),
-                ))
-            } else {
-                CaptureState::Owned(self.codec.start_prefix(row_start, out_len, res)?)
-            };
-
-            let mut marks_iter = request.marks.iter().map(|m| m.0).peekable();
-            let mut observers: [_; 8] = std::array::from_fn(|slot| {
-                request.input.columns.get(slot).and_then(|column| column.capture_nan_fact(local_rows.clone()))
-            });
-
-            for local_row in local_rows {
-                let value = state.step(request.input.columns, origin, local_row, res)?;
-                for observe in observers.iter_mut().flatten() {
-                    observe(local_row);
-                }
-                if out_dtype == DType::Bool {
-                    bool_values.push(value.is_some_and(super::decode_bool_word));
-                } else {
-                    f64_values.push(value.unwrap_or_default());
-                }
-                validity.push(value.is_some(), res)?;
-                let abs_end = origin + local_row + 1;
-                if marks_iter.next_if_eq(&abs_end).is_some() {
-                    let mark_state = state.fork_owned(&self.codec, res)?;
-                    marks_out.try_push((abs_end, mark_state), res, "indicator capture marks")?;
-                }
-            }
-
-            state.into_owned(&self.codec, res)
-        })();
-        let end = match step_result {
-            Ok(end) => end,
-            Err(err) => {
-                drop_vec(f64_values, res);
-                drop_vec(bool_values, res);
-                let _ = validity.finish(res);
-                return Err(err);
-            }
-        };
-        let validity = match validity.finish(res) {
-            Ok(v) => v,
-            Err(err) => {
-                drop_vec(f64_values, res);
-                drop_vec(bool_values, res);
-                return Err(err);
-            }
-        };
-        let values = if out_dtype == DType::Bool {
-            drop_vec(f64_values, res);
-            bool_column_from_vec(bool_values, validity, res, role)?
-        } else {
-            drop_vec(bool_values, res);
-            f64_column_from_vec(f64_values, validity, res, role)?
-        };
-        Ok(IndicatorCapture { values, end, marks: marks_out })
     }
 }
 
@@ -211,93 +95,42 @@ impl IndicatorCodec {
         Ok(CapturePlan { codec: self.clone(), request })
     }
 
-    fn capture_mavp_covered(
-        &self,
-        request: CaptureRequest<'_>,
-        mut marks_out: HeldVec<(usize, IndicatorState)>,
+    /// Output column dtype produced by this codec.
+    pub fn output_dtype(&self) -> volas_core::DType {
+        self.kernel.output_dtype()
+    }
+
+    /// Whether periodic checkpoints wait until the kernel's first seeded output.
+    pub fn periodic_marks_wait_for_seed(&self) -> bool {
+        matches!(self.kernel, IndicatorKernel::MovingAverage(stage) if stage.kind().is_ema())
+    }
+
+    pub fn capture(&self, inputs: &[&Column], origin: usize, rows: Range<usize>,
+        res: &mut MemoryReservation) -> Result<IndicatorState> {
+        self.validate_inputs(inputs, origin, &rows)?;
+        if let Some(mut dense) = self.dense_mavp(inputs, origin, rows.clone(), res)? {
+            for _ in rows { dense.step(); }
+            let cursor = dense.cursor();
+            return Ok(self.assemble(cursor, dense.into_bank(res)?));
+        }
+        let mut state = self.start_prefix(origin + rows.start, rows.len(), res)?;
+        for row in rows {
+            state.step_columns(inputs, origin, row, res)?;
+        }
+        Ok(state)
+    }
+
+    fn dense_mavp<'a>(&self, inputs: &[&'a Column], origin: usize, rows: Range<usize>,
         res: &mut MemoryReservation,
-    ) -> Result<IndicatorCapture> {
-        let role = "indicator column bytes";
-        let origin = request.input.origin.0;
-        let row_start = request.rows.start.0;
-        let row_end = request.rows.end.0;
-        let out_len = row_end - row_start;
-        let input_end = origin + request.input.columns[0].len();
-        let local_start = row_start - origin;
-        let local_end = row_end - origin;
-        let keep_from = match request.initial {
-            Some(initial) if initial.is_mavp_packed() => input_end,
-            _ => origin,
-        };
-        let source = mavp::covered::MavpSource::new(
-            request.input.columns[0],
-            request.input.columns[1],
-            origin..input_end,
-            keep_from,
-        )?;
-        let specs = self.kernel.stage_specs().expect("MAVP stages");
-        let mut state = match request.initial {
-            Some(initial) => initial.fork_in(res)?,
-            None => self.assemble(
-                IndicatorCursor::new(row_start),
-                Body::MavpCovered(mavp::covered::Covered::new(row_start)),
-            ),
-        };
-        if out_len == 0 {
-            let values = f64_column_from_vec(
-                Vec::new(),
-                volas_core::Validity::dense(),
-                res,
-                role,
-            )?;
-            return Ok(IndicatorCapture { values, end: state, marks: marks_out });
+    ) -> Result<Option<mavp::DenseEma<'a>>> {
+        if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
+            return mavp::DenseEma::new(specs, inputs, origin, rows, res);
         }
-        let mut f64_values = try_alloc_exact_vec::<f64>(out_len, res, role)?;
-        let mut validity = LazyValidity::new(out_len);
-        let loop_result = (|| -> Result<()> {
-            let mut marks_iter = request.marks.iter().map(|m| m.0).peekable();
-            let mut observers: [_; 2] = std::array::from_fn(|slot| {
-                request.input.columns[slot].capture_nan_fact(local_start..local_end)
-            });
-            for row in row_start..row_end {
-                let local_row = row - origin;
-                let Body::MavpCovered(activity) = &mut state.body else {
-                    return Err(invalid_state());
-                };
-                let (next_cursor, value) =
-                    activity.advance(specs, state.cursor, &source, self.options, res)?;
-                state.cursor = next_cursor;
-                for observe in observers.iter_mut().flatten() {
-                    observe(local_row);
-                }
-                f64_values.push(value.unwrap_or_default());
-                validity.push(value.is_some(), res)?;
-                let abs_end = row + 1;
-                if marks_iter.next_if_eq(&abs_end).is_some() {
-                    let forked = state.fork_in(res)?;
-                    marks_out.try_push((abs_end, forked), res, "indicator capture marks")?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(err) = loop_result {
-            drop_vec(f64_values, res);
-            let _ = validity.finish(res);
-            return Err(err);
-        }
-        let validity = match validity.finish(res) {
-            Ok(v) => v,
-            Err(err) => {
-                drop_vec(f64_values, res);
-                return Err(err);
-            }
-        };
-        let values = f64_column_from_vec(f64_values, validity, res, role)?;
-        Ok(IndicatorCapture { values, end: state, marks: marks_out })
+        Ok(None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_ttm_squeeze_column(
+    pub(super) fn eval_ttm_squeeze_column(
         &self,
         high: &Column,
         low: &Column,
@@ -341,121 +174,6 @@ impl IndicatorCodec {
                 |bars, res, _| crate::raw::indicators::group_b::ttm_squeeze_momentum_in(bars, period, res),
             )
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn capture_ttm_squeeze(
-        &self,
-        request: CaptureRequest<'_>,
-        period: usize,
-        bb_mult: f64,
-        kc_mult: f64,
-        on: bool,
-        mut marks_out: HeldVec<(usize, IndicatorState)>,
-        res: &mut MemoryReservation,
-    ) -> Result<IndicatorCapture> {
-        let role = "indicator column bytes";
-        let origin = request.input.origin.0;
-        let row_start = request.rows.start.0;
-        let row_end = request.rows.end.0;
-        let out_len = row_end - row_start;
-        let local_start = row_start - origin;
-        let local_end = row_end - origin;
-        let history_start = request.initial.map_or(row_start, |initial| initial.cursor.history_start);
-        if history_start < origin || history_start > row_start {
-            return Err(invalid_state());
-        }
-        let slice_start = history_start - origin;
-        let make_state = |end_row: usize| {
-            let mut cursor = IndicatorCursor::new(history_start);
-            cursor.next_row = end_row;
-            self.assemble(cursor, Body::TtmSqueeze)
-        };
-        if out_len == 0 {
-            let end = match request.initial {
-                Some(initial) => initial.fork_in(res)?,
-                None => make_state(row_start),
-            };
-            let values = f64_column_from_vec(
-                Vec::new(), volas_core::Validity::dense(), res, role,
-            )?;
-            return Ok(IndicatorCapture { values, end, marks: marks_out });
-        }
-        let [high, low, close] = [request.input.columns[0], request.input.columns[1], request.input.columns[2]];
-        let full_len = high.len();
-        let (h_col, l_col, c_col) = if slice_start == 0 && local_end == full_len {
-            (high.clone(), low.clone(), close.clone())
-        } else {
-            (
-                high.slice_funded(slice_start, local_end, 0, res)?,
-                low.slice_funded(slice_start, local_end, 0, res)?,
-                close.slice_funded(slice_start, local_end, 0, res)?,
-            )
-        };
-        let full_out = self.eval_ttm_squeeze_column(
-            &h_col, &l_col, &c_col, history_start, period, bb_mult, kc_mult, on, res,
-        )?;
-        let out_offset = local_start - slice_start;
-        let mut f64_values = try_alloc_exact_vec::<f64>(out_len, res, role)?;
-        let mut validity = LazyValidity::new(out_len);
-        let fill_result = (|| -> Result<()> {
-            for rel_row in out_offset..out_offset + out_len {
-                let valid = full_out.is_valid(rel_row);
-                f64_values.push(if valid { full_out.get_f64(rel_row) } else { 0.0 });
-                validity.push(valid, res)?;
-            }
-            for mark in request.marks {
-                marks_out.try_push((mark.0, make_state(mark.0)), res, "indicator capture marks")?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = fill_result {
-            drop_vec(f64_values, res);
-            let _ = validity.finish(res);
-            return Err(err);
-        }
-        let validity = match validity.finish(res) {
-            Ok(v) => v,
-            Err(err) => {
-                drop_vec(f64_values, res);
-                return Err(err);
-            }
-        };
-        let values = f64_column_from_vec(f64_values, validity, res, role)?;
-        Ok(IndicatorCapture { values, end: make_state(row_end), marks: marks_out })
-    }
-    /// Output column dtype produced by this codec.
-    pub fn output_dtype(&self) -> volas_core::DType {
-        self.kernel.output_dtype()
-    }
-
-    /// Whether periodic checkpoints wait until the kernel's first seeded output.
-    pub fn periodic_marks_wait_for_seed(&self) -> bool {
-        matches!(self.kernel, IndicatorKernel::MovingAverage(stage) if stage.kind().is_ema())
-    }
-
-    pub fn capture(&self, inputs: &[&Column], origin: usize, rows: Range<usize>,
-        res: &mut MemoryReservation) -> Result<IndicatorState> {
-        self.validate_inputs(inputs, origin, &rows)?;
-        if let Some(mut dense) = self.dense_mavp(inputs, origin, rows.clone(), res)? {
-            for _ in rows { dense.step(); }
-            let cursor = dense.cursor();
-            return Ok(self.assemble(cursor, dense.into_bank(res)?));
-        }
-        let mut state = self.start_prefix(origin + rows.start, rows.len(), res)?;
-        for row in rows {
-            state.step_columns(inputs, origin, row, res)?;
-        }
-        Ok(state)
-    }
-
-    fn dense_mavp<'a>(&self, inputs: &[&'a Column], origin: usize, rows: Range<usize>,
-        res: &mut MemoryReservation,
-    ) -> Result<Option<mavp::DenseEma<'a>>> {
-        if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
-            return mavp::DenseEma::new(specs, inputs, origin, rows, res);
-        }
-        Ok(None)
     }
 
     pub fn column(&self, inputs: &[&Column], origin: PhysicalRow, budget: &mut MemoryBudget) -> Result<Column> {
@@ -584,7 +302,7 @@ impl IndicatorCodec {
         }
     }
 
-    fn contiguous_column(
+    pub(super) fn contiguous_column(
         &self, inputs: &[&Column], origin: usize, budget: &MemoryBudget,
     ) -> Result<Option<Column>> {
         use crate::missing::{column_seed_ordinary, is_dense_float, is_dense_within_band};
@@ -592,10 +310,130 @@ impl IndicatorCodec {
         let source = inputs[0];
         let len = source.len();
         match &self.kernel {
+            IndicatorKernel::Volatility(codec) if inputs.iter().all(|input| is_dense_float(input)) => {
+                let cols = <[&Column; 3]>::try_from(inputs).expect("admitted HLC operands");
+                let bounded = cols.iter().all(|input| input.input_fact().is_bounded());
+                let within_band = cols.iter().all(|input| is_dense_within_band(input));
+                dense_batch_output(len, codec.seed_rows().saturating_sub(1), budget, |res| {
+                    let [high, low, close] = stage_contiguous_inputs(cols, res)?;
+                    let out = codec.dense_pass([&high, &low, &close], bounded, within_band, res);
+                    drop_contiguous_array([high, low, close], res);
+                    out
+                }).map(Some)
+            }
+            IndicatorKernel::Directional { line, period }
+                if inputs.iter().all(|input| is_dense_float(input))
+                    && (self.options.nan_policy == NanPolicy::Propagate
+                        || inputs.iter().all(|input| input.input_fact().is_bounded()))
+                    && (!matches!(line, DirectionalLine::Adxr)
+                        || volas_numeric::state_words::decode_unsigned(
+                            (origin + len.saturating_sub(1)) as f64,
+                        ) == Some(origin + len.saturating_sub(1))) =>
+            {
+                let bounded = inputs.iter().all(|input| input.input_fact().is_bounded());
+                let within_band = inputs.iter().all(|input| is_dense_within_band(input));
+                let lookback = match line {
+                    DirectionalLine::PlusMovement | DirectionalLine::MinusMovement => {
+                        (period - 1).max(1)
+                    }
+                    DirectionalLine::PlusIndicator
+                    | DirectionalLine::MinusIndicator
+                    | DirectionalLine::Dx => *period,
+                    DirectionalLine::Adx => period.saturating_mul(2).saturating_sub(1),
+                    DirectionalLine::Adxr => period.saturating_mul(3).saturating_sub(2),
+                };
+                if line.movement() {
+                    let cols = <[&Column; 2]>::try_from(inputs).expect("admitted HL operands");
+                    dense_batch_output(len, lookback, budget, |res| {
+                        let [high, low] = stage_contiguous_inputs(cols, res)?;
+                        let out = raw::directional_pass(
+                            *line, *period, [&high, &low, &[]], within_band, bounded, res,
+                        );
+                        drop_contiguous_array([high, low], res);
+                        out
+                    }).map(Some)
+                } else {
+                    let cols = <[&Column; 3]>::try_from(inputs).expect("admitted HLC operands");
+                    dense_batch_output(len, lookback, budget, |res| {
+                        let [high, low, close] = stage_contiguous_inputs(cols, res)?;
+                        let out = raw::directional_pass(
+                            *line, *period, [&high, &low, &close], within_band, bounded, res,
+                        );
+                        drop_contiguous_array([high, low, close], res);
+                        out
+                    }).map(Some)
+                }
+            }
+            IndicatorKernel::Sar { acceleration, maximum }
+                if inputs.iter().all(|input| is_dense_float(input)) =>
+            {
+                let cols = <[&Column; 2]>::try_from(inputs).expect("admitted HL operands");
+                let proven = cols[0].input_fact().is_bounded()
+                    && cols[1].input_fact().is_bounded()
+                    && *maximum < 1.0;
+                dense_batch_output(len, 1, budget, |res| {
+                    let [high, low] = stage_contiguous_inputs(cols, res)?;
+                    let out = raw::sar_pass(&high, &low, *acceleration, *maximum, proven, res);
+                    drop_contiguous_array([high, low], res);
+                    out
+                }).map(Some)
+            }
+            IndicatorKernel::GainLoss(codec) if is_dense_float(source) => {
+                let (period, cmo) = codec.parameters();
+                let bounded = source.input_fact().is_bounded();
+                let within_band = is_dense_within_band(source);
+                dense_batch_output(len, period, budget, |res| {
+                    let data = contiguous_input(source, res)?;
+                    let out = raw::gain_loss_pass(&data, period, cmo, within_band, bounded, res);
+                    data.drop_in(res);
+                    out
+                }).map(Some)
+            }
+            IndicatorKernel::StandardDeviation { period, multiplier } if is_dense_float(source) => {
+                dense_batch_output(len, period - 1, budget, |res| {
+                    let data = contiguous_input(source, res)?;
+                    let out = dense_stddev_vec(&data, *period, *multiplier, res);
+                    data.drop_in(res);
+                    out
+                }).map(Some)
+            }
             IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum }
                 if source.as_f64().is_some() && source.input_fact().is_bounded() =>
             {
                 dense_sum(source.as_f64().expect("dense F64 input"), *period, budget)
+            }
+            IndicatorKernel::WindowReduction { period, reduction: Reduction::Mean }
+                if is_dense_float(source) =>
+            {
+                if let Some(data) = source.as_f64().filter(|_| is_dense_within_band(source)) {
+                    return dense_batch_output(len, period - 1, budget, |res| {
+                        crate::raw::kernels::sma_in_band(data, *period, res)
+                    }).map(Some);
+                }
+                dense_batch_output(len, period - 1, budget, |res| {
+                    let data = contiguous_input(source, res)?;
+                    let out = crate::raw::kernels::sma_value_kernel(&data, *period, res);
+                    data.drop_in(res);
+                    out
+                }).map(Some)
+            }
+            IndicatorKernel::WindowReduction {
+                period,
+                reduction:
+                    reduction @ (Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof }),
+            } if is_dense_float(source) && *period > *ddof => {
+                let kind = match reduction {
+                    Reduction::Var { .. } => Dispersion::Variance,
+                    Reduction::Sem { .. } => Dispersion::StandardError,
+                    _ => Dispersion::StandardDeviation,
+                };
+                let ddof = *ddof;
+                dense_batch_output(len, period - 1, budget, |res| {
+                    let data = contiguous_input(source, res)?;
+                    let out = dense_dispersion_vec(&data, *period, ddof, kind, res);
+                    data.drop_in(res);
+                    out
+                }).map(Some)
             }
             IndicatorKernel::MovingAverage(stage) => {
                 if !dense_ma_admitted(stage.kind(), source)
@@ -900,49 +738,116 @@ fn dense_sum(data: &[f64], period: usize, budget: &MemoryBudget) -> Result<Optio
     })
 }
 
+fn dense_dispersion_vec(
+    data: &[f64],
+    period: usize,
+    ddof: usize,
+    kind: Dispersion,
+    res: &mut MemoryReservation,
+) -> Result<Vec<f64>> {
+    let mut out = alloc_filled(res, data.len(), f64::NAN, "indicator column bytes")?;
+    if period == 0 || period > data.len() || period <= ddof {
+        return Ok(out);
+    }
+    volas_numeric::fma_dispatch! {
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+    fn run(data: &[f64], period: usize, ddof: usize, kind: Dispersion, dst: &mut [f64]) {
+        let mut moments = SlidingDispersion::new();
+        let mut run = 0usize;
+        for (row, &value) in data.iter().enumerate() {
+            run = crate::raw::kernels::flat_run_length(data, row, run, period);
+            let leaving = (row >= period).then(|| data[row - period]);
+            moments.update(leaving, Some(value));
+            if row + 1 < period {
+                continue;
+            }
+            dst[row] = if run == period {
+                0.0
+            } else {
+                let start = row + 1 - period;
+                moments.project_certified(period, ddof, kind, |f| {
+                    for &x in &data[start..=row] {
+                        f(x);
+                    }
+                })
+            };
+        }
+    }
+    }
+    run(data, period, ddof, kind, out.as_mut_slice());
+    Ok(out)
+}
+
+fn dense_stddev_vec(
+    data: &[f64],
+    period: usize,
+    multiplier: f64,
+    res: &mut MemoryReservation,
+) -> Result<Vec<f64>> {
+    let mut out = alloc_filled(res, data.len(), f64::NAN, "indicator column bytes")?;
+    if period == 0 || period > data.len() {
+        return Ok(out);
+    }
+    volas_numeric::fma_dispatch! {
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+    fn run(data: &[f64], period: usize, multiplier: f64, dst: &mut [f64]) {
+        let mut moments = SlidingDispersion::new();
+        let mut run = 0usize;
+        let mult_normal = multiplier.is_normal();
+        let mult_wide = Wide::of(multiplier);
+        for (row, &value) in data.iter().enumerate() {
+            run = crate::raw::kernels::flat_run_length(data, row, run, period);
+            let leaving = (row >= period).then(|| data[row - period]);
+            moments.update(leaving, Some(value));
+            if row + 1 < period {
+                continue;
+            }
+            dst[row] = if run == period {
+                0.0
+            } else {
+                let start = row + 1 - period;
+                let var = moments.project_certified(period, 0, Dispersion::Variance, |f| {
+                    for &x in &data[start..=row] {
+                        f(x);
+                    }
+                });
+                if var.is_normal() {
+                    let sd = var.sqrt();
+                    if multiplier == 1.0 {
+                        sd
+                    } else {
+                        let prod = sd * multiplier;
+                        if mult_normal && prod.is_finite() && prod.abs() >= 2.0 * f64::MIN_POSITIVE
+                        {
+                            prod
+                        } else {
+                            Wide::of(sd).product_value(mult_wide)
+                        }
+                    }
+                } else {
+                    let sample = moments
+                        .readout_exact(period, |f| {
+                            for &x in &data[start..=row] {
+                                f(x);
+                            }
+                        })
+                        .expect("complete finite window");
+                    sample
+                        .variance_wide(0)
+                        .map_or(f64::NAN, |v| v.sqrt().product_value(mult_wide))
+                }
+            };
+        }
+    }
+    }
+    run(data, period, multiplier, out.as_mut_slice());
+    Ok(out)
+}
+
 fn dense_seed_admitted(data: &[f64], period: usize) -> bool {
     if period == 1 || period > data.len() { return true; }
     if !crate::missing::dense_seed_ordinary(data, period) { return false; }
     let sum = data[..period].iter().sum::<f64>();
     let seed = sum / period as f64;
     seed.is_finite() && seed != 0.0 && !volas_numeric::ieee::near_decay(seed)
-}
-
-#[allow(clippy::large_enum_variant, reason = "retain inline storage without an additional heap allocation")]
-enum CaptureState<'a> {
-    Owned(IndicatorState),
-    DenseMavp(mavp::DenseEma<'a>),
-}
-
-impl CaptureState<'_> {
-    fn step(&mut self, inputs: &[&Column], origin: usize, row: usize, res: &mut MemoryReservation) -> Result<Option<f64>> {
-        match self {
-            Self::Owned(state) => state.step_columns(inputs, origin, row, res),
-            Self::DenseMavp(state) => Ok(state.step()),
-        }
-    }
-
-    fn fork_owned(&self, codec: &IndicatorCodec, res: &mut MemoryReservation) -> Result<IndicatorState> {
-        match self {
-            Self::Owned(state) => state.fork_in(res),
-            Self::DenseMavp(state) => {
-                let width = state.word_len();
-                let mut words = alloc_filled(res, width, 0.0, "indicator state")?;
-                state.write(&codec.binding, codec.options, words.as_mut_slice());
-                let restored = codec.restore(words.as_slice(), res);
-                drop_vec(words, res);
-                restored
-            }
-        }
-    }
-
-    fn into_owned(self, codec: &IndicatorCodec, res: &mut MemoryReservation) -> Result<IndicatorState> {
-        match self {
-            Self::Owned(state) => Ok(state),
-            Self::DenseMavp(state) => {
-                let cursor = state.cursor();
-                Ok(codec.assemble(cursor, state.into_bank(res)?))
-            }
-        }
-    }
 }

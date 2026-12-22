@@ -569,27 +569,6 @@ fn atr_raise_checks_the_first_complete_bar_and_skips_an_incomplete_one() {
 }
 
 #[test]
-fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
-    use volas_compute::resume::{KernelPass, KernelPoints};
-
-    let mut values = Vec::with_capacity(128);
-    values.extend([1.0, 2.0, 3.0]);
-    let _ws_budget = MemoryBudget::tracked();
-    let slab_res = _ws_budget.try_reserve((values.capacity() * 8) as u128, "slab").unwrap();
-    let slab = volas_core::Buffer::try_slab_with_reservation(values, slab_res).unwrap();
-    let column = Column::from_f64_buffer(slab(0..3, false, None).unwrap(), Validity::dense()).unwrap();
-    let view = Column::from_f64_buffer(slab(1..2, false, None).unwrap(), Validity::dense()).unwrap();
-    let mut ws = _ws_budget.try_reserve(0, "kernel pass test").unwrap();
-    let mut points = KernelPoints::try_with_in(1, 3, &mut ws).unwrap();
-    drop(ws);
-    points.try_capture(2, 3, |words| words.copy_from_slice(&[1.0, 2.0, 3.0])).unwrap();
-    let pass = KernelPass { values: view, before: Vec::with_capacity(2), after: Vec::with_capacity(3), points };
-    let bytes = pass.allocated_bytes();
-    assert_eq!(bytes, column.allocated_bytes() + 40 + pass.points.allocated_bytes());
-    assert!(bytes >= 128 * 8);
-}
-
-#[test]
 fn rolling_min_compares_original_i64_before_converting_only_the_result() {
     let source = Column::i64(vec![(1 << 54) + 1, 1]);
     let actual = window::min(&source, 2, 2, ReductionOptions::default(), &mut MemoryBudget::tracked()).unwrap();

@@ -194,6 +194,74 @@ fn sar_advance<const PROVEN: bool>(
     sar
 }
 
+/// Dense Parabolic SAR pass keeping the six state scalars in registers across `1..len`.
+/// Callers pass `proven = true` only when `high`/`low` are bounded and `maximum < 1.0`.
+pub(crate) fn sar_pass(
+    high: &[f64],
+    low: &[f64],
+    acceleration: f64,
+    maximum: f64,
+    proven: bool,
+    res: &mut volas_core::budget::MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    if high.len() != low.len() {
+        return Ok(Vec::new());
+    }
+    if proven && maximum < 1.0 {
+        sar_pass_rows::<true>(high, low, acceleration, maximum, res)
+    } else {
+        sar_pass_rows::<false>(high, low, acceleration, maximum, res)
+    }
+}
+
+fn sar_pass_rows<const PROVEN: bool>(
+    high: &[f64],
+    low: &[f64],
+    acceleration: f64,
+    maximum: f64,
+    res: &mut volas_core::budget::MemoryReservation,
+) -> volas_core::Result<Vec<f64>> {
+    let len = high.len();
+    let mut out = crate::buf::alloc_filled(res, len, f64::NAN, "indicator column bytes")?;
+    if len < 2 {
+        return Ok(out);
+    }
+    if !PROVEN && (high[0].is_nan() || low[0].is_nan()) {
+        return Ok(out);
+    }
+    let af_init = acceleration.min(maximum);
+    let mut is_long = sar_starts_long([high[0], low[0]], [high[1], low[1]]);
+    let mut af = af_init;
+    let (mut ep, mut sar) = if is_long {
+        (high[1], low[0])
+    } else {
+        (low[1], high[0])
+    };
+    let mut prev_high = high[1];
+    let mut prev_low = low[1];
+    for (slot, (&new_high, &new_low)) in out[1..].iter_mut().zip(high[1..].iter().zip(&low[1..])) {
+        if !PROVEN && (new_high.is_nan() || new_low.is_nan()) {
+            break;
+        }
+        let bar = Trail::at(is_long, sar, [prev_high, prev_low], [new_high, new_low]);
+        if bar.reverses {
+            sar = bar.limit::<PROVEN>(ep);
+            af = af_init;
+            ep = bar.extreme;
+        } else if bar.extends(ep) {
+            ep = bar.extreme;
+            af = (af + af_init).min(maximum);
+        }
+        let next = bar.limit::<PROVEN>(project_stop::<PROVEN>(sar, ep, af));
+        *slot = sar;
+        is_long = bar.long;
+        sar = next;
+        prev_high = new_high;
+        prev_low = new_low;
+    }
+    Ok(out)
+}
+
 fn read_sar_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<[f64; 6]> {
     let st @ [is_long, af, ep, sar, prev_high, prev_low] = <[f64; 6]>::try_from(state).ok()?;
     let valid = matches!(is_long, 0.0 | 1.0)

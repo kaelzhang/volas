@@ -25,9 +25,10 @@ use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
 use volas_core::budget::{
-    capacity_overflow, reservation_error, try_alloc_exact_deque, try_alloc_exact_vec,
+    capacity_overflow, try_alloc_exact_deque, try_alloc_exact_vec,
     try_grow_exact_deque, MemoryBudget, MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId,
 };
+pub use volas_core::budget::HeldVec;
 #[allow(unused_imports)]
 pub(crate) use volas_core::budget::{
     carve_vec_hold, exact_array_bytes, try_extend_exact_vec, try_grow_exact_vec,
@@ -87,184 +88,6 @@ pub(crate) fn collect_hold_owner(
         push_owner(out, OwnerDescriptor::from_hold(owner_id, hold, bytes))?;
     }
     Ok(())
-}
-
-/// Exact-capacity `Vec<T>` paired with its AR7 [`MemoryHold`].
-///
-/// Field order is load-bearing (AR7 §5.2): `data` drops strictly BEFORE `hold` refunds.
-#[derive(Debug)]
-pub struct HeldVec<T> {
-    data: Vec<T>,
-    hold: MemoryHold,
-    owner_id: Option<OwnerId>,
-}
-
-impl<T> Default for HeldVec<T> {
-    #[inline]
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl<T> HeldVec<T> {
-    #[inline]
-    pub const fn empty() -> Self {
-        Self {
-            data: Vec::new(),
-            hold: MemoryHold::empty(),
-            owner_id: None,
-        }
-    }
-
-    pub(crate) fn try_alloc(
-        cap: usize,
-        res: &mut MemoryReservation,
-        role: &'static str,
-    ) -> Result<Self> {
-        let data = try_alloc_exact_vec::<T>(cap, res, role)?;
-        Self::try_from_vec_carved(data, res, role)
-    }
-
-    pub(crate) fn try_from_vec_carved(
-        data: Vec<T>,
-        res: &mut MemoryReservation,
-        role: &'static str,
-    ) -> Result<Self> {
-        let bytes = exact_array_bytes::<T>(data.capacity());
-        let hold = match carve_vec_hold(&data, res, role) {
-            Ok(h) => h,
-            Err(err) => {
-                drop(data);
-                res.shrink(bytes);
-                return Err(err);
-            }
-        };
-        let owner_id = (bytes > 0).then(OwnerId::next);
-        Ok(Self {
-            data,
-            hold,
-            owner_id,
-        })
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.data.capacity()
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        self.data.as_slice()
-    }
-
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.data.as_mut_slice()
-    }
-
-    #[inline]
-    pub fn into_parts(self) -> (Vec<T>, MemoryHold) {
-        (self.data, self.hold)
-    }
-
-    pub(crate) fn collect_owner(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        let bytes = exact_array_bytes::<T>(self.data.capacity());
-        if bytes > 0 {
-            debug_assert!(
-                self.owner_id.is_some(),
-                "non-empty HeldVec must carry an OwnerId"
-            );
-            if let Some(owner_id) = self.owner_id {
-                push_owner(out, OwnerDescriptor::from_hold(owner_id, &self.hold, bytes))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Grow capacity to exact `new_cap`, covering both old and new storage simultaneously
-    /// on `res` until the old buffer is dropped and refunded (AR7 §2.1, §5.2).
-    pub(crate) fn try_grow(
-        &mut self,
-        new_cap: usize,
-        res: &mut MemoryReservation,
-        role: &'static str,
-    ) -> Result<()> {
-        if new_cap <= self.data.capacity() || std::mem::size_of::<T>() == 0 {
-            return Ok(());
-        }
-        // Complete allocation + MemoryHold carve BEFORE moving elements out of `self.data`,
-        // so any failure leaves `self` completely intact (AR-01).
-        let mut next = Self::try_alloc(new_cap, res, role)?;
-        next.data.append(&mut self.data);
-        let old = std::mem::replace(self, next);
-        drop(old);
-        Ok(())
-    }
-
-    pub(crate) fn try_push(
-        &mut self,
-        value: T,
-        res: &mut MemoryReservation,
-        role: &'static str,
-    ) -> Result<()> {
-        if self.data.len() == self.data.capacity() && std::mem::size_of::<T>() > 0 {
-            let needed = self
-                .data
-                .len()
-                .checked_add(1)
-                .ok_or_else(|| capacity_overflow(role))?;
-            let next_cap = needed.max(self.data.capacity().saturating_mul(2));
-            self.try_grow(next_cap, res, role)?;
-        }
-        self.data.push(value);
-        Ok(())
-    }
-}
-
-/// Owning iterator over [`HeldVec<T>`] keeping its [`MemoryHold`] live until
-/// the backing buffer drops strictly before the hold (AR7 §5.2).
-pub struct HeldVecIntoIter<T> {
-    iter: std::vec::IntoIter<T>,
-    _hold: MemoryHold,
-}
-
-impl<T> Iterator for HeldVecIntoIter<T> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for HeldVecIntoIter<T> {}
-
-impl<T> IntoIterator for HeldVec<T> {
-    type Item = T;
-    type IntoIter = HeldVecIntoIter<T>;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        HeldVecIntoIter {
-            iter: self.data.into_iter(),
-            _hold: self.hold,
-        }
-    }
 }
 
 /// Exact-capacity `VecDeque<T>` paired with its AR7 [`MemoryHold`].
@@ -413,7 +236,6 @@ pub(crate) fn wide_window_error(
         WideWindowError::Memory => res.spill_refusal_error(role),
         WideWindowError::Invalid => VolasError::Value(format!("invalid {role} window")),
         WideWindowError::Capacity => capacity_overflow(role),
-        WideWindowError::Allocation(count) => reservation_error(count, role),
     }
 }
 

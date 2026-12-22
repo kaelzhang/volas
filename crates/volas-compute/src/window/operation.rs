@@ -234,12 +234,18 @@ impl WindowRequest {
         for source in frame.columns() {
             self.validate_operands(source, None, 0)?;
         }
+        const INLINE_ROUTES: usize = 16;
+        let mut cached_routes: [Option<plan::WindowRoute<'_>>; INLINE_ROUTES] =
+            std::array::from_fn(|_| None);
         let mut full_retained = dir_bytes;
         let mut full_peak = dir_bytes;
-        for col in frame.columns() {
+        for (idx, col) in frame.columns().iter().enumerate() {
             let plan = WindowPlan::plan_unchecked(self, col, None)?;
             full_peak = full_peak.max(full_retained.saturating_add(plan.planned_bytes()));
             full_retained = full_retained.saturating_add(plan.retained_bytes());
+            if let Some(slot) = cached_routes.get_mut(idx) {
+                *slot = Some(plan.into_route());
+            }
         }
         if full_peak > floor_peak {
             frame_res.try_grow(full_peak - floor_peak, role)?;
@@ -248,8 +254,11 @@ impl WindowRequest {
 
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut frame_res, role)?;
         let mut shared_spill = None;
-        for col in frame.columns() {
-            let route = WindowPlan::plan_unchecked(self, col, None)?.into_route();
+        for (idx, col) in frame.columns().iter().enumerate() {
+            let route = match cached_routes.get_mut(idx).and_then(Option::take) {
+                Some(route) => route,
+                None => WindowPlan::resolve_route(self, col, None),
+            };
             match WindowPlan::execute_route(
                 self,
                 col,

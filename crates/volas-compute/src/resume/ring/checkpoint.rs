@@ -468,6 +468,61 @@ impl Window {
         }
         Ok(window)
     }
+
+    /// Update the retained observation counter after stepping only a dense tail.
+    pub(in crate::resume) fn set_dense_tail_seen(&mut self, total_observed: usize) {
+        debug_assert!(total_observed >= self.math.len);
+        let delta = total_observed.saturating_sub(self.math.seen);
+        self.math.seen = total_observed;
+        if delta != 0 {
+            if let super::Auxiliary::ScalarCapture { queues, .. } = &mut self.auxiliary {
+                for queue in queues {
+                    shift_indexed_queue(queue, self.extent, delta);
+                }
+            }
+        }
+    }
+}
+
+impl crate::resume::IndicatorState {
+    /// Adjust a dense finite-window state that was stepped over only its trailing
+    /// rows back to the full capture's `history_start` and `total_observed` count,
+    /// keeping `WindowSpec::inspect` and subsequent steps bit-identical to full replay.
+    pub(in crate::resume) fn adjust_dense_tail_history(
+        &mut self,
+        history_start: usize,
+        total_observed: usize,
+    ) {
+        debug_assert!(history_start <= self.cursor.history_start);
+        self.cursor.history_start = history_start;
+        match &mut self.body {
+            crate::resume::Body::Window(window) => window.set_dense_tail_seen(total_observed),
+            crate::resume::Body::Stage(stage) => {
+                if let crate::resume::StageState::Window(window) = &mut **stage {
+                    window.set_dense_tail_seen(total_observed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn shift_indexed_queue(queue: &mut [f64], extent: usize, delta: usize) {
+    if extent == 0 || queue.len() < 2 {
+        return;
+    }
+    let Some(head) = decode_unsigned(queue[0]) else {
+        return;
+    };
+    let Some(len) = decode_unsigned(queue[1]) else {
+        return;
+    };
+    for offset in 0..len {
+        let slot = 2 + (head + offset) % extent;
+        if let Some(id) = queue.get(slot).and_then(|&word| decode_unsigned(word)) {
+            queue[slot] = (id + delta) as f64;
+        }
+    }
 }
 
 pub(super) fn write_payload(extent: usize, slots: usize, get: impl Fn(usize) -> Sample, count: usize, words: &mut [f64]) {

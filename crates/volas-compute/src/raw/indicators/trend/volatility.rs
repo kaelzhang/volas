@@ -40,6 +40,7 @@ pub(crate) fn tr_at_aligned(high: &[f64], low: &[f64], close: &[f64], i: usize) 
 /// ATR's fixed seed and recurrence, shared by the full output and state capture.
 /// Input missing rows are removed by the public wrapper; a NaN *computed* by TR is
 /// part of the seed, not a missing price bar. Period 1 is TR itself (`ta_ATR.c`).
+#[inline]
 fn atr_fold_with<const BOUNDED: bool>(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mut row: impl FnMut(usize, Atr),
 ) -> Option<Atr> {

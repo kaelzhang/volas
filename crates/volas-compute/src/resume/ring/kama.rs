@@ -1,11 +1,17 @@
 //! The observation-window activity for Kaufman's adaptive moving average.
 
-use super::{Numerator, Words, read_integer, read_u32, write_integer};
+use super::{
+    ExactMath, Numerator, Sample, Window, WindowKind, WindowSpec, Words, capacity_error,
+    invalid_state, read_integer, read_u32, write_integer,
+};
 use crate::raw::indicators::{
     kama_sc, kama_sc_for, kama_sc_wide_values, kama_step_scaled, kama_step_wide,
 };
 use crate::resume::pipeline::Projection;
+use volas_core::budget::MemoryReservation;
+use volas_core::Result;
 use volas_numeric::scale::ScalePower;
+use volas_numeric::state_words::decode_unsigned;
 use volas_numeric::wide::Wide;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -275,5 +281,76 @@ impl Kama {
             && (!invalid || self.poisoned)
             && (!self.poisoned || len > 0)
             && (self.extended.is_some() == (len == span && !self.poisoned))
+    }
+}
+
+impl Window {
+    /// Build a `WindowKind::Kama` checkpoint window directly from a dense `kama`
+    /// scalar and the trailing `total_observed.min(period + 1)` finite prices
+    /// starting at absolute row `first_row`, admitting all buffers under `res` (AR7).
+    pub(in crate::resume) fn seed_kama_window(
+        period: usize,
+        first_row: usize,
+        total_observed: usize,
+        prices: &[f64],
+        kama: Option<f64>,
+        res: &mut MemoryReservation,
+    ) -> Result<Self> {
+        let span = period.checked_add(1).ok_or_else(capacity_error)?;
+        if period == 0 || prices.len() != total_observed.min(span) {
+            return Err(invalid_state());
+        }
+        if !prices.is_empty() {
+            let last_row = first_row
+                .checked_add(prices.len() - 1)
+                .ok_or_else(invalid_state)?;
+            if decode_unsigned(last_row as f64) != Some(last_row) {
+                return Err(invalid_state());
+            }
+        }
+        let spec = WindowSpec::new(span, 1, WindowKind::Kama).for_prefix(total_observed);
+        let mut window = Self::new(spec, None, res)?;
+        let scale = Kama::scale(span);
+        let mut changes = Changes::default();
+        let mut poisoned = false;
+        let mut flat = 0usize;
+        let mut prev_sample: Option<Sample> = None;
+        for (offset, &price) in prices.iter().enumerate() {
+            if offset > 0 {
+                changes.update(prices[offset - 1], price, scale, true);
+            }
+            poisoned |= price.is_nan();
+            let sample = Sample::new(first_row + offset, &[Some(price)]);
+            window.rows.push(sample);
+            window.math.account(sample, spec, true);
+            flat = if prev_sample.is_some_and(|prior| spec.same(prior, sample)) {
+                flat + 1
+            } else {
+                1
+            };
+            prev_sample = Some(sample);
+        }
+        window.math.len = prices.len();
+        window.math.seen = total_observed;
+        window.math.flat = flat;
+        let average = if !poisoned && prices.len() == span {
+            match kama {
+                Some(value) if !value.is_nan() => Some(value),
+                _ => {
+                    poisoned = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        window.math.exact = ExactMath::Kama(Kama {
+            changes,
+            average,
+            units: ScalePower::PLAIN,
+            poisoned,
+            extended: None,
+        });
+        Ok(window)
     }
 }

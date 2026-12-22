@@ -15,8 +15,11 @@
 // ADX averages DX with Wilder's average ([`smoothing::Wilder`]) — TA-Lib's arithmetic,
 // owned there.
 
+use volas_core::budget::MemoryReservation;
+use volas_core::Result;
 use volas_numeric::scale::{ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
+use crate::raw::indicators::tr_value;
 use crate::raw::smoothing;
 
 /// The larger positive move wins. A tie admits neither move.
@@ -173,6 +176,514 @@ impl DirectionalLine {
             Self::Adx => 5,
             Self::Adxr => 6,
         }
+    }
+}
+
+#[inline(always)]
+fn dx_read_plain(plus: f64, minus: f64, tr: f64, level: f64) -> Option<f64> {
+    if negligible_scaled_tr(tr, level, ScalePower::PLAIN) {
+        return None;
+    }
+    let minus_di = 100.0 * (minus / tr);
+    let plus_di = 100.0 * (plus / tr);
+    let sum = minus_di + plus_di;
+    if !sum.is_finite() && plus.is_finite() && minus.is_finite() && tr.is_finite() {
+        return Some(dx_without_di(plus, minus));
+    }
+    if sum.abs() < TA_ZERO { None } else { Some(100.0 * ((minus_di - plus_di).abs() / sum)) }
+}
+
+/// Dense directional pass for `+DM`, `-DM`, `+DI`, `-DI`, `DX`, `ADX`, and `ADXR`.
+/// Preserves Wilder sum (`s - s / pf + term`), ADX (`(adx * (p - 1) + dx) / p`),
+/// `negligible_scaled_tr`, and `100.0 * (minus / tr)` evaluation order bit-for-bit.
+pub(crate) fn directional_pass(
+    line: DirectionalLine,
+    period: usize,
+    inputs: [&[f64]; 3],
+    within_band: bool,
+    bounded: bool,
+    res: &mut MemoryReservation,
+) -> Result<Vec<f64>> {
+    let [high, low, close] = inputs;
+    let len = high.len();
+    let movement = line.movement();
+    if low.len() != len || (!movement && close.len() != len) {
+        return Ok(Vec::new());
+    }
+    let mut out = crate::buf::alloc_filled(res, len, f64::NAN, "indicator column bytes")?;
+    if period == 0 {
+        return Ok(out);
+    }
+    let lookback = match line {
+        DirectionalLine::PlusMovement | DirectionalLine::MinusMovement => (period - 1).max(1),
+        DirectionalLine::PlusIndicator | DirectionalLine::MinusIndicator | DirectionalLine::Dx => period,
+        DirectionalLine::Adx => period.saturating_mul(2).saturating_sub(1),
+        DirectionalLine::Adxr => period.saturating_mul(3).saturating_sub(2),
+    };
+    if len <= lookback {
+        return Ok(out);
+    }
+    let in_band = within_band && bounded;
+    if period == 1 {
+        directional_period_one(line, high, low, close, in_band, bounded, &mut out);
+        return Ok(out);
+    }
+    if movement {
+        directional_movement_pass(
+            matches!(line, DirectionalLine::PlusMovement),
+            period,
+            high,
+            low,
+            in_band,
+            &mut out,
+        );
+    } else {
+        directional_full_pass(line, period, high, low, close, in_band, &mut out);
+    }
+    Ok(out)
+}
+
+#[inline]
+fn step_movement_fallback(
+    sums: &mut ScaledState<3>,
+    poisoned: &mut bool,
+    plus_movement: bool,
+    period: usize,
+    reads: [f64; 4],
+    seeding: bool,
+    pf: f64,
+) {
+    *poisoned = (period > 1 && *poisoned) || crate::missing::any_of(&reads);
+    let is_poisoned = *poisoned;
+    let terms = |units: f64| {
+        let [h, ph, l, pl] = reads.map(|value| value * units);
+        let [mut plus, mut minus] = dm_values::<false>([h, ph, l, pl]);
+        if plus_movement {
+            minus = 0.0;
+        } else {
+            plus = 0.0;
+        }
+        if is_poisoned { [f64::NAN; 3] } else { [plus, minus, 0.0] }
+    };
+    if period == 1 {
+        *sums = ScaledState::plain([0.0; 3]);
+    }
+    wilder_advance(sums, terms(1.0), terms, |sum, term| {
+        if seeding {
+            sum + term
+        } else {
+            smoothing::wilder_sum(sum, pf, term)
+        }
+    });
+}
+
+#[inline]
+fn step_full_fallback(
+    sums: &mut ScaledState<3>,
+    poisoned: &mut bool,
+    period: usize,
+    reads: [f64; 5],
+    seeding: bool,
+    pf: f64,
+) {
+    *poisoned = (period > 1 && *poisoned) || crate::missing::any_of(&reads);
+    let is_poisoned = *poisoned;
+    let terms = |units: f64| {
+        let [h, ph, l, pl, pc] = reads.map(|value| value * units);
+        let [plus, minus] = dm_values::<false>([h, ph, l, pl]);
+        let tr = tr_value([h, l, pc]);
+        if is_poisoned { [f64::NAN; 3] } else { [plus, minus, tr] }
+    };
+    if period == 1 {
+        *sums = ScaledState::plain([0.0; 3]);
+    }
+    wilder_advance(sums, terms(1.0), terms, |sum, term| {
+        if seeding {
+            sum + term
+        } else {
+            smoothing::wilder_sum(sum, pf, term)
+        }
+    });
+}
+
+fn directional_period_one(
+    line: DirectionalLine,
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    in_band: bool,
+    bounded: bool,
+    out: &mut [f64],
+) {
+    use DirectionalLine::*;
+    let len = high.len();
+    match line {
+        PlusMovement | MinusMovement => {
+            let plus_movement = matches!(line, PlusMovement);
+            if bounded {
+                for row in 1..len {
+                    let [dp, dm] = dm_values::<true>([high[row], high[row - 1], low[row], low[row - 1]]);
+                    out[row] = if plus_movement { dp } else { dm };
+                }
+            } else {
+                let mut sums = ScaledState::plain([0.0; 3]);
+                let mut poisoned = false;
+                let channel = usize::from(!plus_movement);
+                for row in 1..len {
+                    step_movement_fallback(
+                        &mut sums,
+                        &mut poisoned,
+                        plus_movement,
+                        1,
+                        [high[row], high[row - 1], low[row], low[row - 1]],
+                        row == 1,
+                        1.0,
+                    );
+                    out[row] = sums.values()[channel];
+                }
+            }
+        }
+        PlusIndicator | MinusIndicator | Dx | Adx | Adxr => {
+            let mut sums = ScaledState::plain([0.0; 3]);
+            let mut poisoned = false;
+            let mut dx = 0.0;
+            let mut adx = 0.0;
+            for row in 1..len {
+                let h = high[row];
+                let l = low[row];
+                if in_band {
+                    let [dp, dm] = dm_values::<true>([h, high[row - 1], l, low[row - 1]]);
+                    let tr = tr_value([h, l, close[row - 1]]);
+                    sums = ScaledState::plain([dp, dm, tr]);
+                } else {
+                    step_full_fallback(
+                        &mut sums,
+                        &mut poisoned,
+                        1,
+                        [h, high[row - 1], l, low[row - 1], close[row - 1]],
+                        false,
+                        1.0,
+                    );
+                }
+                out[row] = match line {
+                    PlusIndicator => di_read::<0>(sums, 1, h),
+                    MinusIndicator => di_read::<1>(sums, 1, h),
+                    Dx => {
+                        dx = dx_read(sums, h).unwrap_or(dx);
+                        dx
+                    }
+                    Adx => {
+                        let d = dx_read(sums, h);
+                        adx = if row == 1 { d.unwrap_or(0.0) } else { d.unwrap_or(adx) };
+                        adx
+                    }
+                    Adxr => {
+                        let d = dx_read(sums, h);
+                        adx = if row == 1 { d.unwrap_or(0.0) } else { d.unwrap_or(adx) };
+                        (adx + adx) / 2.0
+                    }
+                    PlusMovement | MinusMovement => unreachable!(),
+                };
+            }
+        }
+    }
+}
+
+fn directional_movement_pass(
+    plus_movement: bool,
+    period: usize,
+    high: &[f64],
+    low: &[f64],
+    in_band: bool,
+    out: &mut [f64],
+) {
+    let len = high.len();
+    let pf = period as f64;
+    let channel = usize::from(!plus_movement);
+    let mut sums = ScaledState::plain([0.0; 3]);
+    let mut poisoned = false;
+    if in_band {
+        let mut s = 0.0;
+        for row in 1..period {
+            let [dp, dm] = dm_values::<true>([high[row], high[row - 1], low[row], low[row - 1]]);
+            s += if plus_movement { dp } else { dm };
+        }
+        sums = if plus_movement {
+            ScaledState::plain([s, 0.0, 0.0])
+        } else {
+            ScaledState::plain([0.0, s, 0.0])
+        };
+    } else {
+        for row in 1..period {
+            step_movement_fallback(
+                &mut sums,
+                &mut poisoned,
+                plus_movement,
+                period,
+                [high[row], high[row - 1], low[row], low[row - 1]],
+                true,
+                pf,
+            );
+        }
+    }
+    out[period - 1] = sums.values()[channel];
+    let mut start = period;
+    while start < len {
+        let end = len.min(start.saturating_add(ScalePower::SPAN));
+        let s0 = sums.words()[channel];
+        if in_band && sums.scale().is_plain() && (s0 == 0.0 || ScalePower::within_span(s0)) {
+            let mut s = s0;
+            for row in start..end {
+                let [dp, dm] = dm_values::<true>([high[row], high[row - 1], low[row], low[row - 1]]);
+                let term = if plus_movement { dp } else { dm };
+                s = s - s / pf + term;
+                out[row] = s;
+            }
+            sums = if plus_movement {
+                ScaledState::plain([s, 0.0, 0.0])
+            } else {
+                ScaledState::plain([0.0, s, 0.0])
+            };
+        } else {
+            for row in start..end {
+                step_movement_fallback(
+                    &mut sums,
+                    &mut poisoned,
+                    plus_movement,
+                    period,
+                    [high[row], high[row - 1], low[row], low[row - 1]],
+                    false,
+                    pf,
+                );
+                out[row] = sums.values()[channel];
+            }
+        }
+        start = end;
+    }
+}
+
+#[inline(always)]
+fn plain_sums_ready(sums: ScaledState<3>) -> bool {
+    let [p, m, t] = sums.words();
+    sums.scale().is_plain()
+        && (p == 0.0 || ScalePower::within_span(p))
+        && (m == 0.0 || ScalePower::within_span(m))
+        && (t == 0.0 || ScalePower::within_span(t))
+}
+
+fn directional_full_pass(
+    line: DirectionalLine,
+    period: usize,
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    in_band: bool,
+    out: &mut [f64],
+) {
+    use DirectionalLine::*;
+    let len = high.len();
+    let pf = period as f64;
+    let mut sums = ScaledState::plain([0.0; 3]);
+    let mut poisoned = false;
+    if in_band {
+        let (mut plus, mut minus, mut tr) = (0.0, 0.0, 0.0);
+        for row in 1..period {
+            let h = high[row];
+            let l = low[row];
+            let [dp, dm] = dm_values::<true>([h, high[row - 1], l, low[row - 1]]);
+            plus += dp;
+            minus += dm;
+            tr += tr_value([h, l, close[row - 1]]);
+        }
+        sums = ScaledState::plain([plus, minus, tr]);
+    } else {
+        for row in 1..period {
+            step_full_fallback(
+                &mut sums,
+                &mut poisoned,
+                period,
+                [high[row], high[row - 1], low[row], low[row - 1], close[row - 1]],
+                true,
+                pf,
+            );
+        }
+    }
+    match line {
+        PlusIndicator => directional_di_loop::<0>(period, high, low, close, in_band, sums, poisoned, out),
+        MinusIndicator => directional_di_loop::<1>(period, high, low, close, in_band, sums, poisoned, out),
+        Dx => {
+            let mut dx = 0.0;
+            let mut start = period;
+            while start < len {
+                let end = len.min(start.saturating_add(ScalePower::SPAN));
+                if in_band && plain_sums_ready(sums) {
+                    let [mut plus, mut minus, mut tr] = sums.words();
+                    for row in start..end {
+                        let h = high[row];
+                        let l = low[row];
+                        let [dp, dm] = dm_values::<true>([h, high[row - 1], l, low[row - 1]]);
+                        let tr_term = tr_value([h, l, close[row - 1]]);
+                        plus = plus - plus / pf + dp;
+                        minus = minus - minus / pf + dm;
+                        tr = tr - tr / pf + tr_term;
+                        dx = dx_read_plain(plus, minus, tr, h).unwrap_or(dx);
+                        out[row] = dx;
+                    }
+                    sums = ScaledState::plain([plus, minus, tr]);
+                } else {
+                    for row in start..end {
+                        step_full_fallback(
+                            &mut sums,
+                            &mut poisoned,
+                            period,
+                            [high[row], high[row - 1], low[row], low[row - 1], close[row - 1]],
+                            false,
+                            pf,
+                        );
+                        dx = dx_read(sums, high[row]).unwrap_or(dx);
+                        out[row] = dx;
+                    }
+                }
+                start = end;
+            }
+        }
+        Adx | Adxr => {
+            let adx_seed_end = period * 2;
+            let mut adx = 0.0;
+            let mut start = period;
+            while start < adx_seed_end {
+                let end = adx_seed_end.min(start.saturating_add(ScalePower::SPAN));
+                if in_band && plain_sums_ready(sums) {
+                    let [mut plus, mut minus, mut tr] = sums.words();
+                    for row in start..end {
+                        let h = high[row];
+                        let l = low[row];
+                        let [dp, dm] = dm_values::<true>([h, high[row - 1], l, low[row - 1]]);
+                        let tr_term = tr_value([h, l, close[row - 1]]);
+                        plus = plus - plus / pf + dp;
+                        minus = minus - minus / pf + dm;
+                        tr = tr - tr / pf + tr_term;
+                        adx += dx_read_plain(plus, minus, tr, h).unwrap_or(0.0);
+                    }
+                    sums = ScaledState::plain([plus, minus, tr]);
+                } else {
+                    for row in start..end {
+                        step_full_fallback(
+                            &mut sums,
+                            &mut poisoned,
+                            period,
+                            [high[row], high[row - 1], low[row], low[row - 1], close[row - 1]],
+                            false,
+                            pf,
+                        );
+                        adx += dx_read(sums, high[row]).unwrap_or(0.0);
+                    }
+                }
+                start = end;
+            }
+            adx /= pf;
+            out[adx_seed_end - 1] = adx;
+            let avg = smoothing::Wilder::new(period);
+            let mut start = adx_seed_end;
+            while start < len {
+                let end = len.min(start.saturating_add(ScalePower::SPAN));
+                if in_band
+                    && plain_sums_ready(sums)
+                    && (adx == 0.0 || ScalePower::within_span(adx))
+                {
+                    let [mut plus, mut minus, mut tr] = sums.words();
+                    for row in start..end {
+                        let h = high[row];
+                        let l = low[row];
+                        let [dp, dm] = dm_values::<true>([h, high[row - 1], l, low[row - 1]]);
+                        let tr_term = tr_value([h, l, close[row - 1]]);
+                        plus = plus - plus / pf + dp;
+                        minus = minus - minus / pf + dm;
+                        tr = tr - tr / pf + tr_term;
+                        if let Some(d) = dx_read_plain(plus, minus, tr, h) {
+                            adx = avg.plain(adx, d);
+                        }
+                        out[row] = adx;
+                    }
+                    sums = ScaledState::plain([plus, minus, tr]);
+                } else {
+                    for row in start..end {
+                        step_full_fallback(
+                            &mut sums,
+                            &mut poisoned,
+                            period,
+                            [high[row], high[row - 1], low[row], low[row - 1], close[row - 1]],
+                            false,
+                            pf,
+                        );
+                        adx = adx_next(adx, avg, dx_read(sums, high[row]));
+                        out[row] = adx;
+                    }
+                }
+                start = end;
+            }
+            if matches!(line, Adxr) {
+                let adx_start = adx_seed_end - 1;
+                let adxr_start = adx_start + period - 1;
+                let lag = period - 1;
+                for row in (adxr_start..len).rev() {
+                    out[row] = (out[row] + out[row - lag]) / 2.0;
+                }
+                out[adx_start..adxr_start].fill(f64::NAN);
+            }
+        }
+        PlusMovement | MinusMovement => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn directional_di_loop<const LINE: usize>(
+    period: usize,
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    in_band: bool,
+    mut sums: ScaledState<3>,
+    mut poisoned: bool,
+    out: &mut [f64],
+) {
+    let len = high.len();
+    let pf = period as f64;
+    let mut start = period;
+    while start < len {
+        let end = len.min(start.saturating_add(ScalePower::SPAN));
+        if in_band && plain_sums_ready(sums) {
+            let [mut plus, mut minus, mut tr] = sums.words();
+            for row in start..end {
+                let h = high[row];
+                let l = low[row];
+                let [dp, dm] = dm_values::<true>([h, high[row - 1], l, low[row - 1]]);
+                let tr_term = tr_value([h, l, close[row - 1]]);
+                plus = plus - plus / pf + dp;
+                minus = minus - minus / pf + dm;
+                tr = tr - tr / pf + tr_term;
+                let dm_sum = if LINE == 0 { plus } else { minus };
+                out[row] = if negligible_scaled_tr(tr, h, ScalePower::PLAIN) {
+                    0.0
+                } else {
+                    volas_numeric::algebra::ratio_product(dm_sum, tr, 100.0)
+                };
+            }
+            sums = ScaledState::plain([plus, minus, tr]);
+        } else {
+            for row in start..end {
+                step_full_fallback(
+                    &mut sums,
+                    &mut poisoned,
+                    period,
+                    [high[row], high[row - 1], low[row], low[row - 1], close[row - 1]],
+                    false,
+                    pf,
+                );
+                out[row] = di_read::<LINE>(sums, period, high[row]);
+            }
+        }
+        start = end;
     }
 }
 

@@ -25,7 +25,7 @@ use crate::{Clock, ObsCount, RowSpan, WindowSpan};
 
 use volas_numeric::exact::Center;
 use volas_numeric::exact::Csum;
-use volas_numeric::moments::{Dispersion, FixedVariance};
+use volas_numeric::moments::{Dispersion, SlidingDispersion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 #[inline]
@@ -216,33 +216,81 @@ fn present_var(
     (len, at): (usize, impl Fn(usize) -> f64), window: usize, min_periods: usize,
     ddof: usize, kind: Dispersion, out: &mut [f64],
 ) {
-    let mut moments = FixedVariance::new();
-    let mut count = 0;
-    let mut infinite = 0;
-    for (row, slot) in out.iter_mut().take(len).enumerate() {
-        if row >= window {
-            let old = at(row - window);
-            if old.is_finite() {
-                count -= 1;
-                moments.update(old, false);
-            } else if old.is_infinite() {
-                infinite -= 1;
+    volas_numeric::fma_dispatch! {
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+    fn run(
+        len: usize,
+        at: impl Fn(usize) -> f64,
+        window: usize,
+        min_periods: usize,
+        ddof: usize,
+        kind: Dispersion,
+        out: &mut [f64],
+    ) {
+        let mut moments = SlidingDispersion::new();
+        let mut count = 0usize;
+        let mut infinite = 0usize;
+        let mut flat_finite = 0usize;
+        let mut last_finite = 0.0_f64;
+        for (row, slot) in out.iter_mut().take(len).enumerate() {
+            let leaving = if row >= window {
+                let old = at(row - window);
+                if old.is_finite() {
+                    count -= 1;
+                    Some(old)
+                } else {
+                    if old.is_infinite() {
+                        infinite -= 1;
+                    }
+                    None
+                }
+            } else {
+                None
+            };
+            let value = at(row);
+            let entering = if value.is_finite() {
+                count += 1;
+                if flat_finite != 0 && value == last_finite {
+                    flat_finite = flat_finite.saturating_add(1);
+                } else {
+                    last_finite = value;
+                    flat_finite = 1;
+                }
+                Some(value)
+            } else {
+                if value.is_infinite() {
+                    infinite += 1;
+                }
+                None
+            };
+            if count == 0 {
+                if leaving.is_some() {
+                    moments.reset();
+                }
+            } else {
+                moments.update(leaving, entering);
             }
+            *slot = if infinite == 0 && count >= min_periods && count > ddof {
+                if flat_finite >= count {
+                    0.0
+                } else {
+                    let start = win_start(row, window);
+                    moments.project_certified(count, ddof, kind, |f| {
+                        for i in start..=row {
+                            let v = at(i);
+                            if v.is_finite() {
+                                f(v);
+                            }
+                        }
+                    })
+                }
+            } else {
+                f64::NAN
+            };
         }
-        let value = at(row);
-        if value.is_finite() {
-            count += 1;
-            moments.update(value, true);
-        } else if value.is_infinite() {
-            infinite += 1;
-        }
-        let value = if infinite == 0 && count >= min_periods {
-            moments.readout(count).and_then(|sample| sample.project(ddof, kind))
-        } else {
-            None
-        };
-        *slot = value.unwrap_or(f64::NAN);
     }
+    }
+    run(len, at, window, min_periods, ddof, kind, out);
 }
 
 #[inline(always)]
@@ -266,15 +314,19 @@ fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
 
 // --- order statistics ----------------------------------------------------------
 
-fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool, pct: bool) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    let (below, through) = s.ranks(x);
+#[inline(always)]
+fn rank_from_bounds(
+    len: usize,
+    below: usize,
+    through: usize,
+    method: RankMethod,
+    ascending: bool,
+    pct: bool,
+) -> f64 {
     let (lo, hi) = if ascending {
         (below + 1, through)
     } else {
-        (s.len() - through + 1, s.len() - below)
+        (len - through + 1, len - below)
     };
     let r = match method {
         RankMethod::Min => lo as f64,
@@ -283,10 +335,33 @@ fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool,
         RankMethod::First | RankMethod::Dense => unreachable!("validated rolling rank method"),
     };
     if pct {
-        r / s.len() as f64
+        r / len as f64
     } else {
         r
     }
+}
+
+fn rank_value(s: &order::Order<'_>, x: f64, method: RankMethod, ascending: bool, pct: bool) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let (below, through) = s.ranks(x);
+    rank_from_bounds(s.len(), below, through, method, ascending, pct)
+}
+
+#[inline(always)]
+fn rank_value_sorted(
+    sorted: &[f64],
+    x: f64,
+    method: RankMethod,
+    ascending: bool,
+    pct: bool,
+) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let (below, through) = order::sorted_ranks(sorted, x);
+    rank_from_bounds(sorted.len(), below, through, method, ascending, pct)
 }
 
 /// Fixed-size open-addressed frequency table with backward-shift deletion

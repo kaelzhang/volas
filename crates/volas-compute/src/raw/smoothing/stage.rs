@@ -136,6 +136,32 @@ impl Stage {
         stage
     }
 
+    /// Restore the activity of a dense SMMA (Wilder) scan with a proven normal seed.
+    pub(crate) fn dense_smma(
+        period: usize,
+        row: usize,
+        observed: usize,
+        sum: f64,
+        value: f64,
+    ) -> Self {
+        let mut stage = Self::periodic(SmoothingCodec::wilder(period));
+        if observed == 0 {
+            return stage;
+        }
+        stage.previous = Some(row);
+        stage.activity = if observed < period {
+            StageActivity::Seeding(StageSeed {
+                remaining: period - observed,
+                sum,
+                wide: None,
+                residual: Wide::default(),
+            })
+        } else {
+            StageActivity::Ready(Smoothed::plain(value))
+        };
+        stage
+    }
+
     pub(crate) fn cascade(codec: SmoothingCodec, weighted: bool) -> Self {
         if weighted {
             Self::with_codec(codec, StageAverage::WeightedEma, codec.parameters().1)

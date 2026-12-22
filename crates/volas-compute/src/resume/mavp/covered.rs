@@ -225,10 +225,7 @@ impl Covered {
             + self
                 .lanes
                 .iter()
-                .map(|lane| match &lane.state {
-                    StageState::Window(window) => window.allocated_bytes(),
-                    _ => 0,
-                })
+                .map(|lane| lane.state.allocated_bytes())
                 .sum::<u128>()
     }
 
@@ -352,12 +349,8 @@ impl Covered {
         let rows = step.cursor.range().len();
         let resident = self.resident();
         let mut new_lane = if let Some((at, index)) = step.insert {
-            let spec = specs.at(index);
             let lane = self.replay(specs, index, cursor, source, options, res, rows)?;
-            let bytes = match &lane {
-                StageState::Window(window) => window.allocated_bytes(),
-                _ => spec.for_prefix(rows).live_bytes(),
-            };
+            let bytes = lane.allocated_bytes();
             Some((at, Lane { index, state: lane }, bytes))
         } else {
             None

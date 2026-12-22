@@ -40,7 +40,6 @@ pub(super) enum WindowRoute<'a> {
     DenseReduction {
         right: &'a Column,
         window: usize,
-        forward: usize,
         minimum: usize,
     },
     SlidingReduction {
@@ -82,42 +81,82 @@ impl<'a> WindowPlan<'a> {
         source: &'a Column,
         other: Option<&'a Column>,
     ) -> Result<Self> {
+        let (route, peak_bytes, retained_bytes) =
+            Self::plan_route(request, source, other, true)?;
+        Ok(Self {
+            request,
+            source,
+            other,
+            route,
+            peak_bytes,
+            retained_bytes,
+        })
+    }
+
+    /// Resolve the execution route without re-running O(n) byte-sizing scans.
+    pub(super) fn resolve_route(
+        request: WindowRequest,
+        source: &'a Column,
+        other: Option<&'a Column>,
+    ) -> WindowRoute<'a> {
+        match Self::plan_route(request, source, other, false) {
+            Ok((route, _, _)) => route,
+            Err(_) => unreachable!("route resolution without sizing is infallible"),
+        }
+    }
+
+    fn plan_route(
+        request: WindowRequest,
+        source: &'a Column,
+        other: Option<&'a Column>,
+        measure_bytes: bool,
+    ) -> Result<(WindowRoute<'a>, u128, u128)> {
         let n = source.len();
         if n == 0 {
-            return Ok(Self {
-                request,
-                source,
-                other,
-                route: WindowRoute::Empty,
-                peak_bytes: 0,
-                retained_bytes: 0,
-            });
+            return Ok((WindowRoute::Empty, 0, 0));
         }
-        let (route, peak_bytes, retained_bytes) = match request {
+        Ok(match request {
             WindowRequest::Ewm { metric, nan_policy, .. } => {
                 if let Some(dense) = native::plan_ewm_dense(source, other, metric) {
                     dense
-                } else {
+                } else if measure_bytes {
                     numeric::plan_ewm_general(source, other, metric.paired(), nan_policy)
+                } else {
+                    (WindowRoute::EwmGeneral, 0, 0)
                 }
             }
             WindowRequest::Trailing { span, min_periods, center, metric, options } => {
                 let window = span_rows(span);
                 let forward = forward_padding(n, window, center);
                 match metric {
-                    WindowMetric::First | WindowMetric::Last => native::plan_first_last(
-                        source,
-                        window,
-                        min_periods.0,
-                        forward,
-                        matches!(metric, WindowMetric::Last),
-                        options,
-                    ),
+                    WindowMetric::First | WindowMetric::Last => {
+                        let last = matches!(metric, WindowMetric::Last);
+                        if measure_bytes {
+                            native::plan_first_last(
+                                source,
+                                window,
+                                min_periods.0,
+                                forward,
+                                last,
+                                options,
+                            )
+                        } else {
+                            (WindowRoute::FirstLast { window, forward, last }, 0, 0)
+                        }
+                    }
                     WindowMetric::Count => {
-                        native::plan_count(source, window, min_periods.0, forward, options)
+                        if measure_bytes {
+                            native::plan_count(source, window, min_periods.0, forward, options)
+                        } else {
+                            (WindowRoute::Count { window, forward }, 0, 0)
+                        }
                     }
                     WindowMetric::Nunique => {
-                        native::plan_nunique(source, window, min_periods.0, forward, options)
+                        if measure_bytes {
+                            native::plan_nunique(source, window, min_periods.0, forward, options)
+                        } else {
+                            (WindowRoute::Nunique { window, forward }, 0, 0)
+                        }
                     }
                     _ => {
                         if let Some(borrowed) = native::plan_borrowed_statistic(
@@ -133,25 +172,27 @@ impl<'a> WindowPlan<'a> {
                             metric.reduction().filter(|_| !converted_pair(metric, source, other))
                         {
                             let effective_min = min_periods.0.max(options.min_count);
-                            if forward == 0 {
-                                if let Some((src, rhs)) =
-                                    dense_reduction_operands(metric, source, other)
-                                {
-                                    let minimum = metric.mathematical_minimum().max(effective_min);
+                            if let Some((src, rhs)) = (forward == 0)
+                                .then(|| dense_reduction_operands(metric, source, other))
+                                .flatten()
+                            {
+                                let minimum = metric.mathematical_minimum().max(effective_min);
+                                if measure_bytes {
                                     numeric::plan_dense_reduction(
-                                        metric, src, rhs, window, forward, minimum,
+                                        metric, src, rhs, window, minimum,
                                     )?
                                 } else {
-                                    numeric::plan_sliding_reduction(
-                                        reduction,
-                                        source,
-                                        other,
-                                        window,
-                                        forward,
-                                        effective_min,
+                                    (
+                                        WindowRoute::DenseReduction {
+                                            right: rhs,
+                                            window,
+                                            minimum,
+                                        },
+                                        0,
+                                        0,
                                     )
                                 }
-                            } else {
+                            } else if measure_bytes {
                                 numeric::plan_sliding_reduction(
                                     reduction,
                                     source,
@@ -160,8 +201,19 @@ impl<'a> WindowPlan<'a> {
                                     forward,
                                     effective_min,
                                 )
+                            } else {
+                                (
+                                    WindowRoute::SlidingReduction {
+                                        window,
+                                        forward,
+                                        reduction,
+                                        effective_min,
+                                    },
+                                    0,
+                                    0,
+                                )
                             }
-                        } else {
+                        } else if measure_bytes {
                             numeric::plan_general_trailing(
                                 request,
                                 source,
@@ -170,18 +222,12 @@ impl<'a> WindowPlan<'a> {
                                 forward,
                                 metric,
                             )?
+                        } else {
+                            (WindowRoute::GeneralTrailing { forward }, 0, 0)
                         }
                     }
                 }
             }
-        };
-        Ok(Self {
-            request,
-            source,
-            other,
-            route,
-            peak_bytes,
-            retained_bytes,
         })
     }
 

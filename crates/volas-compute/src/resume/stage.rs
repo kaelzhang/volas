@@ -1,8 +1,8 @@
 //! Stage specifications, stage state, and bank allocation and advancement.
 
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 
-use volas_core::budget::{MemoryReservation, OwnerDescriptor, OwnerId};
+use volas_core::budget::{try_box, MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId};
 use volas_core::Result;
 use crate::buf::HeldVec;
 use crate::Clock;
@@ -18,6 +18,80 @@ use super::gain_loss::GainLossActivity;
 use super::hilbert::HilbertActivity;
 use crate::raw::indicators::{FiniteKind, MaKind, MaStage, RecursiveKind};
 use crate::raw::smoothing::{SmoothingCodec, Stage};
+
+/// Fallibly allocated `Box<T>` paired with its AR7 [`MemoryHold`] and [`OwnerId`].
+///
+/// Field order is load-bearing (AR7 §5.2): `value` drops strictly BEFORE `_hold` refunds.
+pub(super) struct HeldBox<T> {
+    value: Box<T>,
+    _hold: MemoryHold,
+    owner_id: OwnerId,
+}
+
+impl<T> HeldBox<T> {
+    pub(super) fn try_new(value: T, res: &mut MemoryReservation, role: &'static str) -> Result<Self> {
+        let bytes = size_of::<T>() as u64;
+        if bytes > 0 {
+            res.try_grow(u128::from(bytes), role)?;
+        }
+        let boxed = match try_box(value, role) {
+            Ok(boxed) => boxed,
+            Err(err) => {
+                if bytes > 0 {
+                    res.shrink(bytes);
+                }
+                return Err(err);
+            }
+        };
+        let hold = if bytes == 0 {
+            MemoryHold::empty()
+        } else {
+            match res
+                .carve_retained(bytes, role)
+                .and_then(MemoryReservation::into_hold)
+            {
+                Ok(hold) => hold,
+                Err(err) => {
+                    // AR7 §5.2: drop heap payload strictly BEFORE shrinking `res`.
+                    drop(boxed);
+                    res.shrink(bytes);
+                    return Err(err);
+                }
+            }
+        };
+        Ok(Self {
+            value: boxed,
+            _hold: hold,
+            owner_id: OwnerId::next(),
+        })
+    }
+
+    #[inline]
+    pub(super) const fn allocated_bytes() -> u128 {
+        size_of::<T>() as u128
+    }
+
+    #[inline]
+    pub(super) fn collect_owner(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        crate::buf::collect_hold_owner(self.owner_id, &self._hold, size_of::<T>() as u64, out)
+    }
+}
+
+impl<T> Deref for HeldBox<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for HeldBox<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
 
 impl StageSpecs {
     pub(super) fn start_bank(self, rows: usize, res: &mut MemoryReservation) -> Result<Body> {
@@ -300,12 +374,15 @@ impl StageSpec {
         }
     }
 
+    pub(super) const fn smooth_live_bytes() -> u128 {
+        HeldBox::<[Stage; 6]>::allocated_bytes()
+    }
+
     pub(super) fn live_bytes(self) -> u128 {
         match self {
-            Self::Smooth { .. } => 0,
-            Self::Mama
-            | Self::MassCascade
-            | Self::Initialized { .. }
+            Self::Smooth { .. } | Self::MassCascade => Self::smooth_live_bytes(),
+            Self::Mama => HeldBox::<HilbertActivity>::allocated_bytes(),
+            Self::Initialized { .. }
             | Self::Streak
             | Self::GainLoss(_)
             | Self::Momentum(_) => 0,
@@ -316,10 +393,10 @@ impl StageSpec {
     pub(super) fn start(self, res: &mut MemoryReservation) -> Result<StageState> {
         Ok(match self {
             Self::Smooth { codec, kind, .. } => {
-                StageState::Smooth(Box::new([Stage::cascade(codec, kind.is_t3()); 6]))
+                StageState::smooth([Stage::cascade(codec, kind.is_t3()); 6], res)?
             }
-            Self::Mama => StageState::Mama(Box::new(HilbertActivity::new(MAMA_STAGE))),
-            Self::MassCascade => StageState::Smooth(Box::new([Stage::periodic(mass_cascade()); 6])),
+            Self::Mama => StageState::mama(HilbertActivity::new(MAMA_STAGE), res)?,
+            Self::MassCascade => StageState::smooth([Stage::periodic(mass_cascade()); 6], res)?,
             Self::Initialized { period, init } => {
                 StageState::Initialized(Stage::initialized(period, init))
             }
@@ -330,7 +407,7 @@ impl StageSpec {
         })
     }
 
-    fn decode_fixed(self, words: Words<'_>, cursor: IndicatorCursor) -> Result<StageState> {
+    fn read_smooth_stages(self, words: Words<'_>, cursor: IndicatorCursor) -> Result<[Stage; 6]> {
         match self {
             Self::Smooth {
                 codec,
@@ -355,7 +432,7 @@ impl StageSpec {
                         .map_or(cursor.history_start, |row| row + 1);
                     *slot = stage;
                 }
-                Ok(StageState::Smooth(Box::new(stages)))
+                Ok(stages)
             }
             Self::MassCascade => {
                 let first = self
@@ -373,15 +450,57 @@ impl StageSpec {
                 let mut stages = [Stage::periodic(mass_cascade()); 6];
                 stages[0] = first;
                 stages[1] = second;
-                Ok(StageState::Smooth(Box::new(stages)))
+                Ok(stages)
+            }
+            _ => unreachable!("smoothing stage specification"),
+        }
+    }
+
+    fn read_mama(words: Words<'_>, cursor: IndicatorCursor) -> Result<HilbertActivity> {
+        let maximum = cursor
+            .last_observation
+            .map_or(0, |row| row - cursor.history_start + 1);
+        HilbertActivity::read(MAMA_STAGE, words, maximum).ok_or_else(super::invalid_state)
+    }
+
+    pub(super) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> bool {
+        match self {
+            Self::Window(spec) => spec.inspect(words, cursor, None, crate::Clock::Observations),
+            Self::Smooth { .. } | Self::MassCascade => {
+                self.read_smooth_stages(words, cursor).is_ok()
+            }
+            Self::Mama => Self::read_mama(words, cursor).is_ok(),
+            Self::Initialized { period, init } => Stage::read_initialized(
+                period,
+                init,
+                &words.array::<{ Stage::WORDS }>(0),
+                cursor.last_observation,
+            )
+            .is_some(),
+            Self::Streak => Streak::read(words.array(0), cursor).is_some(),
+            Self::GainLoss(codec) => GainLossActivity::read(codec, words, cursor).is_some(),
+            Self::Momentum(period) => Momentum::read(period, words, cursor).is_some(),
+        }
+    }
+
+    pub(super) fn decode(
+        self,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
+        res: &mut MemoryReservation,
+    ) -> Result<StageState> {
+        match self {
+            Self::Window(spec) => {
+                let window = Window::decode(spec, None, words, cursor, crate::Clock::Observations, res)?;
+                Ok(StageState::Window(Box::new(window)))
+            }
+            Self::Smooth { .. } | Self::MassCascade => {
+                let stages = self.read_smooth_stages(words, cursor)?;
+                StageState::smooth(stages, res)
             }
             Self::Mama => {
-                let maximum = cursor
-                    .last_observation
-                    .map_or(0, |row| row - cursor.history_start + 1);
-                let activity = HilbertActivity::read(MAMA_STAGE, words, maximum)
-                    .ok_or_else(super::invalid_state)?;
-                Ok(StageState::Mama(Box::new(activity)))
+                let activity = Self::read_mama(words, cursor)?;
+                StageState::mama(activity, res)
             }
             Self::Initialized { period, init } => {
                 let stage = Stage::read_initialized(
@@ -408,29 +527,6 @@ impl StageSpec {
                     Momentum::read(period, words, cursor).ok_or_else(super::invalid_state)?;
                 Ok(StageState::Momentum(activity))
             }
-            Self::Window(_) => Err(super::invalid_state()),
-        }
-    }
-
-    pub(super) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> bool {
-        match self {
-            Self::Window(spec) => spec.inspect(words, cursor, None, crate::Clock::Observations),
-            _ => self.decode_fixed(words, cursor).is_ok(),
-        }
-    }
-
-    pub(super) fn decode(
-        self,
-        words: Words<'_>,
-        cursor: IndicatorCursor,
-        res: &mut MemoryReservation,
-    ) -> Result<StageState> {
-        match self {
-            Self::Window(spec) => {
-                let window = Window::decode(spec, None, words, cursor, crate::Clock::Observations, res)?;
-                Ok(StageState::Window(Box::new(window)))
-            }
-            _ => self.decode_fixed(words, cursor),
         }
     }
 
@@ -466,12 +562,40 @@ impl StageSpec {
 }
 
 impl StageState {
+    pub(super) fn smooth(stages: [Stage; 6], res: &mut MemoryReservation) -> Result<Self> {
+        Ok(Self::Smooth(HeldBox::try_new(
+            stages,
+            res,
+            "indicator smoothing stage",
+        )?))
+    }
+
+    pub(super) fn mama(activity: HilbertActivity, res: &mut MemoryReservation) -> Result<Self> {
+        Ok(Self::Mama(HeldBox::try_new(
+            activity,
+            res,
+            "indicator MAMA stage",
+        )?))
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u128 {
+        match self {
+            Self::Smooth(_) => HeldBox::<[Stage; 6]>::allocated_bytes(),
+            Self::Mama(_) => HeldBox::<HilbertActivity>::allocated_bytes(),
+            Self::Window(window) => window.allocated_bytes(),
+            Self::Initialized(_)
+            | Self::Streak(_)
+            | Self::GainLoss(_)
+            | Self::Momentum(_) => 0,
+        }
+    }
+
     pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         match self {
+            Self::Smooth(stages) => stages.collect_owner(out),
+            Self::Mama(activity) => activity.collect_owner(out),
             Self::Window(window) => window.collect_owners(out),
-            Self::Smooth(_)
-            | Self::Mama(_)
-            | Self::Initialized(_)
+            Self::Initialized(_)
             | Self::Streak(_)
             | Self::GainLoss(_)
             | Self::Momentum(_) => Ok(()),
@@ -494,7 +618,7 @@ impl StageState {
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
         match (self, src) {
             (Self::Smooth(d), Self::Smooth(s)) => { **d = **s; true }
-            (Self::Mama(d), Self::Mama(s)) => { d.clone_from(s); true }
+            (Self::Mama(d), Self::Mama(s)) => { (**d).clone_from(s); true }
             (Self::Initialized(d), Self::Initialized(s)) => { *d = *s; true }
             (Self::Streak(d), Self::Streak(s)) => { *d = *s; true }
             (Self::GainLoss(d), Self::GainLoss(s)) => { d.clone_from(s); true }

@@ -17,7 +17,6 @@ mod missing;
 pub use missing::validate_f64_inputs_in_range;
 mod options;
 pub(crate) mod params;
-mod pass;
 mod raw;
 #[cfg(test)]
 #[path = "raw/indicator_boundary_tests.rs"]

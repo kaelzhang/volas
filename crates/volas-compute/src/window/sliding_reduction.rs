@@ -10,7 +10,7 @@ use volas_core::budget::{try_alloc_exact_deque, try_alloc_exact_vec, MemoryReser
 use volas_core::missing::{joint_cell_fact, CellFact, JointCellFact};
 use volas_core::{Column, DType, NanPolicy, Reduction, ReductionOptions, Result, Scalar, VolasError};
 use volas_numeric::exact::{Csum, SliceSum};
-use volas_numeric::moments::{Dispersion, FixedVariance};
+use volas_numeric::moments::{Dispersion, SlidingDispersion};
 use volas_numeric::window::{PairStatistic, SlidingPairState, SlidingPowerState};
 
 #[derive(Clone, Copy)]
@@ -74,7 +74,7 @@ enum Accumulator<'a> {
         exact: Numerator,
     },
     Extreme(VecDeque<(usize, Scalar)>),
-    Variance(FixedVariance),
+    Variance(SlidingDispersion),
     Pair(SlidingPairState<'a>, RefCell<DirectScratch<(f64, f64)>>),
     Power(SlidingPowerState<'a>, RefCell<DirectScratch<f64>>),
 }
@@ -190,7 +190,7 @@ impl<'a> SlidingReduction<'a> {
                 SlidingPowerState::with_budget(spill),
                 DirectScratch::new(direct_cap, res)?,
             ),
-            _ => Accumulator::Variance(FixedVariance::new()),
+            _ => Accumulator::Variance(SlidingDispersion::new()),
         };
         let result_dtype = match reduction {
             Reduction::Sum if integer(dtype) => DType::I64,
@@ -397,7 +397,15 @@ impl<'a> SlidingReduction<'a> {
                         queue.pop_front();
                     }
                 }
-                Accumulator::Variance(moments) => moments.update(entry.x, entering),
+                Accumulator::Variance(moments) => {
+                    if entering {
+                        moments.enter(entry.x);
+                    } else if this.present == 0 {
+                        moments.reset();
+                    } else {
+                        moments.leave(entry.x);
+                    }
+                }
                 Accumulator::Pair(sums, _) => sums
                     .try_update((entry.x, entry.y), entering, this.reduction == Reduction::Corr)
                     .map_err(|_| res.spill_refusal_error("window expansion scratch"))?,
@@ -416,10 +424,10 @@ impl<'a> SlidingReduction<'a> {
         update(self, entry, entering, res)
     }
 
-    pub(super) fn current(&self, res: &MemoryReservation) -> Result<Scalar> {
+    pub(super) fn current(&mut self, res: &MemoryReservation) -> Result<Scalar> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-        fn current(this: &SlidingReduction<'_>, res: &MemoryReservation) -> Result<Scalar> {
+        fn current(this: &mut SlidingReduction<'_>, res: &MemoryReservation) -> Result<Scalar> {
             let mathematical = this.reduction.minimum_observations();
             if let Some(value) = volas_core::column::reduce::reduction_special(
                 this.result_dtype, this.present, this.gaps != 0, this.nans != 0, this.options, mathematical,
@@ -440,7 +448,7 @@ impl<'a> SlidingReduction<'a> {
                     _ => return Ok(Scalar::F64(f64::NAN)),
                 }
             }
-            Ok(match &this.accumulator {
+            Ok(match &mut this.accumulator {
                 Accumulator::Integer(sum) => Scalar::I64(i64::try_from(*sum).map_err(|_| volas_core::numeric::overflow(DType::I64, "sliding sum"))?),
                 Accumulator::Sum(total) => {
                     if this.result_dtype == DType::F32 {
@@ -459,7 +467,34 @@ impl<'a> SlidingReduction<'a> {
                     Scalar::F64(mean)
                 }
                 Accumulator::Extreme(queue) => queue.front().expect("an eligible window has an extremum").1,
-                Accumulator::Variance(moments) => Scalar::F64(this.variance(moments)),
+                Accumulator::Variance(moments) => {
+                    let (ddof, kind) = match this.reduction {
+                        Reduction::Var { ddof } => (ddof, Dispersion::Variance),
+                        Reduction::Std { ddof } => (ddof, Dispersion::StandardDeviation),
+                        Reduction::Sem { ddof } => (ddof, Dispersion::StandardError),
+                        _ => unreachable!("variance reduction"),
+                    };
+                    let borrowed = this.borrowed;
+                    let rows = &this.rows;
+                    let first = this.inserted.saturating_sub(this.active);
+                    let end = this.inserted;
+                    let value = moments.project_certified(this.present, ddof, kind, |f| {
+                        if let Some((col, data)) = borrowed {
+                            for (offset, &v) in data[first..end].iter().enumerate() {
+                                if col.is_valid(first + offset) && v.is_finite() {
+                                    f(v);
+                                }
+                            }
+                        } else {
+                            for entry in rows.iter() {
+                                if entry.class == JointCellFact::Finite {
+                                    f(entry.x);
+                                }
+                            }
+                        }
+                    });
+                    Scalar::F64(value)
+                }
                 Accumulator::Pair(sums, scratch) => {
                     let statistic = match this.reduction {
                         Reduction::Cov { ddof } => PairStatistic::Covariance(ddof),
@@ -509,18 +544,6 @@ impl<'a> SlidingReduction<'a> {
         }
         }
         current(self, res)
-    }
-
-    fn variance(&self, moments: &FixedVariance) -> f64 {
-        let (ddof, kind) = match self.reduction {
-            Reduction::Var { ddof } => (ddof, Dispersion::Variance),
-            Reduction::Std { ddof } => (ddof, Dispersion::StandardDeviation),
-            Reduction::Sem { ddof } => (ddof, Dispersion::StandardError),
-            _ => unreachable!("variance reduction"),
-        };
-        moments.readout(self.present)
-            .and_then(|sample| sample.project(ddof, kind))
-            .unwrap_or(f64::NAN)
     }
 
     fn float(&self, value: f64) -> Scalar {

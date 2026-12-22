@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use volas_compute::metadata::{BollLine, LinregLine};
-use volas_compute::resume::{KernelPoints, StepOutcome};
+use volas_compute::resume::StepOutcome;
 use volas_compute::{Clock, IndicatorCodec, IndicatorKernel};
 use volas_core::budget::MemoryBudget;
 use volas_core::test_support::{
@@ -210,29 +210,6 @@ fn projection_refusal_discards_both_candidate_buffers() {
     assert_ar7_cap_bounded(&budget);
 }
 
-#[test]
-fn an_overwide_capture_cannot_grow_the_admitted_buffer() {
-    let bytes = KernelPoints::uniform_capture_bytes(1, 1);
-    let budget = ar7_capped_budget_with_quantum(bytes as u64, 1);
-    let mut points = {
-        let mut res = budget.try_reserve(0, "one checkpoint").unwrap();
-        KernelPoints::try_with_uniform_in(1, 1, &mut res).unwrap()
-    };
-    let mut called = false;
-    assert!(matches!(
-        points.try_capture(1, 2, |_| called = true),
-        Err(VolasError::Value(_)),
-    ));
-    assert!(!called && points.is_empty());
-    assert_eq!(points.allocated_bytes(), bytes);
-    points.try_capture(1, 1, |words| words[0] = -0.0).unwrap();
-    assert_eq!(points.at(1).unwrap()[0].to_bits(), (-0.0_f64).to_bits());
-    assert_eq!(u128::from(budget.report().reserved_bytes), bytes);
-    drop(points);
-    assert_ar7_reclaimed(&budget, bytes as u64);
-    assert_ar7_cap_bounded(&budget);
-}
-
 #[cfg(volas_test_work)]
 #[test]
 fn bollinger_extreme_windows_advance_moments_with_linear_work() {
@@ -289,30 +266,4 @@ fn bollinger_extreme_windows_advance_moments_with_linear_work() {
         let output = codec.advance_row(&mut resumed, row, &[Some(price(row))], Clock::Observations, &mut storage).unwrap();
         assert_eq!(output, StepOutcome::Value(expected(row)), "resumed row {row}");
     }
-}
-
-#[test]
-fn checkpoint_layout_overflow_precedes_budget_and_fixed_plan_refusal() {
-    let budget = ar7_capped_budget_with_quantum(32, 1);
-    let width = isize::MAX as usize / size_of::<f64>() + 1;
-    {
-        let mut storage = budget.try_reserve(0, "checkpoint layout").unwrap();
-        assert!(matches!(
-            KernelPoints::try_with_uniform_in(1, width, &mut storage),
-            Err(VolasError::Overflow(_))
-        ));
-    }
-    let room_budget = ar7_capped_budget_with_quantum(128, 1);
-    let mut room = room_budget.try_reserve(0, "fixed checkpoint overflow").unwrap();
-    let mut points = KernelPoints::try_with_uniform_in(1, 1, &mut room).unwrap();
-    assert!(matches!(
-        points.try_capture(1, width, |_| panic!("impossible layout reached the encoder")),
-        Err(VolasError::Overflow(_))
-    ));
-    assert!(matches!(
-        points.try_capture(1, 2, |_| panic!("plan contradiction reached the encoder")),
-        Err(VolasError::Value(_))
-    ));
-    assert!(points.is_empty());
-    assert_ar7_reclaimed(&budget, 0);
 }

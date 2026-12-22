@@ -222,10 +222,7 @@ impl Body {
         candidates.resize_with(stages.len(), || pipeline::Update::Hold);
         let mut resident = stages.capacity() as u128 * size_of::<StageState>() as u128
             + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128
-            + stages.iter().map(|stage| match stage {
-                StageState::Window(window) => window.allocated_bytes(),
-                _ => 0,
-            }).sum::<u128>();
+            + stages.iter().map(StageState::allocated_bytes).sum::<u128>();
         let result = specs.advance(values, observed, |i, spec, value| {
             let candidate = &mut candidates[i];
             let output = pipeline::preview(candidate, &stages[i], spec, cursor, absolute, &[value], options, res, resident)?;

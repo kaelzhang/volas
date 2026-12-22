@@ -12,7 +12,14 @@ use volas_numeric::exact::{Csum, RecoveryBox};
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
-pub(super) fn order_workspace_bytes(rows: usize, window: usize, mode: bool) -> Result<u128> {
+const SMALL_ORDER_WINDOW: usize = 64;
+
+#[inline]
+pub(super) fn uses_small_sorted(rows: usize, window: usize, mode: bool) -> bool {
+    !mode && window <= SMALL_ORDER_WINDOW && rows > 0
+}
+
+fn tree_workspace_bytes(rows: usize, window: usize, mode: bool) -> Result<u128> {
     let (coordinates, nodes) = scratch_sizes(rows, window);
     let _ = usize::try_from(coordinates)
         .map_err(|_| capacity_overflow("window order workspace"))?;
@@ -24,11 +31,18 @@ pub(super) fn order_workspace_bytes(rows: usize, window: usize, mode: bool) -> R
     Ok(values.saturating_add(counts).saturating_add(modes))
 }
 
+pub(super) fn order_workspace_bytes(rows: usize, window: usize, mode: bool) -> Result<u128> {
+    if uses_small_sorted(rows, window, mode) {
+        return Ok((rows.min(window) as u128).saturating_mul(std::mem::size_of::<f64>() as u128));
+    }
+    tree_workspace_bytes(rows, window, mode)
+}
+
 pub(super) fn dev_workspace_bytes(rows: usize, window: usize) -> Result<u128> {
     let present = (dev_present_capacity(rows, window) as u128)
         .saturating_mul(std::mem::size_of::<f64>() as u128);
     let order = if rows.min(window) > super::moments::DIRECT_ROWS {
-        let base = order_workspace_bytes(rows, window, false)?;
+        let base = tree_workspace_bytes(rows, window, false)?;
         let (_, nodes) = scratch_sizes(rows, window);
         let sums = nodes.saturating_mul(std::mem::size_of::<Total<'static>>() as u128);
         base.saturating_add(sums)
@@ -429,6 +443,140 @@ impl<'a> DevStorage<'a> {
         self.order.drop_in(res);
         drop_vec(self.present, res);
     }
+}
+
+#[inline(always)]
+pub(super) fn sorted_median(sorted: &[f64]) -> f64 {
+    let len = sorted.len();
+    let mid = len >> 1;
+    if len & 1 == 1 {
+        sorted[mid]
+    } else {
+        volas_numeric::algebra::midpoint(sorted[mid - 1], sorted[mid])
+    }
+}
+
+#[inline(always)]
+pub(super) fn sorted_ranks(sorted: &[f64], x: f64) -> (usize, usize) {
+    let below = sorted.partition_point(|&v| v < x);
+    let through = below + sorted[below..].partition_point(|&v| v <= x);
+    (below, through)
+}
+
+#[inline(always)]
+fn lower_bound(sorted: &[f64], x: f64) -> usize {
+    if x != 0.0 {
+        sorted.partition_point(|&a| a < x)
+    } else {
+        sorted.partition_point(|a| a.total_cmp(&x).is_lt())
+    }
+}
+
+#[inline(always)]
+fn small_sorted_replace(sorted: &mut [f64], old: f64, new: f64) {
+    if old.to_bits() == new.to_bits() {
+        return;
+    }
+    if old != 0.0 && new != 0.0 {
+        let mut old_pos = 0usize;
+        let mut new_pos = 0usize;
+        for &a in sorted.iter() {
+            old_pos += usize::from(a < old);
+            new_pos += usize::from(a < new);
+        }
+        debug_assert!(old_pos < sorted.len() && sorted[old_pos].to_bits() == old.to_bits());
+        if new > old {
+            let dst = new_pos - 1;
+            if dst > old_pos {
+                sorted.copy_within(old_pos + 1..=dst, old_pos);
+            }
+            sorted[dst] = new;
+        } else {
+            let dst = new_pos;
+            if dst < old_pos {
+                sorted.copy_within(dst..old_pos, dst + 1);
+            }
+            sorted[dst] = new;
+        }
+    } else {
+        small_sorted_replace_zero(sorted, old, new);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn small_sorted_replace_zero(sorted: &mut [f64], old: f64, new: f64) {
+    let old_pos = sorted.partition_point(|a| a.total_cmp(&old).is_lt());
+    debug_assert!(old_pos < sorted.len() && sorted[old_pos].to_bits() == old.to_bits());
+    if new.total_cmp(&old).is_gt() {
+        let offset = sorted[old_pos + 1..].partition_point(|a| a.total_cmp(&new).is_lt());
+        let dst = old_pos + offset;
+        if offset > 0 {
+            sorted.copy_within(old_pos + 1..=dst, old_pos);
+        }
+        sorted[dst] = new;
+    } else {
+        let dst = sorted[..old_pos].partition_point(|a| a.total_cmp(&new).is_lt());
+        if dst < old_pos {
+            sorted.copy_within(dst..old_pos, dst + 1);
+        }
+        sorted[dst] = new;
+    }
+}
+
+/// Fused single-move L1-resident sorted buffer fast path for small fixed windows (`<= 64`).
+/// Preserves exact `f64::total_cmp` ordering (including `-0.0 < +0.0`), skips `NaN`, and
+/// allocates exactly `data.len().min(window) * size_of::<f64>()` bytes under `res`.
+pub(super) fn small_sorted_slide_into(
+    data: &[f64],
+    window: usize,
+    minimum: usize,
+    mut read: impl FnMut(&[f64], usize) -> f64,
+    out: &mut [f64],
+    res: &mut MemoryReservation,
+) -> Result<()> {
+    let active = data.len().min(window);
+    let mut sorted = try_alloc_exact_vec::<f64>(active, res, "window order workspace")?;
+    let minimum = minimum.max(1);
+    let warmup = data.len().min(window);
+    for (i, (&x, slot)) in data[..warmup].iter().zip(&mut out[..warmup]).enumerate() {
+        if !x.is_nan() {
+            let pos = lower_bound(&sorted, x);
+            sorted.insert(pos, x);
+        }
+        *slot = if sorted.len() < minimum {
+            f64::NAN
+        } else {
+            read(&sorted, i)
+        };
+    }
+    for ((i, (&old, &new)), slot) in (warmup..data.len())
+        .zip(data[..data.len() - warmup].iter().zip(&data[warmup..]))
+        .zip(&mut out[warmup..data.len()])
+    {
+        if !old.is_nan() && !new.is_nan() {
+            small_sorted_replace(&mut sorted, old, new);
+        } else {
+            if !old.is_nan() {
+                let old_pos = lower_bound(&sorted, old);
+                debug_assert!(
+                    old_pos < sorted.len() && sorted[old_pos].to_bits() == old.to_bits()
+                );
+                sorted.remove(old_pos);
+            }
+            if !new.is_nan() {
+                let pos = lower_bound(&sorted, new);
+                sorted.insert(pos, new);
+            }
+        }
+        *slot = if sorted.len() < minimum {
+            f64::NAN
+        } else {
+            read(&sorted, i)
+        };
+    }
+    drop_vec(sorted, res);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

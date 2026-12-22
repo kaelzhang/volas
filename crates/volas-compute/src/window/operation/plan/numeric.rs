@@ -74,53 +74,34 @@ pub(super) fn plan_ewm_general<'a>(
     (WindowRoute::EwmGeneral, peak, out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_dense_reduction<'a>(
     metric: WindowMetric,
     source: &'a Column,
     right: &'a Column,
     window: usize,
-    forward: usize,
     minimum: usize,
 ) -> Result<(WindowRoute<'a>, u128, u128)> {
     let n = source.len();
-    let padded = n + forward;
     let out = (n as u128).saturating_mul(8);
-    let padded_bytes = (padded as u128).saturating_mul(8);
-    let (peak, retained) = if forward == 0 {
-        let x_copy = if source.as_f64().is_some() { 0 } else { padded_bytes };
-        let y_copy = if std::ptr::eq(source, right) || right.as_f64().is_some() {
-            0
-        } else {
-            padded_bytes
-        };
-        let ws = metric_workspace_bytes(metric, padded, window, true)?;
-        let peak = out
-            .saturating_add(x_copy)
-            .saturating_add(y_copy)
-            .saturating_add(ws);
-        (peak, out)
+    let x_copy = if source.as_f64().is_some() { 0 } else { out };
+    let y_copy = if std::ptr::eq(source, right) || right.as_f64().is_some() {
+        0
     } else {
-        let x_copy = padded_bytes;
-        let y_copy = if std::ptr::eq(source, right) { 0 } else { padded_bytes };
-        let ws = metric_workspace_bytes(metric, padded, window, false)?;
-        let val = possible_validity_bytes(n, window, forward, minimum, source, Some(right));
-        let phase1 = padded_bytes
-            .saturating_add(x_copy)
-            .saturating_add(y_copy)
-            .saturating_add(ws);
-        let phase2 = padded_bytes.saturating_add(val).saturating_add(out);
-        (phase1.max(phase2), out.saturating_add(val))
+        out
     };
+    let ws = metric_workspace_bytes(metric, n, window, true)?;
+    let peak = out
+        .saturating_add(x_copy)
+        .saturating_add(y_copy)
+        .saturating_add(ws);
     Ok((
         WindowRoute::DenseReduction {
             right,
             window,
-            forward,
             minimum,
         },
         peak,
-        retained,
+        out,
     ))
 }
 
@@ -226,7 +207,6 @@ pub(super) fn execute_numeric(
         WindowRoute::DenseReduction {
             right,
             window,
-            forward,
             minimum,
         } => {
             let WindowRequest::Trailing { metric, .. } = request else {
@@ -236,7 +216,6 @@ pub(super) fn execute_numeric(
                 metric,
                 source,
                 right,
-                forward,
                 window,
                 minimum,
                 res,

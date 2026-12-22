@@ -110,14 +110,13 @@ fn cb_c1_extrema_ring_wrapped_queue_survives_stage_extent_growth() {
             .expect("wrapped circular extrema checkpoint must be valid");
         let input = IndicatorInput { columns: &[&col], origin: PhysicalRow(0) };
 
-        for row in PREFIX..series.len() {
+        for (row, &exp) in expected.iter().enumerate().take(series.len()).skip(PREFIX) {
             let got = step_f64(codec.step(&mut restored, input, PhysicalRow(row), &mut res).unwrap());
             assert_eq!(
                 got.map(f64::to_bits),
-                expected[row].map(f64::to_bits),
+                exp.map(f64::to_bits),
                 "CB-C1 ({reduction:?}): row {row} diverged after stage_extent growth \
-                 (got {got:?}, expected {:?})",
-                expected[row]
+                 (got {got:?}, expected {exp:?})",
             );
         }
     }

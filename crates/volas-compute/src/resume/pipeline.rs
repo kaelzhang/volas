@@ -327,8 +327,8 @@ struct PipelineStage {
 )]
 pub(super) enum Update {
     Hold,
-    Smooth(Box<[Stage; 6]>),
-    Mama(Box<HilbertActivity>),
+    Smooth([Stage; 6]),
+    Mama(HilbertActivity),
     Initialized(Stage),
     Streak(Streak),
     GainLoss(GainLossActivity),
@@ -347,8 +347,8 @@ impl Update {
     pub(super) fn commit(&mut self, state: &mut StageState) {
         match (self, state) {
             (Self::Hold, _) => {}
-            (Self::Smooth(next), StageState::Smooth(state)) => **state = **next,
-            (Self::Mama(next), StageState::Mama(state)) => state.clone_from(next),
+            (Self::Smooth(next), StageState::Smooth(state)) => **state = *next,
+            (Self::Mama(next), StageState::Mama(state)) => (**state).clone_from(next),
             (Self::Initialized(next), StageState::Initialized(state)) => *state = *next,
             (Self::Streak(next), StageState::Streak(state)) => *state = *next,
             (Self::GainLoss(next), StageState::GainLoss(state)) => state.clone_from(next),
@@ -411,7 +411,7 @@ impl Pipeline {
             + self
                 .stages
                 .iter()
-                .map(|stage| stage_allocated_bytes(&stage.state))
+                .map(|stage| stage.state.allocated_bytes())
                 .sum::<u128>()
     }
 
@@ -586,28 +586,11 @@ impl Pipeline {
                 last_observation: extrema.last,
                 ..cursor
             };
-            let spill = crate::buf::dynamic_spill(res, "window recovery")?;
-            let Some(update) = window.preview(
-                window_spec,
-                local,
-                absolute,
-                values,
-                options.window_clock,
-                options.recursive_clock,
-                &spill,
-                res,
-            )?
+            let Some((update, output)) =
+                preview_window(window, window_spec, local, absolute, values, options, res)?
             else {
                 return Ok(None);
             };
-            let output = window.project_pending(
-                window.storage_spec(window_spec),
-                &update,
-                options.window_clock,
-                cursor.history_start,
-                &spill,
-                res,
-            )?;
             let growth = window.stage_extent(needed, res, resident)?;
             pending = Some((update, growth));
             Ok(output)
@@ -658,11 +641,49 @@ impl Pipeline {
     }
 }
 
-fn stage_allocated_bytes(state: &StageState) -> u128 {
-    if let StageState::Window(window) = state {
-        window.allocated_bytes()
-    } else {
-        0
+#[allow(clippy::too_many_arguments)]
+fn preview_window(
+    window: &super::Window,
+    spec: WindowSpec,
+    cursor: IndicatorCursor,
+    row: usize,
+    values: &[Option<f64>],
+    options: IndicatorOptions,
+    res: &mut MemoryReservation,
+) -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
+    let eval_with = |spill: &volas_numeric::SpillBudget,
+                     res: &mut MemoryReservation|
+     -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
+        let Some(update) = window.preview(
+            spec,
+            cursor,
+            row,
+            values,
+            options.window_clock,
+            options.recursive_clock,
+            spill,
+            res,
+        )?
+        else {
+            return Ok(None);
+        };
+        let output = window.project_pending(
+            window.storage_spec(spec),
+            &update,
+            options.window_clock,
+            cursor.history_start,
+            spill,
+            res,
+        )?;
+        Ok(Some((update, output)))
+    };
+    match eval_with(&crate::buf::INLINE_SPILL, res) {
+        Ok(evaluated) => Ok(evaluated),
+        Err(super::StepError::Error(volas_core::VolasError::Memory(_))) => {
+            let spill = crate::buf::dynamic_spill(res, "window recovery")?;
+            eval_with(&spill, res)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -680,39 +701,9 @@ pub(super) fn preview(
 ) -> super::StepResult<Option<Projection>> {
     *candidate = Update::Hold;
     if let (StageState::Window(window), StageSpec::Window(spec)) = (state, spec) {
-        let eval_with = |spill: &volas_numeric::SpillBudget, res: &mut MemoryReservation| -> super::StepResult<Option<(WindowUpdate, Option<Projection>)>> {
-            let Some(update) = window.preview(
-                spec,
-                cursor,
-                row,
-                values,
-                options.window_clock,
-                options.recursive_clock,
-                spill,
-                res,
-            )?
-            else {
-                return Ok(None);
-            };
-            let output = window.project_pending(
-                window.storage_spec(spec),
-                &update,
-                options.window_clock,
-                cursor.history_start,
-                spill,
-                res,
-            )?;
-            Ok(Some((update, output)))
-        };
-        let evaluated = match eval_with(&crate::buf::INLINE_SPILL, res) {
-            Ok(res) => res,
-            Err(super::StepError::Error(volas_core::VolasError::Memory(_))) => {
-                let spill = crate::buf::dynamic_spill(res, "window recovery")?;
-                eval_with(&spill, res)?
-            }
-            Err(err) => return Err(err),
-        };
-        let Some((update, output)) = evaluated else {
+        let Some((update, output)) =
+            preview_window(window, spec, cursor, row, values, options, res)?
+        else {
             return Ok(None);
         };
         let needed = spec.for_prefix(row + 1 - cursor.history_start);
@@ -725,7 +716,7 @@ pub(super) fn preview(
     };
     let value = match (state, spec) {
         (StageState::Smooth(stages), StageSpec::Smooth { .. }) => {
-            let mut stages = stages.clone();
+            let mut stages = **stages;
             let result = advance_smooth(
                 &mut stages,
                 spec,
@@ -738,7 +729,7 @@ pub(super) fn preview(
             result
         }
         (StageState::Smooth(stages), StageSpec::MassCascade) => {
-            let mut stages = stages.clone();
+            let mut stages = **stages;
             let value = mass_ratio(
                 &mut stages[..2],
                 row,
@@ -763,7 +754,7 @@ pub(super) fn preview(
             output.map(Projection::value)
         }
         (StageState::Mama(activity), StageSpec::Mama) => {
-            let mut activity = activity.clone();
+            let mut activity = (**activity).clone();
             let result =
                 match activity.advance_mama_wide(smooth_input(value, values)) {
                     Ok(value) => value.map(|wide| Projection::wide(wide.value(), wide)),

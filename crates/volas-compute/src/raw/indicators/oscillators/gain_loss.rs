@@ -1,5 +1,7 @@
 use crate::raw::smoothing;
-use volas_numeric::scale::{widened, ScalePower, ScaledState};
+use volas_core::budget::MemoryReservation;
+use volas_core::Result;
+use volas_numeric::scale::{lower, widened, ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
 
 /// The Wilder-averaged gain and loss shared by RSI, CMO and their composites.
@@ -255,4 +257,193 @@ fn pair_power([gain, loss]: [f64; 2], power: i32, change: f64) -> i32 {
         .max(incoming)
         .saturating_sub(CARRIED_EXPONENT)
         .max(LOWEST_POWER - 2048)
+}
+
+#[derive(Clone, Copy)]
+struct Seed {
+    sums: [f64; 2],
+    wide: [Wide; 2],
+    lowered: [Wide; 2],
+    finite_prices: bool,
+    finite_changes: bool,
+}
+
+impl Default for Seed {
+    fn default() -> Self {
+        Self {
+            sums: [0.0; 2],
+            wide: [Wide::of(0.0); 2],
+            lowered: [Wide::of(0.0); 2],
+            finite_prices: true,
+            finite_changes: true,
+        }
+    }
+}
+
+impl Seed {
+    fn push(&mut self, prior: f64, value: f64) {
+        let change = value - prior;
+        let side = usize::from(change < 0.0);
+        let amount = if side == 0 { change } else { -change };
+        self.sums[side] += amount;
+        self.finite_changes &= change.is_finite();
+        if self.finite_changes {
+            self.wide[side] = self.wide[side] + Wide::of(amount);
+        }
+        self.finite_prices &= prior.is_finite() && value.is_finite();
+        if self.finite_prices {
+            let change = lower(value) - lower(prior);
+            let side = usize::from(change < 0.0);
+            self.lowered[side] = self.lowered[side] + Wide::of(change.abs());
+        }
+    }
+
+    fn finish(self, period: usize) -> GainLoss {
+        if self.sums.iter().all(|x| x.is_finite()) {
+            GainLoss::ordinary_seed(self.sums, period)
+        } else {
+            GainLoss::overflow_seed(
+                period,
+                self.sums,
+                self.wide,
+                self.lowered,
+                self.finite_prices,
+                self.finite_changes,
+            )
+        }
+    }
+}
+
+/// Dense Wilder RSI (`cmo == false`) and CMO (`cmo == true`) pass.
+/// Preserves exact `(prev * (p - 1) + x) / p` rounding order, `gain == 0` semantics,
+/// and scale-lifting across long flat runs and subnormal changes.
+pub(crate) fn gain_loss_pass(
+    close: &[f64],
+    period: usize,
+    cmo: bool,
+    within_band: bool,
+    bounded: bool,
+    res: &mut MemoryReservation,
+) -> Result<Vec<f64>> {
+    let len = close.len();
+    let mut out = crate::buf::alloc_filled(res, len, f64::NAN, "indicator column bytes")?;
+    if period == 0 || period >= len {
+        return Ok(out);
+    }
+    if period == 1 {
+        if cmo {
+            for (slot, &[prior, current]) in out[1..].iter_mut().zip(close.array_windows()) {
+                *slot = super::cmo_change(&[prior, current]);
+            }
+        } else {
+            for (slot, &[prior, current]) in out[1..].iter_mut().zip(close.array_windows()) {
+                *slot = if bounded || (prior.is_finite() && current.is_finite()) {
+                    if current > prior { 100.0 } else { 0.0 }
+                } else if prior.is_nan() || current.is_nan() {
+                    f64::NAN
+                } else {
+                    let mut seed = Seed::default();
+                    seed.push(prior, current);
+                    seed.finish(1).rsi::<false>()
+                };
+            }
+        }
+        return Ok(out);
+    }
+    let pair = if bounded {
+        let mut sums = [0.0; 2];
+        for &[prior, value] in close[..=period].array_windows() {
+            let change = value - prior;
+            let side = usize::from(change < 0.0);
+            let amount = if side == 0 { change } else { -change };
+            sums[side] += amount;
+        }
+        GainLoss::ordinary_seed(sums, period)
+    } else {
+        if close[0].is_nan() {
+            return Ok(out);
+        }
+        let mut seed = Seed::default();
+        for &[prior, value] in close[..=period].array_windows() {
+            if value.is_nan() {
+                return Ok(out);
+            }
+            seed.push(prior, value);
+        }
+        seed.finish(period)
+    };
+    match (bounded, cmo) {
+        (true, false) => {
+            out[period] = pair.rsi::<true>();
+            gain_loss_steady::<true, false>(close, period, within_band, pair, &mut out);
+        }
+        (true, true) => {
+            out[period] = pair.cmo::<true>();
+            gain_loss_steady::<true, true>(close, period, within_band, pair, &mut out);
+        }
+        (false, false) => {
+            out[period] = pair.rsi::<false>();
+            gain_loss_steady::<false, false>(close, period, false, pair, &mut out);
+        }
+        (false, true) => {
+            out[period] = pair.cmo::<false>();
+            gain_loss_steady::<false, true>(close, period, false, pair, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+fn gain_loss_steady<const BOUNDED: bool, const CMO: bool>(
+    close: &[f64],
+    period: usize,
+    within_band: bool,
+    mut pair: GainLoss,
+    out: &mut [f64],
+) {
+    let avg = smoothing::Wilder::new(period);
+    let len = close.len();
+    let mut start = period + 1;
+    while start < len {
+        let end = len.min(start.saturating_add(ScalePower::SPAN));
+        let [g0, l0] = pair.0.words();
+        if BOUNDED
+            && within_band
+            && pair.0.scale().is_plain()
+            && (g0 == 0.0 || ScalePower::within_span(g0))
+            && (l0 == 0.0 || ScalePower::within_span(l0))
+        {
+            let mut gain = g0;
+            let mut loss = l0;
+            let mut prior = close[start - 1];
+            for (slot, &current) in out[start..end].iter_mut().zip(&close[start..end]) {
+                let change = current - prior;
+                prior = current;
+                (gain, loss) = avg.gain_loss::<true>(gain, loss, change);
+                let total = gain + loss;
+                *slot = if total == 0.0 {
+                    0.0
+                } else if CMO {
+                    100.0 * ((gain - loss) / total)
+                } else {
+                    volas_numeric::algebra::ratio_product(gain, total, 100.0)
+                };
+            }
+            pair = GainLoss(ScaledState::plain([gain, loss]));
+        } else {
+            let mut prior = close[start - 1];
+            for (slot, &current) in out[start..end].iter_mut().zip(&close[start..end]) {
+                if !BOUNDED && current.is_nan() {
+                    return;
+                }
+                pair.step::<BOUNDED>(avg, current, prior);
+                prior = current;
+                *slot = if CMO {
+                    pair.cmo::<BOUNDED>()
+                } else {
+                    pair.rsi::<BOUNDED>()
+                };
+            }
+        }
+        start = end;
+    }
 }

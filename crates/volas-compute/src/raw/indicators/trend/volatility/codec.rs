@@ -2,6 +2,7 @@
 
 use super::{ATR_WORDS, Atr, atr_fold_with, band_value};
 use crate::raw::smoothing::{SmoothingCodec, Smoothed, Wilder};
+use volas_core::budget::MemoryReservation;
 use volas_core::{Result, VolasError};
 use std::cmp::Ordering;
 use volas_numeric::algebra::midpoint;
@@ -393,6 +394,81 @@ impl VolatilityCodec {
             state = Some(self.state(atr, bars[2][i], live));
         });
         state
+    }
+
+    /// Evaluate the volatility projection directly into a reservation-admitted buffer
+    /// over dense finite inputs, preserving the exact `(prev * (p - 1) + tr) / p`
+    /// rounding order and all scale-lifting invariants.
+    pub(crate) fn dense_pass(
+        self,
+        bars @ [high, low, close]: [&[f64]; 3],
+        bounded: bool,
+        within_band: bool,
+        res: &mut MemoryReservation,
+    ) -> Result<Vec<f64>> {
+        let len = close.len();
+        let mut out = crate::buf::alloc_filled(res, len, f64::NAN, "indicator column bytes")?;
+        if !aligned(bars) || !self.valid() || len < self.seed_rows() {
+            return Ok(out);
+        }
+        // For period == 1 on projections that multiply or divide ATR before rounding,
+        // a subnormal TR must still lift its ScalePower unless inputs are within band.
+        let atr_bounded = if self.atr_period == 1 {
+            match self.projection {
+                Projection::Atr => bounded,
+                Projection::Natr | Projection::Band(..) | Projection::Width(_) | Projection::Trend(..) => {
+                    within_band
+                }
+            }
+        } else {
+            bounded
+        };
+        let out_slice = &mut out[..len];
+        match self.projection {
+            Projection::Atr if atr_bounded && self.atr_period == 1 => {
+                for (slot, ((&h, &l), &prev)) in out_slice[1..].iter_mut().zip(
+                    high[1..].iter().zip(&low[1..]).zip(&close[..len - 1]),
+                ) {
+                    *slot = super::tr_value([h, l, prev]);
+                }
+            }
+            Projection::Atr => {
+                self.fold_atr(bars, atr_bounded, |i, atr| {
+                    out_slice[i] = atr.value();
+                });
+            }
+            Projection::Natr => {
+                self.fold_atr(bars, atr_bounded, |i, atr| {
+                    out_slice[i] = atr.natr(close[i]);
+                });
+            }
+            Projection::Band(mult, upper) => {
+                let signed = if upper { mult } else { -mult };
+                self.fold_channel(bars, atr_bounded, |i, atr, ema| {
+                    out_slice[i] = channel_band(atr, ema, signed);
+                });
+            }
+            Projection::Width(mult) => {
+                self.fold_channel(bars, atr_bounded, |i, atr, ema| {
+                    out_slice[i] = atr.kcw(ema.scaled(), mult);
+                });
+            }
+            Projection::Trend(mult, direction) => {
+                let mut trailing: Option<(TrailingBands, f64)> = None;
+                self.fold_atr(bars, atr_bounded, |i, atr| {
+                    let extremes = [high[i], low[i]];
+                    let bands = match trailing {
+                        Some((previous, prior)) => {
+                            previous.advance(atr, extremes, mult, prior, close[i])
+                        }
+                        None => TrailingBands::new(atr, extremes, mult),
+                    };
+                    trailing = Some((bands, close[i]));
+                    out_slice[i] = bands.value(direction);
+                });
+            }
+        }
+        Ok(out)
     }
 
     fn fold<const PROJECT: bool>(

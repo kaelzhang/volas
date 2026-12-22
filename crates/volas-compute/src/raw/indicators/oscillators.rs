@@ -44,7 +44,7 @@ pub(crate) fn cmo_change(&[prior, current]: &[f64; 2]) -> f64 {
 }
 
 mod gain_loss;
-pub(crate) use gain_loss::{GainLoss, RSI_STATE};
+pub(crate) use gain_loss::{gain_loss_pass, GainLoss, RSI_STATE};
 
 /// `-num / den`, `NaN` for a window whose prices sum to zero.
 #[inline]
