@@ -41,14 +41,21 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
                 assert cap < metadata + output_bound(rows) + ((rows + 63) // 64) * 8
             return rows
 
+        raw_boundary = last_fitting_rows(0)
+        max_rows = raw_boundary + 1
+        if target == "bool":
+            _base_values = np.ones(2 * max_rows + 2, dtype=bool)
+        else:
+            _base_values = np.arange(2 * max_rows + 2, dtype=target)
+        _base_values[1::4] = 0
+        _base_flags = np.zeros(2 * max_rows, dtype=bool)
+        if missing and max_rows > 1:
+            _base_flags[2] = True
+
         def make(rows):
-            native = np.arange(2 * rows, dtype=np.int64).astype(target)
-            values = native[1::2][::-1]
-            flags = np.zeros(2 * rows, dtype=bool)[::2]
-            if rows:
-                values[::2] = 0
-                if missing and rows > 1:
-                    flags[1] = True
+            offset = 0 if rows % 2 else 2
+            values = _base_values[offset : offset + 2 * rows][1::2][::-1]
+            flags = _base_flags[: 2 * rows][::2]
             classes = {"Int32": pd.arrays.IntegerArray, "Int64": pd.arrays.IntegerArray,
                        "Float32": pd.arrays.FloatingArray, "Float64": pd.arrays.FloatingArray,
                        "boolean": pd.arrays.BooleanArray}
@@ -66,7 +73,6 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
             ("from-pandas", lambda array: pd.DataFrame({"v": array}, copy=False),
              volas.DataFrame.from_pandas),
         )
-        raw_boundary = last_fitting_rows(0)
         for label, prepare, build in routes:
             lo, hi = 0, raw_boundary + 1
             while lo + 1 < hi:
