@@ -257,6 +257,9 @@ fn ar07_zero_alloc_unstable_sort_preserves_deterministic_tie_order() {
 
 #[test]
 fn ar08_try_new_funded_oom_sweep_drops_before_refund_and_leaks_zero_bytes() {
+    // Initialize foldhash's one-time process-global ASLR seed outside the OOM
+    // sweep so test scheduling order cannot make `ord = 1` refuse `Box::new(0u8)`.
+    let _ = volas_core::SeededHashBuilder::default();
     let mut fired_count = 0usize;
     for ord in 1..=25 {
         let budget = ar7_capped_budget_with_quantum(1024 * 1024, 64);

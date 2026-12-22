@@ -72,9 +72,14 @@ impl Column {
         }
     }
 
-    /// Restore a previously collapsed `Validity` before rolling back an in-place cell write.
+    /// Restore a previously collapsed `Validity` with `row` marked missing during
+    /// in-place step rollback. Safe even when `self.data` is shared (`strong_count > 1`).
     #[doc(hidden)]
-    pub fn restore_validity_in_place(&mut self, validity: crate::Validity) {
+    pub fn restore_validity_as_na_in_place(&mut self, row: usize, mut validity: crate::Validity) {
+        let len = self.len();
+        if row < len {
+            validity.set_in_bounds(row, len, false);
+        }
         self.validity = validity;
     }
 

@@ -93,13 +93,17 @@ impl ColumnStepBackup {
             return;
         }
         if let Some(prev_valid) = self.collapsed_validity.take() {
-            live.frame.restore_column_validity(self.pos, prev_valid);
+            live.frame
+                .restore_column_validity_as_na(self.pos, self.row.as_usize(), prev_valid);
         }
         if let Some(cell) = self.prev_cell {
-            let restored = live
+            // May legitimately return `false` if a failing `with_series` callback
+            // retained a clone of the presented `Series` (`strong_count > 1`); in
+            // that case we must not mutate the shared buffer, and `valid_rows` plus
+            // the restored validity already roll back `live.frame`.
+            let _ = live
                 .frame
                 .try_set_scalar_in_place(self.pos, self.row.as_usize(), cell);
-            debug_assert!(restored, "in-place step rollback must restore previous cell");
         }
         let Some(name) = live.frame.names().get(self.pos) else {
             return;

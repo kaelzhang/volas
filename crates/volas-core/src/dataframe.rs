@@ -87,12 +87,17 @@ impl DataFrame {
             .and_then(|col| col.try_set_scalar_in_place_reversible(row, scalar))
     }
 
-    /// Restore a collapsed column `Validity` during in-place step rollback.
+    /// Restore a collapsed column `Validity` with `row` marked missing during in-place step rollback.
     #[doc(hidden)]
     #[inline]
-    pub fn restore_column_validity(&mut self, col_pos: usize, validity: crate::Validity) {
+    pub fn restore_column_validity_as_na(
+        &mut self,
+        col_pos: usize,
+        row: usize,
+        validity: crate::Validity,
+    ) {
         if let Some(col) = self.columns.get_mut(col_pos) {
-            col.restore_validity_in_place(validity);
+            col.restore_validity_as_na_in_place(row, validity);
         }
     }
 }
