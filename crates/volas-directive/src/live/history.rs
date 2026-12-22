@@ -289,28 +289,18 @@ impl CheckpointBinding {
     }
 }
 
-/// Backing storage for raw checkpoint columns (either owned or budget-admitted).
-#[derive(Clone, Debug)]
-pub(crate) enum RawColumns {
-    Owned(Box<[(String, Column)]>),
-    Admitted(TrackedHandle<Vec<(String, Column)>>),
-}
-
-impl Default for RawColumns {
-    #[inline]
-    fn default() -> Self {
-        Self::Owned(Box::default())
-    }
-}
+/// Budget-admitted backing storage for raw checkpoint columns (absent for stateful checkpoints).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RawColumns(Option<TrackedHandle<Vec<(String, Column)>>>);
 
 impl std::ops::Deref for RawColumns {
     type Target = [(String, Column)];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(b) => b,
-            Self::Admitted(a) => a.as_slice(),
+        match &self.0 {
+            None => &[],
+            Some(a) => a.as_slice(),
         }
     }
 }
@@ -361,7 +351,7 @@ impl Checkpoint {
             at,
             binding: Arc::new(binding),
             state: None,
-            raw: RawColumns::Admitted(admitted),
+            raw: RawColumns(Some(admitted)),
         })
     }
 
@@ -424,7 +414,7 @@ impl Checkpoint {
         if let Some(state) = &self.state {
             state.collect_owners(out)?;
         }
-        if let RawColumns::Admitted(admitted) = &self.raw {
+        if let Some(admitted) = &self.raw.0 {
             out.try_reserve(1)
                 .map_err(|_| VolasError::allocator_failure(1, "checkpoint owner descriptors"))?;
             out.push(admitted.descriptor());

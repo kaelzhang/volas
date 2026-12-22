@@ -332,7 +332,6 @@ impl LiveFrame {
             frame: data,
             forming: None,
             computed: super::ComputedMap::from_map(computed)?,
-            first_computed: None,
             origin: coords.origin,
             stale_by: if coords.stale_by_write {
                 StaleCause::Write
@@ -345,7 +344,6 @@ impl LiveFrame {
             serving_leases: super::LedgerLeases::from_one(leases),
             column_leases: super::ColumnLeases::default(),
         };
-        live.refresh_first_computed();
         super::namespace::validate_schema(&live)?;
         if let Some(window) = live.window.as_ref() {
             window.admit_restored(
@@ -648,14 +646,8 @@ fn encode_computed_entries(
                 &mut entry,
                 ws,
             )?;
-            encode_opt_checkpoint(
-                meta.pending.as_deref(),
-                &meta.directive,
-                meta.options,
-                frame_end,
-                &mut entry,
-                ws,
-            )?;
+            // Wire-format slot for retired `pending` checkpoint (always absent).
+            try_push_exact_vec(&mut entry, 0, ws, "checkpoint record")?;
             // Periodic anchors are an ephemeral in-memory acceleration cache and are
             // not carried across continuation serialization.
             write_u64(&mut entry, 0u64, ws)?;

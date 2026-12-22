@@ -447,22 +447,10 @@ pub(super) fn decode_computed_entries(
             decode_frame,
             budget,
         )?;
-        let pending = decode_opt_checkpoint(
-            &mut ec,
-            &directive,
-            reach,
-            options,
-            &binding_key,
-            since,
-            source_history,
-            expected_computed,
-            lead,
-            origin,
-            height,
-            name,
-            decode_frame,
-            budget,
-        )?;
+        // Wire-format slot for retired `pending` checkpoint: must be 0 (absent).
+        if read_u8(&mut ec).map_err(|_| malformed())? != 0 {
+            return Err(malformed());
+        }
         let anchor_count = read_usize(&mut ec).map_err(|_| malformed())?;
         if anchor_count != 0 {
             return Err(malformed());
@@ -487,9 +475,6 @@ pub(super) fn decode_computed_entries(
         meta.attach_endpoints(state, state_before_last);
         meta.checkpoint = checkpoint
             .map(|cp| cp.try_new_ref(&mut cp_res, "decoded computed checkpoint"))
-            .transpose()?;
-        meta.pending = pending
-            .map(|cp| cp.try_new_ref(&mut cp_res, "decoded pending checkpoint"))
             .transpose()?;
         meta.anchors = Anchors::default();
         meta.lost = lost;

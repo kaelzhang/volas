@@ -338,7 +338,8 @@ impl LiveFrame {
         } else {
             (|| -> std::result::Result<(), ServiceError> {
                 let mut tx = FrameTransaction::begin(self, budget)?;
-                tx.candidate_mut().apply_cell_writes(&physical, budget)?;
+                tx.candidate_mut()
+                    .apply_cell_writes_uncommitted(&physical, budget)?;
                 tx.candidate_mut().prune_window_declarations_in(budget)?;
                 tx.candidate_mut().observe_warmup(budget);
                 if follows {

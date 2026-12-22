@@ -12,9 +12,7 @@ use crate::live::{CheckpointPhase, LiveFrame, ServiceError};
 use crate::operands::Frame;
 use crate::types::Ast;
 
-use super::{
-    bind_endpoints, error_allows_retained_restart, pad_missing_prefix, restart_retained_fallback,
-};
+use super::{bind_endpoints, error_allows_retained_restart, restart_retained_fallback};
 
 /// Prepare a [`CacheInstall`] for a newly requested bound directive column.
 pub(crate) fn prepare_install_change(
@@ -86,7 +84,7 @@ pub(crate) fn prepare_install_change(
         {
             let (restart_rel, sub) =
                 restart_retained_fallback(live, &bound, reach, options, false, err, budget)?;
-            let values = pad_missing_prefix(restart_rel, &sub, budget)?;
+            let values = sub.prepend_missing_funded(restart_rel, budget)?;
             return Ok(CacheInstall {
                 values,
                 directive: bound,

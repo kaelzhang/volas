@@ -57,6 +57,14 @@ impl LiveFrame {
             return;
         }
         let height = self.frame.height();
+        let has_cold = self.computed.iter().any(|(_, meta)| {
+            meta.first_present.is_none()
+                && meta.valid_rows < height
+                && (meta.lost.is_none() || meta.reach.history != crate::spec::History::Recursive)
+        });
+        if !has_cold {
+            return;
+        }
         let cold_names: Vec<Arc<str>> = self
             .computed
             .iter()
@@ -223,13 +231,6 @@ impl LiveFrame {
                         next_meta.checkpoint = None;
                     }
                     if next_meta
-                        .pending
-                        .as_ref()
-                        .is_some_and(|cp| cp.at >= new_end)
-                    {
-                        next_meta.pending = None;
-                    }
-                    if next_meta
                         .first_present_row()
                         .is_some_and(|row| row >= new_end)
                     {
@@ -244,7 +245,6 @@ impl LiveFrame {
                 next_meta.since = new_origin;
                 next_meta.first_present = None;
                 next_meta.checkpoint = None;
-                next_meta.pending = None;
                 next_meta.anchors.clear();
                 next_computed.try_insert(Arc::clone(name), next_meta, budget)?;
                 continue;
@@ -338,7 +338,7 @@ impl LiveFrame {
                 }
             }
 
-            let spacing = crate::exec_resume::plan::AnchorSchedule::new(&meta.directive).spacing;
+            let spacing = meta.anchor_schedule.spacing;
             next_meta
                 .anchors
                 .retain_from(new_origin.saturating_sub(spacing));
@@ -436,11 +436,10 @@ impl LiveFrame {
         }
         drop(meta_res);
 
-        let mut next = Self {
+        Ok(Self {
             frame: next_frame,
             forming: None,
             computed: next_computed,
-            first_computed: None,
             origin: new_origin,
             stale_by: self.stale_by,
             lead: next_lead,
@@ -452,9 +451,7 @@ impl LiveFrame {
                 .transpose()?,
             serving_leases: super::LedgerLeases::default(),
             column_leases: super::ColumnLeases::default(),
-        };
-        next.refresh_first_computed();
-        Ok(next)
+        })
     }
 
     fn lead_covers_finite_window(

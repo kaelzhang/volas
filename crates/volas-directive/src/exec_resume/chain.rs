@@ -62,10 +62,8 @@ fn collect_top_inputs<'a>(
             for (i, &default) in cmd.args.spec.series.iter().enumerate() {
                 match crate::exec::operand(&cmd.series, i) {
                     Some(operand) => collect_top_inputs(operand, data_names, slot_indices),
-                    None if !default.is_empty() => {
-                        if !data_names.contains(&default) {
-                            data_names.push(default);
-                        }
+                    None if !default.is_empty() && !data_names.contains(&default) => {
+                        data_names.push(default);
                     }
                     None => {}
                 }

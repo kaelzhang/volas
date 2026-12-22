@@ -37,7 +37,6 @@ pub(crate) struct CacheAdvance {
     pub(crate) state: Option<(Arc<CarriedState>, CheckpointBinding)>,
     pub(crate) state_before_last: Option<(Arc<CarriedState>, CheckpointBinding)>,
     pub(crate) anchors: Vec<Checkpoint>,
-    pub(crate) pending: Option<Option<CheckpointRef>>,
     pub(crate) replace_anchors: bool,
 }
 
@@ -51,7 +50,6 @@ pub(crate) struct CacheRebind {
     pub(crate) state_before_last: Option<(Arc<CarriedState>, CheckpointBinding)>,
     pub(crate) anchors: Vec<Checkpoint>,
     pub(crate) checkpoint: Option<CheckpointRef>,
-    pub(crate) pending: Option<CheckpointRef>,
 }
 
 /// All cache mutations flow through these three typed transitions.
@@ -155,7 +153,6 @@ impl LiveFrame {
         );
         self.computed.try_insert(Arc::from(name), meta, budget)?;
         self.column_leases.set(name, val_leases);
-        self.refresh_first_computed();
         Ok(true)
     }
 
@@ -173,7 +170,6 @@ impl LiveFrame {
             state,
             state_before_last,
             anchors,
-            pending,
             replace_anchors,
         } = advance;
         let meta = self.require_computed(name)?;
@@ -198,9 +194,6 @@ impl LiveFrame {
                     "an empty computed range cannot publish continuation records".into(),
                 )
                 .into());
-            }
-            if let Some(None) = pending {
-                self.computed.get_mut(name).expect("checked above").pending = None;
             }
             return Ok(false);
         }
@@ -254,9 +247,6 @@ impl LiveFrame {
         meta.since = since;
         meta.valid_rows = end_rel;
         meta.attach_endpoints(state, state_before_last);
-        if let Some(pending) = pending {
-            meta.pending = pending;
-        }
         meta.lost = None;
         meta.note_written(&self.frame.columns()[pos], self.origin, from, end_rel);
         self.column_leases.set(name, next_leases);
@@ -278,7 +268,6 @@ impl LiveFrame {
             state_before_last,
             anchors,
             checkpoint,
-            pending,
         } = rebind;
         let meta = self.require_computed(name)?;
         if meta.binding_key != previous_binding_key {
@@ -328,7 +317,6 @@ impl LiveFrame {
         meta.attach_endpoints(state, state_before_last);
         meta.anchors = history;
         meta.checkpoint = checkpoint;
-        meta.pending = pending;
         meta.lost = None;
         if !(meta.first_present_row().is_some_and(|r| r < self.origin)
             && since < self.origin
@@ -452,7 +440,6 @@ mod tests {
             state: None,
             state_before_last: None,
             anchors: Vec::new(),
-            pending: None,
             replace_anchors: false,
         };
         assert!(live

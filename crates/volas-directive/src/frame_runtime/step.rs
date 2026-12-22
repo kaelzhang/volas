@@ -16,6 +16,7 @@ use crate::types::{Ast, Bound, BoundNode, Command, Continuation, Node, Number};
 pub(crate) fn step_scalar_in_place(
     frame: Frame<'_>,
     node: &Ast,
+    cached_codec: Option<&crate::live::CachedCodec>,
     state: &mut CarriedState,
     row: AbsRow,
     budget: &MemoryBudget,
@@ -28,7 +29,7 @@ pub(crate) fn step_scalar_in_place(
     let mut res = budget.try_reserve(0, "in-place scalar step")?;
     let result = match (node.continuation(), state) {
         (Continuation::Own(cmd), CarriedState::Single(inner)) => {
-            step_cmd_scalar(frame, cmd, inner, row, rel_row, &[], &mut res)?
+            step_cmd_scalar(frame, cmd, cached_codec, inner, row, rel_row, &[], &mut res)?
         }
         (Continuation::Chain(plan), CarriedState::Chain(chain)) => {
             if crate::lookback::lookback_node(&plan.top) != 0
@@ -52,6 +53,7 @@ pub(crate) fn step_scalar_in_place(
                     let Some(s) = step_cmd_scalar(
                         frame,
                         cmd,
+                        None,
                         &mut stage_state.state,
                         row,
                         rel_row,
@@ -136,19 +138,31 @@ fn eval_node_scalar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_cmd_scalar(
     frame: Frame<'_>,
     cmd: &Command<Bound>,
+    cached_codec: Option<&crate::live::CachedCodec>,
     state: &mut volas_compute::resume::IndicatorState,
     row: usize,
     rel_row: usize,
     slots: &[Scalar],
     res: &mut MemoryReservation,
 ) -> ExecResult<Option<Scalar>> {
-    let Some((codec, clock)) =
-        crate::exec_resume::recurrence::typed_codec(&crate::exec_resume::bound(cmd), frame.options())?
-    else {
-        return Ok(None);
+    let owned_codec;
+    let (codec, clock) = match cached_codec {
+        Some(cached) => (&cached.codec, cached.clock),
+        None => {
+            let Some((codec, clock)) = crate::exec_resume::recurrence::typed_codec(
+                &crate::exec_resume::bound(cmd),
+                frame.options(),
+            )?
+            else {
+                return Ok(None);
+            };
+            owned_codec = codec;
+            (&owned_codec, clock)
+        }
     };
     let n_inputs = cmd.args.spec.series.len();
     if n_inputs > crate::operands::SLOTS {

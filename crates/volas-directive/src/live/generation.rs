@@ -341,6 +341,56 @@ impl SourceDirectory {
         generation_at(&self.spans, at)
     }
 
+    /// Whether `try_record_append_in_place` can extend the tail span in place
+    /// with zero heap allocation and zero owner changes.
+    #[inline]
+    pub(super) fn can_record_append_in_place(
+        &self,
+        prev_end: usize,
+        added: usize,
+        last_changed: bool,
+    ) -> bool {
+        if last_changed {
+            return false;
+        }
+        if added == 0 {
+            return true;
+        }
+        prev_end.checked_add(added).is_some()
+            && self
+                .spans
+                .last()
+                .is_some_and(|last| last.rows.end == prev_end)
+    }
+
+    /// Extend the active tail generation span in place with zero heap allocation
+    /// and zero owner changes. Returns `true` iff applied in place.
+    #[inline]
+    pub(super) fn try_record_append_in_place(
+        &mut self,
+        prev_end: usize,
+        added: usize,
+        last_changed: bool,
+    ) -> bool {
+        if last_changed {
+            return false;
+        }
+        if added == 0 {
+            return true;
+        }
+        let Some(new_end) = prev_end.checked_add(added) else {
+            return false;
+        };
+        let Some(last) = self.spans.last_mut() else {
+            return false;
+        };
+        if last.rows.end != prev_end {
+            return false;
+        }
+        last.rows.end = new_end;
+        true
+    }
+
     pub(super) fn record_append_in(
         &mut self,
         prev_end: usize,

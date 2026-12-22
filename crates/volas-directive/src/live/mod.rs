@@ -77,6 +77,22 @@ impl LostError {
     }
 }
 
+/// Cached Compute codec and clock for single-command (`Continuation::Own`)
+/// directives, avoiding per-row `typed_codec` reconstruction on the in-place step path.
+#[derive(Clone)]
+pub(crate) struct CachedCodec {
+    pub(crate) codec: volas_compute::IndicatorCodec,
+    pub(crate) clock: volas_compute::Clock,
+}
+
+impl std::fmt::Debug for CachedCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCodec")
+            .field("clock", &self.clock)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Metadata for a materialized (cached) directive column.
 #[derive(Debug)]
 pub(crate) struct ComputedMeta {
@@ -93,10 +109,11 @@ pub(crate) struct ComputedMeta {
     pub(crate) spare_binding: Option<CheckpointBinding>,
     pub(crate) since: usize,
     pub(crate) checkpoint: Option<CheckpointRef>,
-    pub(crate) pending: Option<CheckpointRef>,
     pub(crate) anchors: Anchors,
     pub(crate) lost: Option<LostError>,
     pub(crate) first_present: Option<std::num::NonZeroUsize>,
+    pub(crate) anchor_schedule: crate::exec_resume::plan::AnchorSchedule,
+    pub(crate) cached_codec: Option<CachedCodec>,
 }
 
 /// Per-ledger serving leases so refreshing or compacting on one ledger
@@ -304,17 +321,6 @@ impl ColumnLeases {
         }
         Ok(Self { entries })
     }
-
-    /// Stage a filtered copy of `self` retaining only live foreign column leases
-    /// whose owners remain in `surviving_owners` (excluding `skip_ledger`) without
-    /// mutating `self`, so publication after an in-place `land()` is infallible.
-    pub(super) fn prepared_retain_surviving(
-        &self,
-        skip_ledger: Option<usize>,
-        surviving_owners: &[OwnerDescriptor],
-    ) -> Result<Self> {
-        self.retain_surviving(skip_ledger, surviving_owners)
-    }
 }
 
 /// Cold, lazily boxed map of cached directive metadata so plain [`LiveFrame`]s
@@ -399,7 +405,6 @@ pub struct LiveFrame {
     pub(super) frame: DataFrame,
     pub(super) forming: Option<Box<volas_time::FormingBar>>,
     pub(super) computed: ComputedMap,
-    pub(super) first_computed: Option<usize>,
     pub(super) origin: usize,
     pub(super) stale_by: StaleCause,
     lead: Option<lead::Lead>,
@@ -463,7 +468,6 @@ impl LiveFrame {
             frame,
             forming: None,
             computed: ComputedMap::default(),
-            first_computed: None,
             origin: 0,
             stale_by: StaleCause::Append,
             lead: None,
@@ -608,6 +612,11 @@ impl LiveFrame {
     #[doc(hidden)]
     pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         self.frame.collect_owners(out)?;
+        self.collect_non_frame_owners(out)
+    }
+
+    /// Collect all AR7 backing-storage owner descriptors outside `self.frame`.
+    pub(super) fn collect_non_frame_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         if let Some(forming) = &self.forming {
             forming.collect_owners(out)?;
         }
@@ -645,7 +654,6 @@ impl LiveFrame {
             frame,
             forming: None,
             computed,
-            first_computed: self.first_computed,
             origin: self.origin,
             stale_by: self.stale_by,
             lead: self.lead.clone(),

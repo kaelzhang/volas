@@ -5,112 +5,17 @@ use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
 use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
-use volas_core::{Column, DataFrame, PhysicalRow, Result, Series, VolasError};
+use volas_core::index::SharedIndex;
+use volas_core::{Column, DataFrame, Result, Series, VolasError};
 
 use crate::operands::Frame;
 use crate::types::Ast;
 
 use super::publish::CacheChange;
-use super::state_buffer::CarriedState;
-use super::transaction::{FrameTransaction, InPlaceOutcome};
-use super::{namespace, CheckpointBinding, DirectiveError, LiveFrame, ServiceError};
+use super::transaction::{FrameTransaction, InPlaceOutcome, InPlaceStepGuard};
+use super::{namespace, DirectiveError, LiveFrame, ServiceError};
 
 mod writes;
-
-/// RAII rollback guard for the single-row in-place step fast path in
-/// [`LiveFrame::with_series`]. Restores all 8 carried-state metadata fields and
-/// the target cell if stepping falls back, errors, or the materialization
-/// callback fails.
-struct InPlaceStepGuard<'a> {
-    live: &'a mut LiveFrame,
-    name: String,
-    pos: Option<usize>,
-    row: PhysicalRow,
-    prev_cell: Option<volas_core::Scalar>,
-    valid_rows: usize,
-    first_present: Option<std::num::NonZeroUsize>,
-    state: Option<Arc<CarriedState>>,
-    state_binding: Option<CheckpointBinding>,
-    state_before_last: Option<Arc<CarriedState>>,
-    state_before_last_binding: Option<CheckpointBinding>,
-    spare_state: Option<Arc<CarriedState>>,
-    spare_binding: Option<CheckpointBinding>,
-    prev_anchors: Option<super::Anchors>,
-    armed: bool,
-}
-
-impl<'a> InPlaceStepGuard<'a> {
-    fn capture(live: &'a mut LiveFrame, name: &str) -> Option<Self> {
-        let m = live.computed.get(name)?;
-        let pos = live.frame.column_pos(name);
-        let row = PhysicalRow(live.height().saturating_sub(1));
-        let prev_cell = pos.filter(|_| live.height() > 0).map(|p| {
-            let col = &live.frame.columns()[p];
-            if col.is_valid(row.as_usize()) {
-                col.numeric_scalar_at(row.as_usize())
-                    .unwrap_or_else(|_| volas_core::Scalar::NA(col.dtype()))
-            } else {
-                volas_core::Scalar::NA(col.dtype())
-            }
-        });
-        let valid_rows = m.valid_rows;
-        let first_present = m.first_present;
-        let state = m.state.clone();
-        let state_binding = m.state_binding.clone();
-        let state_before_last = m.state_before_last.clone();
-        let state_before_last_binding = m.state_before_last_binding.clone();
-        let spare_state = m.spare_state.clone();
-        let spare_binding = m.spare_binding.clone();
-        Some(Self {
-            live,
-            name: name.to_owned(),
-            pos,
-            row,
-            prev_cell,
-            valid_rows,
-            first_present,
-            state,
-            state_binding,
-            state_before_last,
-            state_before_last_binding,
-            spare_state,
-            spare_binding,
-            prev_anchors: None,
-            armed: true,
-        })
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for InPlaceStepGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let (Some(p), Some(cell)) = (self.pos, self.prev_cell) {
-            let _ = self
-                .live
-                .frame
-                .try_set_scalar_in_place(p, self.row.as_usize(), cell);
-        }
-        if let Some(m) = self.live.computed.get_mut(self.name.as_str()) {
-            m.valid_rows = self.valid_rows;
-            m.first_present = self.first_present;
-            m.state = self.state.take();
-            m.state_binding = self.state_binding.take();
-            m.state_before_last = self.state_before_last.take();
-            m.state_before_last_binding = self.state_before_last_binding.take();
-            m.spare_state = self.spare_state.take();
-            m.spare_binding = self.spare_binding.take();
-            if let Some(anchors) = self.prev_anchors.take() {
-                m.anchors = anchors;
-            }
-        }
-    }
-}
 
 /// A requested column or directive label resolved against a [`LiveFrame`].
 enum ResolvedColumn {
@@ -122,12 +27,6 @@ enum ResolvedColumn {
         directive: Arc<Ast>,
         storage: String,
     },
-}
-
-/// Result of materializing or caching a directive column on a [`LiveFrame`].
-pub(super) enum CachedColumn {
-    /// Installed or already present in the frame under this column name.
-    Frame(String),
 }
 
 impl LiveFrame {
@@ -279,35 +178,61 @@ impl LiveFrame {
                         .admit_on(budget, "live frame storage")
                         .map_err(|e| Failure::Service(e.into()))?;
                     let series = self
-                        .present_series(CachedColumn::Frame(name.clone()), budget)
+                        .present_series(name.clone(), budget)
                         .map_err(|e| Failure::Service(e.into()))?;
                     let out = materialize(&series, budget).map_err(Failure::Materialize)?;
                     return Ok((out, false));
                 }
-                if let Some(mut guard) = InPlaceStepGuard::capture(self, name) {
-                    if let InPlaceOutcome::Stepped {
-                        outcome,
-                        prev_anchors,
-                    } = guard
-                        .live
-                        .try_step_single_row_in_place(name, budget)
-                        .map_err(Failure::Service)?
-                    {
-                        guard.prev_anchors = prev_anchors;
-                        let series = guard
+                if let Some(pos) = self.frame.column_pos(name) {
+                    let pre_leases = if self.needs_step_admission(budget) {
+                        Some(
+                            self.admit_on(budget, "live frame step")
+                                .map_err(|e| Failure::Service(e.into()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut guard = InPlaceStepGuard::new(self);
+                    if let Some(backup_idx) = guard.capture_column(pos) {
+                        if let InPlaceOutcome::Stepped {
+                            outcome,
+                            prev_anchors,
+                            reused_state,
+                            reused_binding,
+                            owner_changed,
+                        } = guard
                             .live
-                            .present_series(CachedColumn::Frame(name.clone()), budget)
-                            .map_err(|e| Failure::Service(e.into()))?;
-                        let out = materialize(&series, budget).map_err(Failure::Materialize)?;
-                        guard.disarm();
-                        return Ok((out, outcome.changed));
+                            .try_step_single_row_in_place_at(pos, budget)
+                            .map_err(Failure::Service)?
+                        {
+                            guard.record_stepped(
+                                backup_idx,
+                                prev_anchors,
+                                reused_state,
+                                reused_binding,
+                            );
+                            let staged_leases = guard
+                                .live
+                                .stage_in_place_step_leases(budget, pre_leases, owner_changed)
+                                .map_err(|e| Failure::Service(e.into()))?;
+                            let series = guard
+                                .live
+                                .present_series(name.clone(), budget)
+                                .map_err(|e| Failure::Service(e.into()))?;
+                            let out = materialize(&series, budget).map_err(Failure::Materialize)?;
+                            guard.live.commit_staged_step_leases(staged_leases);
+                            guard.disarm();
+                            return Ok((out, outcome.changed));
+                        }
+                        // Guard drops armed on FallbackToTransaction, restoring any touched fields.
                     }
-                    // Guard drops armed on FallbackToTransaction, restoring any touched fields.
+                    drop(guard);
+                    drop(pre_leases);
                 }
             }
 
             let mut tx = FrameTransaction::begin(self, budget).map_err(Failure::Service)?;
-            let cached = match resolved {
+            let name = match resolved {
                 ResolvedColumn::Column(name) => {
                     if tx.candidate().is_computed(&name) {
                         if let Some(change) = tx
@@ -319,7 +244,7 @@ impl LiveFrame {
                                 .map_err(Failure::Service)?;
                         }
                     }
-                    CachedColumn::Frame(name)
+                    name
                 }
                 ResolvedColumn::New {
                     text,
@@ -338,12 +263,12 @@ impl LiveFrame {
                     .map_err(Failure::Service)?;
                     tx.stage_cache(&storage, CacheChange::Install(install), budget)
                         .map_err(Failure::Service)?;
-                    CachedColumn::Frame(storage)
+                    storage
                 }
             };
             let series = tx
                 .candidate()
-                .present_series(cached, budget)
+                .present_series(name, budget)
                 .map_err(|e| Failure::Service(e.into()))?;
             let out = materialize(&series, budget).map_err(Failure::Materialize)?;
             let outcome = tx.publish_in(budget).map_err(Failure::Service)?;
@@ -357,15 +282,20 @@ impl LiveFrame {
         }
     }
 
-    fn present_series(&self, cached: CachedColumn, budget: &MemoryBudget) -> Result<Series> {
-        let CachedColumn::Frame(name) = cached;
+    fn present_series(&self, name: String, budget: &MemoryBudget) -> Result<Series> {
         let view = self.visible_view();
         if view.is_full_physical_frame() {
             self.frame.series(name)
         } else {
             let phys = view.phys_range();
-            self.project_funded(std::slice::from_ref(&name), phys.start, phys.end, budget)?
-                .series(name)
+            let col = self
+                .frame
+                .column(&name)?
+                .slice_in_budget(phys.start, phys.end, budget)?;
+            let index = SharedIndex::try_new_funded(
+                self.frame.index().slice_funded(phys.start, phys.end, budget)?,
+            )?;
+            Series::new(Some(name), col, index)
         }
     }
 

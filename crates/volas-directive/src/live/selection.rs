@@ -30,15 +30,6 @@ pub enum FrameEdit<'a> {
     CastColumnsWithRole(&'a [(String, CastTarget<'a>)], &'static str),
 }
 
-fn cast_columns_funded(
-    base: &DataFrame,
-    selected: &[(usize, CastTarget<'_>)],
-    role: &'static str,
-    budget: &MemoryBudget,
-) -> volas_core::Result<DataFrame> {
-    base.cast_columns_with_role_funded(selected, role, budget)
-}
-
 impl LiveFrame {
     /// Slice physical rows. A slice ending at the open bar keeps its raw period.
     pub fn slice_rows(
@@ -144,22 +135,28 @@ impl LiveFrame {
                 self.take_data_stride_funded(RowStride::new(phys_first, count, step), budget)?
             }
             CoreSelection::Positions(positions) => {
-                let mut res = budget.try_reserve(0, "physical row positions")?;
-                let mut physical = try_alloc_exact_vec::<usize>(
-                    positions.len(),
-                    &mut res,
-                    "physical row positions",
-                )?;
-                for &row in positions {
-                    let phys = view
-                        .resolve_visible_row(VisRow(row))
-                        .ok_or_else(|| VolasError::Index("row selection is out of bounds".into()))?;
-                    physical.push(phys.as_usize());
+                if view.phys_start().as_usize() == 0 {
+                    self.take_data_funded(positions, budget)?
+                } else {
+                    let mut res = budget.try_reserve(0, "physical row positions")?;
+                    let mut physical = try_alloc_exact_vec::<usize>(
+                        positions.len(),
+                        &mut res,
+                        "physical row positions",
+                    )?;
+                    for &row in positions {
+                        let phys = view
+                            .resolve_visible_row(VisRow(row))
+                            .ok_or_else(|| {
+                                VolasError::Index("row selection is out of bounds".into())
+                            })?;
+                        physical.push(phys.as_usize());
+                    }
+                    let out = self.take_data_funded(&physical, budget);
+                    drop(physical);
+                    drop(res);
+                    out?
                 }
-                let out = self.take_data_funded(&physical, budget);
-                drop(physical);
-                drop(res);
-                out?
             }
         };
         let mut b = budget.clone();
@@ -333,7 +330,7 @@ impl LiveFrame {
                     let name = resolve(name)?;
                     selected.push((base.require_column_pos(&name)?, *target));
                 }
-                let frame_res = cast_columns_funded(&base, &selected, role, budget);
+                let frame_res = base.cast_columns_with_role_funded(&selected, role, budget);
                 drop(selected);
                 drop(res);
                 let frame = frame_res?;

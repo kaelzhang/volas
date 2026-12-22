@@ -9,7 +9,6 @@ use volas_core::index::SharedIndex;
 use volas_core::{Column, Result, VolasError};
 
 use crate::exec_resume::history;
-use crate::exec_resume::plan::AnchorSchedule;
 use crate::exec_resume::states;
 use crate::live::publish::{CacheAdvance, CacheChange, CacheRebind};
 use crate::live::state_buffer::CarriedState;
@@ -65,14 +64,6 @@ pub(crate) fn restart_retained_fallback(
     let sub = crate::exec::execute_frame_in(restart_frame, directive, budget)
         .map_err(ServiceError::map_missing_input)?;
     Ok((restart_rel, sub))
-}
-
-pub(super) fn pad_missing_prefix(
-    missing_rows: usize,
-    suffix: &Column,
-    budget: &MemoryBudget,
-) -> Result<Column> {
-    suffix.prepend_missing_funded(missing_rows, budget)
 }
 
 struct RefreshContext<'a> {
@@ -151,7 +142,7 @@ fn try_single_row_step(
                 budget,
             )
             .map_err(ServiceError::execution)?;
-            let schedule = AnchorSchedule::new(&ctx.meta.directive);
+            let schedule = ctx.meta.anchor_schedule;
             let mut anchors = Vec::new();
             if ctx.meta.reach.history.recursive() && schedule.contains(ctx.meta.since, resume_abs) {
                 let anchor_state = {
@@ -178,7 +169,6 @@ fn try_single_row_step(
                 state,
                 state_before_last,
                 anchors,
-                pending: None,
                 replace_anchors: false,
             })))
         }
@@ -215,7 +205,7 @@ fn try_multi_row_continue(
         "directive output",
         budget,
     )?;
-    let schedule = AnchorSchedule::new(&ctx.meta.directive);
+    let schedule = ctx.meta.anchor_schedule;
     let marks = if ctx.meta.reach.history.recursive() {
         schedule
             .marks(ctx.meta.since, resume_abs, ctx.end.saturating_sub(1), budget)
@@ -271,7 +261,6 @@ fn try_multi_row_continue(
         state,
         state_before_last,
         anchors,
-        pending: None,
         replace_anchors: false,
     })))
 }
@@ -383,7 +372,6 @@ fn replay_from_raw_checkpoint(
             state_before_last: None,
             anchors: Vec::new(),
             checkpoint: ctx.meta.checkpoint.clone(),
-            pending: None,
         })
     } else {
         CacheChange::Advance(CacheAdvance {
@@ -394,7 +382,6 @@ fn replay_from_raw_checkpoint(
             state: None,
             state_before_last: None,
             anchors: Vec::new(),
-            pending: None,
             replace_anchors: false,
         })
     };
@@ -432,7 +419,7 @@ fn replay_from_state_or_restart(
         "directive output",
         budget,
     )?;
-    let schedule = AnchorSchedule::new(&ctx.meta.directive);
+    let schedule = ctx.meta.anchor_schedule;
     let marks = if ctx.meta.reach.history.recursive() && ctx.end > capture_start {
         schedule
             .marks(new_since, capture_start, ctx.end.saturating_sub(1), budget)
@@ -462,7 +449,7 @@ fn replay_from_state_or_restart(
                 err,
                 budget,
             )?;
-            let values = pad_missing_prefix(restart_rel, &sub, budget)?;
+            let values = sub.prepend_missing_funded(restart_rel, budget)?;
             return Ok(CacheChange::Rebind(CacheRebind {
                 previous_binding_key: Arc::clone(&ctx.meta.binding_key),
                 new_binding_key: Arc::clone(&ctx.current_key),
@@ -472,7 +459,6 @@ fn replay_from_state_or_restart(
                 state_before_last: None,
                 anchors: Vec::new(),
                 checkpoint: None,
-                pending: None,
             }));
         }
         Err(err) => return Err(err.map_missing_input()),
@@ -571,7 +557,6 @@ fn replay_from_state_or_restart(
             state_before_last,
             anchors,
             checkpoint,
-            pending: None,
         }))
     } else {
         Ok(CacheChange::Advance(CacheAdvance {
@@ -582,7 +567,6 @@ fn replay_from_state_or_restart(
             state,
             state_before_last,
             anchors,
-            pending: None,
             replace_anchors: from == 0,
         }))
     }
@@ -646,6 +630,217 @@ fn nearest_replay_checkpoint(
     .map_err(ServiceError::map_missing_input)
 }
 
+fn collect_input_names_borrowed<'a>(node: &'a crate::types::BoundNode, out: &mut Vec<&'a str>) {
+    use crate::types::Node;
+    match node {
+        Node::Data(n) | Node::Name(n) => {
+            if !out.contains(&n.as_str()) {
+                out.push(n.as_str());
+            }
+        }
+        Node::Command(cmd) => {
+            for (i, &default) in cmd.args.spec.series.iter().enumerate() {
+                match crate::exec::operand(&cmd.series, i) {
+                    Some(s) => collect_input_names_borrowed(s, out),
+                    None if !default.is_empty() && !out.contains(&default) => {
+                        out.push(default);
+                    }
+                    None => {}
+                }
+            }
+        }
+        Node::Unary { operand, .. } => collect_input_names_borrowed(operand, out),
+        Node::Binary { left, right, .. } => {
+            collect_input_names_borrowed(left, out);
+            collect_input_names_borrowed(right, out);
+        }
+        Node::Scalar(_) => {}
+    }
+}
+
+fn has_computed_window_operand(node: &crate::types::BoundNode) -> bool {
+    use crate::types::Node;
+    match node {
+        Node::Command(cmd) => {
+            let own_lb = cmd.args.spec.lookback_of(&cmd.args);
+            if own_lb > 0
+                && cmd
+                    .series
+                    .iter()
+                    .any(|arg| !matches!(arg, Node::Data(_) | Node::Name(_) | Node::Scalar(_)))
+            {
+                return true;
+            }
+            cmd.series.iter().any(has_computed_window_operand)
+        }
+        Node::Unary { operand, .. } => has_computed_window_operand(operand),
+        Node::Binary { left, right, .. } => {
+            has_computed_window_operand(left) || has_computed_window_operand(right)
+        }
+        _ => false,
+    }
+}
+
+fn node_omits_non_finite(node: &crate::types::BoundNode) -> bool {
+    use crate::types::Node;
+    match node {
+        Node::Command(cmd) => {
+            matches!(
+                crate::exec_resume::recurrence::kernel(&crate::exec_resume::bound(cmd)),
+                Ok(Some(volas_compute::resume::IndicatorKernel::TtmSqueeze { .. }))
+            ) || cmd.series.iter().any(node_omits_non_finite)
+        }
+        Node::Unary { operand, .. } => node_omits_non_finite(operand),
+        Node::Binary { left, right, .. } => {
+            node_omits_non_finite(left) || node_omits_non_finite(right)
+        }
+        _ => false,
+    }
+}
+
+/// Compute the relative starting row inside `df` (whose row 0 is `rows_origin`) needed to
+/// evaluate a non-recursive, non-position-emitting finite-window directive from `resume_rel`
+/// onward. Returns `None` if history before `rows_origin` may still be required (`rows_origin > since`)
+/// or inputs cannot be inspected statically.
+pub(crate) fn window_start_for_lookback(
+    df: &volas_core::DataFrame,
+    rows_origin: usize,
+    since: usize,
+    node: &Ast,
+    lookback: usize,
+    options: IndicatorOptions,
+    resume_rel: usize,
+) -> Option<usize> {
+    if lookback == 0 {
+        return Some(resume_rel);
+    }
+    let min_rel = since.saturating_sub(rows_origin);
+    if options.window_clock == volas_compute::Clock::Positions {
+        if resume_rel < min_rel.saturating_add(lookback) {
+            return (rows_origin <= since).then_some(min_rel);
+        }
+        return Some(resume_rel - lookback);
+    }
+    let omit_nan = options.nan_policy == volas_core::NanPolicy::Omit;
+    if omit_nan && has_computed_window_operand(node.node()) {
+        return None;
+    }
+    let mut names = Vec::new();
+    collect_input_names_borrowed(node.node(), &mut names);
+    let mut cols = Vec::with_capacity(names.len());
+    for name in &names {
+        let Ok(col) = df.column(name) else {
+            return None;
+        };
+        cols.push(col);
+    }
+    let omit_non_finite = omit_nan && node_omits_non_finite(node.node());
+    let all_participate = cols.is_empty()
+        || cols.iter().all(|col| {
+            !col.has_missing()
+                && (!omit_nan
+                    || !col.dtype().is_float()
+                    || (!omit_non_finite && col.known_has_nan() == Some(false)))
+        });
+    if all_participate {
+        if resume_rel < min_rel.saturating_add(lookback) {
+            return (rows_origin <= since).then_some(min_rel);
+        }
+        return Some(resume_rel - lookback);
+    }
+    let mut found = 0usize;
+    for r in (min_rel..resume_rel).rev() {
+        let participates = cols.iter().all(|col| {
+            if !col.is_valid(r) {
+                return false;
+            }
+            if omit_nan && col.dtype().is_float() {
+                let v = col.get_f64(r);
+                if omit_non_finite {
+                    return v.is_finite();
+                }
+                return !v.is_nan();
+            }
+            true
+        });
+        if participates {
+            found += 1;
+            if found == lookback {
+                return Some(r);
+            }
+        }
+    }
+    (rows_origin <= since).then_some(min_rel)
+}
+
+fn try_tail_window_refresh(
+    ctx: &RefreshContext<'_>,
+    rows_df: &volas_core::DataFrame,
+    rows_origin: usize,
+    resume_rel: usize,
+    rel_end: usize,
+    budget: &MemoryBudget,
+) -> std::result::Result<Option<CacheChange>, ServiceError> {
+    if ctx.needs_rebind
+        || ctx.meta.lost.is_some()
+        || ctx.meta.valid_rows == 0
+        || states::can_carry(&ctx.meta.directive, ctx.meta.options)
+        || !crate::lookback::evaluates_on_a_window(&ctx.meta.directive)
+    {
+        return Ok(None);
+    }
+    let Some(rel_win_start) = window_start_for_lookback(
+        rows_df,
+        rows_origin,
+        ctx.meta.since,
+        &ctx.meta.directive,
+        ctx.meta.reach.lookback,
+        ctx.meta.options,
+        resume_rel,
+    ) else {
+        return Ok(None);
+    };
+    let sliced = rows_df.slice_rows_funded(
+        rel_win_start,
+        rel_end,
+        volas_core::SliceMode::ReadOnly,
+        budget,
+    )?;
+    let win_frame = Frame::new(&sliced)
+        .with_origin(rows_origin + rel_win_start)
+        .with_source(Some(ctx.live.source_view()))
+        .with_options(ctx.meta.options);
+    win_frame
+        .check_computed_positions()
+        .map_err(ServiceError::execution)?;
+    let evaluated = match crate::exec::execute_frame_in(win_frame, &ctx.meta.directive, budget) {
+        Ok(col) => col,
+        Err(ServiceError::Core(err))
+            if error_allows_retained_restart(&err) && ctx.live.window().is_some() =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.map_missing_input()),
+    };
+    let stale_rows = rel_end - resume_rel;
+    let skip = resume_rel - rel_win_start;
+    let tail = if skip == 0 && evaluated.len() == stale_rows {
+        evaluated
+    } else {
+        crate::exec::slice_operand(&evaluated, skip, skip + stale_rows, budget)?
+    };
+    Ok(Some(CacheChange::Advance(CacheAdvance {
+        from: ctx.meta.valid_rows,
+        tail,
+        binding_key: Arc::clone(&ctx.current_key),
+        since: ctx.meta.since,
+        state: None,
+        state_before_last: None,
+        anchors: Vec::new(),
+        replace_anchors: false,
+    })))
+}
+
 /// Prepare a [`CacheChange`] (`Advance` or `Rebind`) to bring stale cached column `name`
 /// up to `live.height()`. Returns `Ok(None)` if the column is already valid.
 pub(crate) fn prepare_refresh_change(
@@ -662,6 +857,16 @@ pub(crate) fn prepare_refresh_change(
     if let Some(change) = try_multi_row_continue(&ctx, budget)? {
         return Ok(Some(change));
     }
+    if let Some(change) = try_tail_window_refresh(
+        &ctx,
+        live.frame(),
+        ctx.origin,
+        ctx.meta.valid_rows,
+        ctx.height,
+        budget,
+    )? {
+        return Ok(Some(change));
+    }
     let combined_df = if live.lead_rows() > 0 {
         Some(crate::live::lead_frame_in(live, budget)?)
     } else {
@@ -671,6 +876,15 @@ pub(crate) fn prepare_refresh_change(
         Some(df) => (df, live.retained_start()),
         None => (live.frame(), ctx.origin),
     };
+    if combined_df.is_some() {
+        let resume_rel = (ctx.origin + ctx.meta.valid_rows) - rows_origin;
+        let rel_end = (ctx.origin + ctx.height) - rows_origin;
+        if let Some(change) =
+            try_tail_window_refresh(&ctx, rows_df, rows_origin, resume_rel, rel_end, budget)?
+        {
+            return Ok(Some(change));
+        }
+    }
     let rows_frame = Frame::new(rows_df)
         .with_origin(rows_origin)
         .with_source(Some(live.source_view()))
