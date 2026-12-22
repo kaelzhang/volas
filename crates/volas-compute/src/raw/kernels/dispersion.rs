@@ -54,7 +54,8 @@ fn run_dispersion_try(
         dst[row] = if bad.has_any() {
             project_exact(bad.sum_value(), f64::NAN, false, None)
         } else if run == period {
-            project_exact(value, 0.0, true, None)
+            let mean = if value == 0.0 { 0.0 } else { value };
+            project_exact(mean, 0.0, true, None)
         } else {
             let start = row + 1 - period;
             let fast = moments

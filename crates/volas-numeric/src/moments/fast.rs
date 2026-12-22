@@ -138,6 +138,7 @@ fn check_sqrt_candidate(s: f64, v_est: f64, v_rem: f64, eps_v: f64) -> (bool, f6
     let r_sq = r0 + v_rem;
     let eps_sq = (eps_v + (2.0 * U) * (r0.abs() + r_sq.abs())) * BOUND_FUDGE;
     let ok = eps_sq.is_finite()
+        && eps_sq < margin_lo && eps_sq < margin_hi
         && r_sq > -(margin_lo - eps_sq) * SUB_FUDGE
         && r_sq < (margin_hi - eps_sq) * SUB_FUDGE;
     (ok, r_sq)

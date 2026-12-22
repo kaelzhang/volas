@@ -163,15 +163,27 @@ impl LiveFrame {
         let run = || -> std::result::Result<(R, bool), Failure<E>> {
             // Fast path: exact existing physical column name avoids allocating an
             // owned `String` during resolution and avoids re-hashing `column_pos`.
-            let resolved = if let Some(pos) = self.frame.column_pos(request) {
+            let (existing_pos, resolved_opt) = if let Some(pos) = self.frame.column_pos(request) {
+                (Some(pos), None)
+            } else {
+                let resolved = self
+                    .resolve_name(request)
+                    .map_err(|error| Failure::Service(error.map_missing_input()))?;
+                let pos = match &resolved {
+                    ResolvedColumn::Column(name) => self.frame.column_pos(name),
+                    _ => None,
+                };
+                (pos, Some(resolved))
+            };
+            let resolved = if let Some(pos) = existing_pos {
+                let col_name = self.frame.names()[pos].as_str();
                 if let Some(requested) = options {
-                    let col_name = self.frame.names()[pos].as_str();
                     self.require_cached_options(col_name, requested)
                         .map_err(Failure::Service)?;
                 }
                 let is_stale = self
                     .computed
-                    .get(self.frame.names()[pos].as_str())
+                    .get(col_name)
                     .is_some_and(|meta| meta.valid_rows < self.height());
                 if !is_stale {
                     let _leases = self
@@ -199,6 +211,7 @@ impl LiveFrame {
                         reused_state,
                         reused_binding,
                         owner_changed,
+                        collapsed_validity,
                     } = guard
                         .live
                         .try_step_single_row_in_place_at(pos, budget)
@@ -209,6 +222,7 @@ impl LiveFrame {
                             prev_anchors,
                             reused_state,
                             reused_binding,
+                            collapsed_validity,
                         );
                         let staged_leases = guard
                             .live
@@ -227,79 +241,10 @@ impl LiveFrame {
                 }
                 drop(guard);
                 drop(pre_leases);
-                ResolvedColumn::Column(self.frame.names()[pos].clone())
+                resolved_opt
+                    .unwrap_or_else(|| ResolvedColumn::Column(self.frame.names()[pos].clone()))
             } else {
-                let resolved = self
-                    .resolve_name(request)
-                    .map_err(|error| Failure::Service(error.map_missing_input()))?;
-                if let ResolvedColumn::Column(name) = &resolved {
-                    if let Some(requested) = options {
-                        self.require_cached_options(name, requested)
-                            .map_err(Failure::Service)?;
-                    }
-                    let is_stale = self
-                        .computed
-                        .get(name.as_str())
-                        .is_some_and(|meta| meta.valid_rows < self.height());
-                    if !is_stale {
-                        let _leases = self
-                            .admit_on(budget, "live frame storage")
-                            .map_err(|e| Failure::Service(e.into()))?;
-                        let series = self
-                            .present_series(name.clone(), budget)
-                            .map_err(|e| Failure::Service(e.into()))?;
-                        let out = materialize(&series, budget).map_err(Failure::Materialize)?;
-                        return Ok((out, false));
-                    }
-                    if let Some(pos) = self.frame.column_pos(name) {
-                        let pre_leases = if self.needs_step_admission(budget) {
-                            Some(
-                                self.admit_on(budget, "live frame step")
-                                    .map_err(|e| Failure::Service(e.into()))?,
-                            )
-                        } else {
-                            None
-                        };
-                        let mut guard = InPlaceStepGuard::new(self);
-                        if let Some(backup_idx) = guard.capture_column(pos) {
-                            if let InPlaceOutcome::Stepped {
-                                outcome,
-                                prev_anchors,
-                                reused_state,
-                                reused_binding,
-                                owner_changed,
-                            } = guard
-                                .live
-                                .try_step_single_row_in_place_at(pos, budget)
-                                .map_err(Failure::Service)?
-                            {
-                                guard.record_stepped(
-                                    backup_idx,
-                                    prev_anchors,
-                                    reused_state,
-                                    reused_binding,
-                                );
-                                let staged_leases = guard
-                                    .live
-                                    .stage_in_place_step_leases(budget, pre_leases, owner_changed)
-                                    .map_err(|e| Failure::Service(e.into()))?;
-                                let series = guard
-                                    .live
-                                    .present_series_at(pos, budget)
-                                    .map_err(|e| Failure::Service(e.into()))?;
-                                let out =
-                                    materialize(&series, budget).map_err(Failure::Materialize)?;
-                                guard.live.commit_staged_step_leases(staged_leases);
-                                guard.disarm();
-                                return Ok((out, outcome.changed));
-                            }
-                            // Guard drops armed on FallbackToTransaction, restoring any touched fields.
-                        }
-                        drop(guard);
-                        drop(pre_leases);
-                    }
-                }
-                resolved
+                resolved_opt.expect("unresolved branch always populates resolved_opt")
             };
             let effective_options = options.unwrap_or_default();
 

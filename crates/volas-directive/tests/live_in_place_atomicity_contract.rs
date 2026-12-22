@@ -284,3 +284,44 @@ fn visible_view_bounds_hold_across_compacted_bounded_window() {
     }
     let _ = parse("ema:3").unwrap();
 }
+
+#[test]
+fn in_place_step_rollback_restores_na_when_last_hole_collapsed_to_dense() {
+    let mut budget = MemoryBudget::tracked();
+    let mut live = LiveFrame::new_in_budget(close_frame(&[10.0, 12.0, 14.0, 16.0]), &mut budget)
+        .unwrap();
+
+    // Zero-lookback directive has no warmup nulls, so after appending 1 row the
+    // appended trailing NA is the ONLY null (`null_count == 1`), causing an in-place
+    // write to collapse Packed validity to Dense.
+    for expr in ["ma:1", "close+1"] {
+        let (_, changed) = live
+            .with_series(expr, None, &mut budget, |e| e, |s, _| Ok(s.len()))
+            .unwrap();
+        assert!(changed);
+    }
+
+    live.append_rows(&close_frame(&[20.0]), &mut budget).unwrap();
+    let last = live.frame().height() - 1;
+    for expr in ["ma:1", "close+1"] {
+        assert!(!live.frame().column(expr).unwrap().is_valid(last));
+        let err: Result<((), bool), &'static str> = live.with_series(
+            expr,
+            None,
+            &mut budget,
+            |_| "service error",
+            |_, _| Err("callback failed"),
+        );
+        assert_eq!(err, Err("callback failed"));
+        assert!(
+            !live.frame().column(expr).unwrap().is_valid(last),
+            "{expr}: rolled-back cell must remain NA even after Packed->Dense collapse"
+        );
+    }
+
+    // Subsequent succeeding refresh must fill both columns accurately.
+    let outcome = live.refresh_cached(None, &mut budget).unwrap();
+    assert!(outcome.changed);
+    assert_eq!(live.frame().column("ma:1").unwrap().numeric_scalar_at(last).unwrap(), Scalar::F64(20.0));
+    assert_eq!(live.frame().column("close+1").unwrap().numeric_scalar_at(last).unwrap(), Scalar::F64(21.0));
+}

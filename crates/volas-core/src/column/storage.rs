@@ -8,62 +8,74 @@ impl Column {
     /// buffers are uniquely owned and require no allocation. Returns `true` on success.
     #[doc(hidden)]
     pub fn try_set_scalar_in_place(&mut self, row: usize, scalar: crate::Scalar) -> bool {
+        self.try_set_scalar_in_place_reversible(row, scalar).is_some()
+    }
+
+    /// Overwrite `row` in place with `scalar`, returning `Some(collapsed_validity)`
+    /// on success so transactional callers can restore a `Packed -> Dense` collapse
+    /// without allocating.
+    #[doc(hidden)]
+    pub fn try_set_scalar_in_place_reversible(
+        &mut self,
+        row: usize,
+        scalar: crate::Scalar,
+    ) -> Option<Option<crate::Validity>> {
         let len = self.len();
         if row >= len {
-            return false;
+            return None;
         }
         let valid = &mut self.validity;
         match (&mut self.data, scalar) {
             (ColumnValues::F64(buf), crate::Scalar::F64(v)) => {
                 if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, true) {
-                    return false;
+                    return None;
                 }
                 buf.put(row, v);
-                valid.set_in_bounds(row, len, true);
-                true
+                Some(valid.set_in_bounds_reversible(row, len, true))
             }
             (ColumnValues::F64(buf), crate::Scalar::NA(crate::DType::F64)) => {
                 if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, false) {
-                    return false;
+                    return None;
                 }
                 buf.put(row, 0.0);
-                valid.set_in_bounds(row, len, false);
-                true
+                Some(valid.set_in_bounds_reversible(row, len, false))
             }
             (ColumnValues::Bool(buf), crate::Scalar::Bool(v)) => {
                 if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, true) {
-                    return false;
+                    return None;
                 }
                 buf.put(row, v);
-                valid.set_in_bounds(row, len, true);
-                true
+                Some(valid.set_in_bounds_reversible(row, len, true))
             }
             (ColumnValues::Bool(buf), crate::Scalar::NA(crate::DType::Bool)) => {
                 if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, false) {
-                    return false;
+                    return None;
                 }
                 buf.put(row, false);
-                valid.set_in_bounds(row, len, false);
-                true
+                Some(valid.set_in_bounds_reversible(row, len, false))
             }
             (ColumnValues::I64(buf), crate::Scalar::I64(v)) => {
                 if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, true) {
-                    return false;
+                    return None;
                 }
                 buf.put(row, v);
-                valid.set_in_bounds(row, len, true);
-                true
+                Some(valid.set_in_bounds_reversible(row, len, true))
             }
             (ColumnValues::I64(buf), crate::Scalar::NA(crate::DType::I64)) => {
                 if !buf.can_put_in_place(row) || !valid.can_set_in_place(row, false) {
-                    return false;
+                    return None;
                 }
                 buf.put(row, 0);
-                valid.set_in_bounds(row, len, false);
-                true
+                Some(valid.set_in_bounds_reversible(row, len, false))
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    /// Restore a previously collapsed `Validity` before rolling back an in-place cell write.
+    #[doc(hidden)]
+    pub fn restore_validity_in_place(&mut self, validity: crate::Validity) {
+        self.validity = validity;
     }
 
     pub(crate) fn to_index_kind_funded(

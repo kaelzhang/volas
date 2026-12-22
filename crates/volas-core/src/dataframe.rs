@@ -68,6 +68,33 @@ impl DataFrame {
             .get_mut(col_pos)
             .is_some_and(|col| col.try_set_scalar_in_place(row, scalar))
     }
+
+    /// Reversible variant of [`try_set_scalar_in_place`](Self::try_set_scalar_in_place)
+    /// returning any collapsed `Packed` validity so transactional rollback stays zero-allocation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_set_scalar_in_place_reversible(
+        &mut self,
+        col_pos: usize,
+        row: usize,
+        scalar: crate::Scalar,
+    ) -> Option<Option<crate::Validity>> {
+        if row >= self.height {
+            return None;
+        }
+        self.columns
+            .get_mut(col_pos)
+            .and_then(|col| col.try_set_scalar_in_place_reversible(row, scalar))
+    }
+
+    /// Restore a collapsed column `Validity` during in-place step rollback.
+    #[doc(hidden)]
+    #[inline]
+    pub fn restore_column_validity(&mut self, col_pos: usize, validity: crate::Validity) {
+        if let Some(col) = self.columns.get_mut(col_pos) {
+            col.restore_validity_in_place(validity);
+        }
+    }
 }
 
 /// The layout every column a frame admits must hold (its validity covers its values,

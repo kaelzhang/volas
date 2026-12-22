@@ -413,15 +413,28 @@ impl Validity {
 
     /// Update a cell whose bounds and mask length the owning column established.
     pub(crate) fn set_in_bounds(&mut self, i: usize, len: usize, valid: bool) {
+        let _ = self.set_in_bounds_reversible(i, len, valid);
+    }
+
+    /// Update a cell in bounds, returning the replaced `Packed` validity when
+    /// filling the final hole collapses storage to `Dense` so callers can roll
+    /// back without allocating.
+    pub(crate) fn set_in_bounds_reversible(
+        &mut self,
+        i: usize,
+        len: usize,
+        valid: bool,
+    ) -> Option<Validity> {
         match &mut self.0 {
             ValidityStorage::Dense => {
                 if !valid {
                     self.materialize_missing_in_bounds(i, len);
                 }
+                None
             }
             ValidityStorage::Packed(arc) => {
                 if arc.get_in_bounds(i) == valid {
-                    return;
+                    return None;
                 }
                 // Filling the last hole empties the mask, so it re-collapses to
                 // dense — preserving the "Some ⇒ has a missing value" invariant that
@@ -430,10 +443,15 @@ impl Validity {
                 let bm = make_mut_untracked(arc);
                 bm.set(i, valid);
                 if bm.null_count() == 0 && !bm.prepared && !bm.keep_capacity {
-                    self.0 = ValidityStorage::Dense;
+                    let prev = std::mem::replace(&mut self.0, ValidityStorage::Dense);
+                    return Some(Validity(prev));
                 }
+                None
             }
-            ValidityStorage::Prefix(_) => self.set(i, len, valid).expect("column length fits validity bitmap"),
+            ValidityStorage::Prefix(_) => {
+                self.set(i, len, valid).expect("column length fits validity bitmap");
+                None
+            }
         }
     }
 

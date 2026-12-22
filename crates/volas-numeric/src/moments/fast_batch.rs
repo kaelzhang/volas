@@ -207,7 +207,8 @@ fn exact_window_mean_std(
         return project_exact(bad_sum, f64::NAN, false, None);
     }
     if flat {
-        return project_exact(first, 0.0, true, None);
+        let mean = if first == 0.0 { 0.0 } else { first };
+        return project_exact(mean, 0.0, true, None);
     }
     let mut fv = FixedVariance::new();
     for &x in window {
@@ -570,7 +571,8 @@ pub fn rolling_mean_std_slice(
     if period == 1 {
         for (row, &x) in data.iter().enumerate() {
             dst[row] = if x.is_finite() {
-                project_exact(x, 0.0, true, None)
+                let mean = if x == 0.0 { 0.0 } else { x };
+                project_exact(mean, 0.0, true, None)
             } else {
                 project_exact(x, f64::NAN, false, None)
             };
@@ -603,6 +605,7 @@ mod tests {
             base += next() * 2.0;
             let v = match i {
                 120..=145 => 1000.0,            // flat run
+                160..=185 => if i % 2 == 0 { -0.0 } else { 0.0 }, // signed-zero flat run
                 210 => f64::NAN,                // non-finite in chunk
                 260 => 1e120,                   // out-of-band jump
                 310..=360 => if i % 2 == 0 { 1000.0 } else { 1001.0 }, // exact 1/4 & 5/19 ties

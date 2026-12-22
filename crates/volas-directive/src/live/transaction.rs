@@ -24,6 +24,7 @@ pub(super) enum InPlaceOutcome {
         reused_state: bool,
         reused_binding: bool,
         owner_changed: bool,
+        collapsed_validity: Option<volas_core::Validity>,
     },
     FallbackToTransaction,
 }
@@ -45,9 +46,11 @@ struct ColumnStepBackup {
     state_before_last_binding: Option<CheckpointBinding>,
     had_spare_state: bool,
     had_spare_binding: bool,
+    stepped: bool,
     reused_state: bool,
     reused_binding: bool,
     prev_anchors: Option<Anchors>,
+    collapsed_validity: Option<volas_core::Validity>,
 }
 
 impl ColumnStepBackup {
@@ -77,17 +80,26 @@ impl ColumnStepBackup {
             state_before_last_binding: m.state_before_last_binding.clone(),
             had_spare_state: m.spare_state.is_some(),
             had_spare_binding: m.spare_binding.is_some(),
+            stepped: false,
             reused_state: false,
             reused_binding: false,
             prev_anchors: None,
+            collapsed_validity: None,
         })
     }
 
     fn restore(&mut self, live: &mut LiveFrame) {
+        if !self.stepped {
+            return;
+        }
+        if let Some(prev_valid) = self.collapsed_validity.take() {
+            live.frame.restore_column_validity(self.pos, prev_valid);
+        }
         if let Some(cell) = self.prev_cell {
-            let _ = live
+            let restored = live
                 .frame
                 .try_set_scalar_in_place(self.pos, self.row.as_usize(), cell);
+            debug_assert!(restored, "in-place step rollback must restore previous cell");
         }
         let Some(name) = live.frame.names().get(self.pos) else {
             return;
@@ -188,6 +200,7 @@ impl<'a> InPlaceStepGuard<'a> {
         prev_anchors: Option<Anchors>,
         reused_state: bool,
         reused_binding: bool,
+        collapsed_validity: Option<volas_core::Validity>,
     ) {
         let entry = match &mut self.backups {
             StepBackups::One(b) if idx == 0 => Some(b),
@@ -195,9 +208,11 @@ impl<'a> InPlaceStepGuard<'a> {
             _ => None,
         };
         if let Some(b) = entry {
+            b.stepped = true;
             b.prev_anchors = prev_anchors;
             b.reused_state = reused_state;
             b.reused_binding = reused_binding;
+            b.collapsed_validity = collapsed_validity;
         }
     }
 
@@ -449,6 +464,7 @@ impl LiveFrame {
                 reused_state: false,
                 reused_binding: false,
                 owner_changed: false,
+                collapsed_validity: None,
             });
         }
         if meta.valid_rows + 1 != height
@@ -527,12 +543,12 @@ impl LiveFrame {
             };
             let last_phys = PhysicalRow(height - 1);
             let had_missing_before = self.frame.columns()[pos].has_missing();
-            let written = self
+            let Some(collapsed_validity) = self
                 .frame
-                .try_set_scalar_in_place(pos, last_phys.as_usize(), scalar);
-            if !written {
+                .try_set_scalar_in_place_reversible(pos, last_phys.as_usize(), scalar)
+            else {
                 return Ok(InPlaceOutcome::FallbackToTransaction);
-            }
+            };
             let validity_changed = had_missing_before != self.frame.columns()[pos].has_missing();
             let name = self.frame.names()[pos].as_str();
             let meta_mut = self.computed.get_mut(name).expect("checked");
@@ -546,6 +562,7 @@ impl LiveFrame {
                 reused_state: false,
                 reused_binding: false,
                 owner_changed: validity_changed,
+                collapsed_validity,
             });
         }
 
@@ -734,10 +751,10 @@ impl LiveFrame {
 
         let last_phys = PhysicalRow(height - 1);
         let had_missing_before = self.frame.columns()[pos].has_missing();
-        let written = self
+        let Some(collapsed_validity) = self
             .frame
-            .try_set_scalar_in_place(pos, last_phys.as_usize(), scalar);
-        if !written {
+            .try_set_scalar_in_place_reversible(pos, last_phys.as_usize(), scalar)
+        else {
             let name = self.frame.names()[pos].as_str();
             let meta_mut = self.computed.get_mut(name).expect("checked");
             if reused_state && meta_mut.spare_state.is_none() {
@@ -747,7 +764,7 @@ impl LiveFrame {
                 meta_mut.spare_binding = Some(next_binding);
             }
             return Ok(InPlaceOutcome::FallbackToTransaction);
-        }
+        };
         let validity_changed = had_missing_before != self.frame.columns()[pos].has_missing();
 
         let name = self.frame.names()[pos].as_str();
@@ -790,6 +807,7 @@ impl LiveFrame {
             reused_state,
             reused_binding,
             owner_changed,
+            collapsed_validity,
         })
     }
 
@@ -856,12 +874,14 @@ impl LiveFrame {
                         reused_state,
                         reused_binding,
                         owner_changed,
+                        collapsed_validity,
                     } => {
                         guard.record_stepped(
                             backup_idx,
                             prev_anchors,
                             reused_state,
                             reused_binding,
+                            collapsed_validity,
                         );
                         any_changed |= outcome.changed;
                         any_owner_changed |= owner_changed;
