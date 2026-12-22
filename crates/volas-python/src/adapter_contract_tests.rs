@@ -378,14 +378,13 @@ fn apply_column_op_single_funds_under_tight_cap() {
         ];
 
         for &(role, op, one_x_bytes) in cases {
+            let run = |budget: &MemoryBudget| -> PyResult<PyDataFrame> {
+                let out = df.unary_funded(op, budget).map_err(pyerr)?;
+                PyDataFrame::plain_in(out, budget)
+            };
             let probe_budget = MemoryBudget::tracked_with_quantum(1);
-            let probe_out = crate::frame_transform::apply_column_op(
-                &df,
-                role,
-                &probe_budget,
-                |_, c, b| c.unary_funded(op, b).map_err(pyerr),
-            )
-            .unwrap_or_else(|e| panic!("{role} failed on tracked budget: {e}"));
+            let probe_out = run(&probe_budget)
+                .unwrap_or_else(|e| panic!("{role} failed on tracked budget: {e}"));
             let tight_cap = probe_budget.report().peak_reserved_bytes;
             assert_eq!(probe_out.inner.frame().height(), rows);
             drop(probe_out);
@@ -394,27 +393,17 @@ fn apply_column_op_single_funds_under_tight_cap() {
             // A cap that fits 1x column bytes plus schema/index overhead (strictly < 2x column bytes) must succeed.
             assert!(tight_cap < one_x_bytes * 2);
             let ok_budget = MemoryBudget::with_cap_and_quantum(tight_cap, 1);
-            let out = crate::frame_transform::apply_column_op(
-                &df,
-                role,
-                &ok_budget,
-                |_, c, b| c.unary_funded(op, b).map_err(pyerr),
-            )
-            .unwrap_or_else(|e| panic!("{role} failed under 1x cap ({tight_cap}): {e}"));
+            let out = run(&ok_budget)
+                .unwrap_or_else(|e| panic!("{role} failed under 1x cap ({tight_cap}): {e}"));
             assert_eq!(out.inner.frame().height(), rows);
             drop(out);
             assert_eq!(ok_budget.report().reserved_bytes, 0);
 
             // A cap below 1x must refuse cleanly and leave 0 reserved bytes.
             let too_tight = MemoryBudget::with_cap_and_quantum(one_x_bytes - 1, 1);
-            let err = crate::frame_transform::apply_column_op(
-                &df,
-                role,
-                &too_tight,
-                |_, c, b| c.unary_funded(op, b).map_err(pyerr),
-            )
-            .err()
-            .expect("expected refusal below 1x cap");
+            let err = run(&too_tight)
+                .err()
+                .expect("expected refusal below 1x cap");
             assert!(err.is_instance_of::<PyMemoryError>(py));
             assert!(too_tight.report().refusal_count >= 1);
             assert_eq!(too_tight.report().reserved_bytes, 0);

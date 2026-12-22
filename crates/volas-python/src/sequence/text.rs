@@ -376,22 +376,6 @@ pub(crate) fn repeat_column_cell_in(
     one.repeat_first_funded(rows, &mut res).map_err(pyerr)
 }
 
-/// [`sequence_with_in`] of the method argument `argument`, noted as [`argument_strings_in`]
-/// notes it; `read` keeps or skips each item (it never finds the argument no such sequence).
-pub(crate) fn argument_with_in<'py, T: Copy>(
-    obj: &Bound<'py, PyAny>,
-    argument: &str,
-    storage: &'static str,
-    budget: &MemoryBudget,
-    read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
-) -> PyResult<Vec<T>> {
-    noted(
-        sequence_with_in(obj, storage, budget, read).map(Option::unwrap_or_default),
-        obj,
-        argument,
-    )
-}
-
 pub(crate) fn argument_strings_in(
     obj: &Bound<'_, PyAny>,
     argument: &str,

@@ -173,18 +173,25 @@ fn label_sequence_positions<'py>(
         return Ok(None);
     }
     let mut pending: Option<crate::array_like::DeferredError<'py>> = None;
-    let positions = crate::sequence::sequence_with_in(sel, "row labels", budget, |item| match labels.locate(&item) {
-        Ok(pos) => Ok(std::ops::ControlFlow::Continue(Some(pos))),
-        Err(err) => {
-            pending = Some(err);
-            Ok(std::ops::ControlFlow::Break(()))
-        }
-    })?;
+    let mut res = budget.try_reserve(0, "row labels").map_err(pyerr)?;
+    let positions = crate::sequence::sequence_with_funded(
+        sel,
+        "row labels",
+        &mut res,
+        budget,
+        |item| match labels.locate(&item) {
+            Ok(pos) => Ok(std::ops::ControlFlow::Continue(Some(pos))),
+            Err(err) => {
+                pending = Some(err);
+                Ok(std::ops::ControlFlow::Break(()))
+            }
+        },
+    )?;
     if let Some(err) = pending {
         return Err(err);
     }
     match positions {
-        Some(raw) => Ok(Some(super::fund_positions(&raw, "row labels", budget)?)),
+        Some(raw) => Ok(Some(HeldVec::try_from_reservation(raw, res).map_err(pyerr)?)),
         None => Ok(None),
     }
 }

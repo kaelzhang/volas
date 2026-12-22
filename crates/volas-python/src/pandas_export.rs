@@ -11,6 +11,8 @@
 //! `copy=False`: they are independent of the volas frame, so neither side's
 //! mutation reaches the other. pandas is imported lazily, here only.
 
+use std::cell::OnceCell;
+
 use numpy::PyArrayDescr;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
@@ -50,8 +52,9 @@ impl<'py> TextDtype<'py> {
         let arrow = if dtype.cast::<PyArrayDescr>().is_ok() {
             false
         } else {
+            let py = dtype.py();
             dtype
-                .getattr("storage")?
+                .getattr(pyo3::intern!(py, "storage"))?
                 .extract::<String>()?
                 .starts_with("pyarrow")
         };
@@ -94,6 +97,24 @@ enum IndexRoute<'a, 'py> {
     Values(Option<Bound<'py, PyAny>>),
 }
 
+fn once_get_or_try_init<T, E>(
+    cell: &OnceCell<T>,
+    init: impl FnOnce() -> Result<T, E>,
+) -> Result<&T, E> {
+    if let Some(val) = cell.get() {
+        return Ok(val);
+    }
+    let val = init()?;
+    Ok(cell.get_or_init(|| val))
+}
+
+#[derive(Clone, Copy)]
+enum MaskedKind {
+    Floating,
+    Integer,
+    Boolean,
+}
+
 /// A `to_pandas` export: the pandas it exports to, the backend, and how that
 /// pandas stores text.
 struct Pandas<'py> {
@@ -103,6 +124,13 @@ struct Pandas<'py> {
     strings: Option<TextDtype<'py>>,
     /// The dtype pandas infers for an object array of strings.
     inferred: Option<TextDtype<'py>>,
+    /// Cached `pandas.arrays` module and masked-array constructors.
+    arrays_mod: OnceCell<Bound<'py, PyAny>>,
+    floating_array: OnceCell<Bound<'py, PyAny>>,
+    integer_array: OnceCell<Bound<'py, PyAny>>,
+    boolean_array: OnceCell<Bound<'py, PyAny>>,
+    /// Reusable `{"copy": False}` kwargs dict (never mutated).
+    copy_false: OnceCell<Bound<'py, PyDict>>,
 }
 
 impl<'py> Pandas<'py> {
@@ -113,7 +141,11 @@ impl<'py> Pandas<'py> {
         index: &Index,
     ) -> PyResult<Self> {
         let pd = py.import(pyo3::intern!(py, "pandas"))?;
-        let strings = if backend == PandasBackend::NumpyNullable {
+        let strings = if backend == PandasBackend::NumpyNullable
+            && columns
+                .iter()
+                .any(|col| col.dtype() == volas_core::DType::Utf8)
+        {
             Some(TextDtype::of(
                 pd.call_method0(pyo3::intern!(py, "StringDtype"))?,
             )?)
@@ -139,6 +171,34 @@ impl<'py> Pandas<'py> {
             backend,
             strings,
             inferred,
+            arrays_mod: OnceCell::new(),
+            floating_array: OnceCell::new(),
+            integer_array: OnceCell::new(),
+            boolean_array: OnceCell::new(),
+            copy_false: OnceCell::new(),
+        })
+    }
+
+    fn arrays_module(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
+        once_get_or_try_init(&self.arrays_mod, || {
+            self.pd.getattr(pyo3::intern!(py, "arrays"))
+        })
+    }
+
+    fn masked_class(&self, py: Python<'py>, kind: MaskedKind) -> PyResult<&Bound<'py, PyAny>> {
+        let (cell, attr) = match kind {
+            MaskedKind::Floating => (&self.floating_array, pyo3::intern!(py, "FloatingArray")),
+            MaskedKind::Integer => (&self.integer_array, pyo3::intern!(py, "IntegerArray")),
+            MaskedKind::Boolean => (&self.boolean_array, pyo3::intern!(py, "BooleanArray")),
+        };
+        once_get_or_try_init(cell, || self.arrays_module(py)?.getattr(attr))
+    }
+
+    fn copy_false(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyDict>> {
+        once_get_or_try_init(&self.copy_false, || {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item(pyo3::intern!(py, "copy"), false)?;
+            Ok(kwargs)
         })
     }
 
@@ -247,31 +307,34 @@ impl<'py> Pandas<'py> {
         budget: &mut MemoryBudget,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = col.len();
-        let uncopied = || -> PyResult<Bound<'py, PyDict>> {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("copy", false)?;
-            Ok(kwargs)
-        };
         match self.column_route(col) {
             ColumnRoute::PyArrow => {
                 let array = crate::arrow::column_to_pyarrow(py, col, budget)?;
-                self.pd
-                    .getattr(pyo3::intern!(py, "arrays"))?
+                self.arrays_module(py)?
                     .getattr(pyo3::intern!(py, "ArrowExtensionArray"))?
                     .call1((array,))
-            },
+            }
             // A datetime column holds UTC instants: pandas gets
             // `datetime64[ns, UTC]` (NumPy has no zone slot), under either
             // backend; localizing is the one copy pandas makes of it.
             ColumnRoute::Datetime => {
                 let naive = crate::numpy_export::build_default(py, build, col, None)?;
-                let naive = self.pd.call_method("array", (naive,), Some(&uncopied()?))?;
+                let naive = self.pd.call_method(
+                    pyo3::intern!(py, "array"),
+                    (naive,),
+                    Some(self.copy_false(py)?),
+                )?;
                 build.constructed(
                     [Buffer::Values {
                         cells: n,
                         itemsize: 8,
                     }],
-                    || naive.call_method1("tz_localize", (Tz::DATETIME_COLUMN.name(),)),
+                    || {
+                        naive.call_method1(
+                            pyo3::intern!(py, "tz_localize"),
+                            (Tz::DATETIME_COLUMN.name(),),
+                        )
+                    },
                 )
             }
             // A nullable int column is a masked `Int64` / `Int32`, a faithful,
@@ -282,35 +345,35 @@ impl<'py> Pandas<'py> {
                 ColumnView::F64(v, valid) => self.masked_array(
                     py,
                     build,
-                    "FloatingArray",
+                    MaskedKind::Floating,
                     || crate::numpy_export::encoded(v, valid, 0.0),
                     col,
                 ),
                 ColumnView::F32(v, valid) => self.masked_array(
                     py,
                     build,
-                    "FloatingArray",
+                    MaskedKind::Floating,
                     || crate::numpy_export::encoded(v, valid, 0.0),
                     col,
                 ),
                 ColumnView::I64(v, valid) => self.masked_array(
                     py,
                     build,
-                    "IntegerArray",
+                    MaskedKind::Integer,
                     || crate::numpy_export::encoded(v, valid, 0),
                     col,
                 ),
                 ColumnView::I32(v, valid) => self.masked_array(
                     py,
                     build,
-                    "IntegerArray",
+                    MaskedKind::Integer,
                     || crate::numpy_export::encoded(v, valid, 0),
                     col,
                 ),
                 ColumnView::Bool(v, valid) => self.masked_array(
                     py,
                     build,
-                    "BooleanArray",
+                    MaskedKind::Boolean,
                     || crate::numpy_export::encoded(v, valid, false),
                     col,
                 ),
@@ -338,12 +401,14 @@ impl<'py> Pandas<'py> {
                 if self.backend == PandasBackend::Numpy {
                     return Ok(objects);
                 }
-                let kwargs = uncopied()?;
+                let kwargs = PyDict::new(py);
+                kwargs.set_item(pyo3::intern!(py, "copy"), false)?;
                 kwargs.set_item(
-                    "dtype",
+                    pyo3::intern!(py, "dtype"),
                     &self.strings.as_ref().expect("nullable string dtype").dtype,
                 )?;
-                self.pd.call_method("array", (objects,), Some(&kwargs))
+                self.pd
+                    .call_method(pyo3::intern!(py, "array"), (objects,), Some(&kwargs))
             }
             // Integers use the NumPy export (NA becomes NaN); a float holds
             // NaN in-band.
@@ -351,24 +416,21 @@ impl<'py> Pandas<'py> {
         }
     }
 
-    /// A pandas masked array (`class`) of `values` and the missing mask of
+    /// A pandas masked array (`kind`) of `values` and the missing mask of
     /// `col`, both taken without a copy.
     fn masked_array<T: numpy::Element + Send + Sync>(
         &self,
         py: Python<'py>,
         build: &mut Build,
-        class: &str,
+        kind: MaskedKind,
         values: impl FnOnce() -> PyResult<Vec<T>>,
         col: &Column,
     ) -> PyResult<Bound<'py, PyAny>> {
         let values = build.values(py, values, col.len())?;
         let mask = build.mask(py, col)?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("copy", false)?;
-        self.pd
-            .getattr("arrays")?
-            .getattr(class)?
-            .call((values, mask), Some(&kwargs))
+        let cls = self.masked_class(py, kind)?;
+        let kwargs = self.copy_false(py)?;
+        cls.call((values, mask), Some(kwargs))
     }
 
     /// The zone a `to_pandas` index is restored to, when it has one.
@@ -467,14 +529,19 @@ impl<'py> Pandas<'py> {
                     }
                     IndexRoute::Range { .. } => unreachable!(),
                 };
-                let kwargs = PyDict::new(py);
-                kwargs.set_item(pyo3::intern!(py, "copy"), false)?;
-                if empty_str {
+                let labels = if empty_str {
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item(pyo3::intern!(py, "copy"), false)?;
                     kwargs.set_item(pyo3::intern!(py, "dtype"), pyo3::intern!(py, "str"))?;
-                }
-                let labels =
                     self.pd
-                        .call_method(pyo3::intern!(py, "Index"), (values,), Some(&kwargs))?;
+                        .call_method(pyo3::intern!(py, "Index"), (values,), Some(&kwargs))?
+                } else {
+                    self.pd.call_method(
+                        pyo3::intern!(py, "Index"),
+                        (values,),
+                        Some(self.copy_false(py)?),
+                    )?
+                };
                 match zone {
                     Some(zone) => build
                         .constructed(
@@ -502,7 +569,7 @@ impl<'py> Pandas<'py> {
 
     fn plan<'a>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         columns: impl IntoIterator<Item = (&'a Column, Option<&'a str>)>,
         index: &Index,
         cells: usize,
@@ -515,7 +582,7 @@ impl<'py> Pandas<'py> {
         Ok(plan)
     }
 
-    fn frame_plan(&self, py: Python<'_>, df: &DataFrame) -> PyResult<ExportPlan> {
+    fn frame_plan(&self, py: Python<'py>, df: &DataFrame) -> PyResult<ExportPlan> {
         self.plan(
             py,
             df.columns()
@@ -526,7 +593,7 @@ impl<'py> Pandas<'py> {
         )
     }
 
-    fn series_plan(&self, py: Python<'_>, series: &Series) -> PyResult<ExportPlan> {
+    fn series_plan(&self, py: Python<'py>, series: &Series) -> PyResult<ExportPlan> {
         self.plan(
             py,
             [(series.data(), series.name())],

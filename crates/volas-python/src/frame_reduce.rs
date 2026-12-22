@@ -54,14 +54,18 @@ impl PyDataFrame {
         Ok(PySeries { inner })
     }
 
-    fn count_slots(&self, op: &str, axis: &Axis, count: fn(&Column) -> usize) -> PyResult<PySeries> {
+    fn count_slots(
+        &self, py: Python<'_>, op: &str, axis: &Axis, count: fn(&Column) -> usize,
+    ) -> PyResult<PySeries> {
         per_column(op, axis)?;
-        let mut budget = crate::try_tracked()?;
-        let view = self.data_view(&mut budget)?;
-        let mut counts = Vec::new();
-        crate::errors::reserve_exact_vec(&mut counts, view.width(), "column counts")?;
-        counts.extend(view.columns().iter().map(|col| count(col) as i64));
-        named_values(view.names().to_vec(), Column::i64(counts))
+        py.detach(|| {
+            let mut budget = crate::try_tracked()?;
+            let view = self.data_view(&mut budget)?;
+            let mut counts = Vec::new();
+            crate::errors::reserve_exact_vec(&mut counts, view.width(), "column counts")?;
+            counts.extend(view.columns().iter().map(|col| count(col) as i64));
+            named_values(view.names().to_vec(), Column::i64(counts))
+        })
     }
 
     fn bool_result(&self, py: Python<'_>, over: Over, want_any: bool, skipna: bool) -> PyResult<Py<PyAny>> {
@@ -414,20 +418,20 @@ impl PyDataFrame {
 
     /// Count valid cells, including floating-point NaN.
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
-    pub(crate) fn count(&self, axis: Axis) -> PyResult<PySeries> {
-        self.count_slots("count", &axis, Column::count)
+    pub(crate) fn count(&self, py: Python<'_>, axis: Axis) -> PyResult<PySeries> {
+        self.count_slots(py, "count", &axis, Column::count)
     }
 
     /// Count missing cells.
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
-    pub(crate) fn na_count(&self, axis: Axis) -> PyResult<PySeries> {
-        self.count_slots("na_count", &axis, Column::null_count)
+    pub(crate) fn na_count(&self, py: Python<'_>, axis: Axis) -> PyResult<PySeries> {
+        self.count_slots(py, "na_count", &axis, Column::null_count)
     }
 
     /// Count valid floating-point NaN cells.
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
-    pub(crate) fn nan_count(&self, axis: Axis) -> PyResult<PySeries> {
-        self.count_slots("nan_count", &axis, Column::nan_count)
+    pub(crate) fn nan_count(&self, py: Python<'_>, axis: Axis) -> PyResult<PySeries> {
+        self.count_slots(py, "nan_count", &axis, Column::nan_count)
     }
 
     /// Per-column count of distinct present values (pandas `df.nunique()`).

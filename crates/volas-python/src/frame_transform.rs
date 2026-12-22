@@ -3,147 +3,97 @@
 
 
 use pyo3::prelude::*;
-use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
-use volas_core::{Column, ColumnIdentity, ColumnView, DType};
+use volas_core::budget::try_alloc_exact_vec;
+use volas_core::column::selection::Replacement;
+use volas_core::{Column, DType};
 
 use crate::cell_scalar::CellScalar;
 use crate::convert::DecimalPlaces;
 use crate::errors::pyerr;
-use crate::frame::{cells, cells_funded, PyDataFrame};
+use crate::frame::PyDataFrame;
 use crate::frame_window::{PyEwmFrame, PyExpandingFrame, PyRollingFrame};
 use crate::series_support::FillScalar;
-use crate::series_transform::{replacement_key, ReplacedCells};
+use crate::series_transform::ReplacedCells;
 
-/// Fixed-capacity stack cache keyed by small `Copy` column identities so wide
-/// frames with repeated shared columns compute per-column sizing once per
-/// distinct backing column.
-pub(crate) struct SmallCache<K: Copy + PartialEq, V: Copy, const N: usize> {
-    entries: [Option<(K, V)>; N],
-    len: usize,
+/// Resolved, GIL-free scalar replacement values per column dtype.
+pub(crate) struct ResolvedFill<'a> {
+    cells: [Option<Column>; DType::ALL.len()],
+    utf8_text: Option<&'a str>,
 }
 
-impl<K: Copy + PartialEq, V: Copy, const N: usize> SmallCache<K, V, N> {
+impl ResolvedFill<'_> {
     #[inline]
-    pub(crate) fn new() -> Self {
-        Self {
-            entries: [None; N],
-            len: 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn get_or_insert(&mut self, key: K, compute: impl FnOnce() -> V) -> V {
-        for &(k, v) in self.entries[..self.len].iter().flatten() {
-            if k == key {
-                return v;
+    pub(crate) fn replacement(&self, dtype: DType) -> Replacement<'_> {
+        if dtype == DType::Utf8 {
+            if let Some(text) = self.utf8_text {
+                return Replacement::Text(text);
             }
         }
-        let value = compute();
-        if self.len < N {
-            self.entries[self.len] = Some((key, value));
-            self.len += 1;
+        match &self.cells[dtype as usize] {
+            Some(col) => Replacement::Cell(col),
+            None => Replacement::Missing,
         }
-        value
-    }
-
-    #[inline]
-    pub(crate) fn try_get_or_insert<E>(
-        &mut self,
-        key: K,
-        compute: impl FnOnce() -> Result<V, E>,
-    ) -> Result<V, E> {
-        for &(k, v) in self.entries[..self.len].iter().flatten() {
-            if k == key {
-                return Ok(v);
-            }
-        }
-        let value = compute()?;
-        if self.len < N {
-            self.entries[self.len] = Some((key, value));
-            self.len += 1;
-        }
-        Ok(value)
     }
 }
 
-/// Fixed-width element size in bytes (`0` for variable-width `Utf8`).
 #[inline]
-pub(crate) fn fixed_dtype_bytes(dtype: DType) -> u128 {
-    match dtype {
-        DType::F64 | DType::I64 | DType::Datetime => 8,
-        DType::F32 | DType::I32 => 4,
-        DType::Bool => 1,
-        DType::Utf8 => 0,
+fn push_unique_dtype(out: &mut [DType; DType::ALL.len()], len: &mut usize, dtype: DType) {
+    if !out[..*len].contains(&dtype) {
+        out[*len] = dtype;
+        *len += 1;
     }
 }
 
-/// Apply a column-wise operation across `df` funded on `budget`.
-pub(crate) fn apply_column_op(
-    df: &volas_core::DataFrame,
-    role: &'static str,
-    budget: &MemoryBudget,
-    mut apply: impl FnMut(usize, &Column, &MemoryBudget) -> PyResult<Column>,
-) -> PyResult<PyDataFrame> {
-    let mut cols_res = budget.try_reserve(0, role).map_err(pyerr)?;
-    let mut cols = try_alloc_exact_vec::<Column>(df.width(), &mut cols_res, role).map_err(pyerr)?;
-    for (pos, col) in df.columns().iter().enumerate() {
-        cols.push(apply(pos, col, budget)?);
+fn resolve_non_utf8(
+    fill: &FillScalar<'_, '_>,
+    dtypes: &[DType],
+    cells: &mut [Option<Column>; DType::ALL.len()],
+) -> PyResult<()> {
+    for &dtype in dtypes {
+        fill.with_replacement(dtype, |r| {
+            cells[dtype as usize] = match r {
+                Replacement::Missing => None,
+                Replacement::Cell(col) => Some(col.clone()),
+                Replacement::Text(_) | Replacement::Aligned(_) => {
+                    unreachable!("non-Utf8 scalar fill produces Missing or Cell")
+                }
+            };
+            Ok(())
+        })?;
     }
-    let cols_hold = cols_res.into_hold().map_err(pyerr)?;
-    cells_funded(df, cols, cols_hold, budget)
+    Ok(())
 }
 
-/// Apply a column-wise operation across `df` funded on `budget`, reserving the
-/// aggregate metadata-only floor across ALL columns before column 0 allocates
-/// and shrinking each column's share right before it runs (zero double-charging).
-pub(crate) fn apply_column_op_with_floor(
-    df: &volas_core::DataFrame,
-    role: &'static str,
-    budget: &MemoryBudget,
-    mut col_floor: impl FnMut(usize, &Column) -> u128,
-    mut apply: impl FnMut(usize, &Column, &MemoryBudget) -> PyResult<Column>,
-) -> PyResult<PyDataFrame> {
-    let total_floor = df
-        .columns()
-        .iter()
-        .enumerate()
-        .fold(0u128, |acc, (pos, col)| acc.saturating_add(col_floor(pos, col)));
-    let mut preflight = budget.try_reserve(total_floor, role).map_err(pyerr)?;
-    let mut cols_res = budget.try_reserve(0, role).map_err(pyerr)?;
-    let mut cols = try_alloc_exact_vec::<Column>(df.width(), &mut cols_res, role).map_err(pyerr)?;
-    for (pos, col) in df.columns().iter().enumerate() {
-        preflight.shrink(col_floor(pos, col).min(u64::MAX as u128) as u64);
-        cols.push(apply(pos, col, budget)?);
-    }
-    drop(preflight);
-    let cols_hold = cols_res.into_hold().map_err(pyerr)?;
-    cells_funded(df, cols, cols_hold, budget)
-}
-
-/// Apply a column-wise operation across `df` sharing one operator [`MemoryReservation`],
-/// pre-admitting the aggregate per-column `floors` upfront and shrinking each column's
-/// share right before it runs (zero double-charging).
-pub(crate) fn apply_column_res_op_with_floors(
-    df: &volas_core::DataFrame,
-    role: &'static str,
-    floors: &[u128],
-    budget: &MemoryBudget,
-    mut apply: impl FnMut(usize, &Column, &mut MemoryReservation) -> PyResult<Column>,
-) -> PyResult<PyDataFrame> {
-    debug_assert_eq!(floors.len(), df.width());
-    let total_floor = floors.iter().copied().fold(0u128, u128::saturating_add);
-    let mut preflight = budget.try_reserve(total_floor, role).map_err(pyerr)?;
-    let mut cols_res = budget.try_reserve(0, role).map_err(pyerr)?;
-    let mut cols = try_alloc_exact_vec::<Column>(df.width(), &mut cols_res, role).map_err(pyerr)?;
-    let mut op_res = budget.try_reserve(0, role).map_err(pyerr)?;
-    for (pos, col) in df.columns().iter().enumerate() {
-        preflight.shrink(floors[pos].min(u64::MAX as u128) as u64);
-        cols.push(apply(pos, col, &mut op_res)?);
-    }
-    drop(op_res);
-    drop(preflight);
-    let cols_hold = cols_res.into_hold().map_err(pyerr)?;
-    cells_funded(df, cols, cols_hold, budget)
+/// Resolve `fill` for each needed `DType` (in column order) while holding the GIL,
+/// then run `apply` with a `Send + Sync` [`ResolvedFill`] so the O(N) column passes
+/// execute inside a single `py.detach` without copying string fills.
+pub(crate) fn with_resolved_fill<T>(
+    fill: Option<&FillScalar<'_, '_>>,
+    needed_dtypes: &[DType],
+    apply: impl FnOnce(&ResolvedFill<'_>) -> PyResult<T>,
+) -> PyResult<T> {
+    let mut cells: [Option<Column>; DType::ALL.len()] = std::array::from_fn(|_| None);
+    let Some(fill) = fill else {
+        return apply(&ResolvedFill { cells, utf8_text: None });
+    };
+    let Some(utf8_pos) = needed_dtypes.iter().position(|&d| d == DType::Utf8) else {
+        resolve_non_utf8(fill, needed_dtypes, &mut cells)?;
+        return apply(&ResolvedFill { cells, utf8_text: None });
+    };
+    resolve_non_utf8(fill, &needed_dtypes[..utf8_pos], &mut cells)?;
+    fill.with_replacement(DType::Utf8, |utf8_repl| {
+        let utf8_text = match utf8_repl {
+            Replacement::Text(text) => Some(text),
+            Replacement::Missing => None,
+            Replacement::Cell(col) => {
+                cells[DType::Utf8 as usize] = Some(col.clone());
+                None
+            }
+            Replacement::Aligned(_) => unreachable!("scalar fill never produces Aligned"),
+        };
+        resolve_non_utf8(fill, &needed_dtypes[utf8_pos + 1..], &mut cells)?;
+        apply(&ResolvedFill { cells, utf8_text })
+    })
 }
 
 #[pymethods]
@@ -163,12 +113,13 @@ impl PyDataFrame {
     /// dtype-preserving; a matched column that cannot hold the replacement raises.
     pub(crate) fn replace(
         &self,
+        py: Python<'_>,
         to_replace: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<PyDataFrame> {
         let mut budget = crate::try_tracked()?;
         let frame = {
-            let df = &self.data_view(&mut budget)?;
+            let df = py.detach(|| self.data_view(&mut budget))?;
             let operand = CellScalar::of(to_replace)?;
             let replacement = CellScalar::of(value)?;
             operand.require_supported()?;
@@ -182,55 +133,22 @@ impl PyDataFrame {
             for col in df.columns() {
                 olds.push(replaced.matched(col.dtype(), &mut budget)?);
             }
-            let mut plans_res = budget.try_reserve(0, role).map_err(pyerr)?;
-            let mut plans =
-                try_alloc_exact_vec(df.width(), &mut plans_res, role).map_err(pyerr)?;
-            let mut floors_res = budget.try_reserve(0, role).map_err(pyerr)?;
-            let mut floors =
-                try_alloc_exact_vec::<u128>(df.width(), &mut floors_res, role).map_err(pyerr)?;
-            let mut floor_cache = SmallCache::<ColumnIdentity, u128, 8>::new();
-            for (col, old) in df.columns().iter().zip(olds.as_slice()) {
-                let key = old.as_ref().map(|cell| replacement_key(cell, 0));
-                let mut matched_any = false;
-                let plan = col
-                    .plan_replace(
-                        move |i| key.as_ref().is_some_and(|k| replacement_key(col, i) == *k),
-                        || {
-                            matched_any = true;
-                            replaced.written(col.dtype(), &mut budget)
-                        },
-                    )
-                    .map_err(pyerr)??;
-                let col_floor = if !matched_any {
-                    0
-                } else {
-                    floor_cache.get_or_insert(col.storage_identity(), || plan.output_bytes())
-                };
-                floors.push(col_floor);
-                plans.push(plan);
-            }
-            let total_floor = floors.iter().copied().fold(0u128, u128::saturating_add);
-            let mut preflight = budget
-                .try_reserve(total_floor, "replacement values")
+            let (matched_dtypes, matched_len) = py
+                .detach(|| df.replacement_matched_dtypes(&olds))
                 .map_err(pyerr)?;
-            let mut cols_res = budget.try_reserve(0, "replacement values").map_err(pyerr)?;
-            let mut cols =
-                try_alloc_exact_vec::<Column>(df.width(), &mut cols_res, "replacement values")
-                    .map_err(pyerr)?;
-            for (pos, plan) in plans.into_iter().enumerate() {
-                preflight.shrink(floors[pos].min(u64::MAX as u128) as u64);
-                cols.push(plan.run_funded(&budget).map_err(pyerr)?);
+            let mut written_by_dtype: [Option<Column>; DType::ALL.len()] =
+                std::array::from_fn(|_| None);
+            for &dtype in &matched_dtypes[..matched_len] {
+                written_by_dtype[dtype as usize] = Some(replaced.written(dtype, &mut budget)?);
             }
-            drop(preflight);
-            drop(floors);
-            drop(floors_res);
-            drop(plans_res);
+            drop(replaced);
+            let out = py
+                .detach(|| df.replace_cells_funded(&olds, &written_by_dtype, &budget))
+                .map_err(pyerr);
+            drop(written_by_dtype);
             drop(olds);
             drop(olds_res);
-            drop(replaced);
-            let cols_hold = cols_res.into_hold().map_err(pyerr)?;
-            df.same_schema_funded(cols, cols_hold, df.index().clone(), &budget)
-                .map_err(pyerr)?
+            out?
         };
         PyDataFrame::plain_in(frame, &budget)
     }
@@ -328,40 +246,47 @@ impl PyDataFrame {
 
     /// Identify valid IEEE NaN cells.
     pub(crate) fn isnan(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
-        self.classify_floats(py, Column::isnan_funded)
+        py.detach(|| {
+            let mut budget = crate::try_tracked()?;
+            let df = self.data_view(&mut budget)?;
+            let out = df.isnan_funded(&budget).map_err(pyerr)?;
+            drop(df);
+            PyDataFrame::plain_in(out, &budget)
+        })
     }
 
     /// Identify valid finite cells.
     pub(crate) fn isfinite(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
-        self.classify_floats(py, Column::isfinite_funded)
+        py.detach(|| {
+            let mut budget = crate::try_tracked()?;
+            let df = self.data_view(&mut budget)?;
+            let out = df.isfinite_funded(&budget).map_err(pyerr)?;
+            drop(df);
+            PyDataFrame::plain_in(out, &budget)
+        })
     }
 
     /// Replace valid NaN cells in each column.
-    pub(crate) fn fill_nan(&self, value: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
+    pub(crate) fn fill_nan(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let mut budget = crate::try_tracked()?;
-        let df = self.data_view(&mut budget)?;
+        let df = py.detach(|| self.data_view(&mut budget))?;
         let fill = FillScalar::of_frame(value)?;
-        apply_column_op(&df, "fill NaN values", &budget, |_, col, b| {
-            if col.nan_count() == 0 {
-                if let Some(fill) = &fill {
-                    if matches!(col.dtype(), volas_core::DType::F32 | volas_core::DType::F64) {
-                        fill.with_replacement(col.dtype(), |_| Ok(()))?;
-                    }
+        let mut needed_dtypes = [DType::F64; DType::ALL.len()];
+        let mut needed_len = 0usize;
+        if fill.is_some() {
+            for col in df.columns() {
+                if matches!(col.dtype(), DType::F32 | DType::F64) {
+                    push_unique_dtype(&mut needed_dtypes, &mut needed_len, col.dtype());
                 }
-                return Ok(col.clone());
             }
-            match &fill {
-                Some(fill) => fill.with_replacement(col.dtype(), |replacement| {
-                    crate::series_support::fill_nan_selection_funded(col, replacement, b)
-                        .map_err(pyerr)
-                }),
-                None => crate::series_support::fill_nan_selection_funded(
-                    col,
-                    volas_core::Replacement::Missing,
-                    b,
-                )
-                .map_err(pyerr),
-            }
+        }
+        with_resolved_fill(fill.as_ref(), &needed_dtypes[..needed_len], |resolved| {
+            py.detach(|| {
+                let out = df
+                    .fill_nan_funded(|d| resolved.replacement(d), &budget)
+                    .map_err(pyerr)?;
+                PyDataFrame::plain_in(out, &budget)
+            })
         })
     }
 
@@ -377,11 +302,12 @@ impl PyDataFrame {
     #[pyo3(signature = (value, limit = None))]
     pub(crate) fn fillna(
         &self,
+        py: Python<'_>,
         value: &Bound<'_, PyAny>,
         #[pyo3(from_py_with = crate::convert::extract_optional_count)] limit: Option<crate::convert::PyCount>,
     ) -> PyResult<PyDataFrame> {
         let mut budget = crate::try_tracked()?;
-        let view = self.data_view(&mut budget)?;
+        let view = py.detach(|| self.data_view(&mut budget))?;
         // Per column, fill the missing cells with the typed scalar (str into str,
         // Timestamp / datetime string into datetime, number / bool into a numeric-
         // family column), mirroring the Series surface. A `volas.NA` fill is a
@@ -394,83 +320,43 @@ impl PyDataFrame {
         // the fill is read once, whatever the data: a value that is no fill raises even
         // on a frame without holes
         let Some(fill) = FillScalar::of_frame(value)?.filter(|_| limit != Some(0)) else {
-            return cells(&view, view.columns().to_vec());
+            return py.detach(|| {
+                let out = view.try_clone_funded(&budget).map_err(pyerr)?;
+                PyDataFrame::plain_in(out, &budget)
+            });
         };
-        let keep = volas_core::column::selection::Keep::ValidOrBeyondLimit { limit };
-        let role = "filled frame bytes";
-        let mut floors_res = budget.try_reserve(0, role).map_err(pyerr)?;
-        let mut floors =
-            try_alloc_exact_vec::<u128>(view.width(), &mut floors_res, role).map_err(pyerr)?;
-        let mut cache = SmallCache::<ColumnIdentity, u128, 8>::new();
+        let mut needed_dtypes = [DType::F64; DType::ALL.len()];
+        let mut needed_len = 0usize;
         for c in view.columns() {
-            let floor = if !c.has_missing() {
-                0
-            } else {
-                cache.try_get_or_insert(c.storage_identity(), || {
-                    crate::series_support::select_output_bytes(c, keep, Some(&fill))
-                })?
-            };
-            floors.push(floor);
+            if c.has_missing() {
+                push_unique_dtype(&mut needed_dtypes, &mut needed_len, c.dtype());
+            }
         }
-        let out = apply_column_res_op_with_floors(
-            &view,
-            role,
-            &floors,
-            &budget,
-            |_, c, res| {
-                if c.has_missing() {
-                    crate::series_support::select_funded(c, keep, Some(&fill), res)
-                } else {
-                    Ok(c.clone())
-                }
-            },
-        );
-        drop(floors);
-        drop(floors_res);
-        out
+        with_resolved_fill(Some(&fill), &needed_dtypes[..needed_len], |resolved| {
+            py.detach(|| {
+                let out = view
+                    .fillna_funded(limit, |d| resolved.replacement(d), &budget)
+                    .map_err(pyerr)?;
+                PyDataFrame::plain_in(out, &budget)
+            })
+        })
     }
 
     /// Forward-fill missing cells in every column (pandas `ffill`), dtype-aware.
-    pub(crate) fn ffill(&self) -> PyResult<PyDataFrame> {
-        self.fill_dir(true)
+    pub(crate) fn ffill(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
+        self.fill_dir(py, true)
     }
 
     /// Backward-fill missing cells in every column (pandas `bfill`), dtype-aware.
-    pub(crate) fn bfill(&self) -> PyResult<PyDataFrame> {
-        self.fill_dir(false)
+    pub(crate) fn bfill(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
+        self.fill_dir(py, false)
     }
 
     /// Round each numeric column to `decimals` places (any int): floats to the correctly
     /// rounded decimal (Python's `round`), ints integer-exact; other columns unchanged.
     #[pyo3(signature = (decimals = DecimalPlaces(0)), text_signature = "($self, /, decimals=0)")]
     pub(crate) fn round(&self, py: Python<'_>, decimals: DecimalPlaces) -> PyResult<PyDataFrame> {
-        let decimals = decimals.0;
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        // Round numeric columns dtype-preservingly; leave bool / str / datetime
-        // untouched, like pandas df.round.
-        py.detach(|| {
-            let op = volas_core::UnaryOp::Round { decimals };
-            apply_column_op_with_floor(
-                df,
-                "rounded frame bytes",
-                &budget,
-                |_, c| {
-                    if c.dtype().is_numeric() && c.dtype() != DType::Bool {
-                        (c.len() as u128).saturating_mul(fixed_dtype_bytes(c.dtype()))
-                    } else {
-                        0
-                    }
-                },
-                |_, c, b| {
-                    if c.dtype().is_numeric() {
-                        c.unary_funded(op, b).map_err(pyerr)
-                    } else {
-                        Ok(c.clone())
-                    }
-                },
-            )
-        })
+        self.apply_unary(py, volas_core::UnaryOp::Round { decimals: decimals.0 })
     }
 
     // --- column-wise numeric transforms (-> a new frame, dtype-preserving per
@@ -531,26 +417,7 @@ impl PyDataFrame {
 
     /// Column-wise absolute value (pandas `abs`), dtype-preserving.
     pub(crate) fn abs(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        py.detach(|| {
-            for col in df.columns() {
-                col.require_numeric().map_err(pyerr)?;
-            }
-            apply_column_op_with_floor(
-                df,
-                "absolute frame bytes",
-                &budget,
-                |_, c| {
-                    if c.dtype() == DType::Bool {
-                        0
-                    } else {
-                        (c.len() as u128).saturating_mul(fixed_dtype_bytes(c.dtype()))
-                    }
-                },
-                |_, c, b| c.unary_funded(volas_core::UnaryOp::Abs, b).map_err(pyerr),
-            )
-        })
+        self.apply_unary(py, volas_core::UnaryOp::Abs)
     }
     /// Column-wise clip into `[lower, upper]`, promoting columns whose dtype
     /// cannot hold a bound to float64 (including bool bounds outside 0 and 1).
@@ -566,116 +433,25 @@ impl PyDataFrame {
             !columns.is_empty() && columns.iter().all(|col| col.dtype() == DType::Bool)
         })?;
         volas_core::ClipBound::validate_interval(lower, upper).map_err(pyerr)?;
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        py.detach(|| {
-            let is_nan_bound = |b: &volas_core::ClipBound| {
-                matches!(b, volas_core::ClipBound::Float(v) | volas_core::ClipBound::WideInteger(v) if v.is_nan())
-            };
-            let lower_clean = lower.filter(|b| !is_nan_bound(b));
-            let upper_clean = upper.filter(|b| !is_nan_bound(b));
-            for col in df.columns() {
-                if volas_core::ClipBound::output_dtype(col.dtype(), lower_clean, upper_clean)
-                    .is_none()
-                {
-                    return Err(pyerr(volas_core::VolasError::DType(format!(
-                        "cannot clip a {} column",
-                        col.dtype()
-                    ))));
-                }
-            }
-            let op = volas_core::UnaryOp::Clip { lower, upper };
-            apply_column_op_with_floor(
-                df,
-                "clipped frame bytes",
-                &budget,
-                |_, col| {
-                    let out_dtype = volas_core::ClipBound::output_dtype(
-                        col.dtype(),
-                        lower_clean,
-                        upper_clean,
-                    )
-                    .expect("validated clippable dtype above");
-                    (col.len() as u128).saturating_mul(fixed_dtype_bytes(out_dtype))
-                },
-                |_, col, b| col.unary_funded(op, b).map_err(pyerr),
-            )
-        })
+        self.apply_unary(py, volas_core::UnaryOp::Clip { lower, upper })
     }
     /// Column-wise discrete difference (pandas `diff`), dtype-preserving; the gap
     /// is missing (`volas.NA` across every dtype).
     #[pyo3(signature = (n = 1))]
     pub(crate) fn diff(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        py.detach(|| {
-            for col in df.columns() {
-                col.require_numeric().map_err(pyerr)?;
-            }
-            let op = volas_core::UnaryOp::Diff { n };
-            apply_column_op_with_floor(
-                df,
-                "differenced frame bytes",
-                &budget,
-                |_, c| (c.len() as u128).saturating_mul(fixed_dtype_bytes(c.dtype())),
-                |_, c, b| c.unary_funded(op, b).map_err(pyerr),
-            )
-        })
+        self.apply_unary(py, volas_core::UnaryOp::Diff { n })
     }
     /// Column-wise shift by `n` rows (pandas `shift`), dtype-preserving; the
     /// vacated cells are missing (`volas.NA` across every dtype).
     #[pyo3(signature = (n = 1))]
     pub(crate) fn shift(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        py.detach(|| {
-            let op = volas_core::UnaryOp::Shift { n };
-            apply_column_op_with_floor(
-                df,
-                "shifted frame bytes",
-                &budget,
-                |_, c| {
-                    let len = c.len();
-                    match c.view() {
-                        ColumnView::Str(sb, _) => {
-                            let (src_start, src_end) = if n >= 0 {
-                                (0, len.saturating_sub(n as usize))
-                            } else {
-                                (n.unsigned_abs().min(len), len)
-                            };
-                            let kept_off = ((src_end - src_start) as u128)
-                                .saturating_add(1)
-                                .saturating_mul(8);
-                            let payload = sb
-                                .slice_bytes(src_start, src_end)
-                                .saturating_sub(kept_off);
-                            ((len as u128).saturating_add(1))
-                                .saturating_mul(8)
-                                .saturating_add(payload)
-                        }
-                        _ => (len as u128).saturating_mul(fixed_dtype_bytes(c.dtype())),
-                    }
-                },
-                |_, c, b| c.unary_funded(op, b).map_err(pyerr),
-            )
-        })
+        self.apply_unary(py, volas_core::UnaryOp::Shift { n })
     }
     /// Column-wise rank (pandas `rank`); always float.
     #[pyo3(signature = (method = "average", ascending = true, pct = false))]
     pub(crate) fn rank(&self, py: Python<'_>, method: &str, ascending: bool, pct: bool) -> PyResult<PyDataFrame> {
         let method = crate::series_transform::rank_method(method)?;
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        py.detach(|| {
-            let op = volas_core::UnaryOp::Rank { method, ascending, pct };
-            apply_column_op_with_floor(
-                df,
-                "ranked frame bytes",
-                &budget,
-                |_, col| (col.len() as u128).saturating_mul(8),
-                |_, col, b| col.unary_funded(op, b).map_err(pyerr),
-            )
-        })
+        self.apply_unary(py, volas_core::UnaryOp::Rank { method, ascending, pct })
     }
 
     /// pandas `DataFrame.where`: keep each cell where `cond` is True, else `other`
@@ -685,10 +461,11 @@ impl PyDataFrame {
     #[pyo3(name = "where", signature = (cond, other = None))]
     pub(crate) fn where_(
         &self,
+        py: Python<'_>,
         cond: &PyDataFrame,
         other: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyDataFrame> {
-        self.where_mask(cond, other, true)
+        self.where_mask(py, cond, other, true)
     }
 
     /// pandas `DataFrame.mask`: replace each cell with `other` where `cond` is
@@ -696,126 +473,47 @@ impl PyDataFrame {
     #[pyo3(signature = (cond, other = None))]
     pub(crate) fn mask(
         &self,
+        py: Python<'_>,
         cond: &PyDataFrame,
         other: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyDataFrame> {
-        self.where_mask(cond, other, false)
+        self.where_mask(py, cond, other, false)
     }
 
     /// Boolean mask of missing cells (every dtype via the column validity) -> a
     /// bool DataFrame (pandas `isna`).
-    pub(crate) fn isna(&self) -> PyResult<PyDataFrame> {
-        self.mask_na(true)
+    pub(crate) fn isna(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
+        self.mask_na(py, true)
     }
 
     /// Boolean mask of present (valid) cells -> a bool DataFrame (pandas `notna`).
-    pub(crate) fn notna(&self) -> PyResult<PyDataFrame> {
-        self.mask_na(false)
+    pub(crate) fn notna(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
+        self.mask_na(py, false)
     }
 }
 
 impl PyDataFrame {
-    fn cumulative(
-        &self, py: Python<'_>, operation: volas_core::Reduction, options: volas_core::ReductionOptions,
-    ) -> PyResult<PyDataFrame> {
-        let mut budget = crate::try_tracked()?;
-        let df = self.data_view(&mut budget)?;
+    fn apply_unary(&self, py: Python<'_>, op: volas_core::UnaryOp) -> PyResult<PyDataFrame> {
         py.detach(|| {
-            const ROLE: &str = "cumulative frame values";
-            let is_extreme = matches!(
-                operation,
-                volas_core::Reduction::Min | volas_core::Reduction::Max
-            );
-            let mut has_utf8 = false;
-            for col in df.columns() {
-                if is_extreme && matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
-                    has_utf8 |= col.dtype() == DType::Utf8;
-                } else {
-                    col.require_numeric().map_err(pyerr)?;
-                }
-            }
-            let fixed_floor = |col: &Column| -> u128 {
-                let rows = col.len() as u128;
-                if rows == 0 {
-                    return 0;
-                }
-                let out_dtype = match (col.dtype(), operation) {
-                    (DType::Bool, volas_core::Reduction::Sum | volas_core::Reduction::Prod) => {
-                        DType::I64
-                    }
-                    (dtype, _) => dtype,
-                };
-                rows.saturating_mul(fixed_dtype_bytes(out_dtype))
-            };
-            if !has_utf8 {
-                return apply_column_op_with_floor(
-                    &df,
-                    ROLE,
-                    &budget,
-                    |_, col| fixed_floor(col),
-                    |_, col, b| {
-                        col.cumulatively_reduce_funded(operation, options, b)
-                            .map_err(pyerr)
-                    },
-                );
-            }
-            // M16(b): check O(1) metadata floor before scanning Utf8 values.
-            let meta_floor = df.columns().iter().fold(0u128, |acc, col| {
-                let bytes = if col.dtype() == DType::Utf8 {
-                    (col.len() as u128).saturating_add(1).saturating_mul(8)
-                } else {
-                    fixed_floor(col)
-                };
-                acc.saturating_add(bytes)
-            });
-            let meta_probe = budget.try_reserve(meta_floor, ROLE).map_err(pyerr)?;
-            drop(meta_probe);
-
-            let mut floors_res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
-            let mut floors =
-                try_alloc_exact_vec::<u128>(df.width(), &mut floors_res, ROLE).map_err(pyerr)?;
-            let mut cache = SmallCache::<ColumnIdentity, u128, 8>::new();
-            for col in df.columns() {
-                let col_bytes = if col.dtype() == DType::Utf8 {
-                    cache.get_or_insert(col.storage_identity(), || {
-                        col.cumulative_reduce_output_bytes(operation, options)
-                    })
-                } else {
-                    fixed_floor(col)
-                };
-                floors.push(col_bytes);
-            }
-            let out = apply_column_op_with_floor(
-                &df,
-                ROLE,
-                &budget,
-                |pos, _| floors[pos],
-                |_, col, b| {
-                    col.cumulatively_reduce_funded(operation, options, b)
-                        .map_err(pyerr)
-                },
-            );
-            drop(floors);
-            drop(floors_res);
-            out
+            let mut budget = crate::try_tracked()?;
+            let df = self.data_view(&mut budget)?;
+            let out = df.unary_funded(op, &budget).map_err(pyerr)?;
+            drop(df);
+            PyDataFrame::plain_in(out, &budget)
         })
     }
 
-    fn classify_floats(
-        &self,
-        py: Python<'_>,
-        classify: fn(&Column, &MemoryBudget) -> volas_core::Result<Column>,
+    fn cumulative(
+        &self, py: Python<'_>, operation: volas_core::Reduction, options: volas_core::ReductionOptions,
     ) -> PyResult<PyDataFrame> {
-        let mut budget = crate::try_tracked()?;
-        let df = self.data_view(&mut budget)?;
         py.detach(|| {
-            apply_column_op_with_floor(
-                &df,
-                "classified frame bytes",
-                &budget,
-                |_, col| col.len() as u128,
-                |_, col, b| classify(col, b).map_err(pyerr),
-            )
+            let mut budget = crate::try_tracked()?;
+            let df = self.data_view(&mut budget)?;
+            let out = df
+                .cumulatively_reduce_funded(operation, options, &budget)
+                .map_err(pyerr)?;
+            drop(df);
+            PyDataFrame::plain_in(out, &budget)
         })
     }
 

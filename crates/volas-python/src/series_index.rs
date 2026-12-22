@@ -109,8 +109,9 @@ pub struct SeriesIat {
 
 #[pymethods]
 impl SeriesIat {
-    fn __getitem__(&self, py: Python<'_>, key: Position) -> PyResult<Py<PyAny>> {
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let series = self.parent.try_borrow(py)?;
+        let key = key.extract::<Position>()?;
         np_scalar_to_py(py, series.inner.data(), norm_idx(key.0, series.inner.len())?)
     }
 

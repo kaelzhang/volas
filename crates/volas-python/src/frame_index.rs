@@ -190,10 +190,9 @@ pub(crate) fn index_order_in(
 pub(crate) fn top_positions_in(
     column: &Column, n: usize, ascending: bool, budget: &mut MemoryBudget,
 ) -> PyResult<HeldVec<usize>> {
-    const ROLE: &str = "sort positions";
     column.require_numeric().map_err(pyerr)?;
     let mut order = column
-        .argsort_funded(
+        .argsort_into_held(
             volas_core::SortOptions {
                 ascending,
                 ..volas_core::SortOptions::default()
@@ -203,7 +202,7 @@ pub(crate) fn top_positions_in(
         .map_err(pyerr)?;
     order.retain(|&i| column.is_valid(i) && !column.is_nan_at(i));
     order.truncate(n);
-    fund_positions(&order, ROLE, budget)
+    Ok(order)
 }
 
 /// The labels of a frame's visible rows, looked up where they lie: a windowed frame's
@@ -314,14 +313,15 @@ fn position_rows(
     if !crate::sequence::is_sequence(sel)? {
         return Ok(None);
     }
-    let raw = crate::sequence::sequence_with_in(sel, ROLE, budget, |item| {
+    let mut res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
+    let raw = crate::sequence::sequence_with_funded(sel, ROLE, &mut res, budget, |item| {
         Ok(match position_key(&item)? {
             Some(i) => std::ops::ControlFlow::Continue(Some(norm_idx(i, height)?)),
             None => std::ops::ControlFlow::Break(()),
         })
     })?;
     match raw {
-        Some(raw) => Ok(Some(fund_positions(&raw, ROLE, budget)?)),
+        Some(raw) => Ok(Some(HeldVec::try_from_reservation(raw, res).map_err(pyerr)?)),
         None => Ok(None),
     }
 }
@@ -394,16 +394,20 @@ fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudge
         return Ok(ColumnAxis::One(pos_of(&name)?));
     }
     let mut utf8 = crate::sequence::Utf8Counter::default();
-    if let Some(positions) = crate::sequence::probe(crate::sequence::sequence_with_in(
-        sel, "column positions", budget, |item| {
+    let mut col_res = budget.try_reserve(0, "column positions").map_err(pyerr)?;
+    if let Some(positions) = crate::sequence::probe(crate::sequence::sequence_with_funded(
+        sel, "column positions", &mut col_res, budget, |item| {
             let text = item.cast::<PyString>()?;
             let _label = budget.try_reserve(utf8.count(text)? as u128, "column label").map_err(pyerr)?;
             let name = crate::sequence::code_point_copy(text, "column label")?;
             Ok(std::ops::ControlFlow::Continue(Some(pos_of(&name)?)))
         },
     ))?.flatten() {
-        return Ok(ColumnAxis::Projection(fund_positions(&positions, "column positions", budget)?));
+        return Ok(ColumnAxis::Projection(
+            HeldVec::try_from_reservation(positions, col_res).map_err(pyerr)?,
+        ));
     }
+    drop(col_res);
     if let Ok(slice) = sel.cast::<PySlice>() {
         // inclusive name bounds, then the step over the columns between them; a
         // negative step reads the bounds from the far end (`'c':'a':-1`)
@@ -580,7 +584,7 @@ fn select_2d(
                             };
                             16u128.saturating_add(cell)
                         }
-                        _ => crate::frame_transform::fixed_dtype_bytes(col.dtype()),
+                        _ => col.dtype().fixed_byte_width() as u128,
                     };
                     acc.saturating_add(col_bytes)
                 });

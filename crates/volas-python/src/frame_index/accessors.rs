@@ -173,7 +173,7 @@ pub(super) fn row_at_in(df: &DataFrame, i: usize, budget: &mut MemoryBudget) -> 
                     };
                     16u128.saturating_add(cell)
                 }
-                _ => crate::frame_transform::fixed_dtype_bytes(col.dtype()),
+                _ => col.dtype().fixed_byte_width() as u128,
             };
             acc.saturating_add(col_bytes)
         });
@@ -296,11 +296,12 @@ pub struct DataFrameIat {
 
 #[pymethods]
 impl DataFrameIat {
-    fn __getitem__(&self, py: Python<'_>, key: (Position, ColumnPosition)) -> PyResult<Py<PyAny>> {
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let pf = self.parent.try_borrow(py)?;
+        let (row, col) = key.extract::<(Position, ColumnPosition)>()?;
         let view = pf.read()?;
-        let i = norm_idx(key.0 .0, view.rows())?;
-        let j = norm_idx(key.1 .0, view.physical().frame().width())?;
+        let i = norm_idx(row.0, view.rows())?;
+        let j = norm_idx(col.0, view.physical().frame().width())?;
         read_cell(py, &view, i, j)
     }
 
@@ -308,12 +309,13 @@ impl DataFrameIat {
     fn __setitem__(
         &self,
         py: Python<'_>,
-        key: (Position, ColumnPosition),
+        key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let mut pf = self.parent.try_borrow_mut(py)?;
-        let i = norm_idx(key.0 .0, pf.meta().height())?;
-        let j = norm_idx(key.1 .0, pf.inner.frame().width())?;
+        let (row, col) = key.extract::<(Position, ColumnPosition)>()?;
+        let i = norm_idx(row.0, pf.meta().height())?;
+        let j = norm_idx(col.0, pf.inner.frame().width())?;
         let target = pf.inner.frame().columns()[j].dtype();
         let mut budget = crate::try_tracked()?;
         let val = assignment_scalar(value, target, &mut budget)?;
@@ -332,13 +334,14 @@ pub struct DataFrameAt {
 
 #[pymethods]
 impl DataFrameAt {
-    fn __getitem__(&self, py: Python<'_>, key: (Py<PyAny>, String)) -> PyResult<Py<PyAny>> {
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let pf = self.parent.try_borrow(py)?;
         let out: Result<Py<PyAny>, crate::array_like::DeferredError<'_>> = (|| {
             let pf = pf;
+            let (row, col) = key.extract::<(Py<PyAny>, String)>()?;
             let view = pf.read()?;
-            let i = pf.meta().labels().locate(key.0.bind(py))?;
-            let j = PyDataFrame::column_position(view.physical().frame(), &key.1)?;
+            let i = pf.meta().labels().locate(row.bind(py))?;
+            let j = PyDataFrame::column_position(view.physical().frame(), &col)?;
             Ok(read_cell(py, &view, i, j)?)
         })();
         out.map_err(|err| err.into_pyerr(py))
@@ -349,14 +352,15 @@ impl DataFrameAt {
     fn __setitem__(
         &self,
         py: Python<'_>,
-        key: (Py<PyAny>, String),
+        key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let pf = self.parent.try_borrow_mut(py)?;
         let out: Result<(), crate::array_like::DeferredError<'_>> = (|| {
             let mut pf = pf;
-            let i = pf.meta().labels().locate(key.0.bind(py))?;
-            let j = pf.live_column_position(&key.1)?;
+            let (row, col) = key.extract::<(Py<PyAny>, String)>()?;
+            let i = pf.meta().labels().locate(row.bind(py))?;
+            let j = pf.live_column_position(&col)?;
             let target = pf.inner.frame().columns()[j].dtype();
             let mut budget = crate::try_tracked()?;
             let val = assignment_scalar(value, target, &mut budget)?;

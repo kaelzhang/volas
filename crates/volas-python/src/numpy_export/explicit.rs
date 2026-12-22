@@ -61,11 +61,28 @@ impl Iterator for KeptRows<'_> {
 
 impl ExactSizeIterator for KeptRows<'_> {}
 
+/// The cells of `rows` in one exactly sized vector; copies the full slice
+/// directly when the route is unmasked.
+fn kept_copy<T: Copy>(values: &[T], rows: KeptRows<'_>) -> PyResult<Vec<T>> {
+    let mut out = Vec::new();
+    crate::errors::reserve_exact_vec(&mut out, rows.len(), "NumPy export values")?;
+    if !rows.masked {
+        out.extend_from_slice(&values[..rows.len()]);
+    } else {
+        out.extend(rows.map(|row| values[row]));
+    }
+    Ok(out)
+}
+
 /// The cells of `rows`, each mapped by `cell`, in one exactly sized vector.
 fn kept<T: Copy, U>(values: &[T], rows: KeptRows<'_>, cell: impl Fn(T) -> U) -> PyResult<Vec<U>> {
     let mut out = Vec::new();
     crate::errors::reserve_exact_vec(&mut out, rows.len(), "NumPy export values")?;
-    out.extend(rows.map(|row| cell(values[row])));
+    if !rows.masked {
+        out.extend(values[..rows.len()].iter().map(|&v| cell(v)));
+    } else {
+        out.extend(rows.map(|row| cell(values[row])));
+    }
     Ok(out)
 }
 
@@ -84,11 +101,11 @@ fn column_values<'py>(
     let mut rows = KeptRows::new(col, route);
     let n = route.kept;
     match col.view() {
-        ColumnView::F64(v, _) => build.values(py, || kept(v, rows, |x| x), n),
-        ColumnView::F32(v, _) => build.values(py, || kept(v, rows, |x| x), n),
-        ColumnView::I64(v, _) => build.values(py, || kept(v, rows, |x| x), n),
-        ColumnView::I32(v, _) => build.values(py, || kept(v, rows, |x| x), n),
-        ColumnView::Bool(v, _) => build.values(py, || kept(v, rows, |x| x), n),
+        ColumnView::F64(v, _) => build.values(py, || kept_copy(v, rows), n),
+        ColumnView::F32(v, _) => build.values(py, || kept_copy(v, rows), n),
+        ColumnView::I64(v, _) => build.values(py, || kept_copy(v, rows), n),
+        ColumnView::I32(v, _) => build.values(py, || kept_copy(v, rows), n),
+        ColumnView::Bool(v, _) => build.values(py, || kept_copy(v, rows), n),
         // Text converts from its Python objects, each kept cell boxed
         // straight into a NumPy-owned object array.
         ColumnView::Str(..) => build.object_array(py, n, move |_| {

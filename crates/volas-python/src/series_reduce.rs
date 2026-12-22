@@ -1,8 +1,7 @@
 //! Scalar and summary reductions for Series.
 
 use pyo3::prelude::*;
-use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
-use volas_core::{Column, DType, DataFrame, NanPolicy, Reduction, ReductionOptions, Scalar, Series};
+use volas_core::{Column, DType, DataFrame, Reduction, ReductionOptions, Series};
 
 use crate::convert::{label_to_py, np_scalar_to_py, scalar_to_numpy};
 use crate::errors::pyerr;
@@ -14,60 +13,6 @@ fn series_args(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<()
     reduction::over(Of::Series, name, axis, numpy).map(|_| ())
 }
 
-fn reduce_paired_funded(
-    left: &Column,
-    right: &Column,
-    operation: Reduction,
-    options: ReductionOptions,
-    budget: &MemoryBudget,
-) -> volas_core::Result<Scalar> {
-    left.require_numeric()?;
-    right.require_numeric()?;
-    if left.len() != right.len() {
-        return Err(volas_core::VolasError::Shape(format!(
-            "column length mismatch: {} vs {}",
-            left.len(),
-            right.len()
-        )));
-    }
-    let n = left.len();
-    let needs_align_mask = left.dtype() == DType::I64
-        || right.dtype() == DType::I64
-        || options.nan_policy == NanPolicy::Raise;
-    let (l_col, r_col) = if !needs_align_mask {
-        (left.clone(), right.clone())
-    } else {
-        let mut res = budget.try_reserve(0, "paired reduction alignment")?;
-        let mut kept = try_alloc_exact_vec::<Option<usize>>(n, &mut res, "paired reduction alignment")?;
-        for row in 0..n {
-            if !left.is_valid(row) || !right.is_valid(row) {
-                if !options.skipna {
-                    kept.push(None);
-                }
-            } else if options.nan_policy == NanPolicy::Omit
-                && (left.is_nan_at(row) || right.is_nan_at(row))
-            {
-                // Excluded from paired evaluation.
-            } else {
-                kept.push(Some(row));
-            }
-        }
-        let l = left.optional_gather_funded(&kept, &mut res)?;
-        let r = right.optional_gather_funded(&kept, &mut res)?;
-        drop(kept);
-        drop(res);
-        (l, r)
-    };
-    let pair = DataFrame::new(vec!["a".into(), "b".into()], vec![l_col, r_col], None)?;
-    let matrix = pair.pairwise_funded(operation, options, budget)?;
-    let col = &matrix.columns()[1];
-    Ok(if col.is_valid(0) {
-        Scalar::F64(col.get_f64(0))
-    } else {
-        Scalar::NA(DType::F64)
-    })
-}
-
 impl PySeries {
     fn reduce_value(
         &self, py: Python<'_>, operation: Reduction, other: Option<&Column>, options: ReductionOptions,
@@ -77,7 +22,7 @@ impl PySeries {
         let result = py
             .detach(|| match other {
                 None => data.reduce_funded(operation, options, &budget),
-                Some(rhs) => reduce_paired_funded(data, rhs, operation, options, &budget),
+                Some(rhs) => data.paired_reduce_funded(rhs, operation, options, &budget),
             })
             .map_err(pyerr)?;
         scalar_to_numpy(py, result)
@@ -361,7 +306,9 @@ impl PySeries {
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        let pos = self.inner.data().arg_extreme_with_options(true, options).map_err(pyerr)?;
+        let pos = py
+            .detach(|| self.inner.data().arg_extreme_with_options(true, options))
+            .map_err(pyerr)?;
         match pos {
             Some(row) => label_to_py(py, self.inner.index(), row),
             None => Ok(crate::scalar::na(py)),
@@ -378,7 +325,9 @@ impl PySeries {
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        let pos = self.inner.data().arg_extreme_with_options(false, options).map_err(pyerr)?;
+        let pos = py
+            .detach(|| self.inner.data().arg_extreme_with_options(false, options))
+            .map_err(pyerr)?;
         match pos {
             Some(row) => label_to_py(py, self.inner.index(), row),
             None => Ok(crate::scalar::na(py)),
@@ -425,16 +374,14 @@ impl PySeries {
     }
 
     /// Count valid floating-point NaN cells.
-    pub(crate) fn nan_count(&self) -> usize {
-        self.inner.data().nan_count()
+    pub(crate) fn nan_count(&self, py: Python<'_>) -> usize {
+        py.detach(|| self.inner.data().nan_count())
     }
 
     /// Count distinct values, using one key for valid NaNs.
-    pub(crate) fn nunique(&self) -> PyResult<usize> {
+    pub(crate) fn nunique(&self, py: Python<'_>) -> PyResult<usize> {
         let budget = crate::try_tracked()?;
-        self.inner
-            .data()
-            .nunique_funded(true, &budget)
+        py.detach(|| self.inner.data().nunique_funded(true, &budget))
             .map_err(pyerr)
     }
 }

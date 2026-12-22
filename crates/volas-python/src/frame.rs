@@ -19,18 +19,9 @@ use crate::convert::borrowed;
 use crate::errors::{pyerr, service_pyerr};
 use crate::frame_derive::HeldVec;
 use crate::frame_index::Labels;
-use crate::series_support::{
-    needs_replacement, require_aligned, select_funded, select_output_bytes, FillScalar,
-};
+use crate::series_support::{require_aligned, FillScalar};
 
 // --- DataFrame state -------------------------------------------------------
-
-/// The new series of the transformed `cols` of `df` (a [`PyDataFrame::data_view`]): its
-/// names and index, its row 0 at position 0.
-pub(crate) fn cells(df: &DataFrame, cols: Vec<Column>) -> PyResult<PyDataFrame> {
-    let inner = df.derive_new_series_columns(cols).map_err(pyerr)?;
-    PyDataFrame::plain(inner)
-}
 
 /// The new series of funded `cols` of `df`, keeping the column-vector hold live through
 /// publication via [`DataFrame::same_schema_funded`].
@@ -304,28 +295,32 @@ impl PyDataFrame {
     pub(crate) fn compare(&self, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PyDataFrame> {
         // Compare the logical M views (zero-cost borrow when unbounded) so the
         // result and the operand both span only the visible window.
+        let py = other.py();
         let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
+        let df = py.detach(|| self.data_view(&mut budget))?;
         if let Some(o) = borrowed::<PyDataFrame>(other)? {
-            let odf = &o.data_view(&mut budget)?;
-            if df.names() != odf.names() {
-                return Err(crate::errors::val_err(
-                    "cannot compare DataFrames with different columns",
-                ));
-            }
-            require_aligned(df.index(), odf.index())?;
-            let mut res = budget.try_reserve(0, "compared frame bytes").map_err(pyerr)?;
-            let mut cols =
-                try_alloc_exact_vec::<Column>(df.width(), &mut res, "compared frame bytes")
-                    .map_err(pyerr)?;
-            for (pos, a) in df.columns().iter().enumerate() {
-                let col = a
-                    .compare_funded(volas_core::Operand::from(&odf.columns()[pos]), op, &budget)
-                    .map_err(pyerr)?;
-                cols.push(col);
-            }
-            let cols_hold = res.into_hold().map_err(pyerr)?;
-            cells_funded(df, cols, cols_hold, &budget)
+            let o_ref: &PyDataFrame = &o;
+            py.detach(|| {
+                let odf = o_ref.data_view(&mut budget)?;
+                if df.names() != odf.names() {
+                    return Err(crate::errors::val_err(
+                        "cannot compare DataFrames with different columns",
+                    ));
+                }
+                require_aligned(df.index(), odf.index())?;
+                let mut res = budget.try_reserve(0, "compared frame bytes").map_err(pyerr)?;
+                let mut cols =
+                    try_alloc_exact_vec::<Column>(df.width(), &mut res, "compared frame bytes")
+                        .map_err(pyerr)?;
+                for (pos, a) in df.columns().iter().enumerate() {
+                    let col = a
+                        .compare_funded(volas_core::Operand::from(&odf.columns()[pos]), op, &budget)
+                        .map_err(pyerr)?;
+                    cols.push(col);
+                }
+                let cols_hold = res.into_hold().map_err(pyerr)?;
+                cells_funded(&df, cols, cols_hold, &budget)
+            })
         } else {
             // a scalar is broadcast and typed per column; a column whose dtype the
             // scalar cannot match is a TypeError (no silent all-False mask).
@@ -335,11 +330,11 @@ impl PyDataFrame {
                 try_alloc_exact_vec::<Column>(df.width(), &mut res, "compared frame bytes")
                     .map_err(pyerr)?;
             for c in df.columns() {
-                let col = scalar.compare_column_in(c, op, &mut budget)?;
+                let col = scalar.compare_column_detached_in(py, c, op, &mut budget)?;
                 cols.push(col);
             }
             let cols_hold = res.into_hold().map_err(pyerr)?;
-            cells_funded(df, cols, cols_hold, &budget)
+            cells_funded(&df, cols, cols_hold, &budget)
         }
     }
 
@@ -356,74 +351,14 @@ impl PyDataFrame {
     /// delegating to the per-column validity-aware `Column::fill_dir` so int /
     /// bool / str holes carry directionally too (like the Series version), not
     /// only float NaN. Backs `ffill` / `bfill`.
-    pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PyDataFrame> {
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        const ROLE: &str = "filled frame bytes";
-        let op = volas_core::UnaryOp::FillDir { forward };
-        // M16: check O(1) metadata-only floor across all columns first (zero scan).
-        let mut has_missing_str = false;
-        let meta_floor = df.columns().iter().fold(0u128, |acc, col| {
-            if !col.has_missing() {
-                return acc;
-            }
-            let bytes = match col.view() {
-                ColumnView::Str(sb, _) => {
-                    has_missing_str = true;
-                    sb.storage_bytes()
-                }
-                _ => (col.len() as u128)
-                    .saturating_mul(crate::frame_transform::fixed_dtype_bytes(col.dtype())),
-            };
-            acc.saturating_add(bytes)
-        });
-        if !has_missing_str {
-            return crate::frame_transform::apply_column_op_with_floor(
-                df,
-                ROLE,
-                &budget,
-                |_, c| {
-                    if !c.has_missing() {
-                        0
-                    } else {
-                        (c.len() as u128)
-                            .saturating_mul(crate::frame_transform::fixed_dtype_bytes(c.dtype()))
-                    }
-                },
-                |_, c, b| c.unary_funded(op, b).map_err(pyerr),
-            );
-        }
-        let meta_probe = budget.try_reserve(meta_floor, ROLE).map_err(pyerr)?;
-        drop(meta_probe);
-
-        let mut floors_res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
-        let mut floors =
-            try_alloc_exact_vec::<u128>(df.width(), &mut floors_res, ROLE).map_err(pyerr)?;
-        let mut cache =
-            crate::frame_transform::SmallCache::<volas_core::ColumnIdentity, u128, 8>::new();
-        for col in df.columns() {
-            let floor = if !col.has_missing() {
-                0
-            } else if col.dtype() == DType::Utf8 {
-                cache.get_or_insert(col.storage_identity(), || {
-                    col.fill_dir_output_bytes(forward)
-                })
-            } else {
-                (col.len() as u128)
-                    .saturating_mul(crate::frame_transform::fixed_dtype_bytes(col.dtype()))
-            };
-            floors.push(floor);
-        }
-        let out = crate::frame_transform::apply_column_op_with_floor(
-            df,
-            ROLE,
-            &budget,
-            |pos, _| floors[pos],
-            |_, c, b| c.unary_funded(op, b).map_err(pyerr),
-        );
-        drop(floors);
-        drop(floors_res);
-        out
+    pub(crate) fn fill_dir(&self, py: Python<'_>, forward: bool) -> PyResult<PyDataFrame> {
+        py.detach(|| {
+            let mut budget = crate::try_tracked()?;
+            let df = self.data_view(&mut budget)?;
+            let out = df.fill_dir_funded(forward, &budget).map_err(pyerr)?;
+            drop(df);
+            PyDataFrame::plain_in(out, &budget)
+        })
     }
 
     /// `df.where` / `df.mask` shared core: per-cell keep/replace against a
@@ -431,6 +366,7 @@ impl PyDataFrame {
     /// conditions produce NA. Known conditions can select a typed replacement.
     pub(crate) fn where_mask(
         &self,
+        py: Python<'_>,
         cond: &PyDataFrame,
         other: Option<&Bound<'_, PyAny>>,
         is_where: bool,
@@ -439,71 +375,28 @@ impl PyDataFrame {
         // windowed frame's `cond` is matched against — and the result built from —
         // the visible rows, never the hidden margin.
         let mut budget = crate::try_tracked()?;
-        let base = &self.data_view(&mut budget)?;
-        let cond_df = &cond.data_view(&mut budget)?;
-        if cond_df.width() != base.width() || cond_df.height() != base.height() {
-            return Err(crate::errors::val_err(
-                "where/mask: `cond` must have the same shape as the frame",
-            ));
-        }
-        if base.names() != cond_df.names() {
-            return Err(crate::errors::val_err(
-                "where/mask: condition columns must match the frame in the same order",
-            ));
-        }
-        require_aligned(base.index(), cond_df.index())?;
-        if let Some(cc) = cond_df.columns().iter().find(|c| c.dtype() != DType::Bool) {
-            return Err(pyerr(volas_core::VolasError::DType(format!(
-                "where/mask: condition must be a boolean frame, got a {} column",
-                cc.dtype()
-            ))));
-        }
-        let conditions = cond_df.columns();
+        let (base, cond_df, needed_dtypes, needed_len) = py.detach(|| {
+            let base = self.data_view(&mut budget)?;
+            let cond_df = cond.data_view(&mut budget)?;
+            let (needed_dtypes, needed_len) = base
+                .where_needed_dtypes(&cond_df, is_where)
+                .map_err(pyerr)?;
+            require_aligned(base.index(), cond_df.index())?;
+            Ok::<_, PyErr>((base, cond_df, needed_dtypes, needed_len))
+        })?;
         let fill = other.map(FillScalar::of_frame).transpose()?.flatten();
-        const ROLE: &str = "masked frame bytes";
-        let mut floors_res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
-        let mut floors =
-            try_alloc_exact_vec::<u128>(base.width(), &mut floors_res, ROLE).map_err(pyerr)?;
-        let mut cache = crate::frame_transform::SmallCache::<
-            (volas_core::ColumnIdentity, volas_core::ColumnIdentity),
-            u128,
-            8,
-        >::new();
-        for (pos, col) in base.columns().iter().enumerate() {
-            let condition = &conditions[pos];
-            let pair = (col.storage_identity(), condition.storage_identity());
-            let floor = cache.try_get_or_insert(pair, || {
-                let keep = volas_core::column::selection::Keep::Condition {
-                    values: condition,
-                    keep_on_true: is_where,
-                };
-                let replacement = fill
-                    .as_ref()
-                    .filter(|_| needs_replacement(condition, is_where));
-                select_output_bytes(col, keep, replacement)
-            })?;
-            floors.push(floor);
-        }
-        let out = crate::frame_transform::apply_column_res_op_with_floors(
-            base,
-            ROLE,
-            &floors,
-            &budget,
-            |pos, col, res| {
-                let condition = &conditions[pos];
-                let keep = volas_core::column::selection::Keep::Condition {
-                    values: condition,
-                    keep_on_true: is_where,
-                };
-                let replacement = fill
-                    .as_ref()
-                    .filter(|_| needs_replacement(condition, is_where));
-                select_funded(col, keep, replacement, res)
+        crate::frame_transform::with_resolved_fill(
+            fill.as_ref(),
+            &needed_dtypes[..needed_len],
+            |resolved| {
+                py.detach(|| {
+                    let out = base
+                        .where_mask_funded(&cond_df, is_where, |d| resolved.replacement(d), &budget)
+                        .map_err(pyerr)?;
+                    PyDataFrame::plain_in(out, &budget)
+                })
             },
-        );
-        drop(floors);
-        drop(floors_res);
-        out
+        )
     }
 
     /// Upfront aggregate output byte floor across all distinct targeted columns
@@ -688,19 +581,16 @@ impl PyDataFrame {
     /// Per-cell missing mask -> a bool frame; backs `isna` (want_na=true) /
     /// `notna`. Reads the column validity (every dtype), so an int/bool/str NA
     /// and a datetime NaT are detected, not just a float NaN.
-    pub(crate) fn mask_na(&self, want_na: bool) -> PyResult<PyDataFrame> {
-        let mut budget = crate::try_tracked()?;
-        let df = &self.data_view(&mut budget)?;
-        crate::frame_transform::apply_column_op_with_floor(
-            df,
-            "missing-mask frame bytes",
-            &budget,
-            |_, c| c.len() as u128,
-            |_, c, b| {
-                c.unary_funded(volas_core::UnaryOp::NaMask { present: !want_na }, b)
-                    .map_err(pyerr)
-            },
-        )
+    pub(crate) fn mask_na(&self, py: Python<'_>, want_na: bool) -> PyResult<PyDataFrame> {
+        py.detach(|| {
+            let mut budget = crate::try_tracked()?;
+            let df = self.data_view(&mut budget)?;
+            let out = df
+                .unary_funded(volas_core::UnaryOp::NaMask { present: !want_na }, &budget)
+                .map_err(pyerr)?;
+            drop(df);
+            PyDataFrame::plain_in(out, &budget)
+        })
     }
 
     /// Build a one-row bar frame from a scalar `dict` for `append`. The timestamp lives

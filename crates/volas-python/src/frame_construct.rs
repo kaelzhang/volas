@@ -570,17 +570,18 @@ struct BuildSpec<'a, 'py> {
             return Err(crate::errors::val_err("cumulators requires time_frame"));
         }
         if let Some(target) = cast {
-            crate::frame_reshape::preflight_cast_columns(
-                df.frame(),
-                df.frame()
-                    .names()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, name)| !df.is_computed(name))
-                    .map(|(pos, _)| (pos, target)),
-                "cast columns",
-                budget,
-            )?;
+            df.frame()
+                .preflight_cast_columns_funded(
+                    df.frame()
+                        .names()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, name)| !df.is_computed(name))
+                        .map(|(pos, _)| (pos, target)),
+                    "cast columns",
+                    budget,
+                )
+                .map_err(pyerr)?;
             let mut targets_res = budget.try_reserve(0, "construction casts").map_err(pyerr)?;
             let mut targets = try_alloc_exact_vec::<(String, volas_core::CastTarget<'_>)>(
                 df.frame().width(),

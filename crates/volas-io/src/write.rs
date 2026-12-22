@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, HeldString, MemoryBudget,
-    MemoryHold, MemoryReservation,
+    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, HeldString, HeldVec,
+    MemoryBudget, MemoryReservation,
 };
 use volas_core::datetime::{self, FractionalSeconds, StrftimeFunded};
 use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Result, VolasError};
@@ -133,7 +133,8 @@ pub fn write_csv_path_in(
     // BEFORE calling `File::create(path)` so destinations remain untouched on
     // both cap refusal and OS allocator OOM.
     let mut workspace = CsvWorkspace::prepare(frame, opts, &mut res, false)?;
-    let prepared_buf = PreparedFileBuffer::try_new(budget)?;
+    let prepared_buf =
+        HeldVec::<u8>::try_with_budget(FILE_BUFFER_BYTES, budget, "CSV writer buffer")?;
     let file =
         File::create(path).map_err(|error| IoError::io(error, Some(path.to_path_buf())))?;
     let mut writer = CsvFileWriter {
@@ -157,7 +158,7 @@ pub fn write_csv_path_in(
 }
 
 /// Serialize `frame` into an AR7 budget-backed [`HeldString`] whose storage
-/// drops strictly before its [`MemoryHold`] refunds the ledger (AR7 §6.3).
+/// drops strictly before its [`volas_core::budget::MemoryHold`] refunds the ledger (AR7 §6.3).
 pub fn frame_to_csv_string(
     frame: &DataFrame,
     opts: &WriteCsvOptions<'_>,
@@ -208,52 +209,28 @@ pub fn frame_to_csv_string(
 
 const FILE_BUFFER_BYTES: usize = 8 * 1024;
 
-struct PreparedFileBuffer {
-    // Field order is load-bearing (AR7 §5.2): `buffer` drops strictly before `_hold`.
-    buffer: Vec<u8>,
-    _hold: MemoryHold,
-}
-
-impl PreparedFileBuffer {
-    fn try_new(budget: &MemoryBudget) -> Result<Self> {
-        let mut res = budget.try_reserve(0, "CSV writer buffer")?;
-        let buffer = try_alloc_exact_vec::<u8>(FILE_BUFFER_BYTES, &mut res, "CSV writer buffer")?;
-        let hold = match res.into_hold() {
-            Ok(hold) => hold,
-            Err(err) => {
-                drop(buffer);
-                return Err(err);
-            }
-        };
-        Ok(Self {
-            buffer,
-            _hold: hold,
-        })
-    }
-}
-
 struct CsvFileWriter {
     file: File,
-    buf: PreparedFileBuffer,
+    buf: HeldVec<u8>,
 }
 
 impl Write for CsvFileWriter {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let len = bytes.len();
-        if len > FILE_BUFFER_BYTES - self.buf.buffer.len() {
+        if len > FILE_BUFFER_BYTES - self.buf.len() {
             self.flush()?;
         }
         if len >= FILE_BUFFER_BYTES {
             self.file.write_all(bytes)?;
             bytes = &[];
         }
-        self.buf.buffer.extend_from_slice(bytes);
+        self.buf.data_mut().extend_from_slice(bytes);
         Ok(len)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.write_all(&self.buf.buffer)?;
-        self.buf.buffer.clear();
+        self.file.write_all(self.buf.as_slice())?;
+        self.buf.clear();
         self.file.flush()
     }
 }
@@ -475,26 +452,29 @@ fn write_csv_rows(
         let first_row = row == 0 && !opts.header;
         if opts.index {
             workspace.field.clear();
-            let label = match frame.index().kind() {
-                IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-                    let value = frame.index().label_at(row).as_i64().unwrap();
-                    fmt_into_funded(
-                        &mut workspace.field,
-                        res,
-                        "CSV field formatting",
-                        format_args!("{value}"),
-                    )?;
-                    Cow::Borrowed(workspace.field.as_str())
+            let label = if let Some(value) = int_label_at(frame.index().kind(), row) {
+                fmt_into_funded(
+                    &mut workspace.field,
+                    res,
+                    "CSV field formatting",
+                    format_args!("{value}"),
+                )?;
+                Cow::Borrowed(workspace.field.as_str())
+            } else {
+                match frame.index().kind() {
+                    IndexKind::Datetime(values, tz) => {
+                        workspace
+                            .index_format
+                            .as_ref()
+                            .expect("prepared datetime index format")
+                            .format_into_funded(values[row], tz, &mut workspace.field, res)?;
+                        Cow::Borrowed(workspace.field.as_str())
+                    }
+                    IndexKind::Str(values) => Cow::Borrowed(values.get(row)),
+                    IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+                        unreachable!("integer index kinds handled above")
+                    }
                 }
-                IndexKind::Datetime(values, tz) => {
-                    workspace
-                        .index_format
-                        .as_ref()
-                        .expect("prepared datetime index format")
-                        .format_into_funded(values[row], tz, &mut workspace.field, res)?;
-                    Cow::Borrowed(workspace.field.as_str())
-                }
-                IndexKind::Str(values) => Cow::Borrowed(values.get(row)),
             };
             write_row_field(writer, &label, opts.sep, field_count, 0, first_row, res)?;
         }
@@ -607,15 +587,34 @@ pub fn datetime_precision(values: impl Iterator<Item = i64>) -> FractionalSecond
     precision
 }
 
+#[inline]
+fn int_label_at(kind: &IndexKind, i: usize) -> Option<i64> {
+    match kind {
+        IndexKind::Range { start, len } => {
+            assert!(i < *len, "index position out of bounds");
+            Some(start.wrapping_add(i as i64))
+        }
+        IndexKind::IntRange(labels) => {
+            let (first, step, len) = labels.parts();
+            assert!(i < len, "index position out of bounds");
+            Some(first.wrapping_add(step.wrapping_mul(i as i64)))
+        }
+        IndexKind::Int64(v) => Some(v[i]),
+        IndexKind::Datetime(..) | IndexKind::Str(_) => None,
+    }
+}
+
 /// Format the `i`-th index label as text. An aware datetime label carries its UTC offset.
 pub fn index_label_csv<'a>(index: &'a Index, i: usize) -> Cow<'a, str> {
+    if let Some(value) = int_label_at(index.kind(), i) {
+        return Cow::Owned(value.to_string());
+    }
     match index.kind() {
-        IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-            Cow::Owned(index.label_at(i).as_i64().unwrap().to_string())
-        }
-        IndexKind::Int64(v) => Cow::Owned(v[i].to_string()),
         IndexKind::Datetime(v, tz) => Cow::Owned(datetime::format_ns_offset(v[i], tz)),
         IndexKind::Str(v) => Cow::Borrowed(v.get(i)),
+        IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+            unreachable!("integer index kinds handled above")
+        }
     }
 }
 

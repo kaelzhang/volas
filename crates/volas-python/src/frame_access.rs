@@ -112,7 +112,7 @@ impl PyDataFrame {
             })();
             return out.map_err(|err| err.into_pyerr(py));
         }
-        let mut this = slf.try_borrow_mut()?;
+        let this = slf.try_borrow()?;
         // Row-selecting reads (mask / slice) operate on the logical M view, so a
         // windowed frame's hidden margin is never selectable (a zero-cost borrow
         // when unbounded).
@@ -145,6 +145,8 @@ impl PyDataFrame {
         // directive (O(lookback), not O(n)) on the physical frame, then present the
         // result sliced to the logical M view.
         if let Ok(name) = key.extract::<&str>() {
+            drop(this);
+            let mut this = slf.try_borrow_mut()?;
             let this = &mut *this;
             let series = py.detach(|| this.read_column_object_in(name, &mut budget))?;
             return Ok(series.into_any());
@@ -159,6 +161,8 @@ impl PyDataFrame {
         if let Some(list) = crate::sequence::probe(crate::sequence::string_items_in_budget(
             key, &mut budget, 0, "column labels", |name| name,
         ))? {
+            drop(this);
+            let mut this = slf.try_borrow_mut()?;
             let this = &mut *this;
             let frame = py.detach(|| {
                 this.project_with(&list, &mut budget, |frame| Python::attach(|py| Py::new(py, frame)))
@@ -346,7 +350,7 @@ impl PyDataFrame {
                         break;
                     }
                     let col_bytes = (rows.height() as u128)
-                        .saturating_mul(crate::frame_transform::fixed_dtype_bytes(target_dtype));
+                        .saturating_mul(target_dtype.fixed_byte_width() as u128);
                     convert_floor = convert_floor.saturating_add(col_bytes);
                 }
             }

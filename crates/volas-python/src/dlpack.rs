@@ -119,6 +119,15 @@ fn unsupported(dtype: &str) -> PyErr {
     crate::errors::buffer_err(format!("cannot export a {dtype} column via DLPack (only numeric / bool dtypes are supported)"))
 }
 
+/// Raw pointer transferred out of `py.detach` after preparing an owned DLPack
+/// managed tensor allocation.
+struct SendPtr(*mut c_void);
+
+// SAFETY: `managed_tensor` produces a freshly boxed, unaliased `ExportedTensor`
+// (owning a `Send + Sync` `KeepAlive`), and transferring sole ownership of its
+// raw pointer back to the GIL thread to wrap in a `PyCapsule` is sound.
+unsafe impl Send for SendPtr {}
+
 /// The `__dlpack__` payload: a `"dltensor(_versioned)"` PyCapsule over the column.
 ///
 /// `max_version` selects the flavour (≥ 1.0 → versioned, read-only unless `copy`);
@@ -155,13 +164,20 @@ pub(crate) fn column_to_dlpack_in<'py>(
         ));
     }
     let do_copy = copy == Some(true) || !versioned;
-    let (data, dtype, len, keepalive) = dl_parts(col, do_copy, budget)?;
     // Native metadata is built after the optional data copy, in one owned block.
     // SAFETY: `managed_tensor` returns a heap-allocated `DLManagedTensor[Versioned]`
     // whose keep-alive keeps `data` valid for `len` elements until its deleter runs;
     // `PyCapsule_New` receives a static NUL-terminated name and matching destructor,
     // and on NULL return we invoke the matching deleter directly so nothing leaks.
-    let ptr = managed_tensor(data, dtype, len, keepalive, versioned, do_copy)?;
+    let SendPtr(ptr) = if do_copy {
+        py.detach(|| {
+            let (data, dtype, len, keepalive) = dl_parts(col, true, budget)?;
+            managed_tensor(data, dtype, len, keepalive, versioned, true).map(SendPtr)
+        })?
+    } else {
+        let (data, dtype, len, keepalive) = dl_parts(col, false, budget)?;
+        SendPtr(managed_tensor(data, dtype, len, keepalive, versioned, false)?)
+    };
     unsafe {
         let (name, dtor): (&CStr, ffi::PyCapsule_Destructor) = if versioned {
             (c"dltensor_versioned", capsule_destructor_versioned)

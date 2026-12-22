@@ -3,9 +3,9 @@
 
 
 use pyo3::prelude::*;
-use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
-use volas_core::column::selection::Keep;
-use volas_core::{BoolOp, CellKey, CmpOp, Column, DType, MembershipInput, RankMethod, Series};
+use volas_core::budget::MemoryBudget;
+use volas_core::column::selection::{Keep, Replacement, Selection};
+use volas_core::{BoolOp, CmpOp, Column, DType, RankMethod, Series, UnaryFloatOp};
 
 use crate::cell_scalar::CellScalar;
 use crate::coerce::parse_cast_target;
@@ -31,39 +31,9 @@ impl PySeries {
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let mut budget = crate::try_tracked()?;
         let out = crate::isin::with_membership(values, &mut budget, |inputs, budget| {
-            py.detach(|| isin_inputs_funded(self.inner.data(), inputs, budget))
+            py.detach(|| self.inner.data().isin_inputs_funded(inputs, budget))
         })?;
         col_to_series(&self.inner, out)
-    }
-}
-
-fn clone_membership_input<'a>(input: &MembershipInput<'a>) -> MembershipInput<'a> {
-    match input {
-        MembershipInput::Column(col) => MembershipInput::Column(col),
-        MembershipInput::Values(vals) => MembershipInput::Values(vals),
-        MembershipInput::U64s { values, has_na } => MembershipInput::U64s {
-            values,
-            has_na: *has_na,
-        },
-    }
-}
-
-fn isin_inputs_funded(
-    col: &Column,
-    inputs: &[MembershipInput<'_>],
-    budget: &MemoryBudget,
-) -> volas_core::Result<Column> {
-    match inputs {
-        [] => col.isin_many_funded(MembershipInput::Values(&[]), budget),
-        [one] => col.isin_many_funded(clone_membership_input(one), budget),
-        [first, rest @ ..] => {
-            let mut acc = col.isin_many_funded(clone_membership_input(first), budget)?;
-            for next in rest {
-                let part = col.isin_many_funded(clone_membership_input(next), budget)?;
-                acc = acc.logical_funded(volas_core::Operand::Column(&part), BoolOp::Or, budget)?;
-            }
-            Ok(acc)
-        }
     }
 }
 
@@ -157,31 +127,6 @@ fn replaced_cell(
     operand.comparison_in(dtype, &mut sub).map(Some)
 }
 
-/// Integral floats and integers match exactly in replacements. Bool keeps its
-/// own keys, while NA and NaN keep the two distinct missing/value keys.
-pub(crate) fn replacement_key(col: &Column, row: usize) -> Option<CellKey<'_>> {
-    let key = col.cell_key(row)?;
-    if col.dtype() == DType::Bool {
-        return Some(key);
-    }
-    Some(match key {
-        CellKey::Bool(value) => CellKey::Int(i64::from(value)),
-        key @ CellKey::Float(bits) => {
-            let x = f64::from_bits(bits);
-            if x.is_finite()
-                && x.fract() == 0.0
-                && x >= i64::MIN as f64
-                && x < 9223372036854775808.0
-            {
-                CellKey::Int(x as i64)
-            } else {
-                key
-            }
-        }
-        key => key,
-    })
-}
-
 #[pymethods]
 impl PySeries {
     /// Range membership -> bool Series (pandas `between`); `inclusive` selects
@@ -211,8 +156,9 @@ impl PySeries {
         above.admit_on(&budget, "between mask").map_err(pyerr)?;
         let mut below = series_cmp_in(&self.inner, right, hi, &mut budget)?;
         below.admit_on(&budget, "between mask").map_err(pyerr)?;
-        let both = above
-            .logical_funded(volas_core::Operand::Column(&below), BoolOp::And, &budget)
+        let both = left
+            .py()
+            .detach(|| above.logical_funded(volas_core::Operand::Column(&below), BoolOp::And, &budget))
             .map_err(pyerr)?;
         col_to_series(&self.inner, both)
     }
@@ -223,6 +169,7 @@ impl PySeries {
     /// replacement that cannot be stored raises.
     pub(crate) fn replace(
         &self,
+        py: Python<'_>,
         to_replace: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<PySeries> {
@@ -236,11 +183,22 @@ impl PySeries {
         let Some(old) = cells.matched(col.dtype(), &mut budget)? else {
             return col_to_series(&self.inner, col.clone());
         };
-        let key = replacement_key(&old, 0);
-        let planned = col
-            .plan_replace(|i| replacement_key(col, i) == key, || cells.written(col.dtype(), &mut budget))
-            .map_err(pyerr)??;
-        col_to_series(&self.inner, planned.run_funded(&budget).map_err(pyerr)?)
+        let has_match = py.detach(|| col.has_replacement_match(&old));
+        if !has_match {
+            let mut out = col.clone();
+            out.admit_on(&budget, "replacement values").map_err(pyerr)?;
+            return col_to_series(&self.inner, out);
+        }
+        let written = cells.written(col.dtype(), &mut budget)?;
+        drop(cells);
+        let out = py.detach(|| {
+            let key = old.replacement_key(0);
+            let planned = col
+                .plan_replace(|i| col.replacement_key(i) == key, || Ok::<_, PyErr>(written))
+                .map_err(pyerr)??;
+            planned.run_funded(&budget).map_err(pyerr)
+        })?;
+        col_to_series(&self.inner, out)
     }
 
     /// Linear interpolation across interior missing values (pandas
@@ -385,11 +343,12 @@ impl PySeries {
     #[pyo3(signature = (value, limit = None))]
     pub(crate) fn fillna(
         &self,
+        py: Python<'_>,
         value: &Bound<'_, PyAny>,
         #[pyo3(from_py_with = crate::convert::extract_optional_count)] limit: Option<crate::convert::PyCount>,
     ) -> PyResult<PySeries> {
         let limit = limit.map(|l| l.into_non_negative("limit")).transpose()?;
-        self.apply_fill(Keep::ValidOrBeyondLimit { limit }, Some(value))
+        self.apply_fill(py, Keep::ValidOrBeyondLimit { limit }, Some(value))
     }
 
     /// Identify valid IEEE NaN cells.
@@ -407,19 +366,34 @@ impl PySeries {
     }
 
     /// Replace valid NaN cells.
-    pub(crate) fn fill_nan(&self, value: &Bound<'_, PyAny>) -> PyResult<PySeries> {
+    pub(crate) fn fill_nan(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let col = self.inner.data();
         let fill = Fill::of(Some(value), &self.inner)?;
         let budget = crate::try_tracked()?;
         let data = match fill {
-            Fill::Na => crate::series_support::fill_nan_selection_funded(
-                col, volas_core::Replacement::Missing, &budget,
-            ).map_err(pyerr)?,
-            Fill::Series(other) => crate::series_support::fill_nan_selection_funded(
-                col, volas_core::Replacement::Aligned(&other), &budget,
-            ).map_err(pyerr)?,
+            Fill::Na => py
+                .detach(|| {
+                    crate::series_support::fill_nan_selection_funded(
+                        col,
+                        Replacement::Missing,
+                        &budget,
+                    )
+                })
+                .map_err(pyerr)?,
+            Fill::Series(other) => py
+                .detach(|| {
+                    crate::series_support::fill_nan_selection_funded(
+                        col,
+                        Replacement::Aligned(&other),
+                        &budget,
+                    )
+                })
+                .map_err(pyerr)?,
             Fill::Scalar(scalar) => scalar.with_replacement(col.dtype(), |replacement| {
-                crate::series_support::fill_nan_selection_funded(col, replacement, &budget).map_err(pyerr)
+                py.detach(|| {
+                    crate::series_support::fill_nan_selection_funded(col, replacement, &budget)
+                })
+                .map_err(pyerr)
             })?,
         };
         col_to_series(&self.inner, data)
@@ -627,15 +601,25 @@ impl PySeries {
     /// (default NA). `cond` is a boolean Series; `other` is a scalar or a
     /// (same-index) Series.
     #[pyo3(name = "where", signature = (cond, other = None))]
-    pub(crate) fn where_(&self, cond: &PySeries, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
-        self.apply_condition(cond, other, true)
+    pub(crate) fn where_(
+        &self,
+        py: Python<'_>,
+        cond: &PySeries,
+        other: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySeries> {
+        self.apply_condition(py, cond, other, true)
     }
 
     /// pandas `Series.mask`: the inverse of `where` — replace with `other` where
     /// `cond` is True, keep self elsewhere.
     #[pyo3(signature = (cond, other = None))]
-    pub(crate) fn mask(&self, cond: &PySeries, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
-        self.apply_condition(cond, other, false)
+    pub(crate) fn mask(
+        &self,
+        py: Python<'_>,
+        cond: &PySeries,
+        other: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySeries> {
+        self.apply_condition(py, cond, other, false)
     }
 
     // --- TA-Lib "Math Transform" group: element-wise, NaN-preserving (a NaN or an
@@ -643,68 +627,108 @@ impl PySeries {
     // NaN, matching TA-Lib). Implemented as Series methods, not directives.
     /// Element-wise arc cosine (TA-Lib ACOS).
     pub(crate) fn acos(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::acos)
+        self.map_float(py, UnaryFloatOp::Acos)
     }
     /// Element-wise arc sine (TA-Lib ASIN).
     pub(crate) fn asin(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::asin)
+        self.map_float(py, UnaryFloatOp::Asin)
     }
     /// Element-wise arc tangent (TA-Lib ATAN).
     pub(crate) fn atan(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::atan)
+        self.map_float(py, UnaryFloatOp::Atan)
     }
     /// Element-wise ceiling (TA-Lib CEIL).
     pub(crate) fn ceil(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::ceil)
+        self.map_float(py, UnaryFloatOp::Ceil)
     }
     /// Element-wise cosine (TA-Lib COS).
     pub(crate) fn cos(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::cos)
+        self.map_float(py, UnaryFloatOp::Cos)
     }
     /// Element-wise hyperbolic cosine (TA-Lib COSH).
     pub(crate) fn cosh(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::cosh)
+        self.map_float(py, UnaryFloatOp::Cosh)
     }
     /// Element-wise base-e exponential (TA-Lib EXP).
     pub(crate) fn exp(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::exp)
+        self.map_float(py, UnaryFloatOp::Exp)
     }
     /// Element-wise floor (TA-Lib FLOOR).
     pub(crate) fn floor(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::floor)
+        self.map_float(py, UnaryFloatOp::Floor)
     }
     /// Element-wise natural logarithm (TA-Lib LN).
     pub(crate) fn ln(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::ln)
+        self.map_float(py, UnaryFloatOp::Ln)
     }
     /// Element-wise base-10 logarithm (TA-Lib LOG10).
     pub(crate) fn log10(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::log10)
+        self.map_float(py, UnaryFloatOp::Log10)
     }
     /// Element-wise sine (TA-Lib SIN).
     pub(crate) fn sin(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::sin)
+        self.map_float(py, UnaryFloatOp::Sin)
     }
     /// Element-wise hyperbolic sine (TA-Lib SINH).
     pub(crate) fn sinh(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::sinh)
+        self.map_float(py, UnaryFloatOp::Sinh)
     }
     /// Element-wise square root (TA-Lib SQRT).
     pub(crate) fn sqrt(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::sqrt)
+        self.map_float(py, UnaryFloatOp::Sqrt)
     }
     /// Element-wise tangent (TA-Lib TAN).
     pub(crate) fn tan(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::tan)
+        self.map_float(py, UnaryFloatOp::Tan)
     }
     /// Element-wise hyperbolic tangent (TA-Lib TANH).
     pub(crate) fn tanh(&self, py: Python<'_>) -> PyResult<PySeries> {
-        self.math_transform(py, f64::tanh)
+        self.map_float(py, UnaryFloatOp::Tanh)
+    }
+}
+
+fn apply_selection_detached(
+    py: Python<'_>,
+    col: &Column,
+    keep: Keep<'_>,
+    replacement: Replacement<'_>,
+) -> PyResult<Column> {
+    let budget = crate::try_tracked()?;
+    py.detach(|| Selection::new(col, keep, replacement)?.execute(&budget))
+        .map_err(pyerr)
+}
+
+fn apply_fill_detached(
+    py: Python<'_>,
+    fill: &Fill<'_, '_>,
+    col: &Column,
+    keep: Keep<'_>,
+) -> PyResult<Column> {
+    match fill {
+        Fill::Na => apply_selection_detached(py, col, keep, Replacement::Missing),
+        Fill::Series(other) => apply_selection_detached(py, col, keep, Replacement::Aligned(other)),
+        Fill::Scalar(scalar) => {
+            if let Keep::ValidOrBeyondLimit { limit } = keep {
+                if limit == Some(0) || !col.has_missing() {
+                    scalar.with_replacement(col.dtype(), |_| Ok(()))?;
+                    return Ok(col.clone());
+                }
+            }
+            scalar.with_replacement(col.dtype(), |replacement| {
+                apply_selection_detached(py, col, keep, replacement)
+            })
+        }
     }
 }
 
 impl PySeries {
-    fn apply_condition(&self, cond: &PySeries, other: Option<&Bound<'_, PyAny>>, keep_on_true: bool) -> PyResult<PySeries> {
+    fn apply_condition(
+        &self,
+        py: Python<'_>,
+        cond: &PySeries,
+        other: Option<&Bound<'_, PyAny>>,
+        keep_on_true: bool,
+    ) -> PyResult<PySeries> {
         if !matches!(cond.inner.data().view(), volas_core::ColumnView::Bool(..)) {
             return Err(pyerr(volas_core::VolasError::DType(format!(
                 "where/mask: `cond` must be a boolean Series, got {}", cond.inner.data().dtype()
@@ -716,20 +740,28 @@ impl PySeries {
                 "Array conditional must be same shape as self ({} != {})", values.len(), self.inner.len()
             )));
         }
-        require_aligned(self.inner.index(), cond.inner.index())?;
+        let needs = py.detach(|| {
+            require_aligned(self.inner.index(), cond.inner.index())?;
+            Ok::<_, PyErr>(needs_replacement(values, keep_on_true))
+        })?;
         let keep = Keep::Condition { values, keep_on_true };
         let replacement = Fill::of(other, &self.inner)?;
-        let out = if needs_replacement(values, keep_on_true) {
-            replacement.apply_keep(self.inner.data(), keep)?
+        let out = if needs {
+            apply_fill_detached(py, &replacement, self.inner.data(), keep)?
         } else {
-            Fill::Na.apply_keep(self.inner.data(), keep)?
+            apply_fill_detached(py, &Fill::Na, self.inner.data(), keep)?
         };
         col_to_series(&self.inner, out)
     }
 
-    fn apply_fill(&self, keep: Keep<'_>, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
+    fn apply_fill(
+        &self,
+        py: Python<'_>,
+        keep: Keep<'_>,
+        other: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySeries> {
         let fill = Fill::of(other, &self.inner)?;
-        col_to_series(&self.inner, fill.apply_keep(self.inner.data(), keep)?)
+        col_to_series(&self.inner, apply_fill_detached(py, &fill, self.inner.data(), keep)?)
     }
 
     fn cumulative(
@@ -746,29 +778,10 @@ impl PySeries {
         col_to_series(&self.inner, result)
     }
 
-    fn math_transform(&self, py: Python<'_>, map: impl Fn(f64) -> f64 + Send + Sync) -> PyResult<PySeries> {
+    fn map_float(&self, py: Python<'_>, op: UnaryFloatOp) -> PyResult<PySeries> {
         let budget = crate::try_tracked()?;
         let data = py
-            .detach(|| {
-                let col = self.inner.data();
-                col.require_numeric()?;
-                col.check_f64_domain("a math transform")?;
-                let mut res = budget.try_reserve(0, "math transform bytes")?;
-                let mut out =
-                    try_alloc_exact_vec::<f64>(col.len(), &mut res, "math transform bytes")?;
-                for i in 0..col.len() {
-                    let v = if col.is_valid(i) { map(col.get_f64(i)) } else { 0.0 };
-                    out.push(v);
-                }
-                let bytes = (out.capacity() as u128)
-                    .saturating_mul(std::mem::size_of::<f64>() as u128)
-                    .min(u64::MAX as u128) as u64;
-                let carved = res.carve_retained(bytes, "math transform bytes")?;
-                let buf = volas_core::Buffer::try_from_vec_with_reservation(out, carved)?;
-                let mut validity = col.validity().clone();
-                validity.admit_on(&budget, "math transform bytes")?;
-                Column::from_f64_buffer(buf, validity)
-            })
+            .detach(|| self.inner.data().map_float_funded(op, &budget))
             .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }

@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, ReservationHashMap};
 use volas_core::index::RowStride;
-use volas_core::{ColumnIdentity, ColumnView, DType, DuplicateKeep, Series};
+use volas_core::{ColumnView, DuplicateKeep, Series};
 use volas_directive::live::FrameEdit;
 
 use crate::coerce::parse_cast_target;
@@ -74,12 +74,14 @@ impl PyDataFrame {
             let rows = {
                 let df = view.frame_in(&mut budget)?;
                 if df.width() == 0 {
-                    let i = match dup_keep {
-                        DuplicateKeep::Last => df.height().saturating_sub(1),
-                        DuplicateKeep::First => 0,
-                        DuplicateKeep::None => unreachable!("parse_duplicate_keep only returns First or Last"),
-                    };
-                    RowSel::range(i, (i + 1).min(df.height()))
+                    match dup_keep {
+                        DuplicateKeep::First => RowSel::range(0, df.height().min(1)),
+                        DuplicateKeep::Last => {
+                            let i = df.height().saturating_sub(1);
+                            RowSel::range(i, df.height())
+                        }
+                        DuplicateKeep::None => RowSel::range(0, usize::from(df.height() == 1)),
+                    }
                 } else {
                     let dup = df.row_duplicated_funded(None, dup_keep, &budget).map_err(pyerr)?;
                     let ColumnView::Bool(flags, _) = dup.view() else {
@@ -254,14 +256,33 @@ impl PyDataFrame {
                         position => Ok(std::ops::ControlFlow::Continue(position)),
                     }
                 };
-                let mut dropped = crate::sequence::argument_with_in(labels, "labels", "labels", &budget, row)?;
+                let mut dropped_res = budget.try_reserve(0, "labels").map_err(pyerr)?;
+                let dropped_vec = crate::sequence::sequence_with_funded(
+                    labels,
+                    "labels",
+                    &mut dropped_res,
+                    &budget,
+                    row,
+                )
+                .inspect_err(|error| {
+                    let _ = error
+                        .value(labels.py())
+                        .call_method1("add_note", ("while processing 'labels'",));
+                })?
+                .unwrap_or_default();
                 if let Some(err) = pending {
+                    drop(dropped_vec);
+                    drop(dropped_res);
                     return Err(err);
                 }
+                let mut dropped =
+                    crate::frame_derive::HeldVec::try_from_reservation(dropped_vec, dropped_res)
+                        .map_err(pyerr)?;
                 dropped.sort_unstable();
-                dropped.dedup();
+                dropped.data_mut().dedup();
                 let remaining = height - dropped.len();
                 if remaining == 0 {
+                    drop(dropped);
                     let empty = crate::frame_index::reserve_positions(0, "remaining row positions", &mut budget)?;
                     return Ok(RowSel::Positions(empty));
                 }
@@ -281,7 +302,6 @@ impl PyDataFrame {
                 if middle.is_empty() {
                     return Ok(RowSel::range(first, end));
                 }
-                let _dropped_admitted = crate::frame_index::fund_positions(&dropped, "dropped row positions", &mut budget)?;
                 let mut pos_res = budget.try_reserve(0, "remaining row positions").map_err(pyerr)?;
                 let mut positions =
                     try_alloc_exact_vec::<usize>(remaining, &mut pos_res, "remaining row positions")
@@ -291,6 +311,7 @@ impl PyDataFrame {
                     first = i + 1;
                 }
                 positions.extend(first..end);
+                drop(dropped);
                 Ok(RowSel::Positions(
                     crate::frame_derive::HeldVec::try_from_reservation(positions, pos_res).map_err(pyerr)?,
                 ))
@@ -412,88 +433,6 @@ impl PyDataFrame {
     }
 }
 
-/// Upfront aggregate output byte floor across all cast-targeted columns of `base`,
-/// preserving M11 frame-level `role`, M16 zero-scan for fixed layouts, and zero
-/// double-charging (releases the preflight guard before the core cast loop runs).
-pub(crate) fn preflight_cast_columns<'a>(
-    base: &volas_core::DataFrame,
-    targets: impl Iterator<Item = (usize, volas_core::CastTarget<'a>)> + Clone,
-    role: &'static str,
-    budget: &MemoryBudget,
-) -> PyResult<()> {
-    let mut meta_floor = 0u128;
-    let mut any_utf8_target = false;
-    for (pos, target) in targets.clone() {
-        let col = &base.columns()[pos];
-        target.check(col.dtype()).map_err(pyerr)?;
-        let dst = target.dtype();
-        if col.dtype() == dst
-            || matches!(
-                (col.dtype(), target),
-                (DType::Datetime, volas_core::CastTarget::DType(DType::I64))
-            )
-        {
-            continue;
-        }
-        if dst == DType::Utf8 {
-            any_utf8_target = true;
-            // M16(b): check O(1) offsets floor before scanning formatted UTF-8 payload.
-            let offsets = (col.len() as u128).saturating_add(1).saturating_mul(8);
-            meta_floor = meta_floor.saturating_add(offsets);
-        } else {
-            let bytes = volas_core::column::CastPlan::for_layout_bytes(
-                col.dtype(),
-                col.len(),
-                false,
-                target,
-            )
-            .map_err(pyerr)?;
-            meta_floor = meta_floor.saturating_add(bytes);
-        }
-    }
-    if meta_floor > 0 {
-        let preflight = budget.try_reserve(meta_floor, role).map_err(pyerr)?;
-        drop(preflight);
-    }
-    if any_utf8_target {
-        let mut cache =
-            crate::frame_transform::SmallCache::<(ColumnIdentity, DType), u128, 8>::new();
-        let mut exact_floor = 0u128;
-        for (pos, target) in targets {
-            let col = &base.columns()[pos];
-            let dst = target.dtype();
-            if col.dtype() == dst
-                || matches!(
-                    (col.dtype(), target),
-                    (DType::Datetime, volas_core::CastTarget::DType(DType::I64))
-                )
-            {
-                continue;
-            }
-            let col_bytes = cache.try_get_or_insert((col.storage_identity(), dst), || {
-                if dst == DType::Utf8 {
-                    let offsets = (col.len() as u128).saturating_add(1).saturating_mul(8);
-                    Ok(offsets.saturating_add(col.utf8_cast_payload_bytes() as u128))
-                } else {
-                    volas_core::column::CastPlan::for_layout_bytes(
-                        col.dtype(),
-                        col.len(),
-                        false,
-                        target,
-                    )
-                    .map_err(pyerr)
-                }
-            })?;
-            exact_floor = exact_floor.saturating_add(col_bytes);
-        }
-        if exact_floor > 0 {
-            let preflight = budget.try_reserve(exact_floor, role).map_err(pyerr)?;
-            drop(preflight);
-        }
-    }
-    Ok(())
-}
-
 impl PyDataFrame {
     pub(crate) fn edit_frame(&self, edit: FrameEdit<'_>, budget: &mut MemoryBudget) -> PyResult<Self> {
         self.inner.edit(edit, budget).map(Self::from_live).map_err(service_pyerr)
@@ -541,17 +480,18 @@ impl PyDataFrame {
             }
             drop(seen);
         }
-        let preflight = preflight_cast_columns(
-            base,
-            targets.iter().map(|(name, target)| {
-                (
-                    base.column_pos(name).expect("validated astype column"),
-                    *target,
-                )
-            }),
-            "cast frame bytes",
-            budget,
-        );
+        let preflight = base
+            .preflight_cast_columns_funded(
+                targets.iter().map(|(name, target)| {
+                    (
+                        base.column_pos(name).expect("validated astype column"),
+                        *target,
+                    )
+                }),
+                "cast frame bytes",
+                budget,
+            )
+            .map_err(pyerr);
         if let Err(err) = preflight {
             drop(targets);
             drop(targets_res);

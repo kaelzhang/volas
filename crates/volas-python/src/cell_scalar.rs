@@ -276,35 +276,6 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
     }
 
-    /// Compare a column against this scalar on the caller's budget.
-    pub(crate) fn compare_column_in(
-        &self,
-        col: &Column,
-        op: CmpOp,
-        budget: &mut MemoryBudget,
-    ) -> PyResult<Column> {
-        if col.dtype() == DType::Datetime {
-            if let Some(text) = self.text()? {
-                let text = text.to_cow()?;
-                return crate::series_support::compare_datetime_text(col, &text, op, budget);
-            }
-        }
-        let cell = if col.dtype() == DType::Utf8 {
-            if let Some(text) = self.text()? {
-                crate::sequence::repeated_str_column_in(text, 1, None, budget)?
-            } else {
-                self.comparison_in(col.dtype(), budget)?
-            }
-        } else {
-            self.comparison_in(col.dtype(), budget)?
-        };
-        let _cell_guard = budget
-            .try_reserve(cell.allocated_bytes(), "comparison scalar")
-            .map_err(pyerr)?;
-        col.compare_funded(Operand::Cell { cell: &cell, reflected: false }, op, budget)
-            .map_err(pyerr)
-    }
-
     pub(crate) fn compare_column_detached_in(
         &self, py: Python<'_>, col: &Column, op: CmpOp, budget: &mut MemoryBudget,
     ) -> PyResult<Column> {

@@ -2,6 +2,8 @@
 //! `na_value` conversion, and NumPy array protocol helpers. Every export here
 //! builds from the plan it admits ([`crate::export_plan`]).
 
+use std::mem::MaybeUninit;
+
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::prelude::*;
@@ -286,21 +288,17 @@ impl<'py> DefaultTarget<'py> {
         cells: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
         let width = cols.len();
-        macro_rules! matrix {
+        macro_rules! typed_matrix {
             ($view:ident, $missing:expr) => {{
                 let missing = $missing;
                 build.values_matrix(
                     py,
                     || {
-                        matrix_cells(cols, height, cells, |col, row| {
+                        homogeneous_matrix(cols, height, cells, missing, |col| {
                             let ColumnView::$view(values, valid) = col.view() else {
                                 unreachable!()
                             };
-                            if valid.is_valid(row) {
-                                values[row]
-                            } else {
-                                missing
-                            }
+                            (values, valid)
                         })
                     },
                     height,
@@ -311,21 +309,21 @@ impl<'py> DefaultTarget<'py> {
         match self {
             Self::F64(missing) => build.values_matrix(
                 py,
-                || matrix_cells(cols, height, cells, |col, row| cell_f64(col, row, missing)),
+                || matrix_f64(cols, height, cells, missing),
                 height,
                 width,
             ),
-            Self::F32(missing) => matrix!(F32, missing),
+            Self::F32(missing) => typed_matrix!(F32, missing),
             Self::I64(missing) => build.values_matrix(
                 py,
-                || matrix_cells(cols, height, cells, |col, row| cell_i64(col, row, missing)),
+                || matrix_i64(cols, height, cells, missing),
                 height,
                 width,
             ),
-            Self::I32(missing) => matrix!(I32, missing),
-            Self::Bool(missing) => matrix!(Bool, missing),
+            Self::I32(missing) => typed_matrix!(I32, missing),
+            Self::Bool(missing) => typed_matrix!(Bool, missing),
             Self::Datetime(missing) => {
-                matrix!(Datetime, missing)?.call_method1("view", ("datetime64[ns]",))
+                typed_matrix!(Datetime, missing)?.call_method1("view", ("datetime64[ns]",))
             }
             Self::Object(fill) => object_array(py, build, cols, height, true, fill.as_ref()),
         }
@@ -368,68 +366,34 @@ fn all_i64_fit_f64(cols: &[Column]) -> bool {
     })
 }
 
-fn cell_f64(col: &Column, row: usize, missing: f64) -> f64 {
-    match col.view() {
-        ColumnView::F64(v, valid) => {
+fn encoded_map<S: Copy, T: Copy>(
+    values: &[S],
+    valid: &Validity,
+    missing: T,
+    mut map: impl FnMut(S) -> T,
+) -> PyResult<Vec<T>> {
+    let mut out = Vec::new();
+    crate::errors::reserve_exact_vec(&mut out, values.len(), "export column cells")?;
+    if valid.has_nulls() {
+        out.extend(values.iter().enumerate().map(|(row, &val)| {
             if valid.is_valid(row) {
-                v[row]
+                map(val)
             } else {
                 missing
             }
-        }
-        ColumnView::F32(v, valid) => {
-            if valid.is_valid(row) {
-                f64::from(v[row])
-            } else {
-                missing
-            }
-        }
-        ColumnView::I32(v, valid) => {
-            if valid.is_valid(row) {
-                f64::from(v[row])
-            } else {
-                missing
-            }
-        }
-        ColumnView::I64(v, valid) => {
-            if valid.is_valid(row) {
-                v[row] as f64
-            } else {
-                missing
-            }
-        }
-        _ => unreachable!(),
+        }));
+    } else {
+        out.extend(values.iter().map(|&val| map(val)));
     }
+    Ok(out)
 }
 
 fn encoded_f64(col: &Column, missing: f64) -> PyResult<Vec<f64>> {
     match col.view() {
         ColumnView::F64(v, valid) => encoded(v, valid, missing),
-        _ => {
-            let mut out = Vec::new();
-            crate::errors::reserve_exact_vec(&mut out, col.len(), "export column cells")?;
-            out.extend((0..col.len()).map(|row| cell_f64(col, row, missing)));
-            Ok(out)
-        }
-    }
-}
-
-fn cell_i64(col: &Column, row: usize, missing: i64) -> i64 {
-    match col.view() {
-        ColumnView::I64(v, valid) => {
-            if valid.is_valid(row) {
-                v[row]
-            } else {
-                missing
-            }
-        }
-        ColumnView::I32(v, valid) => {
-            if valid.is_valid(row) {
-                i64::from(v[row])
-            } else {
-                missing
-            }
-        }
+        ColumnView::F32(v, valid) => encoded_map(v, valid, missing, f64::from),
+        ColumnView::I32(v, valid) => encoded_map(v, valid, missing, f64::from),
+        ColumnView::I64(v, valid) => encoded_map(v, valid, missing, |x| x as f64),
         _ => unreachable!(),
     }
 }
@@ -437,13 +401,351 @@ fn cell_i64(col: &Column, row: usize, missing: i64) -> i64 {
 fn encoded_i64(col: &Column, missing: i64) -> PyResult<Vec<i64>> {
     match col.view() {
         ColumnView::I64(v, valid) => encoded(v, valid, missing),
-        _ => {
-            let mut out = Vec::new();
-            crate::errors::reserve_exact_vec(&mut out, col.len(), "export column cells")?;
-            out.extend((0..col.len()).map(|row| cell_i64(col, row, missing)));
-            Ok(out)
+        ColumnView::I32(v, valid) => encoded_map(v, valid, missing, i64::from),
+        _ => unreachable!(),
+    }
+}
+
+const MATRIX_ROW_BLOCK: usize = 64;
+
+#[inline]
+fn fill_dense_fixed<T: Copy, const W: usize>(
+    slices: &[&[T]],
+    height: usize,
+    dst: &mut [MaybeUninit<T>],
+) {
+    assert_eq!(slices.len(), W);
+    assert_eq!(dst.len(), height * W);
+    let cols: [&[T]; W] = std::array::from_fn(|c| &slices[c][..height]);
+    let mut out = dst.as_mut_ptr();
+    for row in 0..height {
+        // SAFETY: `cols[c].len() == height > row` and `dst.len() == height * W`, so
+        // `out.add(c)` for `c < W` is strictly in bounds and the final `out.add(W)`
+        // reaches one-past-the-end.
+        unsafe {
+            for (c, col) in cols.iter().enumerate() {
+                (*out.add(c)).write(*col.get_unchecked(row));
+            }
+            out = out.add(W);
         }
     }
+}
+
+#[inline]
+fn write_strided_copy<T: Copy>(
+    tile: &mut [MaybeUninit<T>],
+    width: usize,
+    col: usize,
+    src: &[T],
+) {
+    assert!(col < width);
+    assert_eq!(tile.len(), src.len() * width);
+    let ptr = tile.as_mut_ptr();
+    // SAFETY: `col < width` and `tile.len() == src.len() * width`, so every
+    // `i * width + col` is strictly `< tile.len()`.
+    unsafe {
+        for (i, &val) in src.iter().enumerate() {
+            (*ptr.add(i * width + col)).write(val);
+        }
+    }
+}
+
+#[inline]
+fn write_strided_map<S: Copy, T>(
+    tile: &mut [MaybeUninit<T>],
+    width: usize,
+    col: usize,
+    src: &[S],
+    mut map: impl FnMut(S) -> T,
+) {
+    assert!(col < width);
+    assert_eq!(tile.len(), src.len() * width);
+    let ptr = tile.as_mut_ptr();
+    // SAFETY: `col < width` and `tile.len() == src.len() * width`, so every
+    // `i * width + col` is strictly `< tile.len()`.
+    unsafe {
+        for (i, &val) in src.iter().enumerate() {
+            (*ptr.add(i * width + col)).write(map(val));
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_strided_nullable<S: Copy, T: Copy>(
+    tile: &mut [MaybeUninit<T>],
+    width: usize,
+    col: usize,
+    src: &[S],
+    valid: &Validity,
+    row_offset: usize,
+    missing: T,
+    mut map: impl FnMut(S) -> T,
+) {
+    assert!(col < width);
+    assert_eq!(tile.len(), src.len() * width);
+    let ptr = tile.as_mut_ptr();
+    // SAFETY: `col < width` and `tile.len() == src.len() * width`, so every
+    // `i * width + col` is strictly `< tile.len()`.
+    unsafe {
+        for (i, &val) in src.iter().enumerate() {
+            let cell = if valid.is_valid(row_offset + i) {
+                map(val)
+            } else {
+                missing
+            };
+            (*ptr.add(i * width + col)).write(cell);
+        }
+    }
+}
+
+fn fill_dense_blocked<T: Copy>(
+    slices: &[&[T]],
+    height: usize,
+    width: usize,
+    dst: &mut [MaybeUninit<T>],
+) {
+    assert_eq!(slices.len(), width);
+    assert_eq!(dst.len(), height * width);
+    for r0 in (0..height).step_by(MATRIX_ROW_BLOCK) {
+        let block = (height - r0).min(MATRIX_ROW_BLOCK);
+        let tile = &mut dst[r0 * width..(r0 + block) * width];
+        for (c, &src) in slices.iter().enumerate() {
+            write_strided_copy(tile, width, c, &src[r0..r0 + block]);
+        }
+    }
+}
+
+fn dense_matrix<T: Copy>(slices: &[&[T]], height: usize, cells: usize) -> PyResult<Vec<T>> {
+    let width = slices.len();
+    if cells == 0 || width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    assert_eq!(cells, height * width);
+    let mut out = Vec::new();
+    crate::errors::reserve_exact_vec(&mut out, cells, "NumPy matrix cells")?;
+    if width == 1 {
+        out.extend_from_slice(&slices[0][..height]);
+        return Ok(out);
+    }
+    let dst = &mut out.spare_capacity_mut()[..cells];
+    match width {
+        2 => fill_dense_fixed::<T, 2>(slices, height, dst),
+        3 => fill_dense_fixed::<T, 3>(slices, height, dst),
+        4 => fill_dense_fixed::<T, 4>(slices, height, dst),
+        5 => fill_dense_fixed::<T, 5>(slices, height, dst),
+        6 => fill_dense_fixed::<T, 6>(slices, height, dst),
+        7 => fill_dense_fixed::<T, 7>(slices, height, dst),
+        8 => fill_dense_fixed::<T, 8>(slices, height, dst),
+        _ => fill_dense_blocked(slices, height, width, dst),
+    }
+    // SAFETY: Every slot in `dst` (`0..cells`, with `cells == height * width`)
+    // was initialized above.
+    unsafe { out.set_len(cells) };
+    Ok(out)
+}
+
+fn dense_matrix_from<'a, T: Copy + 'a>(
+    cols: &'a [Column],
+    height: usize,
+    cells: usize,
+    mut slice_of: impl FnMut(&'a Column) -> &'a [T],
+) -> PyResult<Vec<T>> {
+    let width = cols.len();
+    if width <= 8 {
+        let mut stack: [&[T]; 8] = [&[]; 8];
+        for (slot, col) in stack.iter_mut().zip(cols) {
+            *slot = slice_of(col);
+        }
+        dense_matrix(&stack[..width], height, cells)
+    } else {
+        let mut slices = Vec::with_capacity(width);
+        for col in cols {
+            slices.push(slice_of(col));
+        }
+        dense_matrix(&slices, height, cells)
+    }
+}
+
+fn homogeneous_matrix<'a, T: Copy + 'a>(
+    cols: &'a [Column],
+    height: usize,
+    cells: usize,
+    missing: T,
+    mut unpack: impl FnMut(&'a Column) -> (&'a [T], &'a Validity),
+) -> PyResult<Vec<T>> {
+    let width = cols.len();
+    if cells == 0 || width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    if cols.iter().all(|col| !col.has_missing()) {
+        return dense_matrix_from(cols, height, cells, |col| unpack(col).0);
+    }
+    assert_eq!(cells, height * width);
+    let mut sources = Vec::with_capacity(width);
+    for col in cols {
+        let (values, valid) = unpack(col);
+        sources.push((values, valid.has_nulls().then_some(valid)));
+    }
+    let mut out = Vec::new();
+    crate::errors::reserve_exact_vec(&mut out, cells, "NumPy matrix cells")?;
+    let dst = &mut out.spare_capacity_mut()[..cells];
+    for r0 in (0..height).step_by(MATRIX_ROW_BLOCK) {
+        let block = (height - r0).min(MATRIX_ROW_BLOCK);
+        let tile = &mut dst[r0 * width..(r0 + block) * width];
+        for (c, &(values, valid)) in sources.iter().enumerate() {
+            let src = &values[r0..r0 + block];
+            match valid {
+                None => write_strided_copy(tile, width, c, src),
+                Some(valid) => {
+                    write_strided_nullable(tile, width, c, src, valid, r0, missing, |x| x)
+                }
+            }
+        }
+    }
+    // SAFETY: Every `(r0 + dr, c)` slot in `dst` (`0..cells`) was initialized above.
+    unsafe { out.set_len(cells) };
+    Ok(out)
+}
+
+enum F64Col<'a> {
+    F64(&'a [f64], Option<&'a Validity>),
+    F32(&'a [f32], Option<&'a Validity>),
+    I32(&'a [i32], Option<&'a Validity>),
+    I64(&'a [i64], Option<&'a Validity>),
+}
+
+fn matrix_f64(
+    cols: &[Column],
+    height: usize,
+    cells: usize,
+    missing: f64,
+) -> PyResult<Vec<f64>> {
+    let width = cols.len();
+    if cells == 0 || width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    if cols
+        .iter()
+        .all(|col| col.dtype() == DType::F64 && !col.has_missing())
+    {
+        return dense_matrix_from(cols, height, cells, |col| {
+            let ColumnView::F64(values, _) = col.view() else {
+                unreachable!()
+            };
+            values
+        });
+    }
+    assert_eq!(cells, height * width);
+    let mut sources = Vec::with_capacity(width);
+    for col in cols {
+        let src = match col.view() {
+            ColumnView::F64(v, valid) => F64Col::F64(v, valid.has_nulls().then_some(valid)),
+            ColumnView::F32(v, valid) => F64Col::F32(v, valid.has_nulls().then_some(valid)),
+            ColumnView::I32(v, valid) => F64Col::I32(v, valid.has_nulls().then_some(valid)),
+            ColumnView::I64(v, valid) => F64Col::I64(v, valid.has_nulls().then_some(valid)),
+            _ => unreachable!(),
+        };
+        sources.push(src);
+    }
+    let mut out = Vec::new();
+    crate::errors::reserve_exact_vec(&mut out, cells, "NumPy matrix cells")?;
+    let dst = &mut out.spare_capacity_mut()[..cells];
+    for r0 in (0..height).step_by(MATRIX_ROW_BLOCK) {
+        let block = (height - r0).min(MATRIX_ROW_BLOCK);
+        let tile = &mut dst[r0 * width..(r0 + block) * width];
+        for (c, src) in sources.iter().enumerate() {
+            match *src {
+                F64Col::F64(v, None) => write_strided_copy(tile, width, c, &v[r0..r0 + block]),
+                F64Col::F64(v, Some(valid)) => write_strided_nullable(
+                    tile, width, c, &v[r0..r0 + block], valid, r0, missing, |x| x,
+                ),
+                F64Col::F32(v, None) => {
+                    write_strided_map(tile, width, c, &v[r0..r0 + block], f64::from)
+                }
+                F64Col::F32(v, Some(valid)) => write_strided_nullable(
+                    tile, width, c, &v[r0..r0 + block], valid, r0, missing, f64::from,
+                ),
+                F64Col::I32(v, None) => {
+                    write_strided_map(tile, width, c, &v[r0..r0 + block], f64::from)
+                }
+                F64Col::I32(v, Some(valid)) => write_strided_nullable(
+                    tile, width, c, &v[r0..r0 + block], valid, r0, missing, f64::from,
+                ),
+                F64Col::I64(v, None) => {
+                    write_strided_map(tile, width, c, &v[r0..r0 + block], |x| x as f64)
+                }
+                F64Col::I64(v, Some(valid)) => write_strided_nullable(
+                    tile, width, c, &v[r0..r0 + block], valid, r0, missing, |x| x as f64,
+                ),
+            }
+        }
+    }
+    // SAFETY: Every `(r0 + dr, c)` slot in `dst` (`0..cells`) was initialized above.
+    unsafe { out.set_len(cells) };
+    Ok(out)
+}
+
+enum I64Col<'a> {
+    I64(&'a [i64], Option<&'a Validity>),
+    I32(&'a [i32], Option<&'a Validity>),
+}
+
+fn matrix_i64(
+    cols: &[Column],
+    height: usize,
+    cells: usize,
+    missing: i64,
+) -> PyResult<Vec<i64>> {
+    let width = cols.len();
+    if cells == 0 || width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    if cols
+        .iter()
+        .all(|col| col.dtype() == DType::I64 && !col.has_missing())
+    {
+        return dense_matrix_from(cols, height, cells, |col| {
+            let ColumnView::I64(values, _) = col.view() else {
+                unreachable!()
+            };
+            values
+        });
+    }
+    assert_eq!(cells, height * width);
+    let mut sources = Vec::with_capacity(width);
+    for col in cols {
+        let src = match col.view() {
+            ColumnView::I64(v, valid) => I64Col::I64(v, valid.has_nulls().then_some(valid)),
+            ColumnView::I32(v, valid) => I64Col::I32(v, valid.has_nulls().then_some(valid)),
+            _ => unreachable!(),
+        };
+        sources.push(src);
+    }
+    let mut out = Vec::new();
+    crate::errors::reserve_exact_vec(&mut out, cells, "NumPy matrix cells")?;
+    let dst = &mut out.spare_capacity_mut()[..cells];
+    for r0 in (0..height).step_by(MATRIX_ROW_BLOCK) {
+        let block = (height - r0).min(MATRIX_ROW_BLOCK);
+        let tile = &mut dst[r0 * width..(r0 + block) * width];
+        for (c, src) in sources.iter().enumerate() {
+            match *src {
+                I64Col::I64(v, None) => write_strided_copy(tile, width, c, &v[r0..r0 + block]),
+                I64Col::I64(v, Some(valid)) => write_strided_nullable(
+                    tile, width, c, &v[r0..r0 + block], valid, r0, missing, |x| x,
+                ),
+                I64Col::I32(v, None) => {
+                    write_strided_map(tile, width, c, &v[r0..r0 + block], i64::from)
+                }
+                I64Col::I32(v, Some(valid)) => write_strided_nullable(
+                    tile, width, c, &v[r0..r0 + block], valid, r0, missing, i64::from,
+                ),
+            }
+        }
+    }
+    // SAFETY: Every `(r0 + dr, c)` slot in `dst` (`0..cells`) was initialized above.
+    unsafe { out.set_len(cells) };
+    Ok(out)
 }
 
 pub(crate) fn list_default(

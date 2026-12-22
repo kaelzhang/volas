@@ -1,8 +1,8 @@
 //! Free helpers backing the Series surface (arith / compare / logical
 //! resolution, the typed-scalar fill, slicing, and small constructors).
 
-use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryReservation};
-use volas_core::column::selection::{Keep, Replacement};
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
+use volas_core::column::selection::Replacement;
 use volas_core::ColumnView;
 
 use pyo3::prelude::*;
@@ -303,16 +303,26 @@ pub(crate) fn compare_datetime_text(
 }
 
 /// A one-dimensional boolean selector with its source validity intact.
-pub(crate) enum BoolMask {
+pub(crate) enum BoolMask<'py> {
     Plain(Vec<bool>),
-    Column { data: Column, scratch: u128 },
+    Column {
+        data: Column,
+        scratch: u128,
+    },
+    /// Borrowed contiguous exact 1-D bool `np.ndarray`, read as raw bytes (`b != 0`)
+    /// so non-0/1 views never trigger `bool` UB and `positions()` allocates no `Vec<bool>`.
+    NumpyBytes {
+        bytes: crate::numpy_input::NumpyInput<'py, u8>,
+        materialized: std::cell::OnceCell<Vec<bool>>,
+    },
 }
 
-impl BoolMask {
+impl BoolMask<'_> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Plain(bits) => bits.len(),
             Self::Column { data, .. } => data.len(),
+            Self::NumpyBytes { bytes, .. } => bytes.len(),
         }
     }
 
@@ -320,6 +330,7 @@ impl BoolMask {
         match self {
             Self::Plain(bits) => bits.capacity() as u128,
             Self::Column { scratch, .. } => *scratch,
+            Self::NumpyBytes { bytes, .. } => bytes.len() as u128 * size_of::<bool>() as u128,
         }
     }
 
@@ -339,11 +350,30 @@ impl BoolMask {
                 }
                 Ok(bits)
             }
+            Self::NumpyBytes { bytes, materialized } => {
+                if let Some(bits) = materialized.get() {
+                    return Ok(bits.as_slice());
+                }
+                let bits = bytes.map("NumPy values", |b| b != 0)?;
+                Ok(materialized.get_or_init(|| bits).as_slice())
+            }
         }
     }
 
     pub(crate) fn positions(&self, writing: bool, budget: &mut MemoryBudget) -> PyResult<HeldVec<usize>> {
         const ROLE: &str = "boolean selection";
+        if let Self::NumpyBytes { bytes, .. } = self {
+            let raw = bytes.as_slice().expect("contiguous bool ndarray");
+            let hits = raw.iter().filter(|&&b| b != 0).count();
+            let mut res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
+            let mut positions = try_alloc_exact_vec::<usize>(hits, &mut res, ROLE).map_err(pyerr)?;
+            for (i, &b) in raw.iter().enumerate() {
+                if b != 0 {
+                    positions.push(i);
+                }
+            }
+            return HeldVec::try_from_reservation(positions, res).map_err(pyerr);
+        }
         if !writing {
             if let Self::Column { data, scratch } = self {
                 let _scratch = budget.try_reserve(*scratch, ROLE).map_err(pyerr)?;
@@ -370,11 +400,11 @@ impl BoolMask {
 /// Recognise a boolean-mask key (`s[mask]` / `df[mask] = v`): a boolean Series, a
 /// boolean ndarray, or a non-empty `list[bool]`. A DataFrame is never a 1-D
 /// selector. Other unrecognized keys fall through to label / position / column handling.
-pub(crate) fn bool_mask_key<'a>(
-    key: &Bound<'_, PyAny>,
+pub(crate) fn bool_mask_key<'py, 'a>(
+    key: &Bound<'py, PyAny>,
     budget: &mut MemoryBudget,
     labels: impl FnOnce(&mut MemoryBudget) -> PyResult<std::borrow::Cow<'a, Index>>,
-) -> PyResult<Option<BoolMask>> {
+) -> PyResult<Option<BoolMask<'py>>> {
     if key.is_instance_of::<PyString>() || key.is_instance_of::<PySlice>() {
         return Ok(None);
     }
@@ -395,13 +425,33 @@ pub(crate) fn bool_mask_key<'a>(
             _ => None,
         });
     }
-    if key.cast::<numpy::PyArray1<bool>>().is_ok() {
+    if let Ok(array) = key.cast::<numpy::PyArray1<bool>>() {
+        if key.is_exact_instance_of::<numpy::PyUntypedArray>() {
+            use numpy::PyArrayMethods;
+            let bytes = crate::numpy_input::NumpyInput::<u8>::from_untyped(
+                array.as_untyped(),
+                "NumPy array",
+            )?;
+            if bytes.as_slice().is_some() {
+                return Ok(Some(BoolMask::NumpyBytes {
+                    bytes,
+                    materialized: std::cell::OnceCell::new(),
+                }));
+            }
+            let len = bytes.len();
+            let _guard = budget
+                .try_reserve(len as u128 * size_of::<bool>() as u128, "NumPy values")
+                .map_err(pyerr)?;
+            return Ok(Some(BoolMask::Plain(
+                bytes.map("NumPy values", |b| b != 0)?,
+            )));
+        }
         // Resolve a MaskedArray before reading raw ndarray values.
         if let Some(col) = crate::coerce::masked_array_column(key, budget)? {
             return Ok(Some(BoolMask::Column { scratch: col.allocated_bytes(), data: col }));
         }
         use numpy::PyUntypedArrayMethods;
-        let len = key.cast::<numpy::PyArray1<bool>>()?.len();
+        let len = array.len();
         let _guard = budget
             .try_reserve(len as u128 * size_of::<bool>() as u128, "NumPy values")
             .map_err(pyerr)?;

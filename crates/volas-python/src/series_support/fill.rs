@@ -22,14 +22,6 @@ impl<'a, 'py> Fill<'a, 'py> {
             }
         }
     }
-
-    pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
-        match self {
-            Fill::Na => apply_selection(col, keep, Replacement::Missing),
-            Fill::Series(other) => apply_selection(col, keep, Replacement::Aligned(other)),
-            Fill::Scalar(scalar) => scalar.apply_keep(col, keep),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -146,20 +138,6 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         ))
     }
 
-    pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
-        if let Keep::ValidOrBeyondLimit { limit } = keep {
-            if limit == Some(0) || !col.has_missing() {
-                if matches!(self.target, FillTarget::Series) {
-                    self.with_replacement(col.dtype(), |_| Ok(()))?;
-                }
-                return Ok(col.clone());
-            }
-        }
-        self.with_replacement(col.dtype(), |replacement| {
-            apply_selection(col, keep, replacement)
-        })
-    }
-
     pub(crate) fn with_replacement<T>(
         &self,
         dtype: DType,
@@ -207,14 +185,6 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     }
 }
 
-pub(super) fn apply_selection(col: &Column, keep: Keep<'_>, replacement: Replacement<'_>) -> PyResult<Column> {
-    let budget = crate::try_tracked()?;
-    Selection::new(col, keep, replacement)
-        .map_err(pyerr)?
-        .execute(&budget)
-        .map_err(pyerr)
-}
-
 pub(crate) fn fill_nan_selection_funded(
     col: &Column,
     replacement: Replacement<'_>,
@@ -223,47 +193,9 @@ pub(crate) fn fill_nan_selection_funded(
     Selection::new_replace_nan(col, replacement)?.execute(budget)
 }
 
-pub(crate) fn select_funded(
-    col: &Column,
-    keep: Keep<'_>,
-    fill: Option<&FillScalar<'_, '_>>,
-    res: &mut MemoryReservation,
-) -> PyResult<Column> {
-    let mut run = |replacement: Replacement<'_>| {
-        Selection::new(col, keep, replacement)
-            .map_err(pyerr)?
-            .execute_on_res(res)
-            .map_err(pyerr)
-    };
-    match fill {
-        Some(fill) => fill.with_replacement(col.dtype(), run),
-        None => run(Replacement::Missing),
-    }
-}
-
-/// Price the same three-state selection that will be executed.
-pub(crate) fn select_output_bytes(
-    col: &Column,
-    keep: Keep<'_>,
-    fill: Option<&FillScalar<'_, '_>>,
-) -> PyResult<u128> {
-    let price = |replacement: Replacement<'_>| -> PyResult<u128> {
-        Ok(Selection::new(col, keep, replacement)
-            .map_err(pyerr)?
-            .peak_bytes())
-    };
-    match fill {
-        Some(fill) => fill.with_replacement(col.dtype(), price),
-        None => price(Replacement::Missing),
-    }
-}
-
 /// Whether at least one known condition selects the replacement.
 pub(crate) fn needs_replacement(condition: &Column, keep_on_true: bool) -> bool {
-    let ColumnView::Bool(values, valid) = condition.view() else {
-        unreachable!("condition dtype was checked");
-    };
-    (0..condition.len()).any(|row| valid.is_valid(row) && values[row] != keep_on_true)
+    condition.needs_replacement(keep_on_true)
 }
 
 /// Element-wise bitwise operations over aligned columns or a single scalar cell.

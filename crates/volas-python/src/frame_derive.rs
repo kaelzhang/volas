@@ -1,72 +1,13 @@
 //! Extract Python row selectors and pass visible coordinates to Directive.
 
 use pyo3::prelude::*;
-use volas_core::budget::{try_alloc_exact_vec, MemoryBudget, MemoryHold, MemoryReservation};
+pub(crate) use volas_core::budget::HeldVec;
+use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
 use volas_core::index::RowStride;
 use volas_directive::live::RowSelection;
 
 use crate::errors::{pyerr, service_pyerr};
 use crate::frame::{Fresh, PyDataFrame};
-
-/// Exact-capacity `Vec<T>` paired with its AR7 [`MemoryHold`].
-///
-/// Field order is load-bearing (AR7 §5.2): `data` drops strictly BEFORE `_hold` refunds.
-#[derive(Debug)]
-pub(crate) struct HeldVec<T> {
-    data: Vec<T>,
-    _hold: MemoryHold,
-}
-
-impl<T> HeldVec<T> {
-    #[inline]
-    pub(crate) fn try_from_reservation(
-        data: Vec<T>,
-        res: MemoryReservation,
-    ) -> volas_core::Result<Self> {
-        let hold = match res.into_hold() {
-            Ok(hold) => hold,
-            Err(e) => {
-                drop(data);
-                return Err(e);
-            }
-        };
-        Ok(Self { data, _hold: hold })
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[T] {
-        self.data.as_slice()
-    }
-
-    #[inline]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
-        self.data.as_mut_slice()
-    }
-
-    #[inline]
-    pub(crate) fn into_parts(self) -> (Vec<T>, MemoryHold) {
-        (self.data, self._hold)
-    }
-}
-
-impl<T> std::ops::Deref for HeldVec<T> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.data.as_slice()
-    }
-}
 
 /// A selection of the visible rows, by position.
 pub(crate) enum RowSel {

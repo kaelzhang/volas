@@ -152,6 +152,9 @@ impl Build {
 
     /// The missing mask of `col` (`True` exactly at its missing cells).
     pub(crate) fn mask<'py>(&mut self, py: Python<'py>, col: &volas_core::Column) -> PyResult<Bound<'py, PyAny>> {
+        if !col.has_missing() {
+            return Ok(self.zeros::<bool>(py, &[col.len()])?.into_any());
+        }
         self.values(py, || col.validity_mask(false).map_err(crate::errors::pyerr), col.len())
     }
 }

@@ -1,14 +1,15 @@
 //! `Series` structural ops (sort, head/tail, unique, value_counts, dedup,
 //! reset_index, rename, to_frame, monotonicity checks).
 
-use volas_core::index::SharedIndex;
+use volas_core::index::{RowStride, SharedIndex};
 
 use pyo3::prelude::*;
-use volas_core::budget::try_alloc_exact_vec;
 #[cfg(test)]
 use volas_core::budget::MemoryBudget;
+#[cfg(test)]
+use volas_core::Column;
 use volas_core::{
-    Column, ColumnView, DType, Index, IndexKind, Series, Tz,
+    ColumnView, DType, Index, IndexKind, Series, Tz,
 };
 
 use crate::convert::head_tail_window;
@@ -16,7 +17,7 @@ use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
 use crate::series::PySeries;
 use crate::frame_derive::RowSel;
-use crate::frame_index::{filtered_rows, fund_positions, index_order_in, top_positions_in};
+use crate::frame_index::{filtered_rows, index_order_in, top_positions_in};
 use crate::series_support::{col_to_series, select_series_in};
 
 #[pymethods]
@@ -29,14 +30,13 @@ impl PySeries {
     /// values have no row correspondence to the original).
     pub(crate) fn unique(&self, py: Python<'_>) -> PyResult<PySeries> {
         py.detach(|| {
-            let mut budget = crate::try_tracked()?;
+            let budget = crate::try_tracked()?;
             let col = self.inner.data();
-            let raw_positions = col.unique_indices_funded(&budget).map_err(pyerr)?;
-            let positions = fund_positions(&raw_positions, "unique value positions", &mut budget)?;
-            drop(raw_positions);
+            let positions = col.unique_indices_into_held(&budget).map_err(pyerr)?;
             let mut res = budget.try_reserve(0, "unique values").map_err(pyerr)?;
             let data = col.gather_funded(positions.as_slice(), &mut res).map_err(pyerr)?;
             drop(res);
+            drop(positions);
             Ok(PySeries {
                 inner: Series::from_column(self.inner.name().map(str::to_owned), data).map_err(pyerr)?,
             })
@@ -60,8 +60,7 @@ impl PySeries {
         };
         py.detach(|| {
             let mut budget = crate::try_tracked()?;
-            let raw = self.inner.data().argsort_funded(options, &budget).map_err(pyerr)?;
-            let order = fund_positions(&raw, "sort positions", &mut budget)?;
+            let order = self.inner.data().argsort_into_held(options, &budget).map_err(pyerr)?;
             select_series_in(&self.inner, RowSel::Positions(order), &mut budget)
         })
     }
@@ -118,7 +117,9 @@ impl PySeries {
         }
         py.detach(|| {
             let budget = crate::try_tracked()?;
-            let (values, counts) = col.value_counts_funded(dropna, sort, ascending, &budget).map_err(pyerr)?;
+            let (values, data) = col
+                .value_counts_normalized_funded(dropna, sort, ascending, normalize, &budget)
+                .map_err(pyerr)?;
             let index = match values.view() {
                 ColumnView::I64(..) | ColumnView::Str(..) => Index::from_column_tz_funded(&values, Tz::Naive, &budget).map_err(pyerr)?,
                 ColumnView::I32(..) | ColumnView::Bool(..) => {
@@ -139,25 +140,6 @@ impl PySeries {
                         )) })?
                 }
                 _ => unreachable!("floats rejected above"), // LCOV_EXCL_LINE
-            };
-            let data = if normalize {
-                let total = col.count() as f64;
-                let ColumnView::I64(c, _) = counts.view() else {
-                    unreachable!("value_counts returns i64 counts"); // LCOV_EXCL_LINE
-                };
-                let mut res = budget.try_reserve(0, "normalized value counts").map_err(pyerr)?;
-                let mut out = try_alloc_exact_vec::<f64>(c.len(), &mut res, "normalized value counts").map_err(pyerr)?;
-                for &n in c.iter() {
-                    out.push(n as f64 / total);
-                }
-                let bytes = (out.capacity() as u128)
-                    .saturating_mul(std::mem::size_of::<f64>() as u128)
-                    .min(u64::MAX as u128) as u64;
-                let carved = res.carve_retained(bytes, "normalized value counts").map_err(pyerr)?;
-                let buf = volas_core::Buffer::try_from_vec_with_reservation(out, carved).map_err(pyerr)?;
-                Column::from_f64_buffer(buf, volas_core::Validity::dense()).map_err(pyerr)?
-            } else {
-                counts
             };
             Ok(PySeries { inner: Series::new(None, data, SharedIndex::try_new_funded(index).map_err(pyerr)?).map_err(pyerr)? })
         })
@@ -236,22 +218,23 @@ impl PySeries {
 
     /// Whether the values are monotonically non-decreasing, NA-free (pandas).
     #[getter]
-    pub(crate) fn is_monotonic_increasing(&self) -> bool {
-        self.inner.data().is_monotonic(true)
+    pub(crate) fn is_monotonic_increasing(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.inner.data().is_monotonic(true))
     }
 
     /// Whether the values are monotonically non-increasing, NA-free (pandas).
     #[getter]
-    pub(crate) fn is_monotonic_decreasing(&self) -> bool {
-        self.inner.data().is_monotonic(false)
+    pub(crate) fn is_monotonic_decreasing(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.inner.data().is_monotonic(false))
     }
 
     /// Whether every value is distinct (pandas `is_unique`); NA cells count as
     /// one shared "missing" value.
     #[getter]
-    pub(crate) fn is_unique(&self) -> PyResult<bool> {
+    pub(crate) fn is_unique(&self, py: Python<'_>) -> PyResult<bool> {
         let budget = crate::try_tracked()?;
-        self.inner.data().is_unique_funded(&budget).map_err(pyerr)
+        py.detach(|| self.inner.data().is_unique_funded(&budget))
+            .map_err(pyerr)
     }
 
     /// Restore a RangeIndex. `drop=True` returns a Series; otherwise (pandas)
@@ -273,40 +256,29 @@ impl PySeries {
             };
             return Ok(Py::new(py, s)?.into_any());
         }
-        let label = self.inner.index().name().unwrap_or("index").to_string();
-        let vname = self
-            .inner
-            .name()
-            .map(str::to_owned)
-            .unwrap_or_else(|| "0".to_string());
-        let index_col = match self.inner.index().kind() {
-            volas_core::IndexKind::Int64(v) => volas_core::Column::i64(v.as_slice().to_vec()),
-            volas_core::IndexKind::Datetime(v, _) => {
-                volas_core::Column::datetime(v.as_slice().to_vec()).map_err(pyerr)?
-            }
-            volas_core::IndexKind::Str(v) => {
-                volas_core::Column::from_str_buffer(v.clone(), volas_core::Validity::dense())
-                    .map_err(pyerr)?
-            }
-            volas_core::IndexKind::Range { start, len } => {
-                volas_core::Column::i64((0..*len).map(|i| start.wrapping_add(i as i64)).collect())
-            }
-            volas_core::IndexKind::IntRange(r) => {
-                volas_core::Column::i64(r.iter().collect())
-            }
-        };
-        let df = volas_core::DataFrame::new(
-            vec![label, vname],
-            vec![index_col, self.inner.data().clone()],
-            Some(
-                Index::new(None, volas_core::IndexKind::Range { start: 0, len: h })
-                    .map_err(pyerr)?,
-            ),
-        )
-        .map_err(pyerr)?;
-        // the index label and the value name are two data columns: one directive
-        // identity each, enforced by `PyDataFrame::plain`
-        Ok(Py::new(py, PyDataFrame::plain(df)?)?.into_any())
+        let frame = py.detach(|| {
+            let budget = crate::try_tracked()?;
+            let label = self.inner.index().name().unwrap_or("index").to_string();
+            let vname = self
+                .inner
+                .name()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "0".to_string());
+            let index_col = self.inner.index().to_column_funded(&budget).map_err(pyerr)?;
+            let df = volas_core::DataFrame::new(
+                vec![label, vname],
+                vec![index_col, self.inner.data().clone()],
+                Some(
+                    Index::new(None, volas_core::IndexKind::Range { start: 0, len: h })
+                        .map_err(pyerr)?,
+                ),
+            )
+            .map_err(pyerr)?;
+            // the index label and the value name are two data columns: one directive
+            // identity each, enforced by `PyDataFrame::plain_in`
+            PyDataFrame::plain_in(df, &budget)
+        })?;
+        Ok(Py::new(py, frame)?.into_any())
     }
 
     /// Sort by index labels (pandas `sort_index`).
@@ -314,8 +286,17 @@ impl PySeries {
     pub(crate) fn sort_index(&self, py: Python<'_>, ascending: bool) -> PyResult<PySeries> {
         py.detach(|| {
             let mut budget = crate::try_tracked()?;
-            let positions = index_order_in(self.inner.index(), ascending, &mut budget)?;
-            select_series_in(&self.inner, RowSel::Positions(positions), &mut budget)
+            let index = self.inner.index();
+            let rows = if let Some((_, step, len)) = index.range_parameters() {
+                if len <= 1 || (step > 0) == ascending {
+                    RowSel::range(0, len)
+                } else {
+                    RowSel::Stride(RowStride::new(len - 1, len, -1))
+                }
+            } else {
+                index_order_in(index, ascending, &mut budget).map(RowSel::Positions)?
+            };
+            select_series_in(&self.inner, rows, &mut budget)
         })
     }
 
