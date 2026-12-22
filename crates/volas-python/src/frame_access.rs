@@ -47,7 +47,7 @@ impl PyDataFrame {
         if let Some(cond) = borrowed::<PyDataFrame>(key)? {
             return this.assign_cell_mask(&cond, value);
         }
-        let mut budget = crate::try_tracked()?;
+        let mut budget = this.budget.clone();
         if let Some(mask) = bool_mask_key(key, &mut budget, |b| this.meta().labels().index_in(b))? {
             if mask.len() != this.inner.visible_view().height() {
                 return Err(crate::errors::val_err(
@@ -100,6 +100,20 @@ impl PyDataFrame {
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
+        // Fast path: column name or directive (`df['close']`, `df['ema:12']`) —
+        // avoids slice check, boolean-mask probe, and immutable-to-mutable reborrow.
+        if let Ok(key_str) = key.cast::<pyo3::types::PyString>() {
+            let Ok(name) = key_str.to_str() else {
+                return Err(crate::errors::key_err(
+                    "key must be a column name, directive, list, boolean mask, or slice",
+                ));
+            };
+            let mut this = slf.try_borrow_mut()?;
+            let this = &mut *this;
+            let mut budget = this.budget.clone();
+            let series = py.detach(|| this.read_column_object_in(name, &mut budget))?;
+            return Ok(series.into_any());
+        }
         // label / positional slice: df[:'date'], df[1:5]
         if let Ok(slice) = key.cast::<PySlice>() {
             let pf = slf.try_borrow()?;
@@ -141,23 +155,8 @@ impl PyDataFrame {
             let selected = this.derive_rows_in(&view, &RowSel::Positions(positions), &mut budget)?;
             return Ok(Py::new(py, selected)?.into_any());
         }
-        // column name or directive — materialize + auto-refresh a stale cached
-        // directive (O(lookback), not O(n)) on the physical frame, then present the
-        // result sliced to the logical M view.
-        if let Ok(name) = key.extract::<&str>() {
-            drop(this);
-            let mut this = slf.try_borrow_mut()?;
-            let this = &mut *this;
-            let series = py.detach(|| this.read_column_object_in(name, &mut budget))?;
-            return Ok(series.into_any());
-        }
         // list of names / directives — each entry auto-refreshes exactly like the
         // single-name form, so `df[['ma:3']]` and `df['ma:3']` stay consistent.
-        if key.is_instance_of::<pyo3::types::PyString>() {
-            return Err(crate::errors::key_err(
-                "key must be a column name, directive, list, boolean mask, or slice",
-            ));
-        }
         if let Some(list) = crate::sequence::probe(crate::sequence::string_items_in_budget(
             key, &mut budget, 0, "column labels", |name| name,
         ))? {
@@ -227,26 +226,29 @@ impl PyDataFrame {
         if let Some(df) = borrowed::<PyDataFrame>(other)? {
             // A source frame is read like any bulk read: its visible rows only, and never
             // while a cached column of it is stale (its placeholders are not data).
-            let mut budget = crate::try_tracked()?;
-            let rows = df.data_view(&mut budget)?;
             if slf.as_ptr() == other.as_ptr() {
                 // `df.append(df)` needs an owned snapshot before taking `self` mutably.
-                let rows = rows.into_owned();
+                let mut budget = df.budget.clone();
+                let rows = df.data_view(&mut budget)?.into_owned();
                 drop(df);
                 let mut me = slf.try_borrow_mut()?;
                 let me_ref: &mut PyDataFrame = &mut me;
                 slf.py().detach(|| me_ref.append_rows_in(&rows, &mut budget))?;
                 return Ok(slf);
             }
-            // Normal live path: append a distinct frame without cloning it.
+            // Normal live path: take mutable borrow first (preserving reentrancy
+            // error semantics) and reuse `self.budget` without cloning `other`.
             let mut me = slf.try_borrow_mut()?;
+            let mut budget = me.budget.clone();
+            let rows = df.data_view(&mut budget)?;
             let me_ref: &mut PyDataFrame = &mut me;
             slf.py().detach(|| me_ref.append_rows_in(&rows, &mut budget))?;
             return Ok(slf);
         }
         if let Ok(row) = other.extract::<PyRef<PyRow>>() {
-            let mut budget = crate::try_tracked()?;
-            slf.try_borrow_mut()?.append_rows_in(&row.inner, &mut budget)?;
+            let mut me = slf.try_borrow_mut()?;
+            let mut budget = me.budget.clone();
+            me.append_rows_in(&row.inner, &mut budget)?;
             return Ok(slf);
         }
         // A scalar bar dict — the timestamp under the index-name key. Built straight into a
@@ -254,7 +256,7 @@ impl PyDataFrame {
         if let Ok(dict) = other.cast::<pyo3::types::PyDict>() {
             let mut me = slf.try_borrow_mut()?;
             let bar = me.bar_from_dict(dict)?;
-            let mut budget = crate::try_tracked()?;
+            let mut budget = me.budget.clone();
             me.append_rows_in(&bar, &mut budget)?;
             return Ok(slf);
         }
@@ -286,7 +288,7 @@ impl PyDataFrame {
     /// (`df[directive]` / `df[[...]]`) already auto-refreshes on its own. In
     /// place, incremental — O(lookback + new rows) per column, not O(n).
     pub(crate) fn fulfill(&mut self, py: Python<'_>) -> PyResult<()> {
-        let mut budget = crate::try_tracked()?;
+        let mut budget = self.budget.clone();
         py.detach(|| self.refresh_computed_in(None, &mut budget))
     }
 }
@@ -447,7 +449,7 @@ impl PyDataFrame {
         if changed {
             self.record_write();
         }
-        Ok(Self::from_live(next))
+        Self::from_live_in(next, budget)
     }
 
 }

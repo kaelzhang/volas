@@ -320,27 +320,29 @@ impl<'a> FrameTransaction<'a> {
         budget: &MemoryBudget,
     ) -> std::result::Result<RefreshOutcome, ServiceError> {
         let ledger_id = budget.ledger_id();
-        let mut surviving_owners = Vec::new();
-        self.candidate.collect_owners(&mut surviving_owners)?;
-        if self.candidate.forming.is_none() {
-            if let Some(forming) = &self.target.forming {
-                forming.collect_owners(&mut surviving_owners)?;
+        let (next_serving, next_col_leases) = super::with_owner_scratch(|surviving_owners| {
+            self.candidate.collect_owners(surviving_owners)?;
+            if self.candidate.forming.is_none() {
+                if let Some(forming) = &self.target.forming {
+                    forming.collect_owners(surviving_owners)?;
+                }
             }
-        }
-        let post_leases = LeaseBag::admit_owners(
-            surviving_owners.iter().copied(),
-            budget,
-            "transaction publish",
-        )?;
-        let next_serving = self.candidate.serving_leases.prepared_replace_surviving(
-            ledger_id,
-            post_leases,
-            &surviving_owners,
-        )?;
-        let next_col_leases = self
-            .candidate
-            .column_leases
-            .retain_surviving(Some(ledger_id), &surviving_owners)?;
+            let post_leases = LeaseBag::admit_owners(
+                surviving_owners.iter().copied(),
+                budget,
+                "transaction publish",
+            )?;
+            let next_serving = self.candidate.serving_leases.prepared_replace_surviving(
+                ledger_id,
+                post_leases,
+                surviving_owners,
+            )?;
+            let next_col_leases = self
+                .candidate
+                .column_leases
+                .retain_surviving(Some(ledger_id), surviving_owners)?;
+            Ok::<_, volas_core::VolasError>((next_serving, next_col_leases))
+        })?;
 
         if self.candidate.forming.is_none() {
             self.candidate.forming = self.target.forming.take();
@@ -369,8 +371,10 @@ impl LiveFrame {
         let ledger_id = budget.ledger_id();
         if !owner_changed {
             let next_serving = match pre_leases {
-                Some(leases) => Some(self.serving_leases.prepared_set(ledger_id, leases)?),
-                None => None,
+                Some(leases) if !self.serving_leases.is_empty() || !leases.is_empty() => {
+                    Some(self.serving_leases.prepared_set(ledger_id, leases)?)
+                }
+                _ => None,
             };
             return Ok(StagedStepLeases {
                 next_serving,
@@ -378,25 +382,36 @@ impl LiveFrame {
                 _pre_leases: None,
             });
         }
-        let mut surviving_owners = Vec::new();
-        self.collect_owners(&mut surviving_owners)?;
-        let post_leases = LeaseBag::admit_owners(
-            surviving_owners.iter().copied(),
-            budget,
-            "live frame step result",
-        )?;
-        let next_serving = self.serving_leases.prepared_replace_surviving(
-            ledger_id,
-            post_leases,
-            &surviving_owners,
-        )?;
-        let next_columns = self
-            .column_leases
-            .retain_surviving(Some(ledger_id), &surviving_owners)?;
-        Ok(StagedStepLeases {
-            next_serving: Some(next_serving),
-            next_columns: Some(next_columns),
-            _pre_leases: pre_leases,
+        super::with_owner_scratch(|surviving_owners| {
+            self.collect_owners(surviving_owners)?;
+            let post_leases = LeaseBag::admit_owners(
+                surviving_owners.iter().copied(),
+                budget,
+                "live frame step result",
+            )?;
+            if post_leases.is_empty()
+                && self.serving_leases.is_empty()
+                && self.column_leases.is_empty()
+            {
+                return Ok(StagedStepLeases {
+                    next_serving: None,
+                    next_columns: None,
+                    _pre_leases: pre_leases,
+                });
+            }
+            let next_serving = self.serving_leases.prepared_replace_surviving(
+                ledger_id,
+                post_leases,
+                surviving_owners,
+            )?;
+            let next_columns = self
+                .column_leases
+                .retain_surviving(Some(ledger_id), surviving_owners)?;
+            Ok(StagedStepLeases {
+                next_serving: Some(next_serving),
+                next_columns: Some(next_columns),
+                _pre_leases: pre_leases,
+            })
         })
     }
 

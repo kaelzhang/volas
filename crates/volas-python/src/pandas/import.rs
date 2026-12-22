@@ -181,7 +181,7 @@ pub(crate) fn frame_from_pandas(
     drop(meta_res);
     let live = volas_directive::live::LiveFrame::new_in_budget(frame, &mut budget)
         .map_err(service_pyerr)?;
-    Ok(PyDataFrame::from_live(live))
+    PyDataFrame::from_live_in(live, &budget)
 }
 
 /// Field order is load-bearing (AR7 §5.2): `labels` and `names` drop strictly before `res` refunds.

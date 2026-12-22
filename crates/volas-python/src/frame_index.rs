@@ -629,7 +629,7 @@ fn select_2d(
             drop(refs);
             drop(refs_res);
             drop(names);
-            let result = PyDataFrame::from_live(inner?);
+            let result = PyDataFrame::from_live_in(inner?, budget)?;
             Ok(Py::new(py, result)?.into_any())
         }
     }

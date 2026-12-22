@@ -220,30 +220,65 @@ impl<'a> Meta<'a> {
 #[pyclass(name = "DataFrame", module = "volas_rs")]
 pub struct PyDataFrame {
     pub(crate) inner: LiveFrame,
+    /// Host-RAM owning ledger reused across unbudgeted Python operations on this frame.
+    /// Declared strictly after `inner` so `inner` drops and refunds before `budget` drops.
+    pub(crate) budget: MemoryBudget,
     /// Changes when this frame writes data, column roles, or continuation state.
     /// Projection snapshots use it across Python callbacks, which can re-enter the frame.
     revision: u64,
 }
 
 impl PyDataFrame {
-    /// Wrap a core frame as a plain (non-cumulating) DataFrame on the caller's budget.
-    pub(crate) fn plain_in(inner: DataFrame, budget: &MemoryBudget) -> PyResult<Self> {
-        let mut budget = budget.clone();
-        let live = LiveFrame::new_in_budget(inner, &mut budget).map_err(service_pyerr)?;
-        Ok(Self::from_live(live))
+    /// Choose the frame's persistent host-RAM ledger: reuse `budget` when it is an
+    /// uncapped host-RAM ledger, or allocate a fresh host-RAM ledger when `budget`
+    /// carries an explicit cap so a temporary import/test cap never throttles
+    /// subsequent ordinary operations on the frame.
+    fn frame_budget_from(budget: &MemoryBudget) -> PyResult<MemoryBudget> {
+        if budget.report().explicit_cap {
+            crate::try_tracked()
+        } else {
+            Ok(budget.clone())
+        }
     }
 
-    /// Wrap a core frame as a plain (non-cumulating) DataFrame — `LiveFrame::new`
+    /// Wrap a core frame as a plain (non-cumulating) DataFrame on the caller's budget.
+    pub(crate) fn plain_in(inner: DataFrame, budget: &MemoryBudget) -> PyResult<Self> {
+        let mut live_budget = budget.clone();
+        let live = LiveFrame::new_in_budget(inner, &mut live_budget).map_err(service_pyerr)?;
+        Self::from_live_in(live, budget)
+    }
+
+    /// Wrap a core frame as a plain (non-cumulating) DataFrame — `LiveFrame::new_in_budget`
     /// enforces directive-identity uniqueness so no entry point can return a frame
     /// with conflicting column identities.
     pub(crate) fn plain(inner: DataFrame) -> PyResult<Self> {
-        let live = LiveFrame::new(inner).map_err(service_pyerr)?;
-        Ok(Self::from_live(live))
+        let mut budget = crate::try_tracked()?;
+        let live = LiveFrame::new_in_budget(inner, &mut budget).map_err(service_pyerr)?;
+        Ok(Self {
+            inner: live,
+            budget,
+            revision: 0,
+        })
     }
 
-    /// Wrap already validated parts as a new frame with its own write history.
+    /// Wrap already validated parts as a new frame, retaining `budget` as its owning
+    /// host-RAM ledger unless `budget` carries an explicit cap.
+    pub(crate) fn from_live_in(inner: LiveFrame, budget: &MemoryBudget) -> PyResult<Self> {
+        Ok(Self {
+            inner,
+            budget: Self::frame_budget_from(budget)?,
+            revision: 0,
+        })
+    }
+
+    /// Wrap already validated parts as a new frame with its own host-RAM ledger.
+    #[cfg(test)]
     pub(crate) fn from_live(inner: LiveFrame) -> Self {
-        Self { inner, revision: 0 }
+        Self {
+            inner,
+            budget: MemoryBudget::tracked(),
+            revision: 0,
+        }
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -510,7 +545,7 @@ impl PyDataFrame {
     /// with the rows by the one alignment rule.
     pub(crate) fn assign_cell_mask(&mut self, cond: &PyDataFrame, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let len = self.inner.visible_view().height();
-        let mut budget = crate::try_tracked()?;
+        let mut budget = self.budget.clone();
         let cview = cond.data_view(&mut budget)?;
         let frame = self.inner.frame();
         if cview.width() != frame.width() || cview.height() != len {
@@ -647,7 +682,7 @@ impl PyDataFrame {
             names.push(name.clone());
         }
         for (key, v) in extras {
-            let mut budget = crate::try_tracked()?;
+            let mut budget = self.budget.clone();
             cols.push(pyany_to_column_named_in(
                 &pyo3::types::PyList::new(dict.py(), [v])?.into_any(),
                 None,

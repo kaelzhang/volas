@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use volas_core::budget::{try_alloc_exact_vec, LeaseBag, MemoryBudget};
+use volas_core::budget::{try_alloc_exact_vec, LeaseBag, MemoryBudget, OwnerDescriptor};
 use volas_core::index::RowStride;
 use volas_core::{CellWrite, Column, DataFrame, Result, SliceMode, VolasError};
 
@@ -235,15 +235,15 @@ impl LiveFrame {
 
     /// Check that `rows` contains no cached directive column names.
     pub(super) fn check_data_rows(&self, rows: &DataFrame) -> std::result::Result<(), ServiceError> {
+        if !self.has_computed() || !rows.names().iter().any(|n| self.is_computed(n)) {
+            return Ok(());
+        }
         let cached: Vec<String> = rows
             .names()
             .iter()
             .filter(|n| self.is_computed(n))
             .cloned()
             .collect();
-        if cached.is_empty() {
-            return Ok(());
-        }
         let data: Vec<String> = self
             .frame
             .names()
@@ -306,15 +306,35 @@ impl LiveFrame {
         budget: &MemoryBudget,
     ) -> Result<()> {
         let ledger_id = budget.ledger_id();
-        let mut pre_owners = Vec::new();
-        self.frame.collect_owners(&mut pre_owners)?;
-        let pre_frame_owner_count = pre_owners.len();
-        self.collect_non_frame_owners(&mut pre_owners)?;
-        let pre_leases = LeaseBag::admit_owners(
-            pre_owners.iter().copied(),
-            budget,
-            "append target",
-        )?;
+        let mut pre_frame_owners: Option<Vec<OwnerDescriptor>> = None;
+        let pre_leases = if self.serving_leases.is_empty() && self.column_leases.is_empty() {
+            super::with_owner_scratch(|owners| {
+                self.frame.collect_owners(owners)?;
+                let frame_count = owners.len();
+                self.collect_non_frame_owners(owners)?;
+                let leases =
+                    LeaseBag::admit_owners(owners.iter().copied(), budget, "append target")?;
+                if !leases.is_empty() {
+                    let mut saved = Vec::new();
+                    saved
+                        .try_reserve_exact(frame_count)
+                        .map_err(|_| VolasError::allocator_failure(frame_count, "append target"))?;
+                    saved.extend_from_slice(&owners[..frame_count]);
+                    pre_frame_owners = Some(saved);
+                }
+                Ok::<LeaseBag, VolasError>(leases)
+            })?
+        } else {
+            let mut pre_owners = Vec::new();
+            self.frame.collect_owners(&mut pre_owners)?;
+            let pre_frame_owner_count = pre_owners.len();
+            self.collect_non_frame_owners(&mut pre_owners)?;
+            let leases =
+                LeaseBag::admit_owners(pre_owners.iter().copied(), budget, "append target")?;
+            pre_owners.truncate(pre_frame_owner_count);
+            pre_frame_owners = Some(pre_owners);
+            leases
+        };
         let (from, shown) = match self.window() {
             Some(w) => (
                 self.frame.height().saturating_sub(w.window_and_margin()),
@@ -399,67 +419,14 @@ impl LiveFrame {
             let prepared = self
                 .frame
                 .prepare_row_append_funded(&admitted_rows, leads, plan, budget)?;
-            let mut post_owners = Vec::new();
-            prepared.collect_post_land_owners(&mut post_owners)?;
-            let steady_state_owners = source_in_place
-                && prepared_spares.is_empty()
-                && inv_row.is_none()
-                && !any_finite_expires
-                && post_owners.as_slice() == &pre_owners[..pre_frame_owner_count];
-            if steady_state_owners {
-                let next_serving_leases =
-                    self.serving_leases.prepared_set(ledger_id, pre_leases)?;
-                prepared.land();
-                let ok = self
-                    .source
-                    .try_record_append_in_place(prev_end, added, last_changed);
-                debug_assert!(ok);
-                self.serving_leases = next_serving_leases;
-            } else {
-                match &next_source {
-                    Some(source) => source.collect_owners(&mut post_owners)?,
-                    None => self.source.collect_owners(&mut post_owners)?,
-                }
-                if let Some(lead) = &self.lead {
-                    lead.collect_owners(&mut post_owners)?;
-                }
-                if let Some(window) = &self.window {
-                    window.collect_owners(&mut post_owners)?;
-                }
-                if let Some(forming) = &self.forming {
-                    forming.collect_owners(&mut post_owners)?;
-                }
-                for (_, meta) in self.computed.iter() {
-                    meta.collect_surviving_owners(
-                        inv_row,
-                        self.origin,
-                        post_visible_start,
-                        &mut post_owners,
-                    )?;
-                }
-                for (name, forked, binding) in &prepared_spares {
-                    let keeps_spare = self.computed.get(name.as_ref()).is_some_and(|meta| {
-                        meta.plan_invalidation(inv_row, self.origin, post_visible_start)
-                            .keeps_added_spare()
-                    });
-                    if keeps_spare {
-                        forked.collect_owners(&mut post_owners)?;
-                        binding.collect_owners(&mut post_owners)?;
-                    }
-                }
-                let post_leases = LeaseBag::admit_owners(
-                    post_owners.iter().copied(),
-                    budget,
-                    "append result",
-                )?;
-                let next_serving_leases = self.serving_leases.prepared_replace_surviving(
-                    ledger_id,
-                    post_leases,
-                    &post_owners,
-                )?;
-                let next_col_leases = self
-                    .column_leases
-                    .retain_surviving(Some(ledger_id), &post_owners)?;
+            // Fast path: when every existing owner already belongs to `ledger_id` (`pre_leases`
+            // is empty) and no foreign serving or column leases exist on `self`, every newly
+            // staged buffer is funded on `budget` (`ledger_id`) as well, so post-land leases are
+            // guaranteed empty and no foreign lease pruning is required.
+            if pre_leases.is_empty()
+                && self.serving_leases.is_empty()
+                && self.column_leases.is_empty()
+            {
                 prepared.land();
                 if let Some(next_source) = next_source {
                     self.source = next_source;
@@ -469,9 +436,83 @@ impl LiveFrame {
                         .try_record_append_in_place(prev_end, added, last_changed);
                     debug_assert!(ok);
                 }
-                self.serving_leases = next_serving_leases;
-                self.column_leases = next_col_leases;
-                drop(pre_leases);
+            } else {
+                let mut post_owners = Vec::new();
+                prepared.collect_post_land_owners(&mut post_owners)?;
+                let steady_state_owners = source_in_place
+                    && prepared_spares.is_empty()
+                    && inv_row.is_none()
+                    && !any_finite_expires
+                    && pre_frame_owners
+                        .as_deref()
+                        .is_some_and(|pre| post_owners.as_slice() == pre);
+                if steady_state_owners {
+                    let next_serving_leases =
+                        self.serving_leases.prepared_set(ledger_id, pre_leases)?;
+                    prepared.land();
+                    let ok = self
+                        .source
+                        .try_record_append_in_place(prev_end, added, last_changed);
+                    debug_assert!(ok);
+                    self.serving_leases = next_serving_leases;
+                } else {
+                    match &next_source {
+                        Some(source) => source.collect_owners(&mut post_owners)?,
+                        None => self.source.collect_owners(&mut post_owners)?,
+                    }
+                    if let Some(lead) = &self.lead {
+                        lead.collect_owners(&mut post_owners)?;
+                    }
+                    if let Some(window) = &self.window {
+                        window.collect_owners(&mut post_owners)?;
+                    }
+                    if let Some(forming) = &self.forming {
+                        forming.collect_owners(&mut post_owners)?;
+                    }
+                    for (_, meta) in self.computed.iter() {
+                        meta.collect_surviving_owners(
+                            inv_row,
+                            self.origin,
+                            post_visible_start,
+                            &mut post_owners,
+                        )?;
+                    }
+                    for (name, forked, binding) in &prepared_spares {
+                        let keeps_spare = self.computed.get(name.as_ref()).is_some_and(|meta| {
+                            meta.plan_invalidation(inv_row, self.origin, post_visible_start)
+                                .keeps_added_spare()
+                        });
+                        if keeps_spare {
+                            forked.collect_owners(&mut post_owners)?;
+                            binding.collect_owners(&mut post_owners)?;
+                        }
+                    }
+                    let post_leases = LeaseBag::admit_owners(
+                        post_owners.iter().copied(),
+                        budget,
+                        "append result",
+                    )?;
+                    let next_serving_leases = self.serving_leases.prepared_replace_surviving(
+                        ledger_id,
+                        post_leases,
+                        &post_owners,
+                    )?;
+                    let next_col_leases = self
+                        .column_leases
+                        .retain_surviving(Some(ledger_id), &post_owners)?;
+                    prepared.land();
+                    if let Some(next_source) = next_source {
+                        self.source = next_source;
+                    } else {
+                        let ok = self
+                            .source
+                            .try_record_append_in_place(prev_end, added, last_changed);
+                        debug_assert!(ok);
+                    }
+                    self.serving_leases = next_serving_leases;
+                    self.column_leases = next_col_leases;
+                    drop(pre_leases);
+                }
             }
             self.mark_stale_from_append(kept_height);
             self.install_step_spares(prepared_spares);
@@ -630,11 +671,10 @@ impl LiveFrame {
         protected_rows: usize,
         budget: &MemoryBudget,
     ) -> Result<()> {
-        let col_leases = {
-            let mut owners = Vec::new();
-            col.collect_owners(&mut owners)?;
-            LeaseBag::admit_owners(owners, budget, "assigned column")?
-        };
+        let col_leases = super::with_owner_scratch(|owners| {
+            col.collect_owners(owners)?;
+            LeaseBag::admit_owners(owners.iter().copied(), budget, "assigned column")
+        })?;
         self.check_lead_values(name, &col, 0, col.len())?;
         let prev_height = self.frame.height();
         let existed = self.frame.has_column(name);

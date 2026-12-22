@@ -473,7 +473,7 @@ impl PyDataFrame {
         let mut budget = crate::try_tracked()?;
         let live = volas_directive::live::LiveFrame::new_in_budget(frame, &mut budget)
             .map_err(crate::errors::service_pyerr)?;
-        Ok(Self::from_live(live))
+        Self::from_live_in(live, &budget)
     }
 
     /// Export as a `pyarrow.Table` (zero-copy where dtypes match; requires pyarrow).
@@ -626,7 +626,7 @@ impl PyDataFrame {
 impl PyDataFrame {
     pub(crate) fn copy_in(&self, budget: &mut MemoryBudget) -> PyResult<Self> {
         let inner = self.inner.try_clone(budget).map_err(pyerr)?;
-        Ok(Self::from_live(inner))
+        Self::from_live_in(inner, budget)
     }
 
     /// The NumPy export of the visible rows ([`to_numpy`](Self::to_numpy)) as `dtype`

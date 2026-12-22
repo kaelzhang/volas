@@ -112,6 +112,6 @@ impl PyDataFrame {
                 .map_err(format_bounded_error)?,
             None => self.inner,
         };
-        Ok(Self::from_live(inner))
+        Self::from_live_in(inner, budget)
     }
 }

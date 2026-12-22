@@ -402,7 +402,7 @@ impl PyDataFrame {
         let frame = decode_frame_with_res(state, Some(record.as_bytes()), &mut transport, budget)?;
         let live = LiveFrame::restore(frame, record.as_bytes(), budget).map_err(service_pyerr)?;
         drop(transport);
-        Ok(Self::from_live(live))
+        Self::from_live_in(live, budget)
     }
 }
 

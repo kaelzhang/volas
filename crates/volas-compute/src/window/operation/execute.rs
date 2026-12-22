@@ -575,8 +575,25 @@ impl WindowMetric {
         let rows = x.len();
         let active = window.min(rows);
         match self {
-            Self::Var(_) | Self::Std(_) | Self::Sem(_) => {
-                self.variance_values((rows, |row| x[row]), window, minimum, out);
+            Self::Var(ddof) | Self::Std(ddof) | Self::Sem(ddof) => {
+                if (2..=256).contains(&window)
+                    && window <= rows
+                    && minimum == window
+                    && window > ddof
+                    && x.iter().all(|v| v.is_finite())
+                {
+                    use volas_numeric::moments::{rolling_dispersion_slice, Dispersion};
+                    let kind = match self {
+                        Self::Var(_) => Dispersion::Variance,
+                        Self::Std(_) => Dispersion::StandardDeviation,
+                        Self::Sem(_) => Dispersion::StandardError,
+                        _ => unreachable!(),
+                    };
+                    out[..window - 1].fill(f64::NAN);
+                    rolling_dispersion_slice(x, window, ddof, kind, out);
+                } else {
+                    self.variance_values((rows, |row| x[row]), window, minimum, out);
+                }
                 Ok(())
             }
             Self::Sum => {

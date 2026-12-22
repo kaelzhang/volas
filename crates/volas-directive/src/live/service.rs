@@ -161,75 +161,147 @@ impl LiveFrame {
         }
 
         let run = || -> std::result::Result<(R, bool), Failure<E>> {
-            let resolved = self
-                .resolve_name(request)
-                .map_err(|error| Failure::Service(error.map_missing_input()))?;
-            if let ResolvedColumn::Column(name) = &resolved {
+            // Fast path: exact existing physical column name avoids allocating an
+            // owned `String` during resolution and avoids re-hashing `column_pos`.
+            let resolved = if let Some(pos) = self.frame.column_pos(request) {
                 if let Some(requested) = options {
-                    self.require_cached_options(name, requested)
+                    let col_name = self.frame.names()[pos].as_str();
+                    self.require_cached_options(col_name, requested)
                         .map_err(Failure::Service)?;
                 }
-            }
-            let effective_options = options.unwrap_or_default();
-
-            if let ResolvedColumn::Column(name) = &resolved {
-                if !self.stale_computed_names().any(|stale| stale == name) {
+                let is_stale = self
+                    .computed
+                    .get(self.frame.names()[pos].as_str())
+                    .is_some_and(|meta| meta.valid_rows < self.height());
+                if !is_stale {
                     let _leases = self
                         .admit_on(budget, "live frame storage")
                         .map_err(|e| Failure::Service(e.into()))?;
                     let series = self
-                        .present_series(name.clone(), budget)
+                        .present_series_at(pos, budget)
                         .map_err(|e| Failure::Service(e.into()))?;
                     let out = materialize(&series, budget).map_err(Failure::Materialize)?;
                     return Ok((out, false));
                 }
-                if let Some(pos) = self.frame.column_pos(name) {
-                    let pre_leases = if self.needs_step_admission(budget) {
-                        Some(
-                            self.admit_on(budget, "live frame step")
-                                .map_err(|e| Failure::Service(e.into()))?,
-                        )
-                    } else {
-                        None
-                    };
-                    let mut guard = InPlaceStepGuard::new(self);
-                    if let Some(backup_idx) = guard.capture_column(pos) {
-                        if let InPlaceOutcome::Stepped {
-                            outcome,
+                let pre_leases = if self.needs_step_admission(budget) {
+                    Some(
+                        self.admit_on(budget, "live frame step")
+                            .map_err(|e| Failure::Service(e.into()))?,
+                    )
+                } else {
+                    None
+                };
+                let mut guard = InPlaceStepGuard::new(self);
+                if let Some(backup_idx) = guard.capture_column(pos) {
+                    if let InPlaceOutcome::Stepped {
+                        outcome,
+                        prev_anchors,
+                        reused_state,
+                        reused_binding,
+                        owner_changed,
+                    } = guard
+                        .live
+                        .try_step_single_row_in_place_at(pos, budget)
+                        .map_err(Failure::Service)?
+                    {
+                        guard.record_stepped(
+                            backup_idx,
                             prev_anchors,
                             reused_state,
                             reused_binding,
-                            owner_changed,
-                        } = guard
+                        );
+                        let staged_leases = guard
                             .live
-                            .try_step_single_row_in_place_at(pos, budget)
-                            .map_err(Failure::Service)?
-                        {
-                            guard.record_stepped(
-                                backup_idx,
+                            .stage_in_place_step_leases(budget, pre_leases, owner_changed)
+                            .map_err(|e| Failure::Service(e.into()))?;
+                        let series = guard
+                            .live
+                            .present_series_at(pos, budget)
+                            .map_err(|e| Failure::Service(e.into()))?;
+                        let out = materialize(&series, budget).map_err(Failure::Materialize)?;
+                        guard.live.commit_staged_step_leases(staged_leases);
+                        guard.disarm();
+                        return Ok((out, outcome.changed));
+                    }
+                    // Guard drops armed on FallbackToTransaction, restoring any touched fields.
+                }
+                drop(guard);
+                drop(pre_leases);
+                ResolvedColumn::Column(self.frame.names()[pos].clone())
+            } else {
+                let resolved = self
+                    .resolve_name(request)
+                    .map_err(|error| Failure::Service(error.map_missing_input()))?;
+                if let ResolvedColumn::Column(name) = &resolved {
+                    if let Some(requested) = options {
+                        self.require_cached_options(name, requested)
+                            .map_err(Failure::Service)?;
+                    }
+                    let is_stale = self
+                        .computed
+                        .get(name.as_str())
+                        .is_some_and(|meta| meta.valid_rows < self.height());
+                    if !is_stale {
+                        let _leases = self
+                            .admit_on(budget, "live frame storage")
+                            .map_err(|e| Failure::Service(e.into()))?;
+                        let series = self
+                            .present_series(name.clone(), budget)
+                            .map_err(|e| Failure::Service(e.into()))?;
+                        let out = materialize(&series, budget).map_err(Failure::Materialize)?;
+                        return Ok((out, false));
+                    }
+                    if let Some(pos) = self.frame.column_pos(name) {
+                        let pre_leases = if self.needs_step_admission(budget) {
+                            Some(
+                                self.admit_on(budget, "live frame step")
+                                    .map_err(|e| Failure::Service(e.into()))?,
+                            )
+                        } else {
+                            None
+                        };
+                        let mut guard = InPlaceStepGuard::new(self);
+                        if let Some(backup_idx) = guard.capture_column(pos) {
+                            if let InPlaceOutcome::Stepped {
+                                outcome,
                                 prev_anchors,
                                 reused_state,
                                 reused_binding,
-                            );
-                            let staged_leases = guard
+                                owner_changed,
+                            } = guard
                                 .live
-                                .stage_in_place_step_leases(budget, pre_leases, owner_changed)
-                                .map_err(|e| Failure::Service(e.into()))?;
-                            let series = guard
-                                .live
-                                .present_series(name.clone(), budget)
-                                .map_err(|e| Failure::Service(e.into()))?;
-                            let out = materialize(&series, budget).map_err(Failure::Materialize)?;
-                            guard.live.commit_staged_step_leases(staged_leases);
-                            guard.disarm();
-                            return Ok((out, outcome.changed));
+                                .try_step_single_row_in_place_at(pos, budget)
+                                .map_err(Failure::Service)?
+                            {
+                                guard.record_stepped(
+                                    backup_idx,
+                                    prev_anchors,
+                                    reused_state,
+                                    reused_binding,
+                                );
+                                let staged_leases = guard
+                                    .live
+                                    .stage_in_place_step_leases(budget, pre_leases, owner_changed)
+                                    .map_err(|e| Failure::Service(e.into()))?;
+                                let series = guard
+                                    .live
+                                    .present_series_at(pos, budget)
+                                    .map_err(|e| Failure::Service(e.into()))?;
+                                let out =
+                                    materialize(&series, budget).map_err(Failure::Materialize)?;
+                                guard.live.commit_staged_step_leases(staged_leases);
+                                guard.disarm();
+                                return Ok((out, outcome.changed));
+                            }
+                            // Guard drops armed on FallbackToTransaction, restoring any touched fields.
                         }
-                        // Guard drops armed on FallbackToTransaction, restoring any touched fields.
+                        drop(guard);
+                        drop(pre_leases);
                     }
-                    drop(guard);
-                    drop(pre_leases);
                 }
-            }
+                resolved
+            };
+            let effective_options = options.unwrap_or_default();
 
             let mut tx = FrameTransaction::begin(self, budget).map_err(Failure::Service)?;
             let name = match resolved {
@@ -296,6 +368,20 @@ impl LiveFrame {
                 self.frame.index().slice_funded(phys.start, phys.end, budget)?,
             )?;
             Series::new(Some(name), col, index)
+        }
+    }
+
+    fn present_series_at(&self, pos: usize, budget: &MemoryBudget) -> Result<Series> {
+        let view = self.visible_view();
+        if view.is_full_physical_frame() {
+            Ok(self.frame.series_at(pos))
+        } else {
+            let phys = view.phys_range();
+            let col = self.frame.columns()[pos].slice_in_budget(phys.start, phys.end, budget)?;
+            let index = SharedIndex::try_new_funded(
+                self.frame.index().slice_funded(phys.start, phys.end, budget)?,
+            )?;
+            Series::new(Some(self.frame.names()[pos].clone()), col, index)
         }
     }
 

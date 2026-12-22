@@ -368,7 +368,7 @@ impl PyDataFrame {
         let mut budget = crate::try_tracked()?;
         let live = py.detach(|| self.inner.cumulate(target, spec, &mut budget))
             .map_err(service_pyerr)?;
-        Ok(Self::from_live(live))
+        Self::from_live_in(live, &budget)
     }
 
     /// Rename columns (pandas `rename(columns={old: new})`), returning a new
@@ -435,7 +435,8 @@ impl PyDataFrame {
 
 impl PyDataFrame {
     pub(crate) fn edit_frame(&self, edit: FrameEdit<'_>, budget: &mut MemoryBudget) -> PyResult<Self> {
-        self.inner.edit(edit, budget).map(Self::from_live).map_err(service_pyerr)
+        let live = self.inner.edit(edit, budget).map_err(service_pyerr)?;
+        Self::from_live_in(live, budget)
     }
 
     fn astype_in(&self, dtypes: &Bound<'_, PyDict>, budget: &mut MemoryBudget) -> PyResult<PyDataFrame> {

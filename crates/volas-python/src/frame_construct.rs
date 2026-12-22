@@ -498,7 +498,7 @@ struct BuildSpec<'a, 'py> {
         let forming = self.inner.forming_bar().map(|forming| forming.reseeded(&frame, budget))
             .transpose().map_err(crate::errors::time_pyerr)?;
         let live = Self::with_display(frame, forming, budget)?;
-        Ok(Some(Self::from_live(live)))
+        Ok(Some(Self::from_live_in(live, budget)?))
     }
 
     fn assemble_source(
@@ -603,7 +603,7 @@ struct BuildSpec<'a, 'py> {
                 .with_reduction_options(spec.reduction_options);
             df.attach_forming_bar(interval, agg, budget).map_err(service_pyerr)?;
         }
-        let result = Self::from_live(df).bounded(spec.bounds, budget)?;
+        let result = Self::from_live_in(df, budget)?.bounded(spec.bounds, budget)?;
         Ok(result)
     }
 }

@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 mod capture;
+mod capture_kernels;
 
 use super::directional::DirectionalStage;
 use super::ring::Rolling;
@@ -747,6 +748,16 @@ fn dense_dispersion_vec(
 ) -> Result<Vec<f64>> {
     let mut out = alloc_filled(res, data.len(), f64::NAN, "indicator column bytes")?;
     if period == 0 || period > data.len() || period <= ddof {
+        return Ok(out);
+    }
+    if period <= 256 {
+        volas_numeric::moments::rolling_dispersion_slice(
+            data,
+            period,
+            ddof,
+            kind,
+            out.as_mut_slice(),
+        );
         return Ok(out);
     }
     volas_numeric::fma_dispatch! {

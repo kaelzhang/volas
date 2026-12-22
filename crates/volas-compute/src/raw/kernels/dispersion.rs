@@ -2,7 +2,10 @@
 
 use volas_core::budget::MemoryReservation;
 use volas_core::Result as VolasResult;
-use volas_numeric::moments::{CertifiedMoments, Dispersion, SlidingDispersion};
+use volas_numeric::moments::{
+    rolling_dispersion_slice, rolling_mean_std_slice, CertifiedMoments, Dispersion,
+    SlidingDispersion,
+};
 
 volas_numeric::fma_dispatch! {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
@@ -151,7 +154,11 @@ pub(crate) fn rolling_dispersion_try_projected(
     if period == 0 || period > data.len() {
         return Ok(out);
     }
-    run_dispersion_try(data, period, out.as_mut_slice(), try_fast, project_exact);
+    if period <= 256 {
+        rolling_mean_std_slice(data, period, 0, out.as_mut_slice(), try_fast, project_exact);
+    } else {
+        run_dispersion_try(data, period, out.as_mut_slice(), try_fast, project_exact);
+    }
     Ok(out)
 }
 
@@ -165,7 +172,11 @@ pub(crate) fn rolling_population_deviation(
     if period == 0 || period > data.len() {
         return Ok(out);
     }
-    run_population_deviation(data, period, out.as_mut_slice());
+    if period <= 256 {
+        rolling_dispersion_slice(data, period, 0, Dispersion::StandardDeviation, out.as_mut_slice());
+    } else {
+        run_population_deviation(data, period, out.as_mut_slice());
+    }
     Ok(out)
 }
 

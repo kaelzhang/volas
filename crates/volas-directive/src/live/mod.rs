@@ -125,6 +125,36 @@ pub(super) struct LedgerLeases {
     bag: LeaseBag,
 }
 
+thread_local! {
+    static OWNER_SCRATCH: std::cell::RefCell<Vec<OwnerDescriptor>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with a cleared, thread-local reusable `Vec<OwnerDescriptor>` scratch
+/// buffer (falling back to a fresh `Vec` if re-entered). Eliminates repeated
+/// `Vec` allocations/reallocations on steady-state same-ledger appends and reads.
+pub(super) fn with_owner_scratch<R>(f: impl FnOnce(&mut Vec<OwnerDescriptor>) -> R) -> R {
+    struct ClearGuard<'a>(&'a mut Vec<OwnerDescriptor>);
+    impl Drop for ClearGuard<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+            if self.0.capacity() > 256 {
+                self.0.shrink_to(256);
+            }
+        }
+    }
+    OWNER_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            guard.clear();
+            let clear = ClearGuard(&mut guard);
+            f(clear.0)
+        } else {
+            let mut fallback = Vec::new();
+            f(&mut fallback)
+        }
+    })
+}
+
 fn sorted_surviving_ids(
     surviving: &[OwnerDescriptor],
 ) -> Result<Vec<volas_core::budget::OwnerId>> {
@@ -164,17 +194,28 @@ fn attach_surviving_from_bag(
 }
 
 impl LedgerLeases {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.bag.is_empty()
+    }
+
     pub(super) fn from_one(leases: LeaseBag) -> Self {
         Self { bag: leases }
     }
 
     pub(super) fn set(&mut self, ledger_id: usize, leases: LeaseBag) -> Result<()> {
+        if self.bag.is_empty() && leases.is_empty() {
+            return Ok(());
+        }
         self.bag.replace_for_ledger(ledger_id, leases)
     }
 
     /// Stage a replacement lease table with `ledger_id` updated without mutating
     /// `self`, so publication after an in-place `land()` is infallible.
     pub(super) fn prepared_set(&self, ledger_id: usize, leases: LeaseBag) -> Result<Self> {
+        if self.bag.is_empty() && leases.is_empty() {
+            return Ok(Self::default());
+        }
         let mut next = self.clone();
         next.set(ledger_id, leases)?;
         Ok(next)
@@ -189,6 +230,9 @@ impl LedgerLeases {
         leases: LeaseBag,
         surviving_owners: &[OwnerDescriptor],
     ) -> Result<Self> {
+        if self.bag.is_empty() && leases.is_empty() {
+            return Ok(Self::default());
+        }
         let mut next = Self::default();
         next.merge_surviving_from(self, Some(ledger_id), surviving_owners)?;
         next.set(ledger_id, leases)?;
@@ -236,6 +280,11 @@ pub(super) struct ColumnLeases {
 }
 
 impl ColumnLeases {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn prune_existing(&mut self) {
         let mut i = 0;
         while i < self.entries.len() {
@@ -249,6 +298,9 @@ impl ColumnLeases {
     }
 
     pub(super) fn set(&mut self, name: &str, mut leases: LeaseBag) {
+        if self.entries.is_empty() && leases.is_empty() {
+            return;
+        }
         self.prune_existing();
         let _ = leases.prune_dead();
         let keep = !leases.is_empty();
@@ -264,6 +316,9 @@ impl ColumnLeases {
     }
 
     pub(super) fn merge_from(&mut self, other: &Self) {
+        if self.entries.is_empty() && other.entries.is_empty() {
+            return;
+        }
         self.prune_existing();
         if self.entries.is_empty() {
             for (name, leases) in &other.entries {
@@ -450,11 +505,10 @@ impl LiveFrame {
         budget: &MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
         let ledger_id = budget.ledger_id();
-        let leases = {
-            let mut owners = Vec::new();
-            frame.collect_owners(&mut owners)?;
-            LeaseBag::admit_owners(owners, budget, "live frame storage")?
-        };
+        let leases = with_owner_scratch(|owners| {
+            frame.collect_owners(owners)?;
+            LeaseBag::admit_owners(owners.iter().copied(), budget, "live frame storage")
+        })?;
         let mut live = Self::new_untracked_in(frame, budget)?;
         live.serving_leases.set(ledger_id, leases)?;
         Ok(live)
@@ -635,9 +689,10 @@ impl LiveFrame {
 
     /// Acquire cross-ledger serving leases for all backing owners of this live frame.
     pub(super) fn admit_on(&self, budget: &MemoryBudget, role: &'static str) -> Result<LeaseBag> {
-        let mut owners = Vec::new();
-        self.collect_owners(&mut owners)?;
-        LeaseBag::admit_owners(owners, budget, role)
+        with_owner_scratch(|owners| {
+            self.collect_owners(owners)?;
+            LeaseBag::admit_owners(owners.iter().copied(), budget, role)
+        })
     }
 
     pub(super) fn clone_for_transaction(&self, budget: &MemoryBudget) -> Result<Self> {

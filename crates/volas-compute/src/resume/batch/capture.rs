@@ -21,8 +21,8 @@ use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::ScalePower;
 use volas_numeric::state_words::decode_unsigned;
 
-const CAPTURE_ROLE: &str = "indicator column bytes";
-const MARKS_ROLE: &str = "indicator capture marks";
+pub(super) const CAPTURE_ROLE: &str = "indicator column bytes";
+pub(super) const MARKS_ROLE: &str = "indicator capture marks";
 const ORDINARY_SEED_LIMIT: f64 = 1e100;
 
 impl CapturePlan<'_> {
@@ -150,7 +150,8 @@ impl IndicatorCodec {
             return Ok(None);
         }
 
-        // Tier 2: fused single-pass dense capture for recursive smoothers, MACD, and KAMA.
+        // Tier 2: fused single-pass dense capture for recursive smoothers, MACD, KAMA,
+        // GainLoss (RSI/CMO), Volatility (ATR/NATR), Directional, and Parabolic SAR.
         if let Some(codec) = self.kernel.dense_smoothing() {
             return self.capture_dense_smoothing(codec, request, origin, len, res);
         }
@@ -162,6 +163,18 @@ impl IndicatorCodec {
                 let (period, _) = stage.parameters();
                 return self.capture_dense_kama(period, request, origin, len, res);
             }
+        }
+        if let IndicatorKernel::GainLoss(codec) = self.kernel {
+            return self.capture_dense_gain_loss(codec, request, origin, len, res);
+        }
+        if let IndicatorKernel::Volatility(codec) = self.kernel {
+            return self.capture_dense_volatility(codec, request, origin, len, res);
+        }
+        if let IndicatorKernel::Directional { line, period } = self.kernel {
+            return self.capture_dense_directional(line, period, request, origin, len, res);
+        }
+        if let IndicatorKernel::Sar { acceleration, maximum } = self.kernel {
+            return self.capture_dense_sar(acceleration, maximum, request, origin, len, res);
         }
 
         // Tier 1: non-recursive finite-window batch capture with bounded tail replay.
@@ -827,7 +840,7 @@ impl EmaLeg {
     }
 }
 
-fn finish_dense_capture(
+pub(super) fn finish_dense_capture(
     run: Result<Option<IndicatorState>>, out: Vec<f64>, marks_out: HeldVec<(usize, IndicatorState)>,
     len: usize, lookback: usize, res: &mut MemoryReservation,
 ) -> Result<Option<IndicatorCapture>> {
@@ -847,7 +860,7 @@ fn seed_sum_ordinary(sum: f64) -> bool {
 }
 
 #[inline(always)]
-fn next_segment_end(marks: &[PhysicalRow], mark_idx: usize, origin: usize, len: usize) -> usize {
+pub(super) fn next_segment_end(marks: &[PhysicalRow], mark_idx: usize, origin: usize, len: usize) -> usize {
     marks.get(mark_idx).map_or(len, |m| (m.0 - origin).min(len))
 }
 

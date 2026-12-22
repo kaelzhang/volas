@@ -73,7 +73,7 @@ impl PyDataFrame {
         &self, view: &Fresh, sel: &RowSel, budget: &mut MemoryBudget,
     ) -> PyResult<PyDataFrame> {
         let result = view.physical().select_rows(sel.selection(), budget).map_err(service_pyerr)?;
-        Ok(Self::from_live(result))
+        Self::from_live_in(result, budget)
     }
 }
 

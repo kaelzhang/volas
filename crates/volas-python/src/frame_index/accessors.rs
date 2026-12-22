@@ -37,7 +37,7 @@ impl DataFrameILoc {
     ) -> PyResult<()> {
         let mut pf = self.parent.try_borrow_mut(py)?;
         let (rows, col) = split_row_col(key, "iloc")?;
-        let mut budget = crate::try_tracked()?;
+        let mut budget = pf.budget.clone();
         // Positions of the visible rows; the write path maps them onto the frame.
         let columns = match column_bool_mask(&col, pf.inner.frame().names(), true, &mut budget)? {
             Some(selected) => AssignmentColumns::Many(selected),
@@ -271,7 +271,7 @@ impl DataFrameLoc {
         let out: Result<(), crate::array_like::DeferredError<'_>> = (|| {
             let mut pf = pf;
             let (rows, col) = split_row_col(key, "loc")?;
-            let mut budget = crate::try_tracked()?;
+            let mut budget = pf.budget.clone();
             let columns = match column_bool_mask(&col, pf.inner.frame().names(), true, &mut budget)? {
                 Some(selected) => AssignmentColumns::Many(selected),
                 None => {
@@ -317,7 +317,7 @@ impl DataFrameIat {
         let i = norm_idx(row.0, pf.meta().height())?;
         let j = norm_idx(col.0, pf.inner.frame().width())?;
         let target = pf.inner.frame().columns()[j].dtype();
-        let mut budget = crate::try_tracked()?;
+        let mut budget = pf.budget.clone();
         let val = assignment_scalar(value, target, &mut budget)?;
         let rows = fund_positions(&[i], "cell-write positions", &mut budget)?;
         let (rows_vec, _rows_owner) = rows.into_parts();
@@ -362,7 +362,7 @@ impl DataFrameAt {
             let i = pf.meta().labels().locate(row.bind(py))?;
             let j = pf.live_column_position(&col)?;
             let target = pf.inner.frame().columns()[j].dtype();
-            let mut budget = crate::try_tracked()?;
+            let mut budget = pf.budget.clone();
             let val = assignment_scalar(value, target, &mut budget)?;
             let rows = fund_positions(&[i], "cell-write positions", &mut budget)?;
             let (rows_vec, _rows_owner) = rows.into_parts();
