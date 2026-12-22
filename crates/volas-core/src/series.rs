@@ -184,8 +184,8 @@ impl Series {
         )?;
         drop(preflight);
         let mut out_res = budget.try_reserve(0, "drop missing series")?;
-        let index = self.index.take_on_res_validated(&retained, index_str_payload, &mut out_res)?;
-        let data = self.data.gather_funded_with_str_payload(&retained, data_str_payload, &mut out_res)?;
+        let index = self.index.take_on_res_validated(&retained, index_str_payload, true, &mut out_res)?;
+        let data = self.data.gather_validated_funded(&retained, data_str_payload, &mut out_res)?;
         drop(retained);
         drop(res);
         drop(out_res);

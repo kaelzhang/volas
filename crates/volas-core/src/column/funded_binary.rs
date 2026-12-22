@@ -85,6 +85,243 @@ fn read_i32_operand(col: &Column, i: usize) -> i32 {
     }
 }
 
+#[inline(always)]
+fn fill_slice_pair<T: Copy + Default>(
+    out: &mut Vec<T>,
+    a: &[T],
+    b: &[T],
+    cell: Option<CellSide>,
+    rows: usize,
+    valid: Option<&Validity>,
+    op: impl Fn(T, T) -> T,
+) {
+    if rows == 0 {
+        return;
+    }
+    let dst = &mut out.spare_capacity_mut()[..rows];
+    match (valid, cell) {
+        (None, None) => {
+            for ((slot, &x), &y) in dst.iter_mut().zip(&a[..rows]).zip(&b[..rows]) {
+                slot.write(op(x, y));
+            }
+        }
+        (None, Some(CellSide::Left)) => {
+            let x = a[0];
+            for (slot, &y) in dst.iter_mut().zip(&b[..rows]) {
+                slot.write(op(x, y));
+            }
+        }
+        (None, Some(CellSide::Right)) => {
+            let y = b[0];
+            for (slot, &x) in dst.iter_mut().zip(&a[..rows]) {
+                slot.write(op(x, y));
+            }
+        }
+        (Some(v), None) => {
+            for (i, ((slot, &x), &y)) in
+                dst.iter_mut().zip(&a[..rows]).zip(&b[..rows]).enumerate()
+            {
+                slot.write(if v.is_valid_in_bounds(i) { op(x, y) } else { T::default() });
+            }
+        }
+        (Some(v), Some(CellSide::Left)) => {
+            let x = a[0];
+            for (i, (slot, &y)) in dst.iter_mut().zip(&b[..rows]).enumerate() {
+                slot.write(if v.is_valid_in_bounds(i) { op(x, y) } else { T::default() });
+            }
+        }
+        (Some(v), Some(CellSide::Right)) => {
+            let y = b[0];
+            for (i, (slot, &x)) in dst.iter_mut().zip(&a[..rows]).enumerate() {
+                slot.write(if v.is_valid_in_bounds(i) { op(x, y) } else { T::default() });
+            }
+        }
+    }
+    // SAFETY: every element in `dst[..rows]` was initialized above.
+    unsafe { out.set_len(rows) };
+}
+
+#[inline(always)]
+fn fill_dense_cmp<T: Copy + PartialOrd>(
+    out: &mut Vec<bool>,
+    a: &[T],
+    b: &[T],
+    cell: Option<CellSide>,
+    rows: usize,
+    op: CmpOp,
+) {
+    if rows == 0 {
+        return;
+    }
+    macro_rules! run_cmp {
+        ($pred:expr) => {{
+            let pred = $pred;
+            let dst = &mut out.spare_capacity_mut()[..rows];
+            match cell {
+                None => {
+                    for ((slot, &x), &y) in dst.iter_mut().zip(&a[..rows]).zip(&b[..rows]) {
+                        slot.write(pred(x, y));
+                    }
+                }
+                Some(CellSide::Left) => {
+                    let x = a[0];
+                    for (slot, &y) in dst.iter_mut().zip(&b[..rows]) {
+                        slot.write(pred(x, y));
+                    }
+                }
+                Some(CellSide::Right) => {
+                    let y = b[0];
+                    for (slot, &x) in dst.iter_mut().zip(&a[..rows]) {
+                        slot.write(pred(x, y));
+                    }
+                }
+            }
+        }};
+    }
+    match op {
+        CmpOp::Eq => run_cmp!(|x: T, y: T| x == y),
+        CmpOp::Ne => run_cmp!(|x: T, y: T| x != y),
+        CmpOp::Lt => run_cmp!(|x: T, y: T| x < y),
+        CmpOp::Le => run_cmp!(|x: T, y: T| x <= y),
+        CmpOp::Gt => run_cmp!(|x: T, y: T| x > y),
+        CmpOp::Ge => run_cmp!(|x: T, y: T| x >= y),
+    }
+    // SAFETY: every element in `dst[..rows]` was initialized above.
+    unsafe { out.set_len(rows) };
+}
+
+fn checked_int_slice_binary_funded<T: Numeric>(
+    a: &[T],
+    b: &[T],
+    cell: Option<CellSide>,
+    rows: usize,
+    op: BinOp,
+    valid: &Validity,
+    res: &mut MemoryReservation,
+) -> Result<Vec<T>> {
+    let mut out = try_alloc_exact_vec::<T>(rows, res, "column values")?;
+    if rows == 0 {
+        return Ok(out);
+    }
+    let dense = !valid.has_nulls();
+    macro_rules! run_checked {
+        ($checked:path, $name:literal) => {{
+            let ok = {
+                let dst = &mut out.spare_capacity_mut()[..rows];
+                if dense {
+                    match cell {
+                        None => dst.iter_mut().zip(&a[..rows]).zip(&b[..rows]).try_for_each(
+                            |((slot, &x), &y)| match $checked(x, y) {
+                                Some(v) => {
+                                    slot.write(v);
+                                    Ok(())
+                                }
+                                None => Err(()),
+                            },
+                        ),
+                        Some(CellSide::Left) => {
+                            let x = a[0];
+                            dst.iter_mut().zip(&b[..rows]).try_for_each(|(slot, &y)| {
+                                match $checked(x, y) {
+                                    Some(v) => {
+                                        slot.write(v);
+                                        Ok(())
+                                    }
+                                    None => Err(()),
+                                }
+                            })
+                        }
+                        Some(CellSide::Right) => {
+                            let y = b[0];
+                            dst.iter_mut().zip(&a[..rows]).try_for_each(|(slot, &x)| {
+                                match $checked(x, y) {
+                                    Some(v) => {
+                                        slot.write(v);
+                                        Ok(())
+                                    }
+                                    None => Err(()),
+                                }
+                            })
+                        }
+                    }
+                } else {
+                    match cell {
+                        None => dst
+                            .iter_mut()
+                            .zip(&a[..rows])
+                            .zip(&b[..rows])
+                            .enumerate()
+                            .try_for_each(|(i, ((slot, &x), &y))| {
+                                if valid.is_valid_in_bounds(i) {
+                                    match $checked(x, y) {
+                                        Some(v) => {
+                                            slot.write(v);
+                                            Ok(())
+                                        }
+                                        None => Err(()),
+                                    }
+                                } else {
+                                    slot.write(T::ZERO);
+                                    Ok(())
+                                }
+                            }),
+                        Some(CellSide::Left) => {
+                            let x = a[0];
+                            dst.iter_mut().zip(&b[..rows]).enumerate().try_for_each(
+                                |(i, (slot, &y))| {
+                                    if valid.is_valid_in_bounds(i) {
+                                        match $checked(x, y) {
+                                            Some(v) => {
+                                                slot.write(v);
+                                                Ok(())
+                                            }
+                                            None => Err(()),
+                                        }
+                                    } else {
+                                        slot.write(T::ZERO);
+                                        Ok(())
+                                    }
+                                },
+                            )
+                        }
+                        Some(CellSide::Right) => {
+                            let y = b[0];
+                            dst.iter_mut().zip(&a[..rows]).enumerate().try_for_each(
+                                |(i, (slot, &x))| {
+                                    if valid.is_valid_in_bounds(i) {
+                                        match $checked(x, y) {
+                                            Some(v) => {
+                                                slot.write(v);
+                                                Ok(())
+                                            }
+                                            None => Err(()),
+                                        }
+                                    } else {
+                                        slot.write(T::ZERO);
+                                        Ok(())
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            };
+            if ok.is_err() {
+                drop_and_shrink_vec(out, res);
+                return Err(overflow(T::DTYPE, $name));
+            }
+        }};
+    }
+    match op {
+        BinOp::Add => run_checked!(T::checked_add, "`+`"),
+        BinOp::Sub => run_checked!(T::checked_sub, "`-`"),
+        BinOp::Mul => run_checked!(T::checked_mul, "`*`"),
+    }
+    // SAFETY: every element in `out.spare_capacity_mut()[..rows]` was initialized above.
+    unsafe { out.set_len(rows) };
+    Ok(out)
+}
+
 fn checked_int_binary_funded<T: Numeric>(
     rows: usize,
     op: BinOp,
@@ -230,6 +467,21 @@ impl Column {
                     validity: valid,
                 })
             }
+            (ArithOp::Bin(bin), DType::I64, ColumnValues::I64(a), ColumnValues::I64(b)) => {
+                let out = checked_int_slice_binary_funded::<i64>(
+                    a.as_slice(),
+                    b.as_slice(),
+                    pair.cell,
+                    rows,
+                    bin,
+                    &valid,
+                    &mut res,
+                )?;
+                Ok(Column {
+                    data: ColumnValues::I64(finish_vec_buffer(out, &mut res, "column values")?),
+                    validity: valid,
+                })
+            }
             (ArithOp::Bin(bin), DType::I64, _, _) => {
                 let out = with_pair_rows!(pair, |li, ri| {
                     checked_int_binary_funded::<i64>(rows, bin, &valid, &mut res, |i| {
@@ -238,6 +490,21 @@ impl Column {
                 })?;
                 Ok(Column {
                     data: ColumnValues::I64(finish_vec_buffer(out, &mut res, "column values")?),
+                    validity: valid,
+                })
+            }
+            (ArithOp::Bin(bin), DType::I32, ColumnValues::I32(a), ColumnValues::I32(b)) => {
+                let out = checked_int_slice_binary_funded::<i32>(
+                    a.as_slice(),
+                    b.as_slice(),
+                    pair.cell,
+                    rows,
+                    bin,
+                    &valid,
+                    &mut res,
+                )?;
+                Ok(Column {
+                    data: ColumnValues::I32(finish_vec_buffer(out, &mut res, "column values")?),
                     validity: valid,
                 })
             }
@@ -308,28 +575,67 @@ impl Column {
             }
             (ArithOp::Bin(bin), DType::F32, ColumnValues::F32(a), ColumnValues::F32(b)) => {
                 let mut out = try_alloc_exact_vec::<f32>(rows, &mut res, "column values")?;
-                with_float_binop!(bin, apply => with_pair_rows!(pair, |li, ri| {
-                    for i in 0..rows {
-                        out.push(if !masked || valid.is_valid_in_bounds(i) {
-                            apply(a[li(i)], b[ri(i)])
-                        } else {
-                            0.0
-                        });
-                    }
-                }));
+                let v = masked.then_some(&valid);
+                with_float_binop!(bin, apply => {
+                    fill_slice_pair(&mut out, a.as_slice(), b.as_slice(), pair.cell, rows, v, apply);
+                });
                 Column::from_f32_buffer(finish_vec_buffer(out, &mut res, "column values")?, valid)
             }
             (ArithOp::Div, DType::F64, ColumnValues::F32(a), ColumnValues::F32(b)) => {
                 let mut out = try_alloc_exact_vec::<f64>(rows, &mut res, "column values")?;
-                with_pair_rows!(pair, |li, ri| {
-                    for i in 0..rows {
-                        out.push(if !masked || valid.is_valid_in_bounds(i) {
-                            f64::from(a[li(i)]) / f64::from(b[ri(i)])
-                        } else {
-                            0.0
-                        });
+                if rows > 0 {
+                    let (a, b) = (a.as_slice(), b.as_slice());
+                    let dst = &mut out.spare_capacity_mut()[..rows];
+                    match (masked, pair.cell) {
+                        (false, None) => {
+                            for ((slot, &x), &y) in dst.iter_mut().zip(&a[..rows]).zip(&b[..rows]) {
+                                slot.write(f64::from(x) / f64::from(y));
+                            }
+                        }
+                        (false, Some(CellSide::Left)) => {
+                            let x = f64::from(a[0]);
+                            for (slot, &y) in dst.iter_mut().zip(&b[..rows]) {
+                                slot.write(x / f64::from(y));
+                            }
+                        }
+                        (false, Some(CellSide::Right)) => {
+                            let y = f64::from(b[0]);
+                            for (slot, &x) in dst.iter_mut().zip(&a[..rows]) {
+                                slot.write(f64::from(x) / y);
+                            }
+                        }
+                        (true, _) => {
+                            with_pair_rows!(pair, |li, ri| {
+                                for (i, slot) in dst.iter_mut().enumerate() {
+                                    slot.write(if valid.is_valid_in_bounds(i) {
+                                        f64::from(a[li(i)]) / f64::from(b[ri(i)])
+                                    } else {
+                                        0.0
+                                    });
+                                }
+                            });
+                        }
                     }
-                });
+                    // SAFETY: every element in `dst[..rows]` was initialized above.
+                    unsafe { out.set_len(rows) };
+                }
+                Column::from_f64_buffer(finish_vec_buffer(out, &mut res, "column values")?, valid)
+            }
+            (op, DType::F64, ColumnValues::F64(a), ColumnValues::F64(b)) => {
+                let mut out = try_alloc_exact_vec::<f64>(rows, &mut res, "column values")?;
+                let (a, b) = (a.as_slice(), b.as_slice());
+                let v = masked.then_some(&valid);
+                match op {
+                    ArithOp::Bin(bin) => with_float_binop!(bin, apply => {
+                        fill_slice_pair(&mut out, a, b, pair.cell, rows, v, apply);
+                    }),
+                    ArithOp::Div => {
+                        fill_slice_pair(&mut out, a, b, pair.cell, rows, v, std::ops::Div::div);
+                    }
+                    ArithOp::FloorDiv => {
+                        fill_slice_pair(&mut out, a, b, pair.cell, rows, v, float_floordiv);
+                    }
+                }
                 Column::from_f64_buffer(finish_vec_buffer(out, &mut res, "column values")?, valid)
             }
             (_, DType::F64, _, _) => {
@@ -412,28 +718,24 @@ impl Column {
                 validity,
             });
         }
-        match (&pair.left.data, &pair.right.data, pair.cell) {
-            (ColumnValues::F64(a), ColumnValues::F64(b), None) => {
-                for (&x, &y) in a.iter().zip(b.iter()) {
-                    out.push(op.matches_optional(x.partial_cmp(&y)));
-                }
+        match (&pair.left.data, &pair.right.data) {
+            (ColumnValues::F64(a), ColumnValues::F64(b)) => {
+                fill_dense_cmp(&mut out, a.as_slice(), b.as_slice(), pair.cell, pair.rows, op);
             }
-            (ColumnValues::F32(a), ColumnValues::F32(b), None) => {
-                for (&x, &y) in a.iter().zip(b.iter()) {
-                    out.push(op.matches_optional(x.partial_cmp(&y)));
-                }
+            (ColumnValues::F32(a), ColumnValues::F32(b)) => {
+                fill_dense_cmp(&mut out, a.as_slice(), b.as_slice(), pair.cell, pair.rows, op);
             }
-            (ColumnValues::F64(a), ColumnValues::F64(b), Some(CellSide::Right)) => {
-                let y = b[0];
-                for &x in a.iter() {
-                    out.push(op.matches_optional(x.partial_cmp(&y)));
-                }
+            (ColumnValues::I64(a), ColumnValues::I64(b)) => {
+                fill_dense_cmp(&mut out, a.as_slice(), b.as_slice(), pair.cell, pair.rows, op);
             }
-            (ColumnValues::F32(a), ColumnValues::F32(b), Some(CellSide::Right)) => {
-                let y = b[0];
-                for &x in a.iter() {
-                    out.push(op.matches_optional(x.partial_cmp(&y)));
-                }
+            (ColumnValues::I32(a), ColumnValues::I32(b)) => {
+                fill_dense_cmp(&mut out, a.as_slice(), b.as_slice(), pair.cell, pair.rows, op);
+            }
+            (ColumnValues::Datetime(a), ColumnValues::Datetime(b)) => {
+                fill_dense_cmp(&mut out, a.as_slice(), b.as_slice(), pair.cell, pair.rows, op);
+            }
+            (ColumnValues::Bool(a), ColumnValues::Bool(b)) => {
+                fill_dense_cmp(&mut out, a.as_slice(), b.as_slice(), pair.cell, pair.rows, op);
             }
             _ => pair.for_each_order(|o| out.push(op.matches_optional(o))),
         }

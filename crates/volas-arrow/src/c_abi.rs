@@ -86,7 +86,7 @@ pub(crate) struct Imported {
 
 enum ImportedKind {
     /// Validated, with every buffer where Rust borrows it.
-    Readable(ArrayRef),
+    Readable { array: ArrayRef, offsets_validated: bool },
     /// Valid Arrow whose layout puts a buffer where Rust cannot borrow it (a string
     /// view or a decimal on Arrow's 8-byte alignment, not Rust's 16): read through
     /// checked byte views until the admitted import copies its live slices, then
@@ -97,7 +97,7 @@ enum ImportedKind {
 impl Imported {
     pub(crate) fn from_readable(src: ArrayRef) -> Self {
         Self {
-            inner: ImportedKind::Readable(src),
+            inner: ImportedKind::Readable { array: src, offsets_validated: false },
             _hold: MemoryHold::empty(),
         }
     }
@@ -111,49 +111,53 @@ impl Imported {
 
     pub(crate) fn len(&self) -> usize {
         match &self.inner {
-            ImportedKind::Readable(src) => src.len(),
+            ImportedKind::Readable { array, .. } => array.len(),
             ImportedKind::Unaligned { data } => data.len(),
         }
     }
 
     pub(crate) fn null_count(&self) -> usize {
         match &self.inner {
-            ImportedKind::Readable(src) => src.null_count(),
+            ImportedKind::Readable { array, .. } => array.null_count(),
             ImportedKind::Unaligned { data } => data.null_count(),
         }
     }
 
     pub(crate) fn data_type(&self) -> &DataType {
         match &self.inner {
-            ImportedKind::Readable(src) => src.data_type(),
+            ImportedKind::Readable { array, .. } => array.data_type(),
             ImportedKind::Unaligned { data } => data.data_type(),
         }
     }
 
     pub(crate) fn array(&self) -> Option<&ArrayRef> {
         match &self.inner {
-            ImportedKind::Readable(src) => Some(src),
+            ImportedKind::Readable { array, .. } => Some(array),
             ImportedKind::Unaligned { .. } => None,
         }
     }
 
+    pub(crate) fn offsets_validated(&self) -> bool {
+        matches!(self.inner, ImportedKind::Readable { offsets_validated: true, .. })
+    }
+
     pub(crate) fn unaligned_data(&self) -> Option<&ArrayData> {
         match &self.inner {
-            ImportedKind::Readable(_) => None,
+            ImportedKind::Readable { .. } => None,
             ImportedKind::Unaligned { data } => Some(data),
         }
     }
 
     pub(crate) fn alignment_bytes(&self) -> Result<u128> {
         match &self.inner {
-            ImportedKind::Readable(_) => Ok(0),
+            ImportedKind::Readable { .. } => Ok(0),
             ImportedKind::Unaligned { data } => Ok(align::unborrowable(data)?.unwrap_or(0)),
         }
     }
 
     pub(crate) fn data(&self) -> Cow<'_, ArrayData> {
         match &self.inner {
-            ImportedKind::Readable(src) => Cow::Owned(src.to_data()),
+            ImportedKind::Readable { array, .. } => Cow::Owned(array.to_data()),
             ImportedKind::Unaligned { data } => Cow::Borrowed(data),
         }
     }
@@ -161,8 +165,8 @@ impl Imported {
     /// Read in place, or realign the checked window on `res` before validating it.
     pub(crate) fn readable(&self, res: &mut MemoryReservation) -> Result<ReadableArray> {
         match &self.inner {
-            ImportedKind::Readable(src) => Ok(ReadableArray {
-                array: src.clone(),
+            ImportedKind::Readable { array, .. } => Ok(ReadableArray {
+                array: array.clone(),
                 _keepalives: Vec::new(),
                 _hold: MemoryHold::empty(),
             }),
@@ -718,7 +722,7 @@ pub(crate) fn validate_imported(data: ArrayData, res: &mut MemoryReservation) ->
             return Err(err);
         }
     };
-    Ok(Imported { inner: ImportedKind::Readable(make_array(validated)), _hold: hold })
+    Ok(Imported { inner: ImportedKind::Readable { array: make_array(validated), offsets_validated: true }, _hold: hold })
 }
 
 /// Check imported `ArrayData` in full once every buffer is borrowable in place,
@@ -753,17 +757,36 @@ fn validate_array_data_into(
         DataType::Utf8 => {
             let window =
                 &data.buffers()[0].typed_data::<i32>()[data.offset()..=data.offset() + data.len()];
-            scan_string_offsets(window, data.buffers()[1].len(), |_| false)?;
+            validate_string_offsets(window, data.buffers()[1].len())?;
         }
         DataType::LargeUtf8 => {
             let window =
                 &data.buffers()[0].typed_data::<i64>()[data.offset()..=data.offset() + data.len()];
-            scan_string_offsets(window, data.buffers()[1].len(), |_| false)?;
+            validate_string_offsets(window, data.buffers()[1].len())?;
         }
         DataType::Utf8View => string_views_valid(&data)?,
         _ => data.validate_values().map_err(arrow_error)?,
     }
     Ok(data)
+}
+
+/// Branchless SIMD-friendly monotonicity and bounds validator for Arrow string offsets.
+/// Falls back to [`scan_string_offsets`] on error to report the exact offending index.
+pub(crate) fn validate_string_offsets<O: OffsetSizeTrait>(offsets: &[O], limit: usize) -> Result<()> {
+    let Some((&first, rest)) = offsets.split_first() else {
+        return Ok(());
+    };
+    let last = *rest.last().unwrap_or(&first);
+    if first.to_usize().is_some_and(|v| v <= limit) && last.to_usize().is_some_and(|v| v <= limit) {
+        let mut out_of_order = 0u8;
+        for (&prev, &cur) in offsets[..rest.len()].iter().zip(rest) {
+            out_of_order |= u8::from(prev > cur);
+        }
+        if out_of_order == 0 {
+            return Ok(());
+        }
+    }
+    scan_string_offsets(offsets, limit, |_| false).map(|_| ())
 }
 
 /// Single-pass validator and byte-length counter for Arrow string offsets.

@@ -39,6 +39,87 @@ impl Column {
         check_operation(reduction)?;
         let dtype = result_dtype(self.dtype(), reduction);
         let policy = options.nan_policy;
+        if let ColumnValues::F64(buf) = &self.data {
+            if !self.has_missing() {
+                let slice = buf.as_slice();
+                let fact = buf.input_fact();
+                let (has_nan, has_inf) = if fact != crate::missing::InputFact::NonFinite {
+                    (false, false)
+                } else {
+                    let nan = buf.has_nan();
+                    (nan, !nan)
+                };
+                if !(has_nan && policy == crate::missing::NanPolicy::Omit) {
+                    let participation = Participation {
+                        count: slice.len(),
+                        na: false,
+                        nan: has_nan,
+                        infinity: has_inf,
+                    };
+                    if let Some(result) = participation.special(DType::F64, reduction, options)? {
+                        return Ok(result);
+                    }
+                    if participation.undefined_moment(reduction) {
+                        return Ok(Scalar::F64(f64::NAN));
+                    }
+                    return match reduction {
+                        Reduction::Sum => {
+                            let _acc = budget.try_reserve(
+                                sum_workspace(DType::F64, reduction),
+                                "exact reduction accumulator",
+                            )?;
+                            let mut sum = SliceSum::default();
+                            for &x in slice {
+                                sum.add(x);
+                            }
+                            Ok(Scalar::F64(sum.total()))
+                        }
+                        Reduction::Prod => {
+                            let mut product = ScaledProduct::default();
+                            for &x in slice {
+                                product.multiply(x);
+                            }
+                            Ok(Scalar::F64(product.total()))
+                        }
+                        Reduction::Min => {
+                            let mut best = slice[0];
+                            for &x in &slice[1..] {
+                                if x < best {
+                                    best = x;
+                                }
+                            }
+                            Ok(Scalar::F64(best))
+                        }
+                        Reduction::Max => {
+                            let mut best = slice[0];
+                            for &x in &slice[1..] {
+                                if x > best {
+                                    best = x;
+                                }
+                            }
+                            Ok(Scalar::F64(best))
+                        }
+                        Reduction::Median | Reduction::Quantile { .. } => {
+                            let mut res = budget.try_reserve(0, "reduction values")?;
+                            let mut values = try_alloc_exact_vec::<f64>(
+                                slice.len(),
+                                &mut res,
+                                "reduction values",
+                            )?;
+                            values.extend_from_slice(slice);
+                            let stat = eval_order_stat_in_place(reduction, &mut values);
+                            drop_and_shrink_vec(values, &mut res);
+                            Ok(Scalar::F64(stat))
+                        }
+                        _ => {
+                            let stat = eval_moment_funded(reduction, slice, budget)?
+                                .expect("moment reduction");
+                            Ok(Scalar::F64(stat))
+                        }
+                    };
+                }
+            }
+        }
         let mut participation = Participation::default();
         for row in 0..self.len() {
             participation.add(classify_row(self, None, row, policy));

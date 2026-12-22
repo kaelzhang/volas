@@ -122,6 +122,22 @@ fn clone_index_name_funded(
     }
 }
 
+fn take_i64_buffer(
+    len: usize,
+    res: &mut MemoryReservation,
+    fill: impl FnOnce(&mut [std::mem::MaybeUninit<i64>]),
+) -> Result<Buffer<i64>> {
+    let mut out = try_alloc_exact_vec::<i64>(len, res, "index labels")?;
+    if len > 0 {
+        fill(&mut out.spare_capacity_mut()[..len]);
+        // SAFETY: `fill` initializes every element in `..len`.
+        unsafe { out.set_len(len) };
+    }
+    let bytes = (out.capacity() as u128).saturating_mul(8);
+    let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, "index labels")?;
+    Buffer::try_from_vec_with_reservation(out, carved)
+}
+
 impl Index {
     /// Validate `kind` and construct an [`Index`] against an AR7 `budget`.
     /// Any existing backing storage in `kind` is admitted onto `budget`.
@@ -403,54 +419,58 @@ impl Index {
 
     /// Validate that `positions` are in bounds, unique, and (for `DatetimeIndex`)
     /// strictly increasing, charging any fallback uniqueness set against `budget`.
+    /// Returns whether `positions` is strictly increasing (vacuously `true` for `len <= 1`).
     pub(crate) fn validate_take_funded(
         &self,
         positions: &[usize],
         budget: &MemoryBudget,
-    ) -> Result<()> {
-        crate::bounds::check_positions(
-            positions.iter().copied(),
-            self.len(),
-            "index selection position",
-        )?;
+    ) -> Result<bool> {
+        let len = self.len();
+        let mut strictly_inc = true;
+        if let Some((&first, rest)) = positions.split_first() {
+            crate::bounds::check_pos(first, len, "index selection position")?;
+            let mut prev = first;
+            for &p in rest {
+                crate::bounds::check_pos(p, len, "index selection position")?;
+                strictly_inc &= prev < p;
+                prev = p;
+            }
+        }
         let kind_name = match &self.kind {
             IndexKind::Datetime(..) => "datetime",
             IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) => "int64",
             IndexKind::Str(_) => "str",
         };
-        if positions.len() > self.len() {
+        if positions.len() > len {
             return Err(duplicate_label_error(kind_name));
         }
-        if positions.len() > 1 {
-            let strictly_inc = positions.windows(2).all(|w| w[0] < w[1]);
-            if !strictly_inc {
-                let strictly_dec = positions.windows(2).all(|w| w[0] > w[1]);
-                if !strictly_dec {
-                    let mut seen = ReservationHashSet::<usize>::try_with_capacity(
-                        0,
-                        budget,
-                        "index selection uniqueness",
-                    )?;
-                    for &p in positions {
-                        if !seen.try_insert(p)? {
-                            return Err(duplicate_label_error(kind_name));
-                        }
+        if !strictly_inc {
+            let strictly_dec = positions.windows(2).all(|w| w[0] > w[1]);
+            if !strictly_dec {
+                let mut seen = ReservationHashSet::<usize>::try_with_capacity(
+                    0,
+                    budget,
+                    "index selection uniqueness",
+                )?;
+                for &p in positions {
+                    if !seen.try_insert(p)? {
+                        return Err(duplicate_label_error(kind_name));
                     }
                 }
-                if matches!(self.kind, IndexKind::Datetime(..)) {
-                    return Err(datetime_order_error());
-                }
+            }
+            if matches!(self.kind, IndexKind::Datetime(..)) {
+                return Err(datetime_order_error());
             }
         }
-        Ok(())
+        Ok(strictly_inc)
     }
 
     /// Gather `positions` from this index onto `budget`.
     #[doc(hidden)]
     pub fn take_funded(&self, positions: &[usize], budget: &MemoryBudget) -> Result<Self> {
-        self.validate_take_funded(positions, budget)?;
+        let strictly_increasing = self.validate_take_funded(positions, budget)?;
         let mut res = budget.try_reserve(0, "index take")?;
-        self.take_on_res_validated(positions, None, &mut res)
+        self.take_on_res_validated(positions, None, strictly_increasing, &mut res)
     }
 
     /// Gather already-validated unique `positions` onto an existing `res`
@@ -460,15 +480,28 @@ impl Index {
         &self,
         positions: &[usize],
         precomputed_str_payload: Option<usize>,
+        strictly_increasing: bool,
         res: &mut MemoryReservation,
     ) -> Result<Self> {
         let (name, kind) = self.take_parts_on_res(positions, precomputed_str_payload, res)?;
-        let order = match &kind {
-            IndexKind::Datetime(labels, _) => LabelOrder::ascending(labels.len()),
-            IndexKind::Int64(labels) => order_of_unique_labels(labels.as_slice()),
-            IndexKind::Str(labels) => order_of_unique_labels(&labels.cells()),
-            IndexKind::IntRange(labels) => labels.order(),
-            IndexKind::Range { len, .. } => LabelOrder::ascending(*len),
+        let len = positions.len();
+        let order = if len <= 1 {
+            LabelOrder::EMPTY
+        } else if strictly_increasing && self.order.increasing {
+            LabelOrder::ascending(len)
+        } else if strictly_increasing && self.order.decreasing {
+            LabelOrder {
+                increasing: false,
+                decreasing: true,
+            }
+        } else {
+            match &kind {
+                IndexKind::Datetime(labels, _) => LabelOrder::ascending(labels.len()),
+                IndexKind::Int64(labels) => order_of_unique_labels(labels.as_slice()),
+                IndexKind::Str(labels) => order_of_unique_labels(&labels.cells()),
+                IndexKind::IntRange(labels) => labels.order(),
+                IndexKind::Range { len, .. } => LabelOrder::ascending(*len),
+            }
         };
         let mut out = Self {
             name,
@@ -488,46 +521,44 @@ impl Index {
         precomputed_str_payload: Option<usize>,
         res: &mut MemoryReservation,
     ) -> Result<(Option<IndexName>, IndexKind)> {
+        debug_assert!(positions.iter().all(|&p| p < self.len()));
         let len = positions.len();
         let name = clone_index_name_funded(self.name.as_ref(), res)?;
         let kind = match &self.kind {
             IndexKind::Range { start, .. } => {
-                let mut out = try_alloc_exact_vec::<i64>(len, res, "index labels")?;
-                for &p in positions {
-                    out.push(*start + p as i64);
-                }
-                let bytes = (out.capacity() as u128).saturating_mul(8);
-                let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, "index labels")?;
-                IndexKind::Int64(Buffer::try_from_vec_with_reservation(out, carved)?)
+                let start = *start;
+                IndexKind::Int64(take_i64_buffer(len, res, |dst| {
+                    for (slot, &p) in dst.iter_mut().zip(positions) {
+                        slot.write(start + p as i64);
+                    }
+                })?)
             }
             IndexKind::IntRange(labels) => {
-                let mut out = try_alloc_exact_vec::<i64>(len, res, "index labels")?;
-                for &p in positions {
-                    out.push(labels.at(p));
-                }
-                let bytes = (out.capacity() as u128).saturating_mul(8);
-                let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, "index labels")?;
-                IndexKind::Int64(Buffer::try_from_vec_with_reservation(out, carved)?)
+                let labels = *labels;
+                IndexKind::Int64(take_i64_buffer(len, res, |dst| {
+                    for (slot, &p) in dst.iter_mut().zip(positions) {
+                        slot.write(labels.at(p));
+                    }
+                })?)
             }
             IndexKind::Int64(values) => {
                 let src = values.as_slice();
-                let mut out = try_alloc_exact_vec::<i64>(len, res, "index labels")?;
-                for &p in positions {
-                    out.push(src[p]);
-                }
-                let bytes = (out.capacity() as u128).saturating_mul(8);
-                let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, "index labels")?;
-                IndexKind::Int64(Buffer::try_from_vec_with_reservation(out, carved)?)
+                IndexKind::Int64(take_i64_buffer(len, res, |dst| {
+                    for (slot, &p) in dst.iter_mut().zip(positions) {
+                        // SAFETY: caller validated every `p < self.len() == src.len()`.
+                        slot.write(unsafe { *src.get_unchecked(p) });
+                    }
+                })?)
             }
             IndexKind::Datetime(values, tz) => {
                 let src = values.as_slice();
-                let mut out = try_alloc_exact_vec::<i64>(len, res, "index labels")?;
-                for &p in positions {
-                    out.push(src[p]);
-                }
-                let bytes = (out.capacity() as u128).saturating_mul(8);
-                let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, "index labels")?;
-                IndexKind::Datetime(Buffer::try_from_vec_with_reservation(out, carved)?, tz.clone())
+                let buf = take_i64_buffer(len, res, |dst| {
+                    for (slot, &p) in dst.iter_mut().zip(positions) {
+                        // SAFETY: caller validated every `p < self.len() == src.len()`.
+                        slot.write(unsafe { *src.get_unchecked(p) });
+                    }
+                })?;
+                IndexKind::Datetime(buf, tz.clone())
             }
             IndexKind::Str(values) => {
                 let total_bytes = match precomputed_str_payload {

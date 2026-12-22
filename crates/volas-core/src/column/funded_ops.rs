@@ -610,16 +610,58 @@ impl Column {
 
     #[doc(hidden)]
     pub fn true_positions_funded(&self, res: &mut MemoryReservation) -> Result<Vec<usize>> {
-        if self.dtype() != DType::Bool {
+        let ColumnValues::Bool(bits) = &self.data else {
             return Err(VolasError::DType("filter requires a Boolean column".into()));
-        }
-        let count = (0..self.len()).filter(|&row| self.truth_at(row) == Some(true)).count();
-        let mut out = try_alloc_exact_vec::<usize>(count, res, "true positions")?;
-        for row in 0..self.len() {
-            if self.truth_at(row) == Some(true) {
-                out.push(row);
+        };
+        let slice = bits.as_slice();
+        let valid = &self.validity;
+        if !valid.has_nulls() {
+            let mut count = 0usize;
+            for chunk in slice.chunks(255) {
+                let mut sub = 0u8;
+                for &b in chunk {
+                    sub += u8::from(b);
+                }
+                count += usize::from(sub);
             }
+            let mut out = try_alloc_exact_vec::<usize>(count, res, "true positions")?;
+            if count > 0 {
+                let dst = &mut out.spare_capacity_mut()[..count];
+                let mut k = 0usize;
+                for (row, &b) in slice.iter().enumerate() {
+                    if b {
+                        // SAFETY: `count` is the exact number of `true` entries in `slice`.
+                        unsafe { dst.get_unchecked_mut(k).write(row) };
+                        k += 1;
+                    }
+                }
+                debug_assert_eq!(k, count);
+                // SAFETY: every element in `dst[..count]` was initialized above.
+                unsafe { out.set_len(count) };
+            }
+            Ok(out)
+        } else {
+            let count = slice
+                .iter()
+                .enumerate()
+                .filter(|&(row, &b)| b && valid.is_valid_in_bounds(row))
+                .count();
+            let mut out = try_alloc_exact_vec::<usize>(count, res, "true positions")?;
+            if count > 0 {
+                let dst = &mut out.spare_capacity_mut()[..count];
+                let mut k = 0usize;
+                for (row, &b) in slice.iter().enumerate() {
+                    if b && valid.is_valid_in_bounds(row) {
+                        // SAFETY: `count` is the exact number of valid `true` entries in `slice`.
+                        unsafe { dst.get_unchecked_mut(k).write(row) };
+                        k += 1;
+                    }
+                }
+                debug_assert_eq!(k, count);
+                // SAFETY: every element in `dst[..count]` was initialized above.
+                unsafe { out.set_len(count) };
+            }
+            Ok(out)
         }
-        Ok(out)
     }
 }

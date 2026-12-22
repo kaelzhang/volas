@@ -1,11 +1,14 @@
 //! Exact dispersion readout, shared by whole samples and rolling state.
 
 use crate::exact::{Center, Csum};
-use crate::ieee::{finite_parts, shift, two_diff, unbiased_exponent};
+use crate::ieee::{
+    finite_parts, shift, two_diff, two_prod, two_sum, unbiased_exponent, BAND_FLOOR, BAND_LIMIT,
+};
 use crate::quotient::fixed::{round_ratio_f64, round_ratio_wide, round_sqrt_ratio_f64, FixedUint};
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
+use super::fast::{centered_m2_with_bound, certify_dispersion_from_m2, dispersion_denom};
 use super::fixed::{center_product, Moment, MOMENT_WORDS};
 
 const QUAD_SPAN: i32 = 400;
@@ -122,9 +125,12 @@ pub(crate) fn scaled_sums(values: impl Iterator<Item = f64>, exp: i32) -> Option
     for x in values {
         for (sum, term) in sums.iter_mut().zip(crate::exact::square_terms(shift(x, -exp))) {
             sum.add(term);
+            if !sum.is_exact() {
+                return None;
+            }
         }
     }
-    sums.iter().all(Csum::is_exact).then_some(sums)
+    Some(sums)
 }
 
 pub(crate) fn try_wide_sums(
@@ -180,6 +186,180 @@ fn try_sample_moments(values: &[f64], budget: &SpillBudget) -> Result<CertifiedM
     try_certify_wide(&sum, &square, count)
 }
 
+/// Single-pass SIMD-friendly scan returning `(all_finite, all_equal, sum, max_abs, min_nonzero_abs)`.
+#[inline]
+fn scan_dispersion_pass1(values: &[f64]) -> (bool, bool, f64, f64, f64) {
+    let first = values[0];
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut max0, mut max1, mut max2, mut max3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut min0, mut min1, mut min2, mut min3) =
+        (f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut all_finite = true;
+    let mut all_equal = true;
+
+    let chunks = values.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let (x0, x1, x2, x3) = (c[0], c[1], c[2], c[3]);
+        let (a0, a1, a2, a3) = (x0.abs(), x1.abs(), x2.abs(), x3.abs());
+        all_finite &= (a0 < f64::INFINITY)
+            & (a1 < f64::INFINITY)
+            & (a2 < f64::INFINITY)
+            & (a3 < f64::INFINITY);
+        all_equal &= (x0 == first) & (x1 == first) & (x2 == first) & (x3 == first);
+        s0 += x0;
+        s1 += x1;
+        s2 += x2;
+        s3 += x3;
+        if a0 > max0 { max0 = a0; }
+        if a1 > max1 { max1 = a1; }
+        if a2 > max2 { max2 = a2; }
+        if a3 > max3 { max3 = a3; }
+        let nz0 = if a0 == 0.0 { f64::INFINITY } else { a0 };
+        let nz1 = if a1 == 0.0 { f64::INFINITY } else { a1 };
+        let nz2 = if a2 == 0.0 { f64::INFINITY } else { a2 };
+        let nz3 = if a3 == 0.0 { f64::INFINITY } else { a3 };
+        if nz0 < min0 { min0 = nz0; }
+        if nz1 < min1 { min1 = nz1; }
+        if nz2 < min2 { min2 = nz2; }
+        if nz3 < min3 { min3 = nz3; }
+    }
+    for &x in rem {
+        let a = x.abs();
+        all_finite &= a < f64::INFINITY;
+        all_equal &= x == first;
+        s0 += x;
+        if a > max0 { max0 = a; }
+        let nz = if a == 0.0 { f64::INFINITY } else { a };
+        if nz < min0 { min0 = nz; }
+    }
+
+    let sum = (s0 + s1) + (s2 + s3);
+    let max_abs = max0.max(max1).max(max2.max(max3));
+    let min_nz_abs = min0.min(min1).min(min2.min(min3));
+    (all_finite, all_equal, sum, max_abs, min_nz_abs)
+}
+
+#[inline(always)]
+fn dd_add((ah, al): (f64, f64), (bh, bl): (f64, f64)) -> (f64, f64) {
+    let (sh, sl) = two_sum(ah, bh);
+    let (th, tl) = two_sum(al, bl);
+    let (sh, e) = two_sum(sh, sl + th);
+    two_sum(sh, e + tl)
+}
+
+crate::fma_dispatch! {
+/// 4-way unrolled FMA double-double centered dispersion fast path with strict
+/// 0.5-ULP certification. Caller must guarantee `values.len() >= 16`, all finite,
+/// `max_abs <= BAND_LIMIT`, `min_nonzero_abs >= BAND_FLOOR`, and `sum.is_finite()`.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+fn try_dispersion_centered_fast(
+    values: &[f64],
+    ddof: usize,
+    kind: Dispersion,
+    sum: f64,
+) -> Option<f64> {
+    const MAX_FAST_LEN: usize = 1usize << 40;
+    const U: f64 = f64::from_bits((1023 - 53) << 52);
+    const MIN_SUB: f64 = f64::from_bits(1);
+    const MIN_S2: f64 = f64::from_bits((1023 - 900) << 52);
+    const BOUND_FUDGE: f64 = 1.0625;
+
+    let count = values.len();
+    if count > MAX_FAST_LEN {
+        return None;
+    }
+    let denom_u64 = dispersion_denom(count, ddof, kind)?;
+    let n = count as f64;
+    let mu_hat = sum / n;
+    if !mu_hat.is_finite() {
+        return None;
+    }
+
+    let (mut s1_h0, mut s1_l0) = (0.0_f64, 0.0_f64);
+    let (mut s1_h1, mut s1_l1) = (0.0_f64, 0.0_f64);
+    let (mut s1_h2, mut s1_l2) = (0.0_f64, 0.0_f64);
+    let (mut s1_h3, mut s1_l3) = (0.0_f64, 0.0_f64);
+
+    let (mut s2_h0, mut s2_l0) = (0.0_f64, 0.0_f64);
+    let (mut s2_h1, mut s2_l1) = (0.0_f64, 0.0_f64);
+    let (mut s2_h2, mut s2_l2) = (0.0_f64, 0.0_f64);
+    let (mut s2_h3, mut s2_l3) = (0.0_f64, 0.0_f64);
+
+    #[inline(always)]
+    fn step(
+        x: f64,
+        mu: f64,
+        s1_h: &mut f64,
+        s1_l: &mut f64,
+        s2_h: &mut f64,
+        s2_l: &mut f64,
+    ) {
+        let (dh, dl) = two_diff(x, mu);
+        let (t1, e1) = two_sum(*s1_h, dh);
+        *s1_h = t1;
+        *s1_l += e1 + dl;
+
+        let (p, e) = two_prod(dh, dh);
+        let (t2, e2) = two_sum(*s2_h, p);
+        *s2_h = t2;
+        *s2_l += e2 + (2.0 * dh).mul_add(dl, e);
+    }
+
+    let chunks = values.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        step(c[0], mu_hat, &mut s1_h0, &mut s1_l0, &mut s2_h0, &mut s2_l0);
+        step(c[1], mu_hat, &mut s1_h1, &mut s1_l1, &mut s2_h1, &mut s2_l1);
+        step(c[2], mu_hat, &mut s1_h2, &mut s1_l2, &mut s2_h2, &mut s2_l2);
+        step(c[3], mu_hat, &mut s1_h3, &mut s1_l3, &mut s2_h3, &mut s2_l3);
+    }
+    for &x in rem {
+        step(x, mu_hat, &mut s1_h0, &mut s1_l0, &mut s2_h0, &mut s2_l0);
+    }
+
+    let s2_hi_raw = (s2_h0 + s2_h1) + (s2_h2 + s2_h3);
+
+    let s1_01 = dd_add(two_sum(s1_h0, s1_l0), two_sum(s1_h1, s1_l1));
+    let s1_23 = dd_add(two_sum(s1_h2, s1_l2), two_sum(s1_h3, s1_l3));
+    let (s1_h, s1_l) = dd_add(s1_01, s1_23);
+
+    let s2_01 = dd_add(two_sum(s2_h0, s2_l0), two_sum(s2_h1, s2_l1));
+    let s2_23 = dd_add(two_sum(s2_h2, s2_l2), two_sum(s2_h3, s2_l3));
+    let (s2_h, s2_l) = dd_add(s2_01, s2_23);
+
+    if !s1_h.is_finite() || !s1_l.is_finite() || !s2_h.is_finite() || !s2_l.is_finite() {
+        return None;
+    }
+    if s2_h < MIN_S2 {
+        return None;
+    }
+
+    let m_bound = (count / 4 + 7) as f64;
+    let quad_err_coeff = (4.0 * m_bound * m_bound) * (U * U);
+    let s2_scale = s2_h.max(s2_hi_raw);
+    let eps2 = (quad_err_coeff * s2_scale + (16.0 * n) * MIN_SUB) * BOUND_FUDGE;
+    if !eps2.is_finite() {
+        return None;
+    }
+
+    let s2_upper = (s2_h + s2_l.abs() + eps2) * BOUND_FUDGE;
+    let prod_upper = n * s2_upper;
+    if !prod_upper.is_finite() {
+        return None;
+    }
+    let d1_upper = prod_upper.sqrt().next_up();
+    let eps1 = (quad_err_coeff * d1_upper + (16.0 * n) * MIN_SUB) * BOUND_FUDGE;
+    if !eps1.is_finite() {
+        return None;
+    }
+
+    let (m2_h, m2_l, eps_m2) = centered_m2_with_bound(n, s1_h, s1_l, eps1, s2_h, s2_l, eps2)?;
+    let d = denom_u64 as f64;
+    certify_dispersion_from_m2(m2_h, m2_l, eps_m2, d, 1.0 / d, kind)
+}
+}
+
 /// Project the dispersion of a selected finite sample under its spill allowance.
 pub fn try_dispersion(
     values: &[f64],
@@ -188,7 +368,25 @@ pub fn try_dispersion(
     budget: &SpillBudget,
 ) -> std::result::Result<f64, SpillExhausted> {
     let count = values.len();
-    if count <= ddof || values.iter().any(|value| !value.is_finite()) {
+    if count <= ddof {
+        return Ok(f64::NAN);
+    }
+    if count >= 16 {
+        let (all_finite, all_equal, sum, max_abs, min_nz_abs) = scan_dispersion_pass1(values);
+        if !all_finite {
+            return Ok(f64::NAN);
+        }
+        if all_equal {
+            return Ok(0.0);
+        }
+        if max_abs <= BAND_LIMIT && min_nz_abs >= BAND_FLOOR && sum.is_finite() {
+            if let Some(value) = try_dispersion_centered_fast(values, ddof, kind, sum) {
+                return Ok(value);
+            }
+        }
+        return Ok(try_sample_moments(values, budget)?.project(ddof, kind).unwrap_or(f64::NAN));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
         return Ok(f64::NAN);
     }
     Ok(try_sample_moments(values, budget)?.project(ddof, kind).unwrap_or(f64::NAN))

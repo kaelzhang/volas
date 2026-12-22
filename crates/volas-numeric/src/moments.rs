@@ -9,10 +9,12 @@ use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 mod dispersion;
+mod fast;
 mod fixed;
 
 pub use dispersion::{certified_absolute_deviations, try_dispersion, CertifiedMoments, Dispersion};
 pub(crate) use dispersion::{certify_scaled_variance, scaled_sums, try_certify_wide, try_wide_sums};
+pub use fast::SlidingDispersion;
 pub use fixed::{
     FixedNumerator, FixedPairMoments, FixedPowerSums, FixedVariance, FIXED_NUMERATOR_LIMBS,
 };

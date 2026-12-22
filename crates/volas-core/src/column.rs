@@ -341,11 +341,19 @@ impl Column {
     /// Returns [`VolasError::Memory`] if the mask cannot be admitted or reserved.
     pub fn validity_mask(&self, present: bool) -> Result<Vec<bool>> {
         let validity = &self.validity;
+        let n = self.len();
         let budget = MemoryBudget::tracked();
         let mut res = budget.try_reserve(0, "column validity mask")?;
-        let mut out = crate::budget::try_alloc_exact_vec::<bool>(self.len(), &mut res, "column validity mask")?;
-        for i in 0..self.len() {
-            out.push(validity.is_valid_in_bounds(i) == present);
+        let mut out = crate::budget::try_alloc_exact_vec::<bool>(n, &mut res, "column validity mask")?;
+        if !validity.has_nulls() {
+            out.resize(n, present);
+        } else {
+            let dst = &mut out.spare_capacity_mut()[..n];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                slot.write(validity.is_valid_in_bounds(i) == present);
+            }
+            // SAFETY: every element in `dst[..n]` was initialized above.
+            unsafe { out.set_len(n) };
         }
         drop(res);
         Ok(out)

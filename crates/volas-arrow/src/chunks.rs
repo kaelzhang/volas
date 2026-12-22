@@ -2,22 +2,24 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
-use arrow_array::{Array, ArrayRef, OffsetSizeTrait};
+use arrow_array::{Array, ArrayRef};
 use arrow_buffer::i256;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, TimeUnit};
 use volas_core::budget::{
-    alloc_pre_funded_vec, capacity_overflow, try_extend_exact_vec, try_push_exact_vec,
-    vec_cap_bytes, MemoryReservation,
+    alloc_pre_funded_vec, capacity_overflow, vec_cap_bytes, MemoryReservation,
 };
 use volas_core::{
-    datetime, Buffer, Column, DType, FloatNaNMode, Result, StrBuffer, Validity, VolasError,
+    datetime, Buffer, Column, DType, FloatNaNMode, Result, Validity, VolasError,
 };
 use volas_numeric::decimal;
 
 use crate::align;
-use crate::c_abi::{scan_string_offsets, Imported};
+use crate::c_abi::Imported;
 use crate::rows::{cell, dtype};
+
+mod utf8;
+use utf8::{string_bytes, strings, OwnedUtf8};
 
 #[derive(Clone, Copy)]
 pub(crate) enum IntegerSource {
@@ -369,7 +371,7 @@ pub(crate) fn needs_validity(src: &Imported, mode: FloatNaNMode) -> Result<bool>
     }
 }
 
-fn carve_vec<T>(vec: Vec<T>, parent: &mut MemoryReservation, role: &'static str) -> Result<(Vec<T>, MemoryReservation)> {
+pub(super) fn carve_vec<T>(vec: Vec<T>, parent: &mut MemoryReservation, role: &'static str) -> Result<(Vec<T>, MemoryReservation)> {
     let bytes = vec_cap_bytes(&vec);
     match parent.carve_retained(bytes, role) {
         Ok(res) => Ok((vec, res)),
@@ -400,56 +402,6 @@ impl<T: volas_core::Element> OwnedBuffer<T> {
 
     fn finish(self) -> Result<Buffer<T>> {
         Buffer::try_from_vec_with_reservation(self.values, self.res)
-    }
-}
-
-struct OwnedUtf8 {
-    // Field order is load-bearing (AR7 §5.2): Vecs drop strictly BEFORE reservations refund.
-    offsets: Vec<i64>,
-    data: Vec<u8>,
-    off_res: MemoryReservation,
-    data_res: MemoryReservation,
-}
-
-impl OwnedUtf8 {
-    fn alloc_pre_funded(rows: usize, text_bytes: usize, parent: &mut MemoryReservation) -> Result<Self> {
-        let off_cap = rows.checked_add(1).ok_or_else(|| capacity_overflow("string offsets"))?;
-        let mut offsets = alloc_pre_funded_vec::<i64>(off_cap, "string offsets")?;
-        offsets.push(0);
-        let (offsets, off_res) = carve_vec(offsets, parent, "string offsets")?;
-        let (data, data_res) = match alloc_pre_funded_vec::<u8>(text_bytes, "string bytes")
-            .and_then(|d| carve_vec(d, parent, "string bytes"))
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                drop(offsets);
-                drop(off_res);
-                return Err(err);
-            }
-        };
-        Ok(Self { offsets, data, off_res, data_res })
-    }
-
-    #[inline]
-    fn push(&mut self, text: &str) -> Result<()> {
-        if !text.is_empty() {
-            if self.data.len() + text.len() <= self.data.capacity() {
-                self.data.extend_from_slice(text.as_bytes());
-            } else {
-                try_extend_exact_vec(&mut self.data, text.as_bytes(), &mut self.data_res, "string bytes")?;
-            }
-        }
-        let end = i64::try_from(self.data.len()).map_err(|_| capacity_overflow("string offsets"))?;
-        if self.offsets.len() < self.offsets.capacity() {
-            self.offsets.push(end);
-        } else {
-            try_push_exact_vec(&mut self.offsets, end, &mut self.off_res, "string offsets")?;
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<StrBuffer> {
-        StrBuffer::try_from_vecs_with_reservations(self.offsets, self.off_res, self.data, self.data_res)
     }
 }
 
@@ -650,37 +602,6 @@ impl Owned {
     }
 }
 
-/// Count the text of present cells using the unified single-pass offset scanner.
-/// A dictionary may copy a leaf once per key, so the resulting total uses u128
-/// even when all source buffers are small.
-fn string_bytes<O: OffsetSizeTrait>(src: &Imported) -> Result<u128> {
-    let s = src
-        .array()
-        .ok_or_else(|| VolasError::Value("string offsets must be aligned".into()))?;
-    let mut leaf = s;
-    while matches!(leaf.data_type(), DataType::Dictionary(..)) {
-        leaf = leaf.as_any_dictionary().values();
-    }
-    if leaf.is_empty() {
-        return Ok(0);
-    }
-    let a = leaf.as_string::<O>();
-    let offsets = a.value_offsets();
-    let limit = a.value_data().len();
-    if !matches!(s.data_type(), DataType::Dictionary(..)) {
-        return scan_string_offsets(offsets, limit, |i| a.is_valid(i));
-    }
-    scan_string_offsets(offsets, limit, |_| false)?;
-    Ok((0..s.len())
-        .filter_map(|i| cell(s, i))
-        .filter(|(a, i)| a.is_valid(*i))
-        .map(|(a, i)| {
-            let offsets = a.as_string::<O>().value_offsets();
-            (offsets[i + 1].as_usize() - offsets[i].as_usize()) as u128
-        })
-        .sum())
-}
-
 enum Values {
     F64(OwnedBuffer<f64>),
     Null(OwnedBuffer<f64>),
@@ -810,30 +731,6 @@ pub(crate) fn uint64_probe_at(data: &ArrayData, row: usize) -> Result<Option<u64
         return Ok(None);
     }
     leaf.primitive::<UInt64Type, 8>(u64::from_ne_bytes).map(Some)
-}
-
-/// Offsets were checked during planning. Validate each present value's UTF-8 as it is copied.
-#[inline(never)]
-fn strings<O: OffsetSizeTrait>(builder: &mut OwnedUtf8, src: &ArrayRef) -> Result<()> {
-    let value = |s, i| -> Result<&str> {
-        let Some((a, i)) = cell(s, i) else {
-            return Ok("");
-        };
-        if a.is_null(i) {
-            return Ok("");
-        }
-        let a = a.as_string::<O>();
-        let offsets = a.value_offsets();
-        let bytes = &a.value_data()[offsets[i].as_usize()..offsets[i + 1].as_usize()];
-        std::str::from_utf8(bytes).map_err(|e| {
-            VolasError::Value(format!("invalid string buffer: invalid UTF-8: {e}"))
-        })
-    };
-    for i in 0..src.len() {
-        let text = value(src, i)?;
-        builder.push(text)?;
-    }
-    Ok(())
 }
 
 fn null_allocation_error(rows: usize, error: VolasError) -> VolasError {

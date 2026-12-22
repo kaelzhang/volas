@@ -474,7 +474,7 @@ impl DataFrame {
     /// Gather rows at `rows` funded on an AR7 `budget`.
     #[doc(hidden)]
     pub fn take_funded(&self, rows: &[usize], budget: &MemoryBudget) -> Result<Self> {
-        self.index.validate_take_funded(rows, budget)?;
+        let strictly_increasing = self.index.validate_take_funded(rows, budget)?;
         let count = rows.len();
         let (cols_meta, has_str_col) = gather_columns_meta_floor(&self.columns, count)?;
         let meta_floor = col_vec_bytes(self.width())
@@ -501,11 +501,12 @@ impl DataFrame {
             } else {
                 None
             };
-            columns.push(col.gather_funded_with_str_payload(rows, cached, &mut res)?);
+            columns.push(col.gather_validated_funded(rows, cached, &mut res)?);
         }
         let shared_index = SharedIndex::try_new_funded(self.index.take_on_res_validated(
             rows,
             Some(idx_str_payload),
+            strictly_increasing,
             &mut res,
         )?)?;
         res.trim_to_logical();
@@ -580,7 +581,7 @@ impl DataFrame {
                 } else {
                     None
                 };
-                columns.push(col.gather_funded_with_str_payload(&positions, cached, &mut res)?);
+                columns.push(col.gather_validated_funded(&positions, cached, &mut res)?);
             }
             drop(positions);
             drop(pos_res);

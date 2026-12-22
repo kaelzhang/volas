@@ -330,6 +330,17 @@ impl Column {
         self.gather_funded_with_spare(positions, precomputed_payload, 0, 0, res)
     }
 
+    /// Gather rows at already-validated in-bounds `positions` without re-running
+    /// `bounds::check_positions`. Caller must guarantee every `pos < self.len()`.
+    pub(crate) fn gather_validated_funded(
+        &self,
+        positions: &[usize],
+        precomputed_payload: Option<usize>,
+        res: &mut MemoryReservation,
+    ) -> Result<Column> {
+        self.gather_validated_with_spare(positions, precomputed_payload, 0, 0, res)
+    }
+
     pub(crate) fn gather_funded_with_spare(
         &self,
         positions: &[usize],
@@ -339,13 +350,45 @@ impl Column {
         res: &mut MemoryReservation,
     ) -> Result<Column> {
         crate::bounds::check_positions(positions.iter().copied(), self.len(), "column gather position")?;
+        self.gather_validated_with_spare(positions, precomputed_payload, spare_rows, spare_bytes, res)
+    }
+
+    fn gather_validated_with_spare(
+        &self,
+        positions: &[usize],
+        precomputed_payload: Option<usize>,
+        spare_rows: usize,
+        spare_bytes: usize,
+        res: &mut MemoryReservation,
+    ) -> Result<Column> {
+        debug_assert!(positions.iter().all(|&i| i < self.len()));
         let count = positions.len();
         let val = &self.validity;
+        let dense = !val.has_nulls();
         macro_rules! gather_fixed {
             ($v:expr, $ty:ty, $variant:ident) => {{
+                let src = $v.as_slice();
                 let mut out = try_alloc_exact_vec::<$ty>(count, res, "column values")?;
-                for &i in positions {
-                    out.push(if val.is_valid_in_bounds(i) { $v[i] } else { Default::default() });
+                if count > 0 {
+                    let dst = &mut out.spare_capacity_mut()[..count];
+                    if dense {
+                        for (slot, &i) in dst.iter_mut().zip(positions) {
+                            // SAFETY: caller validated every `i < self.len() == src.len()`.
+                            slot.write(unsafe { *src.get_unchecked(i) });
+                        }
+                    } else {
+                        for (slot, &i) in dst.iter_mut().zip(positions) {
+                            // SAFETY: caller validated every `i < self.len() == src.len()`.
+                            let cell = if val.is_valid_in_bounds(i) {
+                                unsafe { *src.get_unchecked(i) }
+                            } else {
+                                Default::default()
+                            };
+                            slot.write(cell);
+                        }
+                    }
+                    // SAFETY: every element in `dst[..count]` was initialized above.
+                    unsafe { out.set_len(count) };
                 }
                 ColumnValues::$variant(finish_vec_buffer(out, res, "column values")?)
             }};
