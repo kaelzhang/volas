@@ -43,6 +43,49 @@ fn all_commands_have_codec(node: &crate::types::BoundNode, options: IndicatorOpt
     }
 }
 
+fn node_has_dormant_mavp(node: &crate::types::BoundNode, slots: &[bool]) -> bool {
+    use crate::types::Node;
+    match node {
+        Node::Command(cmd) => {
+            if let Some(k) = cmd.args.slot {
+                return slots.get(k).copied().unwrap_or(false);
+            }
+            super::history::is_dormant_recursive_mavp_cmd(cmd)
+                || cmd.series.iter().any(|s| node_has_dormant_mavp(s, slots))
+        }
+        Node::Unary { operand, .. } => node_has_dormant_mavp(operand, slots),
+        Node::Binary { left, right, .. } => {
+            node_has_dormant_mavp(left, slots) || node_has_dormant_mavp(right, slots)
+        }
+        _ => false,
+    }
+}
+
+fn top_window_consumes_dormant_mavp(node: &crate::types::BoundNode, slots: &[bool]) -> bool {
+    use crate::types::Node;
+    match node {
+        Node::Command(cmd) => {
+            if cmd.args.slot.is_some() {
+                return false;
+            }
+            (cmd.args.spec.lookback_of(&cmd.args) > 0
+                && cmd.series.iter().any(|s| node_has_dormant_mavp(s, slots)))
+                || cmd
+                    .series
+                    .iter()
+                    .any(|s| top_window_consumes_dormant_mavp(s, slots))
+        }
+        Node::Unary { operand, .. } => top_window_consumes_dormant_mavp(operand, slots),
+        Node::Binary { left, op, right } => {
+            (op.lookback() > 0
+                && (node_has_dormant_mavp(left, slots) || node_has_dormant_mavp(right, slots)))
+                || top_window_consumes_dormant_mavp(left, slots)
+                || top_window_consumes_dormant_mavp(right, slots)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `node` can carry a Compute-backed `CarriedState` under `options`.
 pub(crate) fn can_carry(node: &Ast, options: IndicatorOptions) -> bool {
     if !crate::lookback::history(node).recursive()
@@ -54,10 +97,16 @@ pub(crate) fn can_carry(node: &Ast, options: IndicatorOptions) -> bool {
         Continuation::None => false,
         Continuation::Own(cmd) => super::recurrence::typed_codec(&super::bound(cmd), options)
             .is_ok_and(|codec| codec.is_some()),
-        Continuation::Chain(plan) => plan
-            .nodes
-            .iter()
-            .all(|stage| can_carry(stage, options)),
+        Continuation::Chain(plan) => {
+            if !plan.nodes.iter().all(|stage| can_carry(stage, options)) {
+                return false;
+            }
+            let mut slots = Vec::with_capacity(plan.nodes.len());
+            for stage in &plan.nodes {
+                slots.push(node_has_dormant_mavp(stage.node(), &slots));
+            }
+            !top_window_consumes_dormant_mavp(&plan.top, &slots)
+        }
     }
 }
 

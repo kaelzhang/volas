@@ -660,22 +660,24 @@ fn collect_input_names_borrowed<'a>(node: &'a crate::types::BoundNode, out: &mut
 
 fn has_computed_window_operand(node: &crate::types::BoundNode) -> bool {
     use crate::types::Node;
+    let is_computed_arg = |arg: &crate::types::BoundNode| match arg {
+        Node::Data(_) | Node::Scalar(_) => false,
+        Node::Name(_) => crate::bind::as_command(arg).is_some(),
+        _ => true,
+    };
     match node {
         Node::Command(cmd) => {
             let own_lb = cmd.args.spec.lookback_of(&cmd.args);
-            if own_lb > 0
-                && cmd
-                    .series
-                    .iter()
-                    .any(|arg| !matches!(arg, Node::Data(_) | Node::Name(_) | Node::Scalar(_)))
-            {
+            if own_lb > 0 && cmd.series.iter().any(is_computed_arg) {
                 return true;
             }
             cmd.series.iter().any(has_computed_window_operand)
         }
         Node::Unary { operand, .. } => has_computed_window_operand(operand),
-        Node::Binary { left, right, .. } => {
-            has_computed_window_operand(left) || has_computed_window_operand(right)
+        Node::Binary { left, op, right } => {
+            (op.lookback() > 0 && (is_computed_arg(left) || is_computed_arg(right)))
+                || has_computed_window_operand(left)
+                || has_computed_window_operand(right)
         }
         _ => false,
     }
@@ -721,10 +723,10 @@ pub(crate) fn window_start_for_lookback(
         }
         return Some(resume_rel - lookback);
     }
-    let omit_nan = options.nan_policy == volas_core::NanPolicy::Omit;
-    if omit_nan && has_computed_window_operand(node.node()) {
+    if has_computed_window_operand(node.node()) {
         return None;
     }
+    let omit_nan = options.nan_policy == volas_core::NanPolicy::Omit;
     let mut names = Vec::new();
     collect_input_names_borrowed(node.node(), &mut names);
     let mut cols = Vec::with_capacity(names.len());

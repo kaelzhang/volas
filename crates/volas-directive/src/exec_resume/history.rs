@@ -109,18 +109,25 @@ pub(crate) fn raw_checkpoint_limit(node: &Ast) -> usize {
         .saturating_add(1)
 }
 
-fn contains_dormant_recursive_mavp(node: &crate::types::BoundNode) -> bool {
+pub(crate) fn is_dormant_recursive_mavp_cmd(
+    cmd: &crate::types::Command<crate::types::Bound>,
+) -> bool {
+    matches!(
+        super::recurrence::kernel(&super::bound(cmd)),
+        Ok(Some(volas_compute::resume::IndicatorKernel::Mavp {
+            min_period,
+            max_period,
+            matype,
+        })) if min_period < max_period && !matype.is_finite()
+    )
+}
+
+pub(crate) fn contains_dormant_recursive_mavp(node: &crate::types::BoundNode) -> bool {
     use crate::types::Node;
     match node {
         Node::Command(cmd) => {
-            matches!(
-                super::recurrence::kernel(&super::bound(cmd)),
-                Ok(Some(volas_compute::resume::IndicatorKernel::Mavp {
-                    min_period,
-                    max_period,
-                    matype,
-                })) if min_period < max_period && !matype.is_finite()
-            ) || cmd.series.iter().any(contains_dormant_recursive_mavp)
+            is_dormant_recursive_mavp_cmd(cmd)
+                || cmd.series.iter().any(contains_dormant_recursive_mavp)
         }
         Node::Unary { operand, .. } => contains_dormant_recursive_mavp(operand),
         Node::Binary { left, right, .. } => {

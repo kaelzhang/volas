@@ -127,9 +127,9 @@ def test_raw_warmup_slice_refuses_nonnumeric_replacement_on_fulfill():
     assert state['version'] == 9 and isinstance(state['continuation'], bytes)
     with pytest.raises(ValueError, match='invalid volas pickle: malformed live continuation record'):
         restore({**state, 'continuation': state['continuation'][:-1]})
-    sliced['close'] = ['bad'] * 30
     with pytest.raises(TypeError, match='no common dtype'):
-        sliced.fulfill()
+        sliced['close'] = ['bad'] * 30
+    assert sliced['close'].to_list() == list(range(551, 581))
 
 
 def test_raw_warmup_checkpoint_with_stateless_operand_crosses_warmup_and_continues():
@@ -443,9 +443,9 @@ def test_windowed_compaction_many_recursive_columns_and_mixed_raw_guard():
     for frame in (live, restored):
         no_ema = frame.drop(['ema:2'], axis=1)
         bad_replace = no_ema.copy()
-        bad_replace['close'] = ['bad'] * 30
         with pytest.raises(TypeError, match='no common dtype'):
-            bad_replace.fulfill()
+            bad_replace['close'] = ['bad'] * 30
+        assert bad_replace['close'].to_list() == list(range(551, 581))
         # Dropping the remaining raw-checkpointed column releases the guard.
         plain = no_ema.drop(['ema:3+wma:600'], axis=1)
         plain.append(DataFrame({'close': [inexact]}, index=[580]))

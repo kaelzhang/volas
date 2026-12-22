@@ -108,10 +108,11 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
     # bitmap-boundary rounding. Scale pages with element width so 1-byte bool
     # probes stay well inside `run_capped`'s 30 s timeout while still exercising
     # tens of thousands of rows.
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    quantum_bytes = max(65_536, page_size)
     block_bytes = 64 * width + (8 if bitmap and missing else 0)
-    base_pages = max(524_288 // os.sysconf("SC_PAGE_SIZE"), 4 * width)
-    step_pages = block_bytes // math.gcd(block_bytes, 64)
-    delta_pages = step_pages
+    base_pages = max(524_288 // page_size, 4 * width)
+    delta_pages = math.lcm(quantum_bytes, block_bytes) // page_size
     if delta_pages < base_pages:
         delta_pages *= (base_pages + delta_pages - 1) // delta_pages
     measured = []

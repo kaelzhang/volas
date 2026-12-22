@@ -97,7 +97,9 @@ impl ReplayHistory<'_> {
         };
 
         if !states::can_carry(self.node, rows.options()) {
-            if crate::lookback::history(self.node).recursive() {
+            if crate::lookback::history(self.node).recursive()
+                && !history::contains_dormant_recursive_mavp(self.node.node())
+            {
                 return Ok(None);
             }
             let prior = self
