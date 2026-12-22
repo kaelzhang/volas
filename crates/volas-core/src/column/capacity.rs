@@ -39,17 +39,17 @@ pub(super) fn written_from(len: usize, replaces: bool) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ColumnIdentity(u8, usize, usize, Option<(usize, u64)>, usize);
 
-/// Tiny 4-slot FIFO stack cache keyed by `K` so repeated `Arc`-shared columns
+/// Tiny 8-slot FIFO stack cache keyed by `K` so repeated `Arc`-shared columns
 /// are priced/scanned once in O(unique columns).
 pub(crate) struct IdentityCache<K: Copy + PartialEq, V: Copy> {
-    slots: [Option<(K, V)>; 4],
+    slots: [Option<(K, V)>; 8],
     next: usize,
 }
 
 impl<K: Copy + PartialEq, V: Copy> IdentityCache<K, V> {
     #[inline]
     pub(crate) const fn new() -> Self {
-        Self { slots: [None; 4], next: 0 }
+        Self { slots: [None; 8], next: 0 }
     }
 
     #[inline]
@@ -68,7 +68,7 @@ impl<K: Copy + PartialEq, V: Copy> IdentityCache<K, V> {
         }
         let value = compute();
         self.slots[self.next] = Some((key, value));
-        self.next = (self.next + 1) & 3;
+        self.next = (self.next + 1) & 7;
         value
     }
 
@@ -83,7 +83,7 @@ impl<K: Copy + PartialEq, V: Copy> IdentityCache<K, V> {
         }
         let value = compute()?;
         self.slots[self.next] = Some((key, value));
-        self.next = (self.next + 1) & 3;
+        self.next = (self.next + 1) & 7;
         Ok(value)
     }
 }
@@ -194,6 +194,31 @@ impl Column {
             }
             ColumnValues::Str(sb) => Ok(sb.slice_bytes(start, end)),
             _ => Ok((count as u128).saturating_mul(fixed_elem_bytes(self.dtype()) as u128)),
+        }
+    }
+
+    /// Exact O(1) output data-buffer byte floor for `Column::shift_funded(n, ..)`.
+    #[doc(hidden)]
+    pub fn shift_output_floor_bytes(&self, n: isize) -> u128 {
+        let len = self.len();
+        match &self.data {
+            ColumnValues::Str(sb) => {
+                let (src_start, src_end) = if n >= 0 {
+                    (0, len.saturating_sub(n as usize))
+                } else {
+                    (n.unsigned_abs().min(len), len)
+                };
+                let kept_off = ((src_end - src_start) as u128)
+                    .saturating_add(1)
+                    .saturating_mul(8);
+                let payload = sb
+                    .slice_bytes(src_start, src_end)
+                    .saturating_sub(kept_off);
+                ((len as u128).saturating_add(1))
+                    .saturating_mul(8)
+                    .saturating_add(payload)
+            }
+            _ => (len as u128).saturating_mul(fixed_elem_bytes(self.dtype()) as u128),
         }
     }
 
@@ -494,12 +519,7 @@ impl Column {
 }
 
 pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
-    match dtype {
-        DType::F64 | DType::I64 | DType::Datetime => 8,
-        DType::F32 | DType::I32 => 4,
-        DType::Bool => 1,
-        DType::Utf8 => 0,
-    }
+    dtype.fixed_byte_width()
 }
 
 #[cfg(test)]

@@ -226,6 +226,12 @@ pub(super) fn check_append_columns(target: &DataFrame, rows: &DataFrame) -> Resu
     Ok((leads, convert))
 }
 
+#[inline]
+fn is_zero_copy_cast(src: DType, target: CastTarget<'_>) -> bool {
+    src == target.dtype()
+        || matches!((src, target), (DType::Datetime, CastTarget::DType(DType::I64)))
+}
+
 fn validate_cast_positions_funded(
     width: usize,
     targets: &[(usize, CastTarget<'_>)],
@@ -542,6 +548,85 @@ impl DataFrame {
         Ok(out)
     }
 
+    /// Upfront aggregate output byte floor preflight across cast-targeted columns of `self`.
+    ///
+    /// Validates column positions and dtype eligibility, checks an O(1) metadata-only
+    /// floor (fixed widths + `Utf8` offsets) before scanning any `-> Utf8` payload
+    /// (deduplicating `Arc`-shared columns), and releases the preflight guard before
+    /// returning so callers incur zero double-charging.
+    #[doc(hidden)]
+    pub fn preflight_cast_columns_funded<'a>(
+        &self,
+        targets: impl Iterator<Item = (usize, CastTarget<'a>)> + Clone,
+        role: &'static str,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        let mut meta_floor = 0u128;
+        let mut any_utf8_target = false;
+        for (pos, target) in targets.clone() {
+            crate::bounds::check_pos(pos, self.width(), "column position")?;
+            let col = &self.columns[pos];
+            target.check(col.dtype())?;
+            if is_zero_copy_cast(col.dtype(), target) {
+                continue;
+            }
+            if target.dtype() == DType::Utf8 {
+                any_utf8_target = true;
+                let off_len = col
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| capacity_overflow("cast string offsets"))?;
+                meta_floor = meta_floor.saturating_add((off_len as u128).saturating_mul(8));
+            } else {
+                let bytes = crate::column::CastPlan::for_layout_bytes(
+                    col.dtype(),
+                    col.len(),
+                    false,
+                    target,
+                )?;
+                meta_floor = meta_floor.saturating_add(bytes);
+            }
+        }
+        if meta_floor > 0 {
+            let preflight = budget.try_reserve(meta_floor, role)?;
+            drop(preflight);
+        }
+        if any_utf8_target {
+            let mut cache = IdentityCache::<ColumnIdentity, usize>::new();
+            let mut exact_floor = 0u128;
+            for (pos, target) in targets {
+                let col = &self.columns[pos];
+                if is_zero_copy_cast(col.dtype(), target) {
+                    continue;
+                }
+                let col_bytes = if target.dtype() == DType::Utf8 {
+                    let off_len = col
+                        .len()
+                        .checked_add(1)
+                        .ok_or_else(|| capacity_overflow("cast string offsets"))?;
+                    let offsets = (off_len as u128).saturating_mul(8);
+                    let payload = cache.get_or_insert(col.storage_identity(), || {
+                        col.utf8_cast_payload_bytes()
+                    });
+                    offsets.saturating_add(payload as u128)
+                } else {
+                    crate::column::CastPlan::for_layout_bytes(
+                        col.dtype(),
+                        col.len(),
+                        false,
+                        target,
+                    )?
+                };
+                exact_floor = exact_floor.saturating_add(col_bytes);
+            }
+            if exact_floor > 0 {
+                let preflight = budget.try_reserve(exact_floor, role)?;
+                drop(preflight);
+            }
+        }
+        Ok(())
+    }
+
     /// Cast the columns at `targets`' positions funded on an AR7 `budget`,
     /// pre-reserving the aggregate output floor before materializing column 0.
     #[doc(hidden)]
@@ -574,9 +659,7 @@ impl DataFrame {
         for &(pos, target) in targets {
             let src = self.columns[pos].dtype();
             let dst = target.dtype();
-            if src == dst
-                || matches!((src, target), (DType::Datetime, CastTarget::DType(DType::I64)))
-            {
+            if is_zero_copy_cast(src, target) {
                 continue;
             }
             let col_floor = match dst {

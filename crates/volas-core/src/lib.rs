@@ -24,7 +24,7 @@ pub mod datetime;
 mod dtype;
 mod error;
 mod ops;
-pub use ops::{ArithOp, BinOp, BoolOp, ClipBound, CmpOp, RankMethod, UnaryOp};
+pub use ops::{ArithOp, BinOp, BoolOp, ClipBound, CmpOp, RankMethod, UnaryFloatOp, UnaryOp};
 mod seeded_hash;
 pub use seeded_hash::{SeededHashBuilder, SeededHashMap, SeededHashSet};
 mod host;

@@ -337,6 +337,29 @@ impl Column {
         Ok(Scalar::F64(value))
     }
 
+    /// Compute Pearson correlation between two equal-length numeric columns on `budget`.
+    #[doc(hidden)]
+    pub fn corr_funded(
+        &self,
+        other: &Column,
+        options: ReductionOptions,
+        budget: &MemoryBudget,
+    ) -> Result<Scalar> {
+        self.paired_reduce_funded(other, Reduction::Corr, options, budget)
+    }
+
+    /// Compute covariance between two equal-length numeric columns with `ddof` on `budget`.
+    #[doc(hidden)]
+    pub fn cov_funded(
+        &self,
+        other: &Column,
+        ddof: usize,
+        options: ReductionOptions,
+        budget: &MemoryBudget,
+    ) -> Result<Scalar> {
+        self.paired_reduce_funded(other, Reduction::Cov { ddof }, options, budget)
+    }
+
     #[doc(hidden)]
     pub fn reduce_extreme_funded(
         &self,

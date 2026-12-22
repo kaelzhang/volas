@@ -131,7 +131,7 @@ impl Default for SortOptions {
 }
 
 use crate::missing::float_key;
-pub use crate::ops::{ArithOp, BinOp, BoolOp, ClipBound, CmpOp, UnaryOp};
+pub use crate::ops::{ArithOp, BinOp, BoolOp, ClipBound, CmpOp, UnaryFloatOp, UnaryOp};
 
 mod view;
 pub use view::ColumnView;
@@ -593,3 +593,4 @@ mod funded_binary;
 mod funded_mutate;
 mod funded_extra;
 mod funded_reduce;
+mod math;

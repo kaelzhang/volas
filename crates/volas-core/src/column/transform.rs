@@ -26,8 +26,8 @@ pub(super) fn checked_negation<T: Numeric>(value: Option<T>) -> Result<T> {
 }
 
 impl ClipBound {
-    pub(super) fn is_nan(self) -> bool {
-        matches!(self, Self::Float(x) if x.is_nan())
+    pub(crate) fn is_nan(self) -> bool {
+        matches!(self, Self::Float(x) | Self::WideInteger(x) if x.is_nan())
     }
 
     fn compare(self, other: Self) -> Option<std::cmp::Ordering> {

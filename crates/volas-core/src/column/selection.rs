@@ -8,6 +8,26 @@ use crate::{Column, DType, Result, VolasError};
 
 use super::{ColumnValues, Validity};
 
+impl Column {
+    /// Whether at least one present boolean cell in `self` selects the replacement
+    /// (i.e. equals `!keep_on_true`). Returns `false` for non-`Bool` columns.
+    #[doc(hidden)]
+    pub fn needs_replacement(&self, keep_on_true: bool) -> bool {
+        let ColumnValues::Bool(values) = &self.data else {
+            return false;
+        };
+        let valid = &self.validity;
+        if !valid.has_nulls() {
+            values.iter().any(|&v| v != keep_on_true)
+        } else {
+            values
+                .iter()
+                .enumerate()
+                .any(|(row, &v)| valid.is_valid_in_bounds(row) && v != keep_on_true)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Keep<'a> {
     Condition { values: &'a Column, keep_on_true: bool },

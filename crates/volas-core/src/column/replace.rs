@@ -12,6 +12,44 @@ pub struct CellReplacement<'a, F> {
 }
 
 impl Column {
+    /// Replacement equality key for cell `row`: integral floats and integers match
+    /// by numeric value, `Bool` keeps its own key domain, and `NA` (`None`) stays
+    /// distinct from `NaN`.
+    #[doc(hidden)]
+    pub fn replacement_key(&self, row: usize) -> Option<CellKey<'_>> {
+        let key = self.cell_key(row)?;
+        if self.dtype() == DType::Bool {
+            return Some(key);
+        }
+        Some(match key {
+            CellKey::Bool(value) => CellKey::Int(i64::from(value)),
+            key @ CellKey::Float(bits) => {
+                let x = f64::from_bits(bits);
+                if x.is_finite()
+                    && x.fract() == 0.0
+                    && x >= i64::MIN as f64
+                    && x < 9223372036854775808.0
+                {
+                    CellKey::Int(x as i64)
+                } else {
+                    key
+                }
+            }
+            key => key,
+        })
+    }
+
+    /// Whether any cell in `self` matches cell `0` of `target` under
+    /// [`replacement_key`](Self::replacement_key).
+    #[doc(hidden)]
+    pub fn has_replacement_match(&self, target: &Column) -> bool {
+        if target.is_empty() {
+            return false;
+        }
+        let key = target.replacement_key(0);
+        (0..self.len()).any(|i| self.replacement_key(i) == key)
+    }
+
     /// Plan replacing the rows `hit` selects with the one-row `value`, which is
     /// built only when a row matches (an unmatched column never needs it). Scans
     /// the rows, allocating nothing row-sized.

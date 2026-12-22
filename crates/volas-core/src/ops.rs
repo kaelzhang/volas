@@ -149,3 +149,54 @@ pub enum UnaryOp {
     /// The boolean mask of present (`present = true`) or missing cells.
     NaMask { present: bool },
 }
+
+/// Element-wise floating-point math transform (returns `F64`, preserving validity).
+///
+/// Out-of-domain inputs (e.g. `Sqrt` of a negative, `Asin`/`Acos` outside `[-1, 1]`,
+/// `Ln`/`Log2`/`Log10` of a negative) yield `NaN`, matching IEEE 754 and TA-Lib.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnaryFloatOp {
+    Acos,
+    Asin,
+    Atan,
+    Ceil,
+    Cos,
+    Cosh,
+    Exp,
+    Floor,
+    Ln,
+    Log2,
+    Log10,
+    Sin,
+    Sinh,
+    Sqrt,
+    Tan,
+    Tanh,
+    Trunc,
+}
+
+impl UnaryFloatOp {
+    /// Apply this scalar float transform to a single `f64` value.
+    #[inline]
+    pub fn apply(self, x: f64) -> f64 {
+        match self {
+            Self::Acos => x.acos(),
+            Self::Asin => x.asin(),
+            Self::Atan => x.atan(),
+            Self::Ceil => x.ceil(),
+            Self::Cos => x.cos(),
+            Self::Cosh => x.cosh(),
+            Self::Exp => x.exp(),
+            Self::Floor => x.floor(),
+            Self::Ln => x.ln(),
+            Self::Log2 => x.log2(),
+            Self::Log10 => x.log10(),
+            Self::Sin => x.sin(),
+            Self::Sinh => x.sinh(),
+            Self::Sqrt => x.sqrt(),
+            Self::Tan => x.tan(),
+            Self::Tanh => x.tanh(),
+            Self::Trunc => x.trunc(),
+        }
+    }
+}

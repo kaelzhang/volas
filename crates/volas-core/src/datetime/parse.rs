@@ -620,8 +620,8 @@ impl<'a, 't> FundedScratch<'a, 't, '_> {
     fn pop_alt(&mut self) -> Option<ParseAlt<'a, 't>> { self.alts.pop() }
 }
 
-fn read_tokens_funded<'a, 't>(
-    mut text: &'a str,
+fn read_tokens_funded<'t>(
+    mut text: &str,
     mut tokens: &'t [Token<'t>],
     tz: &Tz,
     res: &mut crate::budget::MemoryReservation,

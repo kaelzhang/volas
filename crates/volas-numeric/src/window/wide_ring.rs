@@ -26,7 +26,6 @@ pub enum WideWindowError {
     Invalid,
     Memory,
     Capacity,
-    Allocation(usize),
 }
 
 impl From<SpillExhausted> for WideWindowError {

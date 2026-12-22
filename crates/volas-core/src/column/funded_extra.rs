@@ -445,6 +445,20 @@ impl Column {
         ascending: bool,
         budget: &MemoryBudget,
     ) -> Result<(Column, Column)> {
+        self.value_counts_normalized_funded(dropna, sort, ascending, false, budget)
+    }
+
+    /// Count distinct values under an AR7 `budget`, returning `(values, counts)` where
+    /// `counts` is `F64` relative frequencies when `normalize` is true, or `I64` raw counts.
+    #[doc(hidden)]
+    pub fn value_counts_normalized_funded(
+        &self,
+        dropna: bool,
+        sort: bool,
+        ascending: bool,
+        normalize: bool,
+        budget: &MemoryBudget,
+    ) -> Result<(Column, Column)> {
         let mut res = budget.try_reserve(0, "value_counts")?;
         let mut records = group_records_funded(self, &mut res, budget)?;
         if dropna {
@@ -480,27 +494,47 @@ impl Column {
             }
         };
         drop_and_shrink_vec(positions, &mut res);
-        let mut counts = match try_alloc_exact_vec::<i64>(n, &mut res, "top counts") {
-            Ok(v) => v,
-            Err(err) => {
-                drop_and_shrink_vec(records, &mut res);
-                return Err(err);
+        let counts_col = if normalize {
+            let total = if dropna { self.count() } else { self.len() } as f64;
+            let mut props =
+                match try_alloc_exact_vec::<f64>(n, &mut res, "normalized value counts") {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop_and_shrink_vec(records, &mut res);
+                        return Err(err);
+                    }
+                };
+            for &(_, count, _) in &records {
+                props.push(count as f64 / total);
             }
-        };
-        for &(_, count, _) in &records {
-            match i64::try_from(count) {
-                Ok(c) => counts.push(c),
-                Err(_) => {
-                    drop_and_shrink_vec(counts, &mut res);
+            drop_and_shrink_vec(records, &mut res);
+            Column::from_f64_buffer(
+                finish_vec_buffer(props, &mut res, "normalized value counts")?,
+                Validity::dense(),
+            )?
+        } else {
+            let mut counts = match try_alloc_exact_vec::<i64>(n, &mut res, "top counts") {
+                Ok(v) => v,
+                Err(err) => {
                     drop_and_shrink_vec(records, &mut res);
-                    return Err(capacity_overflow("top counts"));
+                    return Err(err);
+                }
+            };
+            for &(_, count, _) in &records {
+                match i64::try_from(count) {
+                    Ok(c) => counts.push(c),
+                    Err(_) => {
+                        drop_and_shrink_vec(counts, &mut res);
+                        drop_and_shrink_vec(records, &mut res);
+                        return Err(capacity_overflow("top counts"));
+                    }
                 }
             }
-        }
-        drop_and_shrink_vec(records, &mut res);
-        let counts_col = Column {
-            data: ColumnValues::I64(finish_vec_buffer(counts, &mut res, "top counts")?),
-            validity: Validity::dense(),
+            drop_and_shrink_vec(records, &mut res);
+            Column {
+                data: ColumnValues::I64(finish_vec_buffer(counts, &mut res, "top counts")?),
+                validity: Validity::dense(),
+            }
         };
         Ok((values, counts_col))
     }

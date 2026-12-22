@@ -74,6 +74,18 @@ impl DType {
     pub fn is_numeric(&self) -> bool {
         matches!(self, DType::F64 | DType::F32 | DType::I64 | DType::I32)
     }
+
+    /// Element width in bytes for fixed-width dtypes (`0` for variable-width `Utf8`).
+    #[doc(hidden)]
+    #[inline]
+    pub const fn fixed_byte_width(self) -> usize {
+        match self {
+            DType::F64 | DType::I64 | DType::Datetime => 8,
+            DType::F32 | DType::I32 => 4,
+            DType::Bool => 1,
+            DType::Utf8 => 0,
+        }
+    }
 }
 
 impl std::fmt::Display for DType {

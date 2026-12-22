@@ -276,6 +276,7 @@ mod derive;
 mod funded;
 pub(crate) mod funded_ops;
 mod funded_preflight;
+mod transform;
 #[cfg(test)]
 mod record;
 mod schema;
@@ -297,6 +298,8 @@ mod replacement_row;
 mod tests_nan_fact;
 #[cfg(test)]
 mod tests_reduce;
+#[cfg(test)]
+mod tests_transform;
 
 #[cfg(test)]
 mod tests_row_duplicate_admission {

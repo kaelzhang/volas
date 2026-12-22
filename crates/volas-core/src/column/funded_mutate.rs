@@ -627,6 +627,59 @@ impl Column {
         })
     }
 
+    /// Element-wise membership across one or more [`MembershipInput`] batches on `budget`.
+    #[doc(hidden)]
+    pub fn isin_inputs_funded(
+        &self,
+        inputs: &[MembershipInput<'_>],
+        budget: &MemoryBudget,
+    ) -> Result<Column> {
+        fn copy_input<'a>(input: &MembershipInput<'a>) -> MembershipInput<'a> {
+            match *input {
+                MembershipInput::Column(col) => MembershipInput::Column(col),
+                MembershipInput::Values(vals) => MembershipInput::Values(vals),
+                MembershipInput::U64s { values, has_na } => {
+                    MembershipInput::U64s { values, has_na }
+                }
+            }
+        }
+        match inputs {
+            [] => self.isin_many_funded(MembershipInput::Values(&[]), budget),
+            [one] => self.isin_many_funded(copy_input(one), budget),
+            [first, rest @ ..] => {
+                let first_col = self.isin_many_funded(copy_input(first), budget)?;
+                let n = self.len();
+                let mut res = budget.try_reserve(0, "isin result")?;
+                let mut acc = try_alloc_exact_vec::<bool>(n, &mut res, "isin result")?;
+                if let Some(flags) = first_col.as_bool() {
+                    acc.extend_from_slice(flags);
+                } else {
+                    acc.resize(n, false);
+                }
+                drop(first_col);
+                for next in rest {
+                    let part = match self.isin_many_funded(copy_input(next), budget) {
+                        Ok(part) => part,
+                        Err(err) => {
+                            drop_and_shrink_vec(acc, &mut res);
+                            return Err(err);
+                        }
+                    };
+                    if let Some(flags) = part.as_bool() {
+                        for (dst, &hit) in acc.iter_mut().zip(flags) {
+                            *dst |= hit;
+                        }
+                    }
+                    drop(part);
+                }
+                Ok(Column {
+                    data: ColumnValues::Bool(finish_vec_buffer(acc, &mut res, "isin result")?),
+                    validity: Validity::dense(),
+                })
+            }
+        }
+    }
+
     // ── Cell replacement ─────────────────────────────────────────────────────
 }
 
