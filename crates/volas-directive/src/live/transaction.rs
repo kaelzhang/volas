@@ -1,6 +1,6 @@
 //! Transactional cache publication (`FrameTransaction`) and atomic public refresh.
 
-use volas_core::budget::MemoryBudget;
+use volas_core::budget::{LeaseBag, MemoryBudget};
 use volas_core::PhysicalRow;
 
 use super::coords::AbsRow;
@@ -21,8 +21,9 @@ pub(super) enum InPlaceOutcome {
 }
 
 /// Exclusive staging transaction over a [`LiveFrame`]. All mutations and memory
-/// charges stage on `candidate`; [`publish`](Self::publish) swaps the completed
-/// state in infallibly, and dropping without publishing rolls back every change.
+/// charges stage on `candidate`; [`publish_in`](Self::publish_in) reconciles
+/// surviving leases and swaps the completed state in atomically, and dropping
+/// without publishing rolls back every change.
 pub(super) struct FrameTransaction<'a> {
     target: &'a mut LiveFrame,
     candidate: LiveFrame,
@@ -73,14 +74,42 @@ impl<'a> FrameTransaction<'a> {
         Ok(())
     }
 
-    pub(super) fn publish(mut self) -> RefreshOutcome {
+    pub(super) fn publish_in(
+        mut self,
+        budget: &MemoryBudget,
+    ) -> std::result::Result<RefreshOutcome, ServiceError> {
+        let ledger_id = budget.ledger_id();
+        let mut surviving_owners = Vec::new();
+        self.candidate.collect_owners(&mut surviving_owners)?;
+        if self.candidate.forming.is_none() {
+            if let Some(forming) = &self.target.forming {
+                forming.collect_owners(&mut surviving_owners)?;
+            }
+        }
+        let post_leases = LeaseBag::admit_owners(
+            surviving_owners.iter().copied(),
+            budget,
+            "transaction publish",
+        )?;
+        let next_serving = self.candidate.serving_leases.prepared_replace_surviving(
+            ledger_id,
+            post_leases,
+            &surviving_owners,
+        )?;
+        let next_col_leases = self
+            .candidate
+            .column_leases
+            .prepared_retain_surviving(Some(ledger_id), &surviving_owners)?;
+
         if self.candidate.forming.is_none() {
             self.candidate.forming = self.target.forming.take();
         }
+        self.candidate.serving_leases = next_serving;
+        self.candidate.column_leases = next_col_leases;
         *self.target = self.candidate;
-        RefreshOutcome {
+        Ok(RefreshOutcome {
             changed: self.changed,
-        }
+        })
     }
 }
 
@@ -337,7 +366,7 @@ impl LiveFrame {
                 tx.stage_cache(name, change, budget)?;
             }
         }
-        let outcome = tx.publish();
+        let outcome = tx.publish_in(budget)?;
         Ok(outcome)
     }
 }

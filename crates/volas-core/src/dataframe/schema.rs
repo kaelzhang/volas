@@ -62,9 +62,9 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Collect AR7 owner descriptors for `columns` capacity, schema, index, and every column.
-    #[doc(hidden)]
-    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+    /// Collect AR7 owner descriptors for this frame's own metadata (`columns` Vec and schema),
+    /// excluding index and column backing owners.
+    pub(super) fn collect_frame_meta_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         let cols_bytes = (self.columns.capacity() as u128)
             .saturating_mul(std::mem::size_of::<Column>() as u128)
             .min(u64::MAX as u128) as u64;
@@ -94,6 +94,13 @@ impl DataFrame {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// Collect AR7 owner descriptors for `columns` capacity, schema, index, and every column.
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.collect_frame_meta_owners(out)?;
         self.index.collect_owners(out)?;
         for col in &self.columns {
             col.collect_owners(out)?;

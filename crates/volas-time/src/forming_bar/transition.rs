@@ -289,12 +289,12 @@ impl FormingBar {
             else {
                 unreachable!("checked open aggregate");
             };
-            let mut owners = Vec::new();
-            self.spec.collect_owners(&mut owners)?;
-            bars.collect_owners(&mut owners)?;
             let plan = bars.index().admit_input(borrowed.index())?.row_plan(0, 0)?;
             let append = bars.prepare_row_append_funded(borrowed, true, plan, budget)?;
             let next = aggregate.advance(borrowed, &self.spec, replace_fine, check, budget)?;
+            let mut owners = Vec::new();
+            self.spec.collect_owners(&mut owners)?;
+            append.collect_post_land_owners(&mut owners)?;
             next.collect_owners(&mut owners)?;
             let next_leases = build_next_leases(&self.leases, &owners, budget)?;
             let row = next.current().try_clone_funded(budget)?;

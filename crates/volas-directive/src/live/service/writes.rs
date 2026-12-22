@@ -155,7 +155,7 @@ impl LiveFrame {
                 let forming = tx.target().forming.as_ref().expect("forming bar checked");
                 Some(Box::new(forming.reseeded(&data, budget)?))
             };
-        let _ = tx.publish();
+        let _ = tx.publish_in(budget)?;
         Ok(())
     }
 
@@ -227,7 +227,7 @@ impl LiveFrame {
         }
         let followed = tx.target().follow_forming(tx.candidate(), budget)?;
         tx.candidate_mut().forming = followed.map(Box::new);
-        let _ = tx.publish();
+        let _ = tx.publish_in(budget)?;
         Ok(())
     }
 
@@ -345,7 +345,7 @@ impl LiveFrame {
                     let followed = tx.target().follow_forming(tx.candidate(), budget)?;
                     tx.candidate_mut().forming = followed.map(Box::new);
                 }
-                let _ = tx.publish();
+                let _ = tx.publish_in(budget)?;
                 Ok(())
             })()
         };

@@ -293,6 +293,35 @@ impl SourceDirectory {
         range: Range<usize>,
         budget: &MemoryBudget,
     ) -> Result<GenerationList> {
+        let start_idx = self.spans.partition_point(|span| span.rows.end <= range.start);
+        let mut count = 0usize;
+        let mut single: Option<GenerationSpan> = None;
+        for span in &self.spans[start_idx..] {
+            if span.rows.start >= range.end {
+                break;
+            }
+            let s = span.rows.start.max(range.start);
+            let e = span.rows.end.min(range.end);
+            if s < e {
+                count += 1;
+                if count == 1 {
+                    single = Some(GenerationSpan {
+                        rows: s..e,
+                        generation: span.generation,
+                    });
+                } else {
+                    break;
+                }
+            }
+        }
+        if count == 0 {
+            return Ok(GenerationList::empty());
+        }
+        if count == 1 {
+            return Ok(GenerationList::inline(
+                single.expect("single generation span"),
+            ));
+        }
         let mut res = budget.try_reserve(0, "checkpoint binding generations")?;
         let spans =
             spans_intersect_vec_in(&self.spans, range, &mut res, "checkpoint binding generations")?;

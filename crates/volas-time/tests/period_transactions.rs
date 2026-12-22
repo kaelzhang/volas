@@ -333,3 +333,134 @@ fn foreign_ledger_cancellation_rolls_back_cross_ledger_charges() {
     assert_ar7_reclaimed(&source, 1);
     assert_ar7_reclaimed(&serving, 1);
 }
+
+fn live_distinct_bytes(forming: &FormingBar) -> u64 {
+    let mut owners = Vec::new();
+    forming.collect_owners(&mut owners).unwrap();
+    owners.retain(|o| !o.excluded);
+    owners.sort_unstable_by_key(|o| o.owner_id);
+    owners.dedup_by_key(|o| o.owner_id);
+    owners.iter().map(|o| o.chargeable_bytes).sum()
+}
+
+#[test]
+fn can_tail_reallocation_does_not_pin_replaced_column_leases() {
+    // Case 1: Utf8 column reallocates on a same-period can_tail append across ledgers.
+    {
+        let mut source = MemoryBudget::tracked_with_quantum(64);
+        let spec = AggSpec::new(CombineOp::Sum, [("note".into(), CombineOp::Keep)]);
+        let initial = DataFrame::new(
+            vec!["volume".into(), "note".into()],
+            vec![
+                Column::i64(vec![1, 2]),
+                Column::str(vec!["a".into(), "b".repeat(16_384)]),
+            ],
+            Some(
+                Index::new(
+                    Some("time".into()),
+                    IndexKind::Datetime(vec![0, 1].into(), Tz::Utc),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut forming =
+            FormingBar::from_bars(initial, TimeFrame::Day1, spec, &mut source).unwrap();
+        assert!(
+            source.report().reserved_bytes >= 16_384,
+            "source must hold the initial 16 KiB Utf8 buffer (got {})",
+            source.report().reserved_bytes
+        );
+
+        let mut serving = MemoryBudget::tracked_with_quantum(64);
+        let next_bar = DataFrame::new(
+            vec!["volume".into(), "note".into()],
+            vec![
+                Column::i64(vec![4]),
+                Column::str(vec!["c".repeat(32_768)]),
+            ],
+            Some(
+                Index::new(
+                    Some("time".into()),
+                    IndexKind::Datetime(vec![2].into(), Tz::Utc),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        {
+            let next = append(&mut forming, &next_bar, &Tz::Utc, &mut serving).unwrap();
+            assert!(next.replaces_last());
+            assert_eq!(next.rows().unwrap().columns()[0].as_i64().unwrap(), [7]);
+            next.land();
+        }
+        drop(next_bar);
+
+        // The replaced 16 KiB Utf8 buffer's lease must be evicted from `source`
+        // and must NOT be pinned on `serving`.
+        assert!(
+            source.report().reserved_bytes < 4_096,
+            "replaced Utf8 column lease remained pinned on source ({} bytes)",
+            source.report().reserved_bytes
+        );
+        let live = live_distinct_bytes(&forming);
+        assert!(
+            serving.report().reserved_bytes <= live + 4_096,
+            "serving reserved ({}) exceeds live post-land bytes ({live}) + 4096",
+            serving.report().reserved_bytes
+        );
+        assert_eq!(forming.bars().unwrap().height(), 3);
+        drop(forming);
+        assert_ar7_reclaimed(&source, 1);
+        assert_ar7_reclaimed(&serving, 1);
+    }
+
+    // Case 2: Exact-capacity i64 column + DatetimeIndex reallocate on can_tail append across ledgers.
+    {
+        let n = 2_048usize;
+        let ticks: Vec<i64> = (0..n as i64).collect();
+        let values: Vec<i64> = vec![1; n];
+        let mut source = MemoryBudget::tracked_with_quantum(64);
+        let mut forming = FormingBar::from_bars(
+            fine(&ticks, &values, &Tz::Utc),
+            TimeFrame::Day1,
+            AggSpec::new(CombineOp::Sum, []),
+            &mut source,
+        )
+        .unwrap();
+        assert!(
+            source.report().reserved_bytes >= 32_768,
+            "source must hold initial 16 KiB i64 column + 16 KiB index (got {})",
+            source.report().reserved_bytes
+        );
+
+        let mut serving = MemoryBudget::tracked_with_quantum(64);
+        let next_bar = fine(&[n as i64], &[2], &Tz::Utc);
+        {
+            let next = append(&mut forming, &next_bar, &Tz::Utc, &mut serving).unwrap();
+            assert!(next.replaces_last());
+            assert_eq!(
+                next.rows().unwrap().columns()[0].as_i64().unwrap(),
+                [n as i64 + 2]
+            );
+            next.land();
+        }
+        drop(next_bar);
+
+        assert!(
+            source.report().reserved_bytes < 4_096,
+            "replaced i64/index leases remained pinned on source ({} bytes)",
+            source.report().reserved_bytes
+        );
+        let live = live_distinct_bytes(&forming);
+        assert!(
+            serving.report().reserved_bytes <= live + 4_096,
+            "serving reserved ({}) exceeds live post-land bytes ({live}) + 4096",
+            serving.report().reserved_bytes
+        );
+        assert_eq!(forming.bars().unwrap().height(), n + 1);
+        drop(forming);
+        assert_ar7_reclaimed(&source, 1);
+        assert_ar7_reclaimed(&serving, 1);
+    }
+}

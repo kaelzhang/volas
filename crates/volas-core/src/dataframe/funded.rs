@@ -720,6 +720,44 @@ pub struct PreparedRowAppendFunded<'frame, 'rows> {
 }
 
 impl PreparedRowAppendFunded<'_, '_> {
+    /// Collect AR7 owner descriptors for the frame state that will exist after [`Self::land`].
+    #[doc(hidden)]
+    pub fn collect_post_land_owners(
+        &self,
+        out: &mut Vec<crate::budget::OwnerDescriptor>,
+    ) -> Result<()> {
+        use super::admit_prepare::PreparedFrameIndex;
+        self.frame.collect_frame_meta_owners(out)?;
+        let (index, prepared) = match &self.staged_index {
+            PreparedFrameIndex::Unchanged | PreparedFrameIndex::Range(None) => {
+                (&self.frame.index, None)
+            }
+            PreparedFrameIndex::InPlace(prepared) => (&self.frame.index, Some(prepared)),
+            PreparedFrameIndex::Range(Some(idx)) => (idx, None),
+            PreparedFrameIndex::Staged(idx, prepared) => (idx, Some(prepared)),
+        };
+        index.collect_owners(out)?;
+        if let Some(crate::index::PreparedIndex::Materialized(values)) = prepared {
+            if let Some(desc) = values.owner_descriptor() {
+                out.try_reserve(1)
+                    .map_err(|_| VolasError::allocator_failure(1, "index owner descriptors"))?;
+                out.push(desc);
+            }
+        }
+        for (j, col) in self.frame.columns.iter().enumerate() {
+            if let Some((_, staged)) = self
+                .staged_columns
+                .as_ref()
+                .and_then(|cols| cols.iter().find(|(pos, _)| *pos == j))
+            {
+                staged.collect_owners(out)?;
+            } else {
+                col.collect_owners(out)?;
+            }
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn land(self) {
         let Self {

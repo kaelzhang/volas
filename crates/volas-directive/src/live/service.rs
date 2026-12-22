@@ -244,7 +244,7 @@ impl LiveFrame {
             budget,
         )?;
         tx.stage_cache(name, CacheChange::Install(install), budget)?;
-        let _ = tx.publish();
+        let _ = tx.publish_in(budget)?;
         Ok(())
     }
 
@@ -346,7 +346,7 @@ impl LiveFrame {
                 .present_series(cached, budget)
                 .map_err(|e| Failure::Service(e.into()))?;
             let out = materialize(&series, budget).map_err(Failure::Materialize)?;
-            let outcome = tx.publish();
+            let outcome = tx.publish_in(budget).map_err(Failure::Service)?;
             Ok((out, outcome.changed))
         };
 
@@ -540,7 +540,7 @@ impl LiveFrame {
             tx.candidate()
                 .frame
                 .project_funded(&names, phys.start, phys.end, budget)?;
-        let outcome = tx.publish();
+        let outcome = tx.publish_in(budget)?;
         drop(names);
         drop(res);
         Ok((projected, outcome.changed))

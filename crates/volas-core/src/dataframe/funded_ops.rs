@@ -887,6 +887,27 @@ pub struct StagedCellWritesFunded<'a> {
 impl StagedCellWritesFunded<'_> {
     #[doc(hidden)]
     pub fn frame(&self) -> &DataFrame { self.frame }
+    /// Collect AR7 owner descriptors for the frame state that will exist after [`Self::land`].
+    #[doc(hidden)]
+    pub fn collect_post_land_owners(
+        &self,
+        out: &mut Vec<crate::budget::OwnerDescriptor>,
+    ) -> Result<()> {
+        self.frame.collect_frame_meta_owners(out)?;
+        self.frame.index.collect_owners(out)?;
+        for (j, col) in self.frame.columns.iter().enumerate() {
+            let staged = self.staged_columns.iter().find_map(|item| match item {
+                StagedColumn::Replace(pos, col) if *pos == j => Some(col),
+                _ => None,
+            });
+            if let Some(staged) = staged {
+                staged.collect_owners(out)?;
+            } else {
+                col.collect_owners(out)?;
+            }
+        }
+        Ok(())
+    }
     #[doc(hidden)]
     pub fn land(self) {
         let Self { frame, staged_columns, _res } = self;

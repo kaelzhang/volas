@@ -276,31 +276,6 @@ impl RowValues {
             Self::Packed { payload, validity, .. } => (payload.capacity() + validity.capacity()) as u128 * 8,
         }
     }
-
-    fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        match self {
-            Self::Optional { values, _hold, owner_id } => crate::buf::collect_hold_owner(
-                *owner_id,
-                _hold,
-                crate::buf::exact_array_bytes::<Option<f64>>(values.capacity()),
-                out,
-            ),
-            Self::Packed { payload, validity, _holds, owner_ids, .. } => {
-                crate::buf::collect_hold_owner(
-                    owner_ids[0],
-                    &_holds[0],
-                    crate::buf::exact_array_bytes::<f64>(payload.capacity()),
-                    out,
-                )?;
-                crate::buf::collect_hold_owner(
-                    owner_ids[1],
-                    &_holds[1],
-                    crate::buf::exact_array_bytes::<u64>(validity.capacity()),
-                    out,
-                )
-            }
-        }
-    }
 }
 
 enum Auxiliary {
@@ -345,34 +320,10 @@ impl Auxiliary {
         };
         words as u128 * size_of::<f64>() as u128
     }
-
-    fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        match self {
-            Self::Fixed { words, _hold, owner_id } => crate::buf::collect_hold_owner(
-                *owner_id,
-                _hold,
-                crate::buf::exact_array_bytes::<f64>(words.capacity()),
-                out,
-            ),
-            Self::ScalarCapture { queues: [high, low], _holds, owner_ids } => {
-                crate::buf::collect_hold_owner(
-                    owner_ids[0],
-                    &_holds[0],
-                    crate::buf::exact_array_bytes::<f64>(high.capacity()),
-                    out,
-                )?;
-                crate::buf::collect_hold_owner(
-                    owner_ids[1],
-                    &_holds[1],
-                    crate::buf::exact_array_bytes::<f64>(low.capacity()),
-                    out,
-                )
-            }
-        }
-    }
 }
 
 pub(super) struct Window {
+    owner_id: OwnerId,
     rows: Rows,
     math: Math,
     auxiliary: Auxiliary,
@@ -386,20 +337,69 @@ pub(super) struct Window {
 
 impl Window {
     pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        crate::buf::collect_hold_owner(
+        fn push<'a>(
+            parts: &mut [Option<(OwnerId, &'a MemoryHold, u64)>; 6],
+            n: &mut usize,
+            id: OwnerId,
+            hold: &'a MemoryHold,
+            bytes: u64,
+        ) {
+            if bytes > 0 {
+                parts[*n] = Some((id, hold, bytes));
+                *n += 1;
+            }
+        }
+        let mut parts: [Option<(OwnerId, &MemoryHold, u64)>; 6] = [None; 6];
+        let mut n = 0;
+        push(
+            &mut parts,
+            &mut n,
             self.rows.positions_owner_id,
             &self.rows._positions_hold,
             crate::buf::exact_array_bytes::<usize>(self.rows.positions.capacity()),
-            out,
-        )?;
-        self.rows.values.collect_owners(out)?;
-        self.auxiliary.collect_owners(out)?;
-        crate::buf::collect_hold_owner(
+        );
+        match &self.rows.values {
+            RowValues::Optional { values, _hold, owner_id } => push(
+                &mut parts,
+                &mut n,
+                *owner_id,
+                _hold,
+                crate::buf::exact_array_bytes::<Option<f64>>(values.capacity()),
+            ),
+            RowValues::Packed { payload, validity, _holds, owner_ids, .. } => {
+                push(&mut parts, &mut n, owner_ids[0], &_holds[0], crate::buf::exact_array_bytes::<f64>(payload.capacity()));
+                push(&mut parts, &mut n, owner_ids[1], &_holds[1], crate::buf::exact_array_bytes::<u64>(validity.capacity()));
+            }
+        }
+        match &self.auxiliary {
+            Auxiliary::Fixed { words, _hold, owner_id } => {
+                push(&mut parts, &mut n, *owner_id, _hold, crate::buf::exact_array_bytes::<f64>(words.capacity()));
+            }
+            Auxiliary::ScalarCapture { queues: [high, low], _holds, owner_ids } => {
+                push(&mut parts, &mut n, owner_ids[0], &_holds[0], crate::buf::exact_array_bytes::<f64>(high.capacity()));
+                push(&mut parts, &mut n, owner_ids[1], &_holds[1], crate::buf::exact_array_bytes::<f64>(low.capacity()));
+            }
+        }
+        push(
+            &mut parts,
+            &mut n,
             self.composition_owner_id,
             &self._composition_hold,
             crate::buf::exact_array_bytes::<f64>(self.composition.capacity()),
-            out,
-        )
+        );
+        let active = &parts[..n];
+        let Some(&(_, first_hold, _)) = active.first().and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        let ledger = first_hold.ledger_id();
+        if active.iter().flatten().all(|&(_, hold, _)| hold.ledger_id() == ledger) {
+            let total = active.iter().flatten().fold(0u64, |acc, &(_, _, b)| acc.saturating_add(b));
+            return crate::buf::collect_hold_owner(self.owner_id, first_hold, total, out);
+        }
+        for &(id, hold, bytes) in active.iter().flatten() {
+            crate::buf::collect_hold_owner(id, hold, bytes, out)?;
+        }
+        Ok(())
     }
 
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
@@ -568,6 +568,7 @@ impl Window {
             slots: spec.slots,
         };
         Ok(Self {
+            owner_id: OwnerId::next(),
             rows,
             math: Math { exact: ExactMath::for_window(spec), ..Math::default() },
             auxiliary,
@@ -706,14 +707,17 @@ impl Window {
             bytes: _,
             _resident_hold,
         } = growth;
+        let mut replaced = false;
         if let Some((positions, hold, owner_id)) = positions {
             // Drop old positions storage strictly before refunding its old MemoryHold (AR7 §5.2).
             self.rows.positions = positions;
             self.rows._positions_hold = hold;
             self.rows.positions_owner_id = owner_id;
+            replaced = true;
         }
-        if let Some(values) = values { self.rows.values = values; }
-        if let Some(auxiliary) = auxiliary { self.auxiliary = auxiliary; }
+        if let Some(values) = values { self.rows.values = values; replaced = true; }
+        if let Some(auxiliary) = auxiliary { self.auxiliary = auxiliary; replaced = true; }
+        if replaced { self.owner_id = OwnerId::next(); }
         self.extent = extent;
         drop(_resident_hold);
     }

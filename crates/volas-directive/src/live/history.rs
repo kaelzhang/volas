@@ -37,10 +37,16 @@ impl CheckpointPhase {
 
 /// Shared, budget-admitted list of source generation spans.
 ///
-/// Cloning is O(1) via [`TrackedHandle`] reference counting. Empty lists take 8
-/// bytes and perform zero heap allocations.
+/// Zero- and single-span lists are stored inline with zero heap allocation or
+/// quantized ledger overhead; multi-span lists are stored in a budget-admitted
+/// [`TrackedHandle`] with O(1) cloning and cross-ledger owner tracking.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct GenerationList(Option<TrackedHandle<Vec<GenerationSpan>>>);
+pub(crate) enum GenerationList {
+    #[default]
+    Empty,
+    Inline(GenerationSpan),
+    Heap(TrackedHandle<Vec<GenerationSpan>>),
+}
 
 impl PartialEq for GenerationList {
     #[inline]
@@ -54,12 +60,21 @@ impl Eq for GenerationList {}
 impl GenerationList {
     #[inline]
     pub(crate) const fn empty() -> Self {
-        Self(None)
+        Self::Empty
+    }
+
+    #[inline]
+    pub(crate) const fn inline(span: GenerationSpan) -> Self {
+        Self::Inline(span)
     }
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[GenerationSpan] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        match self {
+            Self::Empty => &[],
+            Self::Inline(span) => std::slice::from_ref(span),
+            Self::Heap(handle) => handle.as_slice(),
+        }
     }
 
     #[inline]
@@ -68,18 +83,23 @@ impl GenerationList {
     }
 
     /// Wrap a `Vec<GenerationSpan>` whose backing capacity is already reserved
-    /// inside `res`, carving its retained hold into a [`TrackedHandle`] and
-    /// dropping `spans` strictly before shrinking `res` on error or empty input.
+    /// inside `res`, storing 0–1 spans inline (and dropping `spans` strictly
+    /// before shrinking `res`) or carving its retained hold into a
+    /// [`TrackedHandle`] for multi-span lists.
     pub(crate) fn try_from_reserved(
-        spans: Vec<GenerationSpan>,
+        mut spans: Vec<GenerationSpan>,
         res: &mut MemoryReservation,
         role: &'static str,
     ) -> Result<Self> {
         let cap_bytes = exact_array_bytes::<GenerationSpan>(spans.capacity());
-        if spans.is_empty() {
+        if spans.len() <= 1 {
+            let single = spans.pop();
             drop(spans);
             res.shrink(cap_bytes);
-            return Ok(Self(None));
+            return Ok(match single {
+                Some(span) => Self::Inline(span),
+                None => Self::Empty,
+            });
         }
         let child = match res.carve_retained(cap_bytes, role) {
             Ok(child) => child,
@@ -90,7 +110,7 @@ impl GenerationList {
             }
         };
         let handle = TrackedHandle::try_new(spans, child, cap_bytes, role)?;
-        Ok(Self(Some(handle)))
+        Ok(Self::Heap(handle))
     }
 
     /// Allocate a funded `GenerationList` from a slice of spans under `res`.
@@ -99,70 +119,137 @@ impl GenerationList {
         res: &mut MemoryReservation,
         role: &'static str,
     ) -> Result<Self> {
-        if spans.is_empty() {
-            return Ok(Self(None));
+        match spans {
+            [] => Ok(Self::Empty),
+            [single] => Ok(Self::Inline(single.clone())),
+            _ => {
+                let mut out = try_alloc_exact_vec::<GenerationSpan>(spans.len(), res, role)?;
+                out.extend(spans.iter().cloned());
+                Self::try_from_reserved(out, res, role)
+            }
         }
-        let mut out = try_alloc_exact_vec::<GenerationSpan>(spans.len(), res, role)?;
-        out.extend(spans.iter().cloned());
-        Self::try_from_reserved(out, res, role)
     }
 
-    /// Overwrite spans in place without allocating when uniquely owned with sufficient capacity.
+    /// Overwrite spans in place without allocating when inline or uniquely owned
+    /// with sufficient capacity.
     pub(crate) fn try_copy_from_in_place(&mut self, spans: &[GenerationSpan]) -> bool {
-        if spans.is_empty() {
-            if self.0.is_none() {
-                return true;
+        match spans {
+            [] => {
+                match self {
+                    Self::Empty => true,
+                    Self::Inline(_) => {
+                        *self = Self::Empty;
+                        true
+                    }
+                    Self::Heap(handle) => {
+                        if let Some(vec) = handle.get_mut() {
+                            vec.clear();
+                            true
+                        } else {
+                            *self = Self::Empty;
+                            true
+                        }
+                    }
+                }
             }
-            if let Some(vec) = self.0.as_mut().and_then(TrackedHandle::get_mut) {
+            [single] => {
+                if let Self::Heap(handle) = self {
+                    if let Some(vec) = handle.get_mut() {
+                        if vec.capacity() >= 1 {
+                            vec.clear();
+                            vec.push(single.clone());
+                            return true;
+                        }
+                    }
+                }
+                *self = Self::Inline(single.clone());
+                true
+            }
+            _ => {
+                let Self::Heap(handle) = self else {
+                    return false;
+                };
+                let Some(vec) = handle.get_mut() else {
+                    return false;
+                };
+                if vec.capacity() < spans.len() {
+                    return false;
+                }
                 vec.clear();
-                return true;
+                vec.extend(spans.iter().cloned());
+                true
             }
-            return false;
         }
-        let Some(vec) = self.0.as_mut().and_then(TrackedHandle::get_mut) else {
-            return false;
-        };
-        if vec.capacity() < spans.len() {
-            return false;
-        }
-        vec.clear();
-        vec.extend(spans.iter().cloned());
-        true
     }
 
-    /// Trim spans starting before `min_row`, allocating a funded replacement
-    /// under `res` only when trimming actually changes the list.
+    /// Trim spans starting before `min_row`, modifying inline or uniquely-owned
+    /// storage in place and allocating a funded replacement under `res` only when
+    /// a shared multi-span list must be split.
     pub(crate) fn trim_in(
         &mut self,
         min_row: usize,
         res: &mut MemoryReservation,
         role: &'static str,
     ) -> Result<()> {
-        let slice = self.as_slice();
-        if slice.first().is_none_or(|s| s.rows.start >= min_row) {
-            return Ok(());
-        }
-        let start_idx = slice.partition_point(|span| span.rows.end <= min_row);
-        let kept = &slice[start_idx..];
-        if kept.is_empty() {
-            *self = Self(None);
-            return Ok(());
-        }
-        let mut out = try_alloc_exact_vec::<GenerationSpan>(kept.len(), res, role)?;
-        for span in kept {
-            out.push(span.clone());
-        }
-        if let Some(first) = out.first_mut() {
-            if first.rows.start < min_row {
-                first.rows.start = min_row;
+        match self {
+            Self::Empty => return Ok(()),
+            Self::Inline(span) => {
+                if span.rows.end <= min_row {
+                    *self = Self::Empty;
+                } else if span.rows.start < min_row {
+                    span.rows.start = min_row;
+                }
+                return Ok(());
+            }
+            Self::Heap(handle) => {
+                let (start_idx, kept_len) = {
+                    let slice = handle.as_slice();
+                    if slice.first().is_none_or(|s| s.rows.start >= min_row) {
+                        return Ok(());
+                    }
+                    let start_idx = slice.partition_point(|span| span.rows.end <= min_row);
+                    (start_idx, slice.len() - start_idx)
+                };
+                if kept_len == 0 {
+                    *self = Self::Empty;
+                    return Ok(());
+                }
+                if kept_len == 1 {
+                    let mut single = handle.as_slice()[start_idx].clone();
+                    if single.rows.start < min_row {
+                        single.rows.start = min_row;
+                    }
+                    *self = Self::Inline(single);
+                    return Ok(());
+                }
+                if let Some(vec) = handle.get_mut() {
+                    if start_idx > 0 {
+                        vec.drain(..start_idx);
+                    }
+                    if let Some(first) = vec.first_mut() {
+                        if first.rows.start < min_row {
+                            first.rows.start = min_row;
+                        }
+                    }
+                    return Ok(());
+                }
+                let mut out = try_alloc_exact_vec::<GenerationSpan>(kept_len, res, role)?;
+                for span in &handle.as_slice()[start_idx..] {
+                    out.push(span.clone());
+                }
+                if let Some(first) = out.first_mut() {
+                    if first.rows.start < min_row {
+                        first.rows.start = min_row;
+                    }
+                }
+                *self = Self::try_from_reserved(out, res, role)?;
             }
         }
-        *self = Self::try_from_reserved(out, res, role)?;
         Ok(())
     }
 
     pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        if let Some(handle) = &self.0 {
+        if let Self::Heap(handle) = self {
             out.try_reserve(1)
                 .map_err(|_| VolasError::allocator_failure(1, "binding owner descriptors"))?;
             out.push(handle.descriptor());

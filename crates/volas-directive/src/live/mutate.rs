@@ -302,7 +302,7 @@ impl LiveFrame {
         budget: &MemoryBudget,
     ) -> Result<()> {
         let ledger_id = budget.ledger_id();
-        let leases = self.admit_on(budget, "append source")?;
+        let _pre_leases = self.admit_on(budget, "append target")?;
         let (from, shown) = match self.window() {
             Some(w) => (
                 self.frame.height().saturating_sub(w.window_and_margin()),
@@ -341,7 +341,7 @@ impl LiveFrame {
 
         if compact == 0 && drop_bound_keep.is_none() {
             if replaces && added == 0 && !last_changed && !self.has_computed() {
-                self.serving_leases.set(ledger_id, leases)?;
+                self.serving_leases.set(ledger_id, _pre_leases)?;
                 return Ok(());
             }
             // Non-compacting append: `prepare_row_append_funded` stages any needed growth
@@ -375,13 +375,46 @@ impl LiveFrame {
                 }
                 drop(spare_res);
             }
-            let next_serving_leases = self.serving_leases.prepared_set(ledger_id, leases)?;
             let prepared = self
                 .frame
                 .prepare_row_append_funded(&admitted_rows, leads, plan, budget)?;
+            let mut post_owners = Vec::new();
+            prepared.collect_post_land_owners(&mut post_owners)?;
+            next_source.collect_owners(&mut post_owners)?;
+            if let Some(lead) = &self.lead {
+                lead.collect_owners(&mut post_owners)?;
+            }
+            if let Some(window) = &self.window {
+                window.collect_owners(&mut post_owners)?;
+            }
+            if let Some(forming) = &self.forming {
+                forming.collect_owners(&mut post_owners)?;
+            }
+            for (_, meta) in self.computed.iter() {
+                meta.collect_owners(&mut post_owners)?;
+            }
+            for (_, forked, binding) in &prepared_spares {
+                forked.collect_owners(&mut post_owners)?;
+                binding.collect_owners(&mut post_owners)?;
+            }
+            let post_leases = LeaseBag::admit_owners(
+                post_owners.iter().copied(),
+                budget,
+                "append result",
+            )?;
+            let next_serving_leases = self.serving_leases.prepared_replace_surviving(
+                ledger_id,
+                post_leases,
+                &post_owners,
+            )?;
+            let next_col_leases = self
+                .column_leases
+                .prepared_retain_surviving(Some(ledger_id), &post_owners)?;
             prepared.land();
             self.source = next_source;
             self.serving_leases = next_serving_leases;
+            self.column_leases = next_col_leases;
+            drop(_pre_leases);
             if self.stale_by != StaleCause::Write
                 || self
                     .computed
@@ -458,8 +491,11 @@ impl LiveFrame {
             candidate.clear_expired_finite_endpoints();
             candidate.observe_warmup(budget);
         }
-        let _ = tx.publish();
-        drop(leases);
+        let _ = tx.publish_in(budget).map_err(|e| match e {
+            ServiceError::Core(err) => err,
+            other => VolasError::Value(other.to_string()),
+        })?;
+        drop(_pre_leases);
         Ok(())
     }
 
@@ -609,7 +645,7 @@ impl LiveFrame {
         budget: &MemoryBudget,
     ) -> Result<()> {
         let ledger_id = budget.ledger_id();
-        let leases = self.admit_on(budget, "cell writes source")?;
+        let _pre_leases = self.admit_on(budget, "write_cells target")?;
 
         let mut min_row: Option<usize> = None;
         let mut max_row: usize = 0;
@@ -695,7 +731,50 @@ impl LiveFrame {
         } else {
             None
         };
-        let next_serving_leases = self.serving_leases.prepared_set(ledger_id, leases)?;
+        let mut post_owners = Vec::new();
+        staged.collect_post_land_owners(&mut post_owners)?;
+        match &next_source {
+            Some(source) => source.collect_owners(&mut post_owners)?,
+            None => self.source.collect_owners(&mut post_owners)?,
+        }
+        match &trimmed_lead {
+            Some(Some(lead)) => lead.collect_owners(&mut post_owners)?,
+            Some(None) => {}
+            None => {
+                if let Some(lead) = &self.lead {
+                    lead.collect_owners(&mut post_owners)?;
+                }
+            }
+        }
+        match &next_window {
+            Some(window) => window.collect_owners(&mut post_owners)?,
+            None => {
+                if let Some(window) = &self.window {
+                    window.collect_owners(&mut post_owners)?;
+                }
+            }
+        }
+        if let Some(forming) = &self.forming {
+            forming.collect_owners(&mut post_owners)?;
+        }
+        for (col_name, meta) in self.computed.iter() {
+            if !demoted.iter().any(|d| d == col_name.as_ref()) {
+                meta.collect_owners(&mut post_owners)?;
+            }
+        }
+        let post_leases = LeaseBag::admit_owners(
+            post_owners.iter().copied(),
+            budget,
+            "write_cells result",
+        )?;
+        let next_serving_leases = self.serving_leases.prepared_replace_surviving(
+            ledger_id,
+            post_leases,
+            &post_owners,
+        )?;
+        let next_col_leases = self
+            .column_leases
+            .prepared_retain_surviving(Some(ledger_id), &post_owners)?;
         staged.land();
 
         for name in demoted {
@@ -716,6 +795,8 @@ impl LiveFrame {
             self.invalidate_all_computed_from(first);
         }
         self.serving_leases = next_serving_leases;
+        self.column_leases = next_col_leases;
+        drop(_pre_leases);
         Ok(())
     }
 }

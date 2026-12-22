@@ -246,3 +246,110 @@ fn r2_06_drop_columns_releases_dropped_column_lease_immediately() {
     drop(live);
     assert_eq!(origin.report().reserved_bytes, 0);
 }
+
+#[test]
+fn r2_06_assign_column_and_write_cells_release_replaced_column_leases() {
+    const ROWS: usize = 16_384; // 128 KiB for f64 column
+    let mut origin = MemoryBudget::tracked_with_quantum(1);
+    let df = DataFrame::new(
+        vec!["keep".into(), "x".into()],
+        vec![Column::bool(vec![true; ROWS]), Column::f64(vec![1.0; ROWS])],
+        None,
+    )
+    .unwrap();
+    let live_origin = LiveFrame::new_in_budget(df, &mut origin).unwrap();
+    let keep_bytes = unique_bytes(&col_owners(live_origin.frame().column("keep").unwrap()));
+    let x_bytes = unique_bytes(&col_owners(live_origin.frame().column("x").unwrap()));
+    assert!(x_bytes >= 128 * 1024);
+
+    // 1. `assign_column` through `FrameTransaction::publish_in` releases the replaced lease.
+    let mut serving_assign = MemoryBudget::tracked_with_quantum(1);
+    let mut live_assign = live_origin.try_clone(&mut serving_assign).unwrap();
+    assert!(serving_assign.report().reserved_bytes >= keep_bytes + x_bytes);
+    live_assign
+        .assign_column("x", Column::bool(vec![false; ROWS]), &mut serving_assign)
+        .unwrap();
+    assert!(
+        serving_assign.report().reserved_bytes < x_bytes,
+        "replaced 128 KiB column lease leaked after assign_column: reserved={}, old_x={x_bytes}",
+        serving_assign.report().reserved_bytes
+    );
+    assert!(serving_assign.report().reserved_bytes >= keep_bytes);
+    drop(live_assign);
+    assert_eq!(serving_assign.report().reserved_bytes, 0);
+
+    // 2. COW `write_cells` (`StagedColumn::Replace`) releases the replaced 128 KiB lease.
+    let mut serving_write = MemoryBudget::tracked_with_quantum(1);
+    let mut live_write = live_origin.try_clone(&mut serving_write).unwrap();
+    let old_x_snap = live_write.frame().column("x").unwrap().clone();
+    let old_x_ids = unique_ids(&col_owners(&old_x_snap));
+    live_write
+        .write_cells(
+            &[CellWrite {
+                col: 1,
+                rows: vec![0],
+                values: Column::f64(vec![42.0]),
+            }],
+            &mut serving_write,
+        )
+        .unwrap();
+    drop(old_x_snap);
+
+    let new_x_owners = col_owners(live_write.frame().column("x").unwrap());
+    assert_ne!(unique_ids(&new_x_owners), old_x_ids);
+    let new_x_bytes = unique_bytes(&new_x_owners);
+    let post_bytes = unique_bytes(&live_owners(&live_write));
+    assert!(serving_write.report().peak_reserved_bytes >= keep_bytes + x_bytes + new_x_bytes);
+    assert!(
+        serving_write.report().reserved_bytes < post_bytes + x_bytes / 2,
+        "replaced 128 KiB column lease leaked after COW write_cells: reserved={}, post={post_bytes}, old_x={x_bytes}",
+        serving_write.report().reserved_bytes
+    );
+    assert!(serving_write.report().reserved_bytes >= keep_bytes + new_x_bytes);
+
+    drop(live_write);
+    assert_eq!(serving_write.report().reserved_bytes, 0);
+    drop(live_origin);
+    assert_eq!(origin.report().reserved_bytes, 0);
+}
+
+#[test]
+fn r2_06_append_releases_reallocated_column_lease() {
+    const ROWS: usize = 16_384; // 128 KiB f64 column with 0 spare capacity
+    let mut origin = MemoryBudget::tracked_with_quantum(1);
+    let df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0; ROWS])], None).unwrap();
+    let mut live = LiveFrame::new_in_budget(df, &mut origin).unwrap();
+    let old_x_owners = col_owners(live.frame().column("x").unwrap());
+    let old_x_ids = unique_ids(&old_x_owners);
+    let old_x_bytes = unique_bytes(&old_x_owners);
+    assert!(old_x_bytes >= 128 * 1024);
+
+    let row = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0])], None).unwrap();
+    let mut serving = MemoryBudget::tracked_with_quantum(1);
+    live.append_rows(&row, &mut serving).unwrap();
+
+    let new_x_owners = col_owners(live.frame().column("x").unwrap());
+    assert_ne!(
+        unique_ids(&new_x_owners),
+        old_x_ids,
+        "append with 0 spare capacity must reallocate column"
+    );
+    let new_x_bytes = unique_bytes(&new_x_owners);
+    let post_bytes = unique_bytes(&live_owners(&live));
+    assert!(serving.report().peak_reserved_bytes >= old_x_bytes + new_x_bytes);
+    assert!(
+        serving.report().reserved_bytes < post_bytes + old_x_bytes / 2,
+        "reallocated 128 KiB column lease leaked onto serving ledger: reserved={}, post={post_bytes}, old_x={old_x_bytes}",
+        serving.report().reserved_bytes
+    );
+    assert!(serving.report().reserved_bytes >= new_x_bytes);
+    assert!(
+        origin.report().reserved_bytes < old_x_bytes,
+        "origin ledger still pinned reallocated column: reserved={}, old_x={old_x_bytes}",
+        origin.report().reserved_bytes
+    );
+
+    drop(live);
+    assert_eq!(serving.report().reserved_bytes, 0);
+    assert_eq!(origin.report().reserved_bytes, 0);
+}

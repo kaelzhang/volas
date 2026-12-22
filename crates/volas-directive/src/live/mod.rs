@@ -163,6 +163,21 @@ impl LedgerLeases {
         Ok(next)
     }
 
+    /// Stage a replacement lease table keeping only live foreign leases whose
+    /// owners remain in `surviving_owners`, with `ledger_id` updated to `leases`,
+    /// without mutating `self` so publication after an in-place `land()` is infallible.
+    pub(super) fn prepared_replace_surviving(
+        &self,
+        ledger_id: usize,
+        leases: LeaseBag,
+        surviving_owners: &[OwnerDescriptor],
+    ) -> Result<Self> {
+        let mut next = Self::default();
+        next.merge_surviving_from(self, Some(ledger_id), surviving_owners)?;
+        next.set(ledger_id, leases)?;
+        Ok(next)
+    }
+
     pub(super) fn merge_from(&mut self, other: &Self, skip_ledger: Option<usize>) -> Result<()> {
         match skip_ledger {
             Some(skip) => {
@@ -288,6 +303,17 @@ impl ColumnLeases {
             }
         }
         Ok(Self { entries })
+    }
+
+    /// Stage a filtered copy of `self` retaining only live foreign column leases
+    /// whose owners remain in `surviving_owners` (excluding `skip_ledger`) without
+    /// mutating `self`, so publication after an in-place `land()` is infallible.
+    pub(super) fn prepared_retain_surviving(
+        &self,
+        skip_ledger: Option<usize>,
+        surviving_owners: &[OwnerDescriptor],
+    ) -> Result<Self> {
+        self.retain_surviving(skip_ledger, surviving_owners)
     }
 }
 

@@ -673,7 +673,7 @@ impl LiveFrame {
         }
         drop(res);
         candidate.set_window_in(state, budget)?;
-        let _ = tx.publish();
+        let _ = tx.publish_in(budget)?;
         Ok(())
     }
 
