@@ -61,6 +61,7 @@ impl ChainState {
             )?;
         }
         for stage in &self.stages {
+            stage.state.collect_owners(out)?;
             stage.tail.collect_owners(out)?;
         }
         Ok(())
@@ -153,10 +154,10 @@ impl CarriedState {
     }
 
     pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        if let Self::Chain(chain) = self {
-            chain.collect_owners(out)?;
+        match self {
+            Self::Single(state) => state.collect_owners(out),
+            Self::Chain(chain) => chain.collect_owners(out),
         }
-        Ok(())
     }
 
     pub(crate) fn encode(

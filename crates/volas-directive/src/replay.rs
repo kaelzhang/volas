@@ -156,7 +156,8 @@ impl ReplayHistory<'_> {
         let Some(end_state) = captured.state else {
             return Ok(None);
         };
-        let point = history::checkpoint_for_state(rows, self.node, self.since, end_state, phase)?;
+        let point =
+            history::checkpoint_for_state(rows, self.node, self.since, end_state, phase, budget)?;
         let mut anchors = Vec::with_capacity(captured.marks.len());
         for (_, mark_state) in captured.marks {
             anchors.push(history::checkpoint_for_state(
@@ -165,6 +166,7 @@ impl ReplayHistory<'_> {
                 self.since,
                 mark_state,
                 CheckpointPhase::Closed,
+                budget,
             )?);
         }
         Ok(Some(StagedCheckpoint { point, anchors }))

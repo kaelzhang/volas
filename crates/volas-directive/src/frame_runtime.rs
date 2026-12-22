@@ -148,6 +148,7 @@ fn try_single_row_step(
                 ctx.height,
                 Some(next_state),
                 Some(before_state),
+                budget,
             )
             .map_err(ServiceError::execution)?;
             let schedule = AnchorSchedule::new(&ctx.meta.directive);
@@ -164,6 +165,7 @@ fn try_single_row_step(
                         ctx.meta.since,
                         anchor_state,
                         CheckpointPhase::Closed,
+                        budget,
                     )
                     .map_err(ServiceError::execution)?,
                 );
@@ -244,6 +246,7 @@ fn try_multi_row_continue(
         ctx.height,
         captured.state,
         before,
+        budget,
     )
     .map_err(ServiceError::execution)?;
     let mut anchors = Vec::with_capacity(captured.marks.len());
@@ -255,6 +258,7 @@ fn try_multi_row_continue(
                 ctx.meta.since,
                 mark_state,
                 CheckpointPhase::Closed,
+                budget,
             )
             .map_err(ServiceError::execution)?,
         );
@@ -490,6 +494,7 @@ fn replay_from_state_or_restart(
         ctx.height,
         captured.state,
         captured.state_before_last,
+        budget,
     )
     .map_err(ServiceError::execution)?;
 
@@ -502,6 +507,7 @@ fn replay_from_state_or_restart(
                 new_since,
                 mark_state,
                 CheckpointPhase::Closed,
+                budget,
             )
             .map_err(ServiceError::execution)?,
         );
@@ -642,7 +648,7 @@ pub(crate) fn prepare_refresh_change(
     Ok(Some(change))
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn bind_endpoints(
     frame: Frame<'_>,
     node: &Ast,
@@ -651,6 +657,7 @@ pub(super) fn bind_endpoints(
     valid_rows: usize,
     state: Option<CarriedState>,
     state_before_last: Option<CarriedState>,
+    budget: &MemoryBudget,
 ) -> Result<(
     Option<(Arc<CarriedState>, CheckpointBinding)>,
     Option<(Arc<CarriedState>, CheckpointBinding)>,
@@ -661,14 +668,14 @@ pub(super) fn bind_endpoints(
     let after = match state {
         Some(s) => {
             let phase = CheckpointPhase::at_boundary(end, frame.origin() + frame.height(), valid_rows > 0);
-            let b = history::source_binding(frame, node, since, since..end, phase)?;
+            let b = history::source_binding(frame, node, since, since..end, phase, budget)?;
             Some((Arc::new(s), b))
         }
         None => None,
     };
     let before = match state_before_last {
         Some(s) if valid_rows >= 2 && after.is_some() => {
-            let b = history::source_binding(frame, node, since, since..(end - 1), CheckpointPhase::Closed)?;
+            let b = history::source_binding(frame, node, since, since..(end - 1), CheckpointPhase::Closed, budget)?;
             Some((Arc::new(s), b))
         }
         _ => None,

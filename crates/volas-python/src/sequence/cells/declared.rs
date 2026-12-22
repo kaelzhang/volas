@@ -23,10 +23,13 @@ pub(crate) fn declared_column_in<'py>(
 ) -> PyResult<Column> {
     let rows = cells.len();
     let mode = planned.map_or(FloatNaNMode::Preserve, |source| source.mode());
-    let budget = res
-        .budget()
-        .or_else(|| planned.map(crate::frame_input::PlannedSource::open_budget))
-        .unwrap_or_else(MemoryBudget::tracked);
+    let budget = match res.budget() {
+        Some(budget) => budget,
+        None => match planned {
+            Some(planned) => planned.open_budget()?,
+            None => crate::try_tracked()?,
+        },
+    };
     let (seen, text_bytes, held, held_res) = classify(cells, mode, &budget)?;
     let refuse = |found: &str| {
         let err =

@@ -129,7 +129,7 @@ pub(crate) fn require_list_owned<'py>(
     // `__len__` raises `MemoryError` (or `TypeError` if its first item has the wrong kind).
     if let Some(declared) = crate::sequence::declared_len(&value)? {
         let bytes = (declared as u128).saturating_mul(item_bytes as u128);
-        let host = MemoryBudget::tracked();
+        let host = crate::try_tracked()?;
         if let Err(err) = host.try_reserve(bytes, role).map_err(pyerr) {
             if declared > 0 {
                 if let Ok(first) = value.get_item(0) {
@@ -428,7 +428,8 @@ impl PyDataFrame {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
-        reduced(self.pickle_state_in(py, &mut MemoryBudget::tracked())?)
+        let mut budget = crate::try_tracked()?;
+        reduced(self.pickle_state_in(py, &mut budget)?)
     }
 }
 
@@ -457,7 +458,7 @@ impl PySeries {
         let bytes = pickle_column_bytes(self.inner.data(), layout)
             .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len(), layout))
             .saturating_add(heap.series(&self.inner));
-        let host = MemoryBudget::tracked();
+        let host = crate::try_tracked()?;
         let _transport = host
             .try_reserve(bytes, "pickle state bytes")
             .map_err(pyerr)?;
@@ -490,7 +491,7 @@ impl PyRow {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        let host = MemoryBudget::tracked();
+        let host = crate::try_tracked()?;
         let _transport = host
             .try_reserve(
                 pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
@@ -511,7 +512,7 @@ impl PyTimestamp {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
-        let host = MemoryBudget::tracked();
+        let host = crate::try_tracked()?;
         let _transport = host
             .try_reserve(heap.timestamp(self.ns, &self.tz), "pickle state bytes")
             .map_err(pyerr)?;
@@ -550,7 +551,7 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py
     if !format_ok || !version_ok {
         return Err(malformed("format or schema version does not match"));
     }
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     match kind.to_str()? {
         "DataFrame" => {
             Ok(Py::new(py, PyDataFrame::from_pickle_state(state, &mut budget)?)?.into_any())

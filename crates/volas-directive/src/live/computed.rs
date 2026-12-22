@@ -175,20 +175,29 @@ impl ComputedMeta {
         res: &mut MemoryReservation,
     ) -> Result<()> {
         if let Some(binding) = &mut self.state_binding {
-            super::generation::trim_generations(&mut binding.generations, min_row);
+            binding
+                .generations
+                .trim_in(min_row, res, "trimmed binding generations")?;
         }
         if let Some(binding) = &mut self.state_before_last_binding {
-            super::generation::trim_generations(&mut binding.generations, min_row);
+            binding
+                .generations
+                .trim_in(min_row, res, "trimmed binding generations")?;
         }
         if let Some(cp) = &mut self.checkpoint {
             if cp
                 .binding()
                 .generations
+                .as_slice()
                 .first()
                 .is_some_and(|s| s.rows.start < min_row)
             {
                 let mut binding = cp.binding().clone();
-                super::generation::trim_generations(&mut binding.generations, min_row);
+                binding.generations.trim_in(
+                    min_row,
+                    res,
+                    "trimmed computed checkpoint generations",
+                )?;
                 if let Ok(trimmed) = cp.with_binding(binding) {
                     *cp = trimmed.try_new_ref(res, "trimmed computed checkpoint")?;
                 }
@@ -198,11 +207,16 @@ impl ComputedMeta {
             if cp
                 .binding()
                 .generations
+                .as_slice()
                 .first()
                 .is_some_and(|s| s.rows.start < min_row)
             {
                 let mut binding = cp.binding().clone();
-                super::generation::trim_generations(&mut binding.generations, min_row);
+                binding.generations.trim_in(
+                    min_row,
+                    res,
+                    "trimmed pending checkpoint generations",
+                )?;
                 if let Ok(trimmed) = cp.with_binding(binding) {
                     *cp = trimmed.try_new_ref(res, "trimmed pending checkpoint")?;
                 }
@@ -215,11 +229,20 @@ impl ComputedMeta {
         if let Some(state) = &self.state {
             state.collect_owners(out)?;
         }
+        if let Some(binding) = &self.state_binding {
+            binding.collect_owners(out)?;
+        }
         if let Some(state) = &self.state_before_last {
             state.collect_owners(out)?;
         }
+        if let Some(binding) = &self.state_before_last_binding {
+            binding.collect_owners(out)?;
+        }
         if let Some(state) = &self.spare_state {
             state.collect_owners(out)?;
+        }
+        if let Some(binding) = &self.spare_binding {
+            binding.collect_owners(out)?;
         }
         if let Some(cp) = &self.checkpoint {
             out.try_reserve(1)

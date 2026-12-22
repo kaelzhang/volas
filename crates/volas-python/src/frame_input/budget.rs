@@ -295,10 +295,10 @@ impl<'py> PlannedSource<'py> {
         self.mode
     }
 
-    pub(crate) fn open_budget(&self) -> MemoryBudget {
+    pub(crate) fn open_budget(&self) -> PyResult<MemoryBudget> {
         match &self.serving {
-            Some(budget) => budget.clone(),
-            None => MemoryBudget::tracked(),
+            Some(budget) => Ok(budget.clone()),
+            None => crate::try_tracked(),
         }
     }
 

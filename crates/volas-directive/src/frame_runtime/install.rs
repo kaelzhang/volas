@@ -117,6 +117,7 @@ pub(crate) fn prepare_install_change(
         height,
         captured.state,
         captured.state_before_last,
+        budget,
     )
     .map_err(ServiceError::execution)?;
 
@@ -129,6 +130,7 @@ pub(crate) fn prepare_install_change(
                 eval_origin,
                 mark_state,
                 CheckpointPhase::Closed,
+                budget,
             )
             .map_err(ServiceError::execution)?,
         );

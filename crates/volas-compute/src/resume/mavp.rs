@@ -1,6 +1,6 @@
 //! Shared warm-up activity for the MAVP stage bank.
 
-use volas_core::budget::{MemoryHold, MemoryReservation};
+use volas_core::budget::{MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId};
 use volas_numeric::state_words::decode_unsigned;
 use crate::buf::HeldVec;
 use super::{
@@ -26,11 +26,21 @@ struct Observation {
     value: f64,
 }
 
-#[derive(Default)]
 pub(super) struct Warmup {
     observations: Vec<Observation>,
     // Drop backing Vec above before refunding its MemoryHold (AR7 §5.2).
     _hold: MemoryHold,
+    owner_id: OwnerId,
+}
+
+impl Default for Warmup {
+    fn default() -> Self {
+        Self {
+            observations: Vec::new(),
+            _hold: MemoryHold::empty(),
+            owner_id: OwnerId::next(),
+        }
+    }
 }
 
 pub(super) fn parameters(specs: StageSpecs) -> (usize, usize, crate::raw::indicators::MaKind) {
@@ -246,6 +256,15 @@ impl<'a> DenseEma<'a> {
 }
 
 impl Warmup {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        crate::buf::collect_hold_owner(
+            self.owner_id,
+            &self._hold,
+            crate::buf::exact_array_bytes::<Observation>(self.observations.capacity()),
+            out,
+        )
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.observations.is_empty()
     }
@@ -368,7 +387,7 @@ impl Warmup {
         };
         let (observations, hold) =
             HeldVec::try_from_vec_carved(observations, res, "MAVP warm-up observations")?.into_parts();
-        Ok((cursor, Self { observations, _hold: hold }))
+        Ok((cursor, Self { observations, _hold: hold, owner_id: OwnerId::next() }))
     }
 
     pub(super) fn word_len(&self, cursor: IndicatorCursor) -> usize {
@@ -502,6 +521,7 @@ impl Warmup {
             // Drop old backing Vec before refunding its old MemoryHold (AR7 §5.2).
             self.observations = replacement;
             self._hold = hold;
+            self.owner_id = OwnerId::next();
         }
         self.observations.push(Observation { row, value });
         Ok((None, None))

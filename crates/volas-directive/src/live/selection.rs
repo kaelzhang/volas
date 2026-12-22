@@ -56,7 +56,20 @@ impl LiveFrame {
         end: usize,
         budget: &MemoryBudget,
     ) -> std::result::Result<Self, ServiceError> {
+        self.slice_rows_funded_inner(start, end, true, budget)
+    }
+
+    fn slice_rows_funded_inner(
+        &self,
+        start: usize,
+        end: usize,
+        keep_window: bool,
+        budget: &MemoryBudget,
+    ) -> std::result::Result<Self, ServiceError> {
         let mut next = self.slice_rows_core(start, end, volas_core::SliceMode::ReadOnly, budget)?;
+        if !keep_window {
+            next.window = None;
+        }
         if let Some(forming) = self.forming.as_ref() {
             let mut b = budget.clone();
             next.forming = if next.height() != 0 && end >= self.height() {
@@ -66,6 +79,8 @@ impl LiveFrame {
                 forming.relabelled(&data, &mut b)?.map(Box::new)
             };
         }
+        let leases = next.admit_on(budget, "sliced live frame")?;
+        next.serving_leases.set(budget.ledger_id(), leases)?;
         Ok(next)
     }
 
@@ -88,9 +103,7 @@ impl LiveFrame {
         let selection = match selection {
             RowSelection::Contiguous(range) => {
                 let (start, end) = check_range(range)?;
-                let mut next = self.slice_rows_funded(start, end, budget)?;
-                next.window = None;
-                return Ok(next);
+                return self.slice_rows_funded_inner(start, end, false, budget);
             }
             RowSelection::Strided(stride) => {
                 let (first, count, step) = stride.parts();
@@ -122,9 +135,7 @@ impl LiveFrame {
         };
         if let Some((first, end)) = selection.contiguous_range() {
             let (start, end) = check_range(first..end)?;
-            let mut next = self.slice_rows_funded(start, end, budget)?;
-            next.window = None;
-            return Ok(next);
+            return self.slice_rows_funded_inner(start, end, false, budget);
         }
         let data = match selection {
             CoreSelection::Stride(stride) => {
@@ -236,12 +247,13 @@ impl LiveFrame {
             }
             let selected = source.drop_columns_funded(names, budget)?;
             let phys = selected.visible_view().phys_range();
-            let mut next = selected.slice_rows_funded(phys.start, phys.end, budget)?;
-            next.window = None;
+            let mut next = selected.slice_rows_funded_inner(phys.start, phys.end, false, budget)?;
             if let Some(forming) = self.forming.as_ref() {
                 let data = next.data_frame_funded(budget)?;
                 let mut b = budget.clone();
                 next.forming = Some(Box::new(forming.projected(&data, &mut b)?));
+                let leases = next.admit_on(budget, "sliced live frame")?;
+                next.serving_leases.set(budget.ledger_id(), leases)?;
             }
             return Ok(next);
         }

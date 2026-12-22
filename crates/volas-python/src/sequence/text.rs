@@ -452,7 +452,7 @@ pub(crate) fn optional_argument_strings(
     let Some(obj) = obj else {
         return Ok(None);
     };
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     argument_strings_in(obj, argument, storage, &mut budget).map(Some)
 }
 

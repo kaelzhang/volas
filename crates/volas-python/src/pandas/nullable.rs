@@ -212,7 +212,7 @@ pub(super) fn read_public_mask(
     } else {
         raw.call_method0("to_numpy")?
     };
-    let mask_budget = contract.open_budget();
+    let mask_budget = contract.open_budget()?;
     let _flags_guard = if flags.is_instance_of::<PyUntypedArray>() {
         Some(admit_cells(
             declared_cells(&flags)?,

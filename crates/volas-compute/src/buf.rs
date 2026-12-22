@@ -26,7 +26,7 @@ use std::ops::{Deref, DerefMut};
 
 use volas_core::budget::{
     capacity_overflow, reservation_error, try_alloc_exact_deque, try_alloc_exact_vec,
-    try_grow_exact_deque, MemoryBudget, MemoryHold, MemoryReservation,
+    try_grow_exact_deque, MemoryBudget, MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId,
 };
 #[allow(unused_imports)]
 pub(crate) use volas_core::budget::{
@@ -66,13 +66,37 @@ pub(crate) fn carve_deque_hold<T>(
     res.carve_retained(bytes, role)?.into_hold()
 }
 
+/// Append a single [`OwnerDescriptor`] to `out`, returning an allocator failure on OOM.
+#[inline]
+pub(crate) fn push_owner(out: &mut Vec<OwnerDescriptor>, desc: OwnerDescriptor) -> Result<()> {
+    out.try_reserve(1)
+        .map_err(|_| VolasError::allocator_failure(1, "indicator owner descriptors"))?;
+    out.push(desc);
+    Ok(())
+}
+
+/// Emit an [`OwnerDescriptor`] for a [`MemoryHold`]-backed buffer when `bytes > 0`.
+#[inline]
+pub(crate) fn collect_hold_owner(
+    owner_id: OwnerId,
+    hold: &MemoryHold,
+    bytes: u64,
+    out: &mut Vec<OwnerDescriptor>,
+) -> Result<()> {
+    if bytes > 0 {
+        push_owner(out, OwnerDescriptor::from_hold(owner_id, hold, bytes))?;
+    }
+    Ok(())
+}
+
 /// Exact-capacity `Vec<T>` paired with its AR7 [`MemoryHold`].
 ///
-/// Field order is load-bearing (AR7 §5.2): `data` drops strictly BEFORE `_hold` refunds.
+/// Field order is load-bearing (AR7 §5.2): `data` drops strictly BEFORE `hold` refunds.
 #[derive(Debug)]
 pub struct HeldVec<T> {
     data: Vec<T>,
-    _hold: MemoryHold,
+    hold: MemoryHold,
+    owner_id: Option<OwnerId>,
 }
 
 impl<T> Default for HeldVec<T> {
@@ -87,7 +111,8 @@ impl<T> HeldVec<T> {
     pub const fn empty() -> Self {
         Self {
             data: Vec::new(),
-            _hold: MemoryHold::empty(),
+            hold: MemoryHold::empty(),
+            owner_id: None,
         }
     }
 
@@ -114,7 +139,12 @@ impl<T> HeldVec<T> {
                 return Err(err);
             }
         };
-        Ok(Self { data, _hold: hold })
+        let owner_id = (bytes > 0).then(OwnerId::next);
+        Ok(Self {
+            data,
+            hold,
+            owner_id,
+        })
     }
 
     #[inline]
@@ -144,7 +174,21 @@ impl<T> HeldVec<T> {
 
     #[inline]
     pub fn into_parts(self) -> (Vec<T>, MemoryHold) {
-        (self.data, self._hold)
+        (self.data, self.hold)
+    }
+
+    pub(crate) fn collect_owner(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        let bytes = exact_array_bytes::<T>(self.data.capacity());
+        if bytes > 0 {
+            debug_assert!(
+                self.owner_id.is_some(),
+                "non-empty HeldVec must carry an OwnerId"
+            );
+            if let Some(owner_id) = self.owner_id {
+                push_owner(out, OwnerDescriptor::from_hold(owner_id, &self.hold, bytes))?;
+            }
+        }
+        Ok(())
     }
 
     /// Grow capacity to exact `new_cap`, covering both old and new storage simultaneously
@@ -217,7 +261,7 @@ impl<T> IntoIterator for HeldVec<T> {
     fn into_iter(self) -> Self::IntoIter {
         HeldVecIntoIter {
             iter: self.data.into_iter(),
-            _hold: self._hold,
+            _hold: self.hold,
         }
     }
 }

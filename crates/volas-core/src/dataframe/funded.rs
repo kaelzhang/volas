@@ -122,16 +122,20 @@ impl DataFrame {
         names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
         nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &MemoryBudget,
     ) -> Result<Self> {
-        if names.len() != columns.len() {
-            return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
+        // Rebind with `hold` declared BEFORE `cols` so any early `?` drops `cols` strictly
+        // before `hold` refunds the ledger (AR7 drop-before-refund).
+        let hold = columns_hold;
+        let cols = columns;
+        if names.len() != cols.len() {
+            return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), cols.len())));
         }
-        let height = nominal_height.or_else(|| columns.first().map(Column::len)).unwrap_or_else(|| index.len());
-        validate_columns_layout(&names, &columns, height)?;
+        let height = nominal_height.or_else(|| cols.first().map(Column::len)).unwrap_or_else(|| index.len());
+        validate_columns_layout(&names, &cols, height)?;
         index.validate()?;
         if index.len() != height {
             return Err(VolasError::Shape(format!("index length {} != frame height {height}", index.len())));
         }
-        Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, res, false, budget)
+        Self::assemble_schema_funded_with_res(names, hold, cols, index, height, res, false, budget)
     }
 
     /// Assemble a `DataFrame` from already-funded `names` (on `res`), `columns` + `columns_hold`, and `index`.
@@ -140,27 +144,31 @@ impl DataFrame {
         names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
         nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &MemoryBudget,
     ) -> Result<Self> {
-        if names.len() != columns.len() {
-            return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
+        let hold = columns_hold;
+        let cols = columns;
+        if names.len() != cols.len() {
+            return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), cols.len())));
         }
-        let height = nominal_height.or_else(|| columns.first().map(Column::len)).unwrap_or_else(|| index.len());
-        validate_columns_layout(&names, &columns, height)?;
+        let height = nominal_height.or_else(|| cols.first().map(Column::len)).unwrap_or_else(|| index.len());
+        validate_columns_layout(&names, &cols, height)?;
         index.validate()?;
         if index.len() != height {
             return Err(VolasError::Shape(format!("index length {} != frame height {height}", index.len())));
         }
-        Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, res, true, budget)
+        Self::assemble_schema_funded_with_res(names, hold, cols, index, height, res, true, budget)
     }
 
     pub(crate) fn assemble_schema_funded(
         names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
         height: usize, names_on_res: Option<&mut MemoryReservation>, budget: &MemoryBudget,
     ) -> Result<Self> {
+        let hold = columns_hold;
+        let cols = columns;
         match names_on_res {
-            Some(res) => Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, res, true, budget),
+            Some(res) => Self::assemble_schema_funded_with_res(names, hold, cols, index, height, res, true, budget),
             None => {
                 let mut res = budget.try_reserve(0, "frame schema")?;
-                Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, &mut res, false, budget)
+                Self::assemble_schema_funded_with_res(names, hold, cols, index, height, &mut res, false, budget)
             }
         }
     }
@@ -233,21 +241,23 @@ impl DataFrame {
     pub fn same_schema_funded(
         &self, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex, budget: &MemoryBudget,
     ) -> Result<Self> {
-        if columns.len() != self.names.len() {
-            return Err(VolasError::Shape(format!("{} names but {} columns", self.names.len(), columns.len())));
+        let hold = columns_hold;
+        let cols = columns;
+        if cols.len() != self.names.len() {
+            return Err(VolasError::Shape(format!("{} names but {} columns", self.names.len(), cols.len())));
         }
         index.validate()?;
         let height = index.len();
-        for (name, col) in self.names.iter().zip(&columns) {
+        for (name, col) in self.names.iter().zip(&cols) {
             if col.len() != height {
                 return Err(VolasError::Shape(format!("column \"{name}\" has length {} but index length is {height}", col.len())));
             }
             admit_layout(name, col)?;
         }
         let mut frame = Self {
-            names: self.names.clone(), columns, name_to_idx: self.name_to_idx.clone(), index, height,
+            names: self.names.clone(), columns: cols, name_to_idx: self.name_to_idx.clone(), index, height,
             columns_owner_id: OwnerId::next(),
-            columns_hold, schema_hold: self.schema_hold.clone(),
+            columns_hold: hold, schema_hold: self.schema_hold.clone(),
             leases: LeaseBag::empty(),
         };
         frame.admit_on(budget, "frame storage")?;

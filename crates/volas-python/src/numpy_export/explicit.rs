@@ -135,7 +135,8 @@ pub(crate) fn column_to_numpy_with<'py>(
         );
     }
     // The default NA model is independent of explicit target conversion.
-    column_to_numpy_in(py, col, na_value, &MemoryBudget::tracked())
+    let budget = crate::try_tracked()?;
+    column_to_numpy_in(py, col, na_value, &budget)
 }
 
 /// Refuse a missing cell the target cannot represent when no fill replaces it.
@@ -483,7 +484,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
     na_value: Option<&Bound<'py, PyAny>>,
     frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let budget = MemoryBudget::tracked();
+    let budget = crate::try_tracked()?;
     ExplicitTarget::prepare(py, dtype, na_value, cols.iter().map(Column::dtype), &budget)?
         .plan(py, cols, names, height, frame, &budget)?
         .build_in(py, cols, names, &budget)

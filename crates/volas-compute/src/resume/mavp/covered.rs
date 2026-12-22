@@ -6,7 +6,7 @@ mod codec;
 #[cfg(test)]
 pub(super) mod extent_tests;
 
-use volas_core::budget::{MemoryHold, MemoryReservation};
+use volas_core::budget::{MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId};
 
 use crate::buf::HeldVec;
 use super::{parameters, Observation};
@@ -119,9 +119,35 @@ pub(in crate::resume) struct Covered {
     candidates: Vec<Update>,
     // Drop backing Vecs above before refunding their MemoryHolds (AR7 §5.2).
     _holds: [MemoryHold; 3],
+    owner_ids: [OwnerId; 3],
 }
 
 impl Covered {
+    pub(in crate::resume) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        crate::buf::collect_hold_owner(
+            self.owner_ids[0],
+            &self._holds[0],
+            crate::buf::exact_array_bytes::<Observation>(self.prefix.capacity()),
+            out,
+        )?;
+        crate::buf::collect_hold_owner(
+            self.owner_ids[1],
+            &self._holds[1],
+            crate::buf::exact_array_bytes::<Lane>(self.lanes.capacity()),
+            out,
+        )?;
+        crate::buf::collect_hold_owner(
+            self.owner_ids[2],
+            &self._holds[2],
+            crate::buf::exact_array_bytes::<Update>(self.candidates.capacity()),
+            out,
+        )?;
+        for lane in &self.lanes {
+            lane.state.collect_owners(out)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::resume) fn new(start: usize) -> Self {
         Self {
             count: 0,
@@ -132,6 +158,7 @@ impl Covered {
             lanes: Vec::new(),
             candidates: Vec::new(),
             _holds: [MemoryHold::empty(), MemoryHold::empty(), MemoryHold::empty()],
+            owner_ids: [OwnerId::next(), OwnerId::next(), OwnerId::next()],
         }
     }
 
@@ -173,6 +200,7 @@ impl Covered {
     fn install_growth<T>(
         items: &mut Vec<T>,
         hold_slot: &mut MemoryHold,
+        owner_slot: &mut OwnerId,
         replacement: Option<(Vec<T>, MemoryHold)>,
     ) {
         if let Some((mut replacement, hold)) = replacement {
@@ -180,6 +208,7 @@ impl Covered {
             // Drop old backing Vec before refunding its old MemoryHold (AR7 §5.2).
             *items = replacement;
             *hold_slot = hold;
+            *owner_slot = OwnerId::next();
         }
     }
 
@@ -268,11 +297,13 @@ impl Covered {
         if plan.release {
             self.prefix = Vec::new();
             self._holds[0] = MemoryHold::empty();
+            self.owner_ids[0] = OwnerId::next();
         } else {
             if let Some((mut next, hold)) = replacement {
                 next.extend_from_slice(&self.prefix[plan.discard..]);
                 self.prefix = next;
                 self._holds[0] = hold;
+                self.owner_ids[0] = OwnerId::next();
             } else if plan.discard != 0 {
                 self.prefix.drain(..plan.discard);
             }
@@ -382,9 +413,10 @@ impl Covered {
         if let Some((candidates, hold)) = next_candidates {
             self.candidates = candidates;
             self._holds[2] = hold;
+            self.owner_ids[2] = OwnerId::next();
         }
         self.install_retention(source, retain, options.nan_policy, next_prefix);
-        Self::install_growth(&mut self.lanes, &mut self._holds[1], next_lanes);
+        Self::install_growth(&mut self.lanes, &mut self._holds[1], &mut self.owner_ids[1], next_lanes);
         if let Some((at, lane, _)) = new_lane {
             self.lanes.insert(at, lane);
         }
@@ -662,13 +694,14 @@ impl Covered {
         let (prefix, prefix_hold) = HeldVec::try_alloc(kept, res, "MAVP retained observations")?.into_parts();
         state.prefix = prefix;
         state._holds[0] = prefix_hold;
+        state.owner_ids[0] = OwnerId::next();
         for i in 0..kept {
             state.prefix.push(read_observation(words, i).ok_or_else(invalid_state)?);
         }
         Self::walk_lanes(specs, cursor, words, kept, count, |index, spec, lane| {
             let needed = state.lanes.len() + 1;
             let replacement = Self::prepare_growth(&state.lanes, needed, res, "MAVP lane directory")?;
-            Self::install_growth(&mut state.lanes, &mut state._holds[1], replacement);
+            Self::install_growth(&mut state.lanes, &mut state._holds[1], &mut state.owner_ids[1], replacement);
             let activity = spec.decode(lane, cursor, res)?;
             state.lanes.push(Lane { index, state: activity });
             Ok(())

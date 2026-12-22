@@ -132,6 +132,12 @@ pub(crate) fn memory_err(message: impl Into<String>) -> PyErr {
     PyMemoryError::new_err(message.into())
 }
 
+/// Open a tracked [`volas_core::MemoryBudget`], mapping any ledger-allocation OOM to `MemoryError`.
+#[inline]
+pub(crate) fn try_tracked() -> PyResult<volas_core::MemoryBudget> {
+    volas_core::MemoryBudget::try_tracked().map_err(pyerr)
+}
+
 /// Reserve exact capacity on a plain boundary `Vec`, reporting the real element count on failure.
 pub(crate) fn reserve_exact_vec<T>(v: &mut Vec<T>, n: usize, role: &str) -> PyResult<()> {
     v.try_reserve_exact(n)

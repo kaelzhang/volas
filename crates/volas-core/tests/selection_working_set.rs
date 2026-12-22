@@ -1,13 +1,13 @@
 use volas_core::column::selection::{Keep, Replacement, Selection};
 use volas_core::index::SharedIndex;
-use volas_core::{Column, Index, IndexKind, MemoryBudget, Series, StrBuffer, VolasError};
+use volas_core::{Column, Index, IndexKind, MemoryBudget, Series, VolasError};
 
 #[test]
 fn scalar_fill_admits_exact_bytes_and_preserves_wide_integers() {
     // weaken-guard: allow AR7-19 M20 excludes buffer headers; exact payload peak verified at peak / peak - 1
     let large = (1i64 << 53) + 1;
     let values = Column::i64_from_options([Some(large), None, Some(7)]);
-    let labels = Index::new(None, IndexKind::Str(StrBuffer::try_from_slices(["a", "b", "c"].into_iter()).unwrap())).unwrap();
+    let labels = Index::new(None, IndexKind::Str(["a", "b", "c"].into_iter().collect())).unwrap();
     let series = Series::new(Some("x".into()), values, SharedIndex::try_new(labels).unwrap()).unwrap();
     let cell = Column::f64(vec![3.0]);
     let prepare = || Selection::new(
@@ -40,7 +40,7 @@ fn drop_missing_admits_positions_data_and_index_together() {
     // weaken-guard: allow AR7-19 M20 excludes SharedIndex/Buffer headers; exact positions+data+index peak verified
     let large = (1i64 << 53) + 1;
     let values = Column::i64_from_options([Some(large), None, Some(7)]);
-    let labels = Index::new(None, IndexKind::Str(StrBuffer::try_from_slices(["a", "b", "c"].into_iter()).unwrap())).unwrap();
+    let labels = Index::new(None, IndexKind::Str(["a", "b", "c"].into_iter().collect())).unwrap();
     let series = Series::new(Some("x".into()), values, SharedIndex::try_new(labels).unwrap()).unwrap();
 
     let data_bytes = (2 * std::mem::size_of::<i64>()) as u64;

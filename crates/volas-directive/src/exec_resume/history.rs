@@ -10,7 +10,7 @@ use volas_core::{Column, Result, VolasError};
 
 use crate::exec::ExecResult;
 use crate::live::state_buffer::CarriedState;
-use crate::live::{Checkpoint, CheckpointBinding, CheckpointPhase};
+use crate::live::{Checkpoint, CheckpointBinding, CheckpointPhase, GenerationList};
 use crate::operands::Frame;
 use crate::types::Ast;
 
@@ -24,14 +24,15 @@ pub(crate) fn source_binding(
     since: usize,
     covered: Range<usize>,
     phase: CheckpointPhase,
+    budget: &MemoryBudget,
 ) -> Result<CheckpointBinding> {
     let key = match frame.source() {
         Some(source) => source.key_for(node)?,
         None => key_for_data(frame.data(), node)?,
     };
     let generations = match frame.source() {
-        Some(source) => source.generations_for(covered.clone())?,
-        None => Vec::new(),
+        Some(source) => source.generations_for_in(covered.clone(), budget)?,
+        None => GenerationList::empty(),
     };
     Ok(CheckpointBinding {
         key,
@@ -50,12 +51,13 @@ pub(crate) fn checkpoint_for_state(
     since: usize,
     state: CarriedState,
     phase: CheckpointPhase,
+    budget: &MemoryBudget,
 ) -> Result<Checkpoint> {
     let end = state.next_row();
     if end <= since {
         return Err(VolasError::Value("checkpoint state has empty covered range".into()));
     }
-    let binding = source_binding(frame, node, since, since..end, phase)?;
+    let binding = source_binding(frame, node, since, since..end, phase, budget)?;
     Checkpoint::with_state(binding, Arc::new(state))
 }
 
@@ -246,7 +248,7 @@ pub(crate) fn checkpoint_raw(
             .min(u64::MAX as u128) as u64;
         drop(picked);
         res.shrink(picked_bytes);
-        let binding = source_binding(frame, node, since, since..end, phase)?;
+        let binding = source_binding(frame, node, since, since..end, phase, budget)?;
         let raw_bytes = (raw.capacity() as u128)
             .saturating_mul(std::mem::size_of::<(String, Column)>() as u128)
             .saturating_add(raw.iter().map(|(s, _)| s.capacity() as u128).sum::<u128>())
@@ -298,7 +300,7 @@ pub(crate) fn checkpoint_raw(
                 name_buf.push_str(&name);
                 raw.push((name_buf, slice));
             }
-            let binding = source_binding(frame, node, since, since..end, phase)?;
+            let binding = source_binding(frame, node, since, since..end, phase, budget)?;
             let raw_bytes = (raw.capacity() as u128)
                 .saturating_mul(std::mem::size_of::<(String, Column)>() as u128)
                 .saturating_add(raw.iter().map(|(s, _)| s.capacity() as u128).sum::<u128>())
@@ -321,7 +323,7 @@ pub(crate) fn checkpoint_raw(
             name_buf.push_str(&name);
             raw.push((name_buf, slice));
         }
-        let binding = source_binding(frame, node, since, start..end, phase)?;
+        let binding = source_binding(frame, node, since, start..end, phase, budget)?;
         let raw_bytes = (raw.capacity() as u128)
             .saturating_mul(std::mem::size_of::<(String, Column)>() as u128)
             .saturating_add(raw.iter().map(|(s, _)| s.capacity() as u128).sum::<u128>())
@@ -398,7 +400,7 @@ pub(crate) fn replay_state_to(
     } else {
         CheckpointPhase::Forming
     };
-    let end_cp = checkpoint_for_state(frame, node, since, end_state, phase)?;
+    let end_cp = checkpoint_for_state(frame, node, since, end_state, phase, budget)?;
     let mut anchors = Vec::with_capacity(captured.marks.len());
     for (_, mark_state) in captured.marks {
         anchors.push(checkpoint_for_state(
@@ -407,6 +409,7 @@ pub(crate) fn replay_state_to(
             since,
             mark_state,
             CheckpointPhase::Closed,
+            budget,
         )?);
     }
     Ok(Some((captured.values, end_cp, anchors)))

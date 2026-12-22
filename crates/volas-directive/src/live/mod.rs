@@ -32,8 +32,8 @@ mod window;
 pub use self::coords::{AbsRange, AbsRow, VisRow, VisibleView};
 pub(crate) use self::generation::SourceView;
 pub(crate) use self::history::{
-    AnchorView, Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, History,
-    Reach, ANCHOR_SPACING,
+    AnchorView, Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef,
+    GenerationList, History, Reach, ANCHOR_SPACING,
 };
 pub(crate) use self::lead::lead_frame_in;
 pub use self::diagnostics::{
@@ -108,6 +108,44 @@ pub(super) struct LedgerLeases {
     bag: LeaseBag,
 }
 
+fn sorted_surviving_ids(
+    surviving: &[OwnerDescriptor],
+) -> Result<Vec<volas_core::budget::OwnerId>> {
+    let mut ids = Vec::new();
+    ids.try_reserve(surviving.len())
+        .map_err(|_| VolasError::allocator_failure(surviving.len(), "surviving owner ids"))?;
+    for desc in surviving {
+        if !desc.excluded && desc.chargeable_bytes > 0 {
+            ids.push(desc.owner_id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn attach_surviving_from_bag(
+    dst: &mut LeaseBag,
+    source: &LeaseBag,
+    surviving_ids: &[volas_core::budget::OwnerId],
+) -> Result<()> {
+    if source.is_empty() || surviving_ids.is_empty() {
+        return Ok(());
+    }
+    let mut last_owner = None;
+    for handle in source.as_slice() {
+        let owner_id = handle.owner_id();
+        if last_owner == Some(owner_id) {
+            continue;
+        }
+        last_owner = Some(owner_id);
+        if surviving_ids.binary_search(&owner_id).is_ok() {
+            dst.attach_for_owner(owner_id, source)?;
+        }
+    }
+    Ok(())
+}
+
 impl LedgerLeases {
     pub(super) fn from_one(leases: LeaseBag) -> Self {
         Self { bag: leases }
@@ -115,6 +153,14 @@ impl LedgerLeases {
 
     pub(super) fn set(&mut self, ledger_id: usize, leases: LeaseBag) -> Result<()> {
         self.bag.replace_for_ledger(ledger_id, leases)
+    }
+
+    /// Stage a replacement lease table with `ledger_id` updated without mutating
+    /// `self`, so publication after an in-place `land()` is infallible.
+    pub(super) fn prepared_set(&self, ledger_id: usize, leases: LeaseBag) -> Result<Self> {
+        let mut next = self.clone();
+        next.set(ledger_id, leases)?;
+        Ok(next)
     }
 
     pub(super) fn merge_from(&mut self, other: &Self, skip_ledger: Option<usize>) -> Result<()> {
@@ -125,6 +171,28 @@ impl LedgerLeases {
             }
             None => self.bag.merge_from(&other.bag),
         }
+    }
+
+    /// Merge live leases from `other` (excluding `skip_ledger`) only for owners
+    /// present in `surviving`, dropping leases for replaced or compacted storage.
+    pub(super) fn merge_surviving_from(
+        &mut self,
+        other: &Self,
+        skip_ledger: Option<usize>,
+        surviving: &[OwnerDescriptor],
+    ) -> Result<()> {
+        if other.bag.is_empty() || surviving.is_empty() {
+            return Ok(());
+        }
+        let source = match skip_ledger {
+            Some(skip) => other.bag.retain_other_ledgers(skip)?,
+            None => other.bag.clone(),
+        };
+        if source.is_empty() {
+            return Ok(());
+        }
+        let ids = sorted_surviving_ids(surviving)?;
+        attach_surviving_from_bag(&mut self.bag, &source, &ids)
     }
 }
 
@@ -189,6 +257,37 @@ impl ColumnLeases {
                 self.entries.push((Arc::clone(name), cloned));
             }
         }
+    }
+
+    /// Retain only live foreign column leases whose owners remain in `surviving`.
+    pub(super) fn retain_surviving(
+        &self,
+        skip_ledger: Option<usize>,
+        surviving: &[OwnerDescriptor],
+    ) -> Result<Self> {
+        if self.entries.is_empty() || surviving.is_empty() {
+            return Ok(Self::default());
+        }
+        let ids = sorted_surviving_ids(surviving)?;
+        if ids.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut entries = Vec::new();
+        for (name, bag) in &self.entries {
+            let source = match skip_ledger {
+                Some(skip) => bag.retain_other_ledgers(skip)?,
+                None => bag.clone(),
+            };
+            let mut filtered = LeaseBag::empty();
+            attach_surviving_from_bag(&mut filtered, &source, &ids)?;
+            if !filtered.is_empty() {
+                entries
+                    .try_reserve(1)
+                    .map_err(|_| VolasError::allocator_failure(1, "column leases"))?;
+                entries.push((Arc::clone(name), filtered));
+            }
+        }
+        Ok(Self { entries })
     }
 }
 

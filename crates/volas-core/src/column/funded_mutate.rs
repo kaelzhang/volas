@@ -7,7 +7,6 @@ use crate::budget::{
 };
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::numeric::{exact_into, ExactTarget, ExactValue};
 use crate::validity::{words_for, Validity};
 use crate::{CellReplacement, MembershipInput, MembershipValue};
 
@@ -447,82 +446,7 @@ impl Column {
         Ok(())
     }
 
-    // ── NaN transforms & linear interpolation ────────────────────────────────
-
-    #[doc(hidden)]
-    pub fn fill_nan_funded(&self, value: f64, budget: &MemoryBudget) -> Result<Column> {
-        if !self.dtype().accepts_write_from(DType::F64) {
-            return Err(VolasError::DType(format!(
-                "cannot replace a {} column with {} values",
-                self.dtype(),
-                DType::F64
-            )));
-        }
-        if !self.dtype().is_float() || !self.has_nan() {
-            let mut out = self.clone();
-            out.admit_on(budget, "fill NaN values")?;
-            return Ok(out);
-        }
-        let n = self.len();
-        let val = &self.validity;
-        let mut res = budget.try_reserve(0, "fill NaN values")?;
-        let mut col = match &self.data {
-            ColumnValues::F64(v) => {
-                let mut out = try_alloc_exact_vec::<f64>(n, &mut res, "fill NaN values")?;
-                for i in 0..n {
-                    if val.is_valid_in_bounds(i) {
-                        out.push(if v[i].is_nan() { value } else { v[i] });
-                    } else {
-                        out.push(0.0);
-                    }
-                }
-                Column::from_f64_buffer(
-                    finish_vec_buffer(out, &mut res, "fill NaN values")?,
-                    val.clone(),
-                )?
-            }
-            ColumnValues::F32(v) => {
-                let repl = exact_into(ExactValue::Float(value), ExactTarget::F32)?.as_f32();
-                let mut out = try_alloc_exact_vec::<f32>(n, &mut res, "fill NaN values")?;
-                for i in 0..n {
-                    if val.is_valid_in_bounds(i) {
-                        out.push(if v[i].is_nan() { repl } else { v[i] });
-                    } else {
-                        out.push(0.0);
-                    }
-                }
-                Column::from_f32_buffer(
-                    finish_vec_buffer(out, &mut res, "fill NaN values")?,
-                    val.clone(),
-                )?
-            }
-            _ => unreachable!("float dtype checked above"),
-        };
-        col.validity.admit_on(budget, "fill NaN values")?;
-        Ok(col)
-    }
-
-    #[doc(hidden)]
-    pub fn drop_nans_funded(&self, budget: &MemoryBudget) -> Result<Column> {
-        const ROLE: &str = "drop NaN values";
-        if !self.dtype().is_float() || !self.has_nan() {
-            let mut out = self.clone();
-            out.admit_on(budget, ROLE)?;
-            return Ok(out);
-        }
-        let is_kept = |row: usize| !self.valid_float_at(row).is_some_and(f64::is_nan);
-        let rows = (0..self.len()).filter(|&row| is_kept(row)).count();
-        let mut res = budget.try_reserve(0, ROLE)?;
-        let mut kept = try_alloc_exact_vec::<usize>(rows, &mut res, ROLE)?;
-        for row in 0..self.len() {
-            if is_kept(row) {
-                kept.push(row);
-            }
-        }
-        let result = self.gather_funded(&kept, &mut res);
-        drop_and_shrink_vec(kept, &mut res);
-        result
-    }
+    // ── Linear interpolation ─────────────────────────────────────────────────
 
     #[doc(hidden)]
     pub fn interpolate_funded(

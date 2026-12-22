@@ -218,7 +218,8 @@ pub(super) fn numpy_nat(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 /// The shared length-one conversion for cell writes and dict append values.
 #[inline]
 pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
-    CellScalar::of(v)?.write_in_budget(target, &mut MemoryBudget::tracked())
+    let mut budget = crate::try_tracked()?;
+    CellScalar::of(v)?.write_in_budget(target, &mut budget)
 }
 
 /// A Python number as its natural 1-cell column, before any conversion: an integer

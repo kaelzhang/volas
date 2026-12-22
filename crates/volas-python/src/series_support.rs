@@ -87,116 +87,6 @@ pub(crate) fn gather_series_in(s: &Series, rows: &[usize], budget: &mut MemoryBu
     series_from_frame(s, &gathered)
 }
 
-/// Gather cells from `source` at `positions` (`None` produces NA), funding
-/// output buffers directly through AR7 `MemoryReservation` and `Buffer::try_from_vec_with_reservation`.
-pub(crate) fn optional_gather_column_in(
-    source: &Column,
-    positions: impl ExactSizeIterator<Item = Option<usize>> + Clone,
-    role: &'static str,
-    budget: &mut MemoryBudget,
-) -> volas_core::Result<Column> {
-    for pos in positions.clone().flatten() {
-        if pos >= source.len() {
-            return Err(volas_core::VolasError::Index(format!(
-                "column gather position {pos} out of bounds for length {}",
-                source.len()
-            )));
-        }
-    }
-    let rows = positions.len();
-    let mut res = budget.try_reserve(0, role)?;
-
-    let has_missing = positions
-        .clone()
-        .any(|pos| pos.is_none_or(|i| !source.is_valid(i)));
-    let validity = if has_missing && rows > 0 {
-        let word_count = rows.div_ceil(64);
-        let mut words = try_alloc_exact_vec::<u64>(word_count, &mut res, "validity words")?;
-        words.resize(word_count, 0);
-        for (idx, pos) in positions.clone().enumerate() {
-            if let Some(src) = pos {
-                if source.is_valid(src) {
-                    words[idx / 64] |= 1u64 << (idx % 64);
-                }
-            }
-        }
-        let word_bytes = (words.capacity() as u128)
-            .saturating_mul(std::mem::size_of::<u64>() as u128)
-            .min(u64::MAX as u128) as u64;
-        let word_res = res.carve_retained(word_bytes, "validity words")?;
-        volas_core::Validity::from_words_funded(words, rows, word_res)?
-    } else {
-        volas_core::Validity::dense()
-    };
-
-    macro_rules! gather_fixed {
-        ($src:expr, $ty:ty, $ctor:ident) => {{
-            let mut out = try_alloc_exact_vec::<$ty>(rows, &mut res, role)?;
-            for pos in positions {
-                let value = match pos {
-                    Some(i) if source.is_valid(i) => $src[i],
-                    _ => Default::default(),
-                };
-                out.push(value);
-            }
-            let bytes = (out.capacity() as u128)
-                .saturating_mul(std::mem::size_of::<$ty>() as u128)
-                .min(u64::MAX as u128) as u64;
-            let carved = res.carve_retained(bytes, role)?;
-            Column::$ctor(volas_core::Buffer::try_from_vec_with_reservation(out, carved)?, validity)?
-        }};
-    }
-
-    let column = match source.view() {
-        ColumnView::F64(values, _) => gather_fixed!(values, f64, from_f64_buffer),
-        ColumnView::F32(values, _) => gather_fixed!(values, f32, from_f32_buffer),
-        ColumnView::I64(values, _) => gather_fixed!(values, i64, from_i64_buffer),
-        ColumnView::I32(values, _) => gather_fixed!(values, i32, from_i32_buffer),
-        ColumnView::Bool(values, _) => gather_fixed!(values, bool, from_bool_buffer),
-        ColumnView::Datetime(values, _) => gather_fixed!(values, i64, from_datetime_buffer),
-        ColumnView::Str(values, _) => {
-            let mut total_bytes = 0usize;
-            for i in positions.clone().flatten() {
-                if source.is_valid(i) {
-                    total_bytes = total_bytes
-                        .checked_add(values.get(i).len())
-                        .ok_or_else(|| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
-                }
-            }
-            let _ = i64::try_from(total_bytes)
-                .map_err(|_| volas_core::VolasError::Overflow("string bytes overflow".into()))?;
-            let offset_len = rows
-                .checked_add(1)
-                .ok_or_else(|| volas_core::VolasError::Overflow("string offsets overflow".into()))?;
-            let mut offsets = try_alloc_exact_vec::<i64>(offset_len, &mut res, "string offsets")?;
-            let mut data = try_alloc_exact_vec::<u8>(total_bytes, &mut res, role)?;
-            offsets.push(0);
-            let mut cursor = 0i64;
-            for pos in positions {
-                if let Some(i) = pos {
-                    if source.is_valid(i) {
-                        let bytes = values.get(i).as_bytes();
-                        data.extend_from_slice(bytes);
-                        cursor += bytes.len() as i64;
-                    }
-                }
-                offsets.push(cursor);
-            }
-            let off_bytes = (offsets.capacity() as u128)
-                .saturating_mul(std::mem::size_of::<i64>() as u128)
-                .min(u64::MAX as u128) as u64;
-            let data_bytes = (data.capacity() as u128).min(u64::MAX as u128) as u64;
-            let off_res = res.carve_retained(off_bytes, "string offsets")?;
-            let data_res = res.carve_retained(data_bytes, role)?;
-            let str_buf = volas_core::StrBuffer::try_from_vecs_with_reservations(
-                offsets, off_res, data, data_res,
-            )?;
-            Column::from_str_buffer(str_buf, validity)?
-        }
-    };
-    Ok(column)
-}
-
 fn series_frame(series: &Series) -> PyResult<volas_core::DataFrame> {
     volas_core::DataFrame::new(
         vec![String::new()], vec![series.data().clone()], Some(series.index().as_ref().clone()),
@@ -298,7 +188,7 @@ pub(crate) fn require_comparable_indexes(a: &Index, b: &Index) -> PyResult<()> {
     if !std::ptr::eq(a, b)
         && matches!((a.kind(), b.kind()), (volas_core::IndexKind::Datetime(..), volas_core::IndexKind::Datetime(..)))
     {
-        let budget = MemoryBudget::tracked();
+        let budget = crate::try_tracked()?;
         a.slice_funded(0, 0, &budget)
             .map_err(pyerr)?
             .require_aligned(&b.slice_funded(0, 0, &budget).map_err(pyerr)?)
@@ -348,7 +238,7 @@ pub(crate) fn series_floordiv(
 fn series_arith_op(
     s: &Series, other: &Bound<'_, PyAny>, op: ArithOp, swap: bool,
 ) -> PyResult<PySeries> {
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     let rhs = series_rhs(s, other, &mut budget)?;
     col_to_series(s, rhs.apply(other.py(), s.data(), swap, op, &mut budget)?)
 }
@@ -359,7 +249,7 @@ fn series_arith_op(
 /// The right operand is built to the left column's dtype (a str scalar for a str
 /// column, a parsed timestamp for a datetime column, a number for a numeric one).
 pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PySeries> {
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     col_to_series(s, series_cmp_in(s, other, op, &mut budget)?)
 }
 

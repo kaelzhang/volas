@@ -704,6 +704,12 @@ impl<T> TrackedHandle<T> {
         self.inner.owner_id()
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.inner.get_mut()
+    }
+
     #[inline]
     pub fn hold(&self) -> &MemoryHold {
         &self.inner.meta().0

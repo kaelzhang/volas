@@ -428,7 +428,10 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         if let Ok(integer) = v.cast_exact::<PyInt>() {
             return match crate::convert::try_py_int_i64(integer) {
                 Some(i) => Ok(Column::i64(vec![i])),
-                None => self.write_in_budget(DType::F64, &mut MemoryBudget::tracked()),
+                None => {
+                    let mut budget = crate::try_tracked()?;
+                    self.write_in_budget(DType::F64, &mut budget)
+                }
             };
         }
         if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
@@ -636,7 +639,8 @@ fn numpy_numeric_column(
             return match crate::convert::try_py_int_i64(&integer) {
                 Some(i) => Ok(Some(Column::i64(vec![i]))),
                 None if exact_f64_fallback => {
-                    scalar.write_in_budget(DType::F64, &mut MemoryBudget::tracked()).map(Some)
+                    let mut budget = crate::try_tracked()?;
+                    scalar.write_in_budget(DType::F64, &mut budget).map(Some)
                 }
                 None => Err(crate::coerce::int64_overflow()),
             };

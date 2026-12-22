@@ -200,13 +200,16 @@ impl Index {
         require_no_missing_labels(col, kind_name)?;
         let mut res = budget.try_reserve(0, "integer index labels")?;
         let kind = col.to_index_kind_funded(tz, budget, &mut res)?;
+        drop(res);
         let order = validate_kind_funded(&kind, budget)?;
-        Ok(Self {
+        let mut out = Self {
             name: None,
             kind,
             order,
             tz_leases: LeaseBag::empty(),
-        })
+        };
+        out.admit_on(budget, "index labels")?;
+        Ok(out)
     }
 
     /// Materialize integer/datetime/range labels into an exact-capacity `Vec<i64>`
@@ -386,12 +389,16 @@ impl Index {
                 _ => self.order,
             }
         };
-        Ok(Self {
+        let mut out = Self {
             name,
             kind,
             order,
             tz_leases: LeaseBag::empty(),
-        })
+        };
+        if let Some(budget) = res.budget() {
+            out.admit_on(&budget, role)?;
+        }
+        Ok(out)
     }
 
     /// Validate that `positions` are in bounds, unique, and (for `DatetimeIndex`)
@@ -463,12 +470,16 @@ impl Index {
             IndexKind::IntRange(labels) => labels.order(),
             IndexKind::Range { len, .. } => LabelOrder::ascending(*len),
         };
-        Ok(Self {
+        let mut out = Self {
             name,
             kind,
             order,
             tz_leases: LeaseBag::empty(),
-        })
+        };
+        if let Some(budget) = res.budget() {
+            out.admit_on(&budget, "index labels")?;
+        }
+        Ok(out)
     }
 
     fn take_parts_on_res(
@@ -563,12 +574,15 @@ impl Index {
         let kind = IndexKind::Datetime(buffer, target);
         let order = validate_kind_funded(&kind, budget)?;
         let name = clone_index_name_funded(self.name.as_ref(), &mut res)?;
-        Ok(Self {
+        drop(res);
+        let mut out = Self {
             name,
             kind,
             order,
             tz_leases: LeaseBag::empty(),
-        })
+        };
+        out.admit_on(budget, "localized index")?;
+        Ok(out)
     }
 
     /// Sort-order permutation of labels funded on `res`.

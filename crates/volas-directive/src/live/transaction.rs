@@ -147,8 +147,8 @@ impl LiveFrame {
             None
         };
         // Prepare the next endpoint binding with full generation-span proof before mutating
-        // any column storage; fall back only if growing the span vector fails.
-        let required_gens = self.source.spans().len();
+        // any column storage; reuse `spare_binding`'s unique `GenerationList` in place when
+        // capacity suffices so steady-state 1-row steps allocate 0 heap bytes.
         let covered_start = ep_b.covered.start;
         let mut next_binding = {
             let meta_mut = self.computed.get_mut(name).expect("checked");
@@ -157,18 +157,33 @@ impl LiveFrame {
                 .take()
                 .unwrap_or_else(|| meta_mut.state_binding.as_ref().expect("checked").clone())
         };
-        next_binding.generations.clear();
-        if next_binding.generations.try_reserve(required_gens).is_err() {
-            if self.computed.get(name).expect("checked").spare_binding.is_none() {
-                self.computed.get_mut(name).expect("checked").spare_binding = Some(next_binding);
-            }
-            return Ok(InPlaceOutcome::FallbackToTransaction);
+        let reused_gens = next_binding.generations.try_copy_from_in_place(self.source.spans());
+        if !reused_gens {
+            let next_gens = if self.computed.get(name).expect("checked")
+                .state_binding.as_ref().expect("checked").generations.as_slice() == self.source.spans()
+            {
+                self.computed.get(name).expect("checked")
+                    .state_binding.as_ref().expect("checked").generations.clone()
+            } else {
+                let Ok(mut gen_res) = budget.try_reserve(0, "step binding generations") else {
+                    self.computed.get_mut(name).expect("checked").spare_binding = Some(next_binding);
+                    return Ok(InPlaceOutcome::FallbackToTransaction);
+                };
+                let Ok(gens) = super::GenerationList::try_from_slice_in(
+                    self.source.spans(),
+                    &mut gen_res,
+                    "step binding generations",
+                ) else {
+                    self.computed.get_mut(name).expect("checked").spare_binding = Some(next_binding);
+                    return Ok(InPlaceOutcome::FallbackToTransaction);
+                };
+                drop(gen_res);
+                gens
+            };
+            next_binding.generations = next_gens;
         }
         next_binding.covered = covered_start..end.as_usize();
         next_binding.phase = super::CheckpointPhase::Forming;
-        next_binding
-            .generations
-            .extend(self.source.spans().iter().cloned());
         // Reuse `spare_state` in place (zero allocation) when available and unique,
         // otherwise fork `ep` so the column itself still steps in place without copying.
         let mut step_arc = {
@@ -261,6 +276,14 @@ impl LiveFrame {
             next_anchors.map(|staged| std::mem::replace(&mut meta_mut.anchors, staged));
         if !matches!(scalar, volas_core::Scalar::NA(_)) && meta_mut.first_present.is_none() {
             meta_mut.set_first_present(Some(resume_abs.as_usize()));
+        }
+        let evicted_state = meta_mut.state_before_last.take();
+        let evicted_binding = meta_mut.state_before_last_binding.take();
+        if meta_mut.spare_state.is_none() {
+            meta_mut.spare_state = evicted_state;
+        }
+        if meta_mut.spare_binding.is_none() {
+            meta_mut.spare_binding = evicted_binding;
         }
         meta_mut.state_before_last = prev_state;
         meta_mut.state_before_last_binding = prev_binding;

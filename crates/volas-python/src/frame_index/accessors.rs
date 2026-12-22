@@ -11,7 +11,7 @@ impl DataFrameILoc {
         let pf = self.parent.try_borrow(py)?;
         let view = pf.read()?;
         let labels = pf.meta().labels();
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let (rows, cols) = match key.cast::<PyTuple>() {
             Ok(tuple) if tuple.len() == 2 => {
                 let rows = iloc_row_axis_labels_in(&tuple.get_item(0)?, &labels, false, &mut budget)?;
@@ -37,7 +37,7 @@ impl DataFrameILoc {
     ) -> PyResult<()> {
         let mut pf = self.parent.try_borrow_mut(py)?;
         let (rows, col) = split_row_col(key, "iloc")?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         // Positions of the visible rows; the write path maps them onto the frame.
         let columns = match column_bool_mask(&col, pf.inner.frame().names(), true, &mut budget)? {
             Some(selected) => AssignmentColumns::Many(selected),
@@ -107,10 +107,11 @@ impl PyDataFrame {
         }
         let mut scalar_cache = CachedScalar::new();
         let mut remaining = Some(positions);
-        let mut writes = Vec::new();
+        // Declare `owners` strictly before `writes` so `writes` drops before `owners` refunds.
         let mut owners: Vec<MemoryHold> = Vec::new();
-        crate::errors::reserve_exact_vec(&mut writes, count, "cell writes")?;
+        let mut writes = Vec::new();
         crate::errors::reserve_exact_vec(&mut owners, count, "cell-write position owners")?;
+        crate::errors::reserve_exact_vec(&mut writes, count, "cell writes")?;
         for i in 0..count {
             let j = if selected.is_empty() { i } else { selected[i] };
             let values = scalar_cache.get(value, frame.columns()[j].dtype(), budget)?;
@@ -243,7 +244,7 @@ impl DataFrameLoc {
             let pf = pf;
             let view = pf.read()?;
             let labels = pf.meta().labels();
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let (rows, cols) = match key.cast::<PyTuple>() {
                 Ok(tuple) if tuple.len() == 2 => {
                     let rows = loc_row_axis_labels(&tuple.get_item(0)?, &labels, view.rows(), false, &mut budget)?;
@@ -270,7 +271,7 @@ impl DataFrameLoc {
         let out: Result<(), crate::array_like::DeferredError<'_>> = (|| {
             let mut pf = pf;
             let (rows, col) = split_row_col(key, "loc")?;
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let columns = match column_bool_mask(&col, pf.inner.frame().names(), true, &mut budget)? {
                 Some(selected) => AssignmentColumns::Many(selected),
                 None => {
@@ -314,7 +315,7 @@ impl DataFrameIat {
         let i = norm_idx(key.0 .0, pf.meta().height())?;
         let j = norm_idx(key.1 .0, pf.inner.frame().width())?;
         let target = pf.inner.frame().columns()[j].dtype();
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let val = assignment_scalar(value, target, &mut budget)?;
         let rows = fund_positions(&[i], "cell-write positions", &mut budget)?;
         let (rows_vec, _rows_owner) = rows.into_parts();
@@ -357,7 +358,7 @@ impl DataFrameAt {
             let i = pf.meta().labels().locate(key.0.bind(py))?;
             let j = pf.live_column_position(&key.1)?;
             let target = pf.inner.frame().columns()[j].dtype();
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let val = assignment_scalar(value, target, &mut budget)?;
             let rows = fund_positions(&[i], "cell-write positions", &mut budget)?;
             let (rows_vec, _rows_owner) = rows.into_parts();

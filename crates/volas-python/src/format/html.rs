@@ -5,7 +5,7 @@ use super::*;
 /// prints `dtype: object`), a volas Row is a typed record with no single dtype,
 /// so the footer never claims one.
 pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
-    let budget = MemoryBudget::tracked();
+    let budget = crate::try_tracked()?;
     let mut res = budget
         .try_reserve(0, "rendered text bytes")
         .map_err(crate::pyerr)?;

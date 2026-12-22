@@ -592,7 +592,7 @@ pub(crate) fn series_to_pandas<'py>(
         series.index(),
     )?;
     let plan = pandas.series_plan(py, series)?;
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     let mut build = plan.admit_in("pandas export cells", &budget)?;
     let values = pandas.column(py, &mut build, series.data(), &mut budget)?;
     let index = pandas.index(py, &mut build, series.index(), &mut budget)?;

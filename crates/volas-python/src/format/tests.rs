@@ -92,14 +92,14 @@ fn render_frame_and_series_admit_exact_rendered_bytes_including_index() {
         dimensions: Dimensions::Never,
         truncate: None,
     };
-    let tracked = MemoryBudget::tracked();
+    let tracked = MemoryBudget::tracked_with_quantum(1);
     let rendered = render_frame_in(&df, &[0], &opts, &tracked).unwrap();
     let expected = "                       x\nlong_index_label_0  1.25\nlong_index_label_1  2.50";
     assert_eq!(rendered, expected);
     assert_eq!(tracked.report().reserved_bytes, 0);
     let exact = tracked.report().peak_reserved_bytes;
-    assert!(render_frame_in(&df, &[0], &opts, &MemoryBudget::with_cap(exact)).is_ok());
-    let tight = MemoryBudget::with_cap(exact - 1);
+    assert!(render_frame_in(&df, &[0], &opts, &MemoryBudget::with_cap_and_quantum(exact, 1)).is_ok());
+    let tight = MemoryBudget::with_cap_and_quantum(exact - 1, 1);
     let err = render_frame_in(&df, &[0], &opts, &tight)
         .expect_err("budget below exact rendered bytes must fail before materialising");
     assert_eq!(tight.report().reserved_bytes, 0);
@@ -108,13 +108,13 @@ fn render_frame_and_series_admit_exact_rendered_bytes_including_index() {
     });
 
     let series = Series::new(Some("x".into()), Column::f64(vec![1.25, 2.5]), SharedIndex::try_new(idx).unwrap()).unwrap();
-    let s_tracked = MemoryBudget::tracked();
+    let s_tracked = MemoryBudget::tracked_with_quantum(1);
     let s_rendered = render_series_in(&series, NA_REPR, None, None, true, &s_tracked).unwrap();
     assert_eq!(s_tracked.report().reserved_bytes, 0);
     let s_exact = s_tracked.report().peak_reserved_bytes;
     assert_eq!(s_exact, s_rendered.len() as u64);
-    assert!(render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::with_cap(s_exact)).is_ok());
-    let s_tight = MemoryBudget::with_cap(s_exact - 1);
+    assert!(render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::with_cap_and_quantum(s_exact, 1)).is_ok());
+    let s_tight = MemoryBudget::with_cap_and_quantum(s_exact - 1, 1);
     let s_err = render_series_in(&series, NA_REPR, None, None, true, &s_tight)
         .expect_err("series budget below exact rendered bytes must fail");
     assert_eq!(s_tight.report().reserved_bytes, 0);

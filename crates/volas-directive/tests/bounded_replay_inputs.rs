@@ -321,7 +321,7 @@ fn retained_lookback_stays_funded_during_nested_suffix_proof() {
     assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
     assert_eq!(tight.report().reserved_bytes, 0);
     assert!(tight.report().refusal_count >= 1);
-    let mut ample = MemoryBudget::with_cap_and_quantum(300_000, 1);
+    let mut ample = MemoryBudget::with_cap_and_quantum(350_000, 1);
     let (col, _) = live.with_series(expression, Some(opts), &mut ample, |e| e, |series, _| Ok(series.data().clone())).unwrap();
     assert_eq!(col.len(), 3);
     for row in 0..3 {

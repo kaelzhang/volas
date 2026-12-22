@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use volas_core::budget::MemoryReservation;
+use volas_core::budget::{MemoryReservation, OwnerDescriptor, OwnerId};
 use volas_core::Result;
 use crate::buf::HeldVec;
 use crate::Clock;
@@ -28,7 +28,12 @@ impl StageSpecs {
         }
         let (stages, stages_hold) = stages.into_parts();
         let (candidates, candidates_hold) = candidates.into_parts();
-        Ok(Body::Bank { stages, candidates, _holds: [stages_hold, candidates_hold] })
+        Ok(Body::Bank {
+            stages,
+            candidates,
+            _holds: [stages_hold, candidates_hold],
+            owner_ids: [OwnerId::next(), OwnerId::next()],
+        })
     }
 
     pub(super) fn len(self) -> usize {
@@ -67,7 +72,12 @@ impl StageSpecs {
         }
         let (stages, stages_hold) = stages.into_parts();
         let (candidates, candidates_hold) = candidates.into_parts();
-        Ok(Body::Bank { stages, candidates, _holds: [stages_hold, candidates_hold] })
+        Ok(Body::Bank {
+            stages,
+            candidates,
+            _holds: [stages_hold, candidates_hold],
+            owner_ids: [OwnerId::next(), OwnerId::next()],
+        })
     }
 
     pub(super) fn advance(
@@ -456,6 +466,18 @@ impl StageSpec {
 }
 
 impl StageState {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        match self {
+            Self::Window(window) => window.collect_owners(out),
+            Self::Smooth(_)
+            | Self::Mama(_)
+            | Self::Initialized(_)
+            | Self::Streak(_)
+            | Self::GainLoss(_)
+            | Self::Momentum(_) => Ok(()),
+        }
+    }
+
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
         match (self, src) {
             (Self::Smooth(d), Self::Smooth(s)) => { **d = **s; true }

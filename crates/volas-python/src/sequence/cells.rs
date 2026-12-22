@@ -448,10 +448,13 @@ impl<'py> CellLayout<'py> {
         if let Some(col) = self.build_planned(cells, planned, res)? {
             return Ok(col);
         }
-        let budget = res
-            .budget()
-            .or_else(|| planned.map(crate::frame_input::PlannedSource::open_budget))
-            .unwrap_or_else(MemoryBudget::tracked);
+        let budget = match res.budget() {
+            Some(budget) => budget,
+            None => match planned {
+                Some(planned) => planned.open_budget()?,
+                None => crate::try_tracked()?,
+            },
+        };
         let changed = Self::read_slice_in(cells, self.mode, &budget)?;
         if let Some(planned) = planned {
             planned.check_text_price(changed.rows, changed.column_bytes())?;

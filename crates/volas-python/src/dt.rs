@@ -41,7 +41,8 @@ impl PyDt {
     ) -> PyResult<PySeries> {
         let series = self.column(py)?;
         let inner = &series.inner;
-        let data = py.detach(|| f(inner.data(), &MemoryBudget::tracked())).map_err(pyerr)?;
+        let budget = crate::try_tracked()?;
+        let data = py.detach(|| f(inner.data(), &budget)).map_err(pyerr)?;
         Ok(PySeries {
             inner: Series::new(inner.name().map(str::to_owned), data, inner.index().clone()).map_err(pyerr)?,
         })
@@ -214,7 +215,7 @@ impl PyDt {
     fn isocalendar(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
         let series = self.column(py)?;
         let inner = &series.inner;
-        let budget = MemoryBudget::tracked();
+        let budget = crate::try_tracked()?;
         let df = py.detach(|| inner.dt_isocalendar_funded(&budget)).map_err(pyerr)?;
         PyDataFrame::plain_in(df, &budget)
     }
@@ -259,7 +260,7 @@ pub(crate) fn convert_to_datetime(
         errors,
         nan_to_na: mode.unwrap_or(FloatNaNMode::Preserve),
     };
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     let (input, name, index) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
         (
             source.inner.data().clone(),

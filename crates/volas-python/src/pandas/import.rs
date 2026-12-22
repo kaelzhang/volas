@@ -3,8 +3,8 @@
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use volas_core::budget::{
-    try_alloc_exact_vec, try_push_exact_vec, vec_cap_bytes, MemoryBudget, MemoryReservation,
-    ReservationHashSet,
+    try_alloc_exact_vec, try_push_exact_vec, vec_cap_bytes, HeldString, MemoryBudget,
+    MemoryReservation, ReservationHashSet,
 };
 use volas_core::index::SharedIndex;
 use volas_core::{DType, DataFrame, FloatNaNMode, Index, IndexKind, Tz};
@@ -39,7 +39,7 @@ pub(crate) fn frame_from_pandas(
     }
 
     let columns = pdf.getattr_opt("columns")?.ok_or_else(type_error)?;
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     let mut meta = frame_columns(py, &columns, &budget)?;
     let is_frame = pdf.is_instance(&pd.getattr("DataFrame")?)?;
     if is_frame {
@@ -124,12 +124,12 @@ pub(crate) fn frame_from_pandas(
     // The index is built as an index directly — never routed through the column
     // namespace, where it would collide with (and replace) a same-named column. An
     // unnamed pandas index stays unnamed.
-    let mut idx_name_res = budget.try_reserve(0, "pandas index name").map_err(pyerr)?;
-    let idx_name = {
+    let idx_name: Option<HeldString> = {
         let n = idx.getattr("name")?;
         if n.is_none() {
             None
         } else {
+            let mut idx_name_res = budget.try_reserve(0, "pandas index name").map_err(pyerr)?;
             let text = n.str()?;
             let bytes = crate::sequence::Utf8Counter::default().count(&text)?;
             idx_name_res
@@ -143,7 +143,7 @@ pub(crate) fn frame_from_pandas(
                     return Err(pyerr(err));
                 }
             }
-            Some(copied)
+            Some(HeldString::try_from_reservation(copied, idx_name_res).map_err(pyerr)?)
         }
     };
     let index = match labels {
@@ -156,10 +156,10 @@ pub(crate) fn frame_from_pandas(
             };
             Index::from_column_tz_funded(&col, zone.unwrap_or(Tz::Naive), &budget)
                 .map_err(pyerr)?
-                .with_name(idx_name)
+                .with_held_name(idx_name)
+                .map_err(pyerr)?
         }
     };
-    drop(idx_name_res);
     let shared_index = SharedIndex::try_new_funded(index).map_err(pyerr)?;
     let names_bytes = u128::from(vec_cap_bytes(&meta.names))
         .saturating_add(meta.names.iter().map(|s| s.capacity() as u128).sum::<u128>());
@@ -238,7 +238,7 @@ fn frame_columns<'py>(
 
 fn pandas_range_index(
     idx: &Bound<'_, PyAny>,
-    name: Option<String>,
+    name: Option<HeldString>,
     budget: &MemoryBudget,
 ) -> PyResult<Index> {
     let len = idx.len()?;
@@ -247,7 +247,9 @@ fn pandas_range_index(
     let first = match crate::convert::try_py_int_i64(&start_int) {
         Some(v) => v,
         None if len == 0 => {
-            return Index::new_funded(name, IndexKind::Range { start: 0, len: 0 }, budget)
+            return Index::new_funded(None, IndexKind::Range { start: 0, len: 0 }, budget)
+                .map_err(pyerr)?
+                .with_held_name(name)
                 .map_err(pyerr)
         }
         None => {
@@ -276,8 +278,14 @@ fn pandas_range_index(
         Err(error) => return Err(error),
     };
     if (first, step) == (0, 1) {
-        Index::new_funded(name, IndexKind::Range { start: 0, len }, budget).map_err(pyerr)
+        Index::new_funded(None, IndexKind::Range { start: 0, len }, budget)
+            .map_err(pyerr)?
+            .with_held_name(name)
+            .map_err(pyerr)
     } else {
-        Index::integer_range(name, first, step, len).map_err(pyerr)
+        Index::integer_range(None, first, step, len)
+            .map_err(pyerr)?
+            .with_held_name(name)
+            .map_err(pyerr)
     }
 }

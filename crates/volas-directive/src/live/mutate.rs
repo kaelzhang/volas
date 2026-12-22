@@ -157,7 +157,7 @@ impl LiveFrame {
         names: &[&str],
         budget: &MemoryBudget,
     ) -> Result<Self> {
-        let leases = self.admit_on(budget, "drop columns source")?;
+        let _pre_leases = self.admit_on(budget, "drop columns source")?;
         let width = self.width();
         let mut mask_res = budget.try_reserve(0, "dropped column mask")?;
         let mut dropped = try_alloc_exact_vec::<bool>(width, &mut mask_res, "dropped column mask")?;
@@ -205,7 +205,7 @@ impl LiveFrame {
                 .as_ref()
                 .map(|w| volas_core::budget::try_box(w.as_ref().clone(), "window state"))
                 .transpose()?,
-            serving_leases: super::LedgerLeases::from_one(leases),
+            serving_leases: super::LedgerLeases::default(),
             column_leases: super::ColumnLeases::default(),
         };
         next.refresh_first_computed();
@@ -223,6 +223,9 @@ impl LiveFrame {
             .select_in(retained_start..next.origin + next.frame.height(), &mut src_res)?;
         drop(src_res);
         next.prune_window_declarations_in(budget)?;
+        let next_leases = next.admit_on(budget, "drop columns result")?;
+        next.serving_leases.set(budget.ledger_id(), next_leases)?;
+        drop(_pre_leases);
         Ok(next)
     }
 
@@ -372,12 +375,13 @@ impl LiveFrame {
                 }
                 drop(spare_res);
             }
+            let next_serving_leases = self.serving_leases.prepared_set(ledger_id, leases)?;
             let prepared = self
                 .frame
                 .prepare_row_append_funded(&admitted_rows, leads, plan, budget)?;
             prepared.land();
             self.source = next_source;
-            self.serving_leases.set(ledger_id, leases)?;
+            self.serving_leases = next_serving_leases;
             if self.stale_by != StaleCause::Write
                 || self
                     .computed
@@ -659,6 +663,39 @@ impl LiveFrame {
         } else {
             None
         };
+        let next_window = if let Some(window) = &self.window {
+            let needs_prune = window.declared().iter().any(|name| {
+                !self.computed.contains_key(name.as_str())
+                    || demoted.iter().any(|d| d == name)
+            });
+            if needs_prune {
+                let mut w = window.as_ref().clone();
+                w.retain_declared_in(
+                    |name| {
+                        self.computed.contains_key(name)
+                            && !demoted.iter().any(|d| d.as_str() == name)
+                    },
+                    budget,
+                )?;
+                Some(volas_core::budget::try_box(w, "window state")?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let next_source = if let Some(first) = min_row {
+            let mut src_res = budget.try_reserve(0, "source directory")?;
+            let next = self.source.bumped_range_in(
+                self.origin + first..self.origin + max_row + 1,
+                &mut src_res,
+            )?;
+            drop(src_res);
+            Some(next)
+        } else {
+            None
+        };
+        let next_serving_leases = self.serving_leases.prepared_set(ledger_id, leases)?;
         staged.land();
 
         for name in demoted {
@@ -667,21 +704,18 @@ impl LiveFrame {
         if let Some(next_lead) = trimmed_lead {
             self.lead = next_lead;
         }
-        if !self.computed.is_empty() {
-            self.refresh_first_computed();
-            self.prune_window_declarations_in(budget)?;
+        if let Some(window) = next_window {
+            self.window = Some(window);
+        }
+        self.refresh_first_computed();
+        if let Some(next_source) = next_source {
+            self.source = next_source;
         }
         if let Some(first) = min_row {
-            let mut src_res = budget.try_reserve(0, "source directory")?;
-            self.source.bump_range_in(
-                self.origin + first..self.origin + max_row + 1,
-                &mut src_res,
-            )?;
-            drop(src_res);
             self.stale_by = StaleCause::Write;
             self.invalidate_all_computed_from(first);
         }
-        self.serving_leases.set(ledger_id, leases)?;
+        self.serving_leases = next_serving_leases;
         Ok(())
     }
 }

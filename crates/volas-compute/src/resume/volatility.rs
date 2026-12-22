@@ -1,6 +1,6 @@
 //! Volatility warm-up and bound activity words.
 
-use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation, OwnerDescriptor};
 
 use crate::buf::{drop_vec, HeldVec};
 use super::{IndicatorCursor, Result, VolatilityCodec, Words,
@@ -20,6 +20,13 @@ enum VolatilityStep {
 }
 
 impl VolatilityActivity {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        if let Some(seed) = &self.seed {
+            seed.collect_owner(out)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
         let src_slice = src.seed.as_ref().map_or(&[][..], HeldVec::as_slice);
         if src_slice.is_empty() {

@@ -162,7 +162,7 @@ pub(crate) fn rci_in(
         // average ranks of the window values (ascending)
         idx.clear();
         idx.extend(0..period);
-        idx.sort_by(|&a, &b| w[a].partial_cmp(&w[b]).unwrap_or(std::cmp::Ordering::Equal));
+        idx.sort_unstable_by(|&a, &b| w[a].partial_cmp(&w[b]).unwrap_or(std::cmp::Ordering::Equal));
         let mut k = 0;
         while k < period {
             let mut j = k + 1;

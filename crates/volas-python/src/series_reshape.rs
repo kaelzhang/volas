@@ -4,7 +4,9 @@
 use volas_core::index::SharedIndex;
 
 use pyo3::prelude::*;
-use volas_core::budget::{try_alloc_exact_vec, MemoryBudget};
+use volas_core::budget::try_alloc_exact_vec;
+#[cfg(test)]
+use volas_core::budget::MemoryBudget;
 use volas_core::{
     Column, ColumnView, DType, Index, IndexKind, Series, Tz,
 };
@@ -27,14 +29,14 @@ impl PySeries {
     /// values have no row correspondence to the original).
     pub(crate) fn unique(&self, py: Python<'_>) -> PyResult<PySeries> {
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let col = self.inner.data();
             let raw_positions = col.unique_indices_funded(&budget).map_err(pyerr)?;
             let positions = fund_positions(&raw_positions, "unique value positions", &mut budget)?;
             drop(raw_positions);
-            let data = crate::series_support::optional_gather_column_in(
-                col, positions.as_slice().iter().copied().map(Some), "unique values", &mut budget,
-            ).map_err(pyerr)?;
+            let mut res = budget.try_reserve(0, "unique values").map_err(pyerr)?;
+            let data = col.gather_funded(positions.as_slice(), &mut res).map_err(pyerr)?;
+            drop(res);
             Ok(PySeries {
                 inner: Series::from_column(self.inner.name().map(str::to_owned), data).map_err(pyerr)?,
             })
@@ -57,7 +59,7 @@ impl PySeries {
             nan_position: placement("nan_position", nan_position)?,
         };
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let raw = self.inner.data().argsort_funded(options, &budget).map_err(pyerr)?;
             let order = fund_positions(&raw, "sort positions", &mut budget)?;
             select_series_in(&self.inner, RowSel::Positions(order), &mut budget)
@@ -115,7 +117,7 @@ impl PySeries {
             )));
         }
         py.detach(|| {
-            let budget = MemoryBudget::tracked();
+            let budget = crate::try_tracked()?;
             let (values, counts) = col.value_counts_funded(dropna, sort, ascending, &budget).map_err(pyerr)?;
             let index = match values.view() {
                 ColumnView::I64(..) | ColumnView::Str(..) => Index::from_column_tz_funded(&values, Tz::Naive, &budget).map_err(pyerr)?,
@@ -164,7 +166,7 @@ impl PySeries {
     /// The most frequent value(s), ascending, on a fresh RangeIndex (pandas `mode`).
     pub(crate) fn mode(&self, py: Python<'_>) -> PyResult<PySeries> {
         py.detach(|| {
-            let budget = MemoryBudget::tracked();
+            let budget = crate::try_tracked()?;
             let data = self.inner.data().mode_funded(true, &budget).map_err(pyerr)?;
             let h = data.len();
             Ok(PySeries {
@@ -206,7 +208,7 @@ impl PySeries {
     pub(crate) fn drop_duplicates(&self, py: Python<'_>, keep: &str) -> PyResult<PySeries> {
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let dup = self.inner.data().duplicated_funded(dup_keep, &budget).map_err(pyerr)?;
             let ColumnView::Bool(flags, _) = dup.view() else {
                 unreachable!("Column::duplicated returns a bool column");
@@ -222,7 +224,7 @@ impl PySeries {
     pub(crate) fn duplicated(&self, py: Python<'_>, keep: &str) -> PyResult<PySeries> {
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
-            let budget = MemoryBudget::tracked();
+            let budget = crate::try_tracked()?;
             let dup = self
                 .inner
                 .data()
@@ -248,7 +250,7 @@ impl PySeries {
     /// one shared "missing" value.
     #[getter]
     pub(crate) fn is_unique(&self) -> PyResult<bool> {
-        let budget = MemoryBudget::tracked();
+        let budget = crate::try_tracked()?;
         self.inner.data().is_unique_funded(&budget).map_err(pyerr)
     }
 
@@ -311,7 +313,7 @@ impl PySeries {
     #[pyo3(signature = (ascending = true))]
     pub(crate) fn sort_index(&self, py: Python<'_>, ascending: bool) -> PyResult<PySeries> {
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let positions = index_order_in(self.inner.index(), ascending, &mut budget)?;
             select_series_in(&self.inner, RowSel::Positions(positions), &mut budget)
         })
@@ -351,7 +353,7 @@ impl PySeries {
 impl PySeries {
     /// Derive exactly the returned rows; rows after the cutoff have no index constraint.
     fn extreme_rows(&self, n: usize, ascending: bool) -> PyResult<PySeries> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let positions = top_positions_in(self.inner.data(), n, ascending, &mut budget)?;
         select_series_in(&self.inner, RowSel::Positions(positions), &mut budget)
     }

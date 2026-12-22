@@ -1,4 +1,4 @@
-use volas_core::budget::MemoryReservation;
+use volas_core::budget::{MemoryReservation, OwnerDescriptor};
 use volas_core::{Column, NanPolicy, Result};
 use crate::{Clock, IndicatorOptions};
 
@@ -31,6 +31,13 @@ impl IndicatorState {
             self.cursor = src.cursor;
         }
         ok
+    }
+
+    /// Emit owner descriptors for all `MemoryHold`-backed heap buffers owned by
+    /// this indicator state (rolling rings, pipelines, MAVP prefixes/lanes, banks).
+    #[doc(hidden)]
+    pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.body.collect_owners(out)
     }
 
     pub fn cursor(&self) -> IndicatorCursor { self.cursor }
@@ -157,6 +164,37 @@ pub(super) enum StageSpecs {
 }
 
 impl Body {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        match self {
+            Self::Stage(stage) => stage.collect_owners(out),
+            Self::Window(window) => window.collect_owners(out),
+            Self::Volatility(activity) => activity.collect_owners(out),
+            Self::Direction(direction) => direction.collect_owners(out),
+            Self::Pipeline(pipeline) => pipeline.collect_owners(out),
+            Self::MavpWarmup(warmup) => warmup.collect_owners(out),
+            Self::MavpCovered(covered) => covered.collect_owners(out),
+            Self::Bank { stages, candidates, _holds, owner_ids } => {
+                crate::buf::collect_hold_owner(
+                    owner_ids[0],
+                    &_holds[0],
+                    crate::buf::exact_array_bytes::<StageState>(stages.capacity()),
+                    out,
+                )?;
+                crate::buf::collect_hold_owner(
+                    owner_ids[1],
+                    &_holds[1],
+                    crate::buf::exact_array_bytes::<pipeline::Update>(candidates.capacity()),
+                    out,
+                )?;
+                for stage in stages {
+                    stage.collect_owners(out)?;
+                }
+                Ok(())
+            }
+            Self::Activity(_) | Self::TtmSqueeze => Ok(()),
+        }
+    }
+
     pub(super) fn word_len(&self, kernel: &IndicatorKernel, cursor: IndicatorCursor) -> usize {
         if let Self::Direction(direction) = self { return direction.word_len(); }
         kernel.prefix_body_sizes(cursor.range().len()).expect("admitted indicator layout").0

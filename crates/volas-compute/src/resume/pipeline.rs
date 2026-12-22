@@ -1,6 +1,6 @@
 //! Typed stage graphs and transactional owned advancement.
 
-use volas_core::budget::{MemoryHold, MemoryReservation};
+use volas_core::budget::{MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId};
 use crate::buf::HeldVec;
 use super::activity::{Deferred, RowInput};
 use super::ring::{WindowGrowth, WindowSpec, WindowUpdate};
@@ -280,9 +280,23 @@ pub(super) struct Pipeline {
     stages: Vec<PipelineStage>,
     // Drop backing Vec above before refunding its MemoryHold (AR7 §5.2).
     _hold: MemoryHold,
+    owner_id: OwnerId,
 }
 
 impl Pipeline {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        crate::buf::collect_hold_owner(
+            self.owner_id,
+            &self._hold,
+            crate::buf::exact_array_bytes::<PipelineStage>(self.stages.capacity()),
+            out,
+        )?;
+        for stage in &self.stages {
+            stage.state.collect_owners(out)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
         if self.stages.len() != src.stages.len() {
             return false;
@@ -384,7 +398,7 @@ impl Pipeline {
             stages.try_push(PipelineStage { state, last: None }, res, "indicator pipeline")?;
         }
         let (stages, _hold) = stages.into_parts();
-        Ok(Self { stages, _hold })
+        Ok(Self { stages, _hold, owner_id: OwnerId::next() })
     }
 
     pub(super) fn allocated_bytes(&self) -> u128 {
@@ -635,7 +649,7 @@ impl Pipeline {
             Ok(())
         })?;
         let (stages, _hold) = stages.into_parts();
-        Ok(Self { stages, _hold })
+        Ok(Self { stages, _hold, owner_id: OwnerId::next() })
     }
 }
 

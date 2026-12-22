@@ -169,7 +169,7 @@ impl<'py> MaskedArrayPlan<'py> {
             && array.get_type().is(&ma.getattr("MaskedArray")?)
             && array.getattr("_mask")?.is(&ma.getattr("nomask")?)
         {
-            let host = MemoryBudget::tracked();
+            let host = crate::try_tracked()?;
             let _guard = host.try_reserve(peak, "NumPy values").map_err(pyerr)?;
             let data = base_ndarray(v)?.cast_into::<PyUntypedArray>()?;
             let price = object_array_bytes(&data, mode)?;
@@ -212,7 +212,7 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn admit_single(&self) -> PyResult<()> {
         let budget = self.budget();
         if budget.peak > 0 {
-            let host = MemoryBudget::tracked();
+            let host = crate::try_tracked()?;
             let _guard = host.try_reserve(budget.peak, "NumPy values").map_err(pyerr)?;
         }
         Ok(())

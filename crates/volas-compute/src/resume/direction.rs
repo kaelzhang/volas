@@ -1,6 +1,6 @@
 //! Directional Wilder activity and the ADXR output lag.
 
-use volas_core::budget::{try_alloc_exact_vec, MemoryReservation};
+use volas_core::budget::{try_alloc_exact_vec, MemoryReservation, OwnerDescriptor};
 use volas_numeric::state_words::decode_unsigned;
 
 use crate::buf::{drop_vec, HeldVec};
@@ -29,6 +29,13 @@ struct ParsedDirection<'a> {
 }
 
 impl Direction {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        if let Some(lag) = &self.lag {
+            lag.collect_owner(out)?;
+        }
+        Ok(())
+    }
+
     fn capacity(line: DirectionalLine, period: usize) -> usize {
         if matches!(line, DirectionalLine::Adxr) {
             period

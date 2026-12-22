@@ -60,11 +60,13 @@ impl LiveFrame {
             }
         }
         drop(data);
+        let boxed_forming = volas_core::budget::try_box(forming, "forming bar")?;
+        let next_serving_leases = self.serving_leases.prepared_set(ledger_id, leases)?;
         if let Some(frame) = typed_frame {
             self.frame = frame;
         }
-        self.forming = Some(Box::new(forming));
-        self.serving_leases.set(ledger_id, leases)?;
+        self.forming = Some(boxed_forming);
+        self.serving_leases = next_serving_leases;
         Ok(())
     }
 

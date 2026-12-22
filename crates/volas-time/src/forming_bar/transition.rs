@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use volas_core::budget::{LeaseBag, MemoryBudget};
+use volas_core::budget::{LeaseBag, MemoryBudget, OwnerDescriptor};
 use volas_core::column::ColumnSegment;
 use volas_core::dataframe::PreparedRowAppendFunded;
 use volas_core::{
@@ -166,9 +166,7 @@ impl FormingBar {
                 } else {
                     self.state.collect_owners(&mut owners)?;
                 }
-                let staged = LeaseBag::admit_owners(owners, budget, "forming bar")?;
-                let mut next_leases = self.leases.clone();
-                next_leases.replace_for_ledger(budget.ledger_id(), staged)?;
+                let next_leases = build_next_leases(&self.leases, &owners, budget)?;
                 self.transition_with_leases(state, None, false, next_leases)
             }
             FormingEdit::Refold => {
@@ -191,9 +189,7 @@ impl FormingBar {
                 self.spec.collect_owners(&mut owners)?;
                 bars.collect_owners(&mut owners)?;
                 next.collect_owners(&mut owners)?;
-                let staged = LeaseBag::admit_owners(owners, budget, "forming bar")?;
-                let mut next_leases = self.leases.clone();
-                next_leases.replace_for_ledger(budget.ledger_id(), staged)?;
+                let next_leases = build_next_leases(&self.leases, &owners, budget)?;
                 let row = next.current().try_clone_funded(budget)?;
                 FormingTransition {
                     publication: Publication::Refold {
@@ -300,9 +296,7 @@ impl FormingBar {
             let append = bars.prepare_row_append_funded(borrowed, true, plan, budget)?;
             let next = aggregate.advance(borrowed, &self.spec, replace_fine, check, budget)?;
             next.collect_owners(&mut owners)?;
-            let staged = LeaseBag::admit_owners(owners, budget, "forming bar")?;
-            let mut next_leases = self.leases.clone();
-            next_leases.replace_for_ledger(budget.ledger_id(), staged)?;
+            let next_leases = build_next_leases(&self.leases, &owners, budget)?;
             let row = next.current().try_clone_funded(budget)?;
             return Ok(FormingTransition {
                 publication: Publication::Tail {
@@ -447,14 +441,14 @@ impl FormingBar {
             }
         }
         drop(admitted);
-        let mut next_leases = self.leases.clone();
-        if let Some(next_state) = &state {
+        let next_leases = if let Some(next_state) = &state {
             let mut owners = Vec::new();
             self.spec.collect_owners(&mut owners)?;
             next_state.collect_owners(&mut owners)?;
-            let final_bag = LeaseBag::admit_owners(owners, budget, "forming bar")?;
-            next_leases.replace_for_ledger(budget.ledger_id(), final_bag)?;
-        }
+            build_next_leases(&self.leases, &owners, budget)?
+        } else {
+            self.leases.clone()
+        };
         Ok(self.transition_with_leases(state, rows, replaces, next_leases))
     }
 
@@ -605,6 +599,42 @@ fn same_period_replaces_floor(
         }
     }
     Ok(total)
+}
+
+fn build_next_leases(
+    existing: &LeaseBag,
+    owners: &[OwnerDescriptor],
+    budget: &MemoryBudget,
+) -> Result<LeaseBag> {
+    let ledger_id = budget.ledger_id();
+    let staged = LeaseBag::admit_owners(owners.iter().copied(), budget, "forming bar")?;
+    let mut next_leases = LeaseBag::empty();
+    let other_ledgers = existing.retain_other_ledgers(ledger_id)?;
+    if !other_ledgers.is_empty() && !owners.is_empty() {
+        let mut ids = Vec::new();
+        ids.try_reserve(owners.len())
+            .map_err(|_| VolasError::allocator_failure(owners.len(), "forming bar owner ids"))?;
+        for desc in owners {
+            if !desc.excluded && desc.chargeable_bytes > 0 {
+                ids.push(desc.owner_id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut last_owner = None;
+        for handle in other_ledgers.as_slice() {
+            let owner_id = handle.owner_id();
+            if last_owner == Some(owner_id) {
+                continue;
+            }
+            last_owner = Some(owner_id);
+            if ids.binary_search(&owner_id).is_ok() {
+                next_leases.attach_for_owner(owner_id, &other_ledgers)?;
+            }
+        }
+    }
+    next_leases.replace_for_ledger(ledger_id, staged)?;
+    Ok(next_leases)
 }
 
 fn period_order_error() -> VolasError {

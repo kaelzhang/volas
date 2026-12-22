@@ -34,7 +34,7 @@ pub(crate) fn write_rows<'py>(
     let py = value.py();
     // Refuse a nested write before its selector or RHS can run Python code.
     drop(parent.try_borrow_mut()?);
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     // Conversion may read the parent, which can also be a selector or RHS.
     // A shared borrow refuses mutating reentry until preparation has finished.
     let prepared = (|| -> Result<_, DeferredError<'py>> {
@@ -62,7 +62,7 @@ pub struct SeriesILoc {
 impl SeriesILoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let series = self.parent.try_borrow(py)?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let rows = iloc_row_axis_labels_in(key, &Labels::whole(series.inner.index()), false, &mut budget)?;
         read_rows(py, &series, rows, &mut budget)
     }
@@ -85,7 +85,7 @@ impl SeriesLoc {
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let result = (|| -> Result<_, DeferredError<'_>> {
             let series = self.parent.try_borrow(py).map_err(PyErr::from)?;
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let rows = loc_row_axis_labels(
                 key, &Labels::whole(series.inner.index()), series.inner.len(), false, &mut budget,
             )?;

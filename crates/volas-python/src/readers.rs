@@ -98,7 +98,7 @@ pub fn read_csv(
     date_unit: Option<&str>,
     nan_to_na: Option<bool>,
 ) -> PyResult<PyDataFrame> {
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     let as_date = |name| (name, DateParse::Text(Tz::Naive));
     // Every option string is counted from its code points, admitted against the reader's
     // budget beside the slots it reserves, and copied once — the one string intake.

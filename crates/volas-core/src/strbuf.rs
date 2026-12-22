@@ -35,19 +35,6 @@ pub struct StrBuffer {
 }
 
 impl StrBuffer {
-    /// Build from borrowed slices after admitting total offset + UTF-8 bytes
-    /// against the host's physical memory and reserving storage fallibly.
-    #[doc(hidden)]
-    pub fn try_from_slices<'a>(iter: impl ExactSizeIterator<Item = &'a str> + Clone) -> Result<Self> {
-        let count = iter.len();
-        let data_bytes: u128 = iter.clone().map(|s| s.len() as u128).sum();
-        let mut builder = StrBufferBuilder::try_with_total(count, data_bytes)?;
-        for s in iter {
-            builder.push(s);
-        }
-        Ok(builder.finish())
-    }
-
     /// Build from owned `String`s.
     #[inline]
     pub fn from_vec(v: Vec<String>) -> Self {

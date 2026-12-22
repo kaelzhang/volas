@@ -702,7 +702,7 @@ fn encode_binding(
         "checkpoint binding",
     )?;
     write_u64(out, binding.generations.len() as u64, ws)?;
-    for span in &binding.generations {
+    for span in binding.generations.as_slice() {
         write_u64(out, span.rows.start as u64, ws)?;
         write_u64(out, span.rows.end as u64, ws)?;
         for w in span.generation.words() {

@@ -489,9 +489,14 @@ fn predicates_fill_and_join_keep_na_nan_and_infinity_distinct() {
         [true, false, false, false]);
     assert_eq!(source.isfinite_funded(&budget).unwrap().as_bool().unwrap(),
         [false, false, false, true]);
-    let removed = source.drop_nans_funded(&budget).unwrap();
+    let kept: Vec<usize> = (0..source.len()).filter(|&r| !source.is_nan_at(r)).collect();
+    let removed = source.take(&kept).unwrap();
     assert_eq!(scalars(&removed), [Scalar::NA(DType::F64), Scalar::F64(f64::INFINITY), Scalar::F64(2.0)]);
-    let filled = source.fill_nan_funded(7.0, &budget).unwrap();
+    let seven = Column::f64(vec![7.0]);
+    let filled = Selection::new_replace_nan(&source, Replacement::Cell(&seven))
+        .unwrap()
+        .execute(&budget)
+        .unwrap();
     assert_eq!(scalars(&filled), [Scalar::F64(7.0), Scalar::NA(DType::F64), Scalar::F64(f64::INFINITY), Scalar::F64(2.0)]);
     let forwarded = source.fill_dir(true).unwrap();
     assert_eq!(forwarded.validity_mask(true).unwrap(), [true; 4]);

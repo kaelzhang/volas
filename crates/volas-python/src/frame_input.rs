@@ -687,7 +687,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
     }
 
     fn admit_single(&self) -> PyResult<()> {
-        let host = MemoryBudget::tracked();
+        let host = crate::try_tracked()?;
         match self {
             Self::Masked(plan) => plan.admit_single(),
             Self::Pandas(plan) => plan.admit_single(),

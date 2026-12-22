@@ -185,10 +185,13 @@ pub(crate) fn datetime_array_like_column_in(
     {
         Some(values) => (values, ".values"),
         None => {
-            let budget = res
-                .budget()
-                .or_else(|| planned.map(crate::frame_input::PlannedSource::open_budget))
-                .unwrap_or_else(MemoryBudget::tracked);
+            let budget = match res.budget() {
+                Some(budget) => budget,
+                None => match planned {
+                    Some(planned) => planned.open_budget()?,
+                    None => crate::try_tracked()?,
+                },
+            };
             let _admitted = admit_cells(declared_cells(obj)?, 8, "NumPy values", &budget)?;
             let base = obj
                 .getattr("dtype")?
@@ -559,10 +562,13 @@ impl ValuesRoute {
         planned: Planned,
         res: &mut MemoryReservation,
     ) -> PyResult<Column> {
-        let budget = res
-            .budget()
-            .or_else(|| planned.map(crate::frame_input::PlannedSource::open_budget))
-            .unwrap_or_else(MemoryBudget::tracked);
+        let budget = match res.budget() {
+            Some(budget) => budget,
+            None => match planned {
+                Some(planned) => planned.open_budget()?,
+                None => crate::try_tracked()?,
+            },
+        };
         match self {
             Self::Datetime => datetime_array_like_column_in(v, planned, res),
             Self::Objects => {
@@ -611,10 +617,13 @@ pub(crate) fn plain_ndarray_to_column_in(
 ) -> PyResult<Column> {
     let v = array.as_any();
     let (kind, itemsize) = (NumpyKind::of_dtype(&array.dtype()), array.dtype().itemsize());
-    let budget = res
-        .budget()
-        .or_else(|| planned.map(crate::frame_input::PlannedSource::open_budget))
-        .unwrap_or_else(MemoryBudget::tracked);
+    let budget = match res.budget() {
+        Some(budget) => budget,
+        None => match planned {
+            Some(planned) => planned.open_budget()?,
+            None => crate::try_tracked()?,
+        },
+    };
     match Materializes::numpy(kind, itemsize) {
         Materializes::Refused(no) => Err(no.error()),
         Materializes::To(DType::Datetime) => datetime_array_column(array, res),
@@ -688,10 +697,13 @@ pub(crate) fn list_to_column_in(
     res: &mut MemoryReservation,
 ) -> PyResult<Column> {
     let source = planned.map_or("list", |source| source.source());
-    let budget = res
-        .budget()
-        .or_else(|| planned.map(crate::frame_input::PlannedSource::open_budget))
-        .unwrap_or_else(MemoryBudget::tracked);
+    let budget = match res.budget() {
+        Some(budget) => budget,
+        None => match planned {
+            Some(planned) => planned.open_budget()?,
+            None => crate::try_tracked()?,
+        },
+    };
     let snap = SequenceSnapshot::from_list_carved(list, source, res)?;
     let mode = planned.map_or(FloatNaNMode::Preserve, |source| source.mode());
     CellLayout::read_snapshot_in(&snap, mode, &budget)?.build_snapshot_in(&snap, planned, res)

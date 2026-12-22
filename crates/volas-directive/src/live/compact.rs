@@ -27,18 +27,25 @@ impl LiveFrame {
         let ledger_id = budget.ledger_id();
         let _pre_leases = self.admit_on(budget, "compact source")?;
         let mut next = self.slice_rows_core(start, height, SliceMode::LiveAppend, budget)?;
-        let post_leases = {
-            let mut owners = Vec::new();
-            next.collect_owners(&mut owners)?;
-            if let Some(forming) = &self.forming {
-                forming.collect_owners(&mut owners)?;
-            }
-            LeaseBag::admit_owners(owners, budget, "compact result")?
-        };
-        next.serving_leases
-            .merge_from(&self.serving_leases, Some(ledger_id))?;
+        let mut surviving_owners = Vec::new();
+        next.collect_owners(&mut surviving_owners)?;
+        if let Some(forming) = &self.forming {
+            forming.collect_owners(&mut surviving_owners)?;
+        }
+        let post_leases = LeaseBag::admit_owners(
+            surviving_owners.iter().copied(),
+            budget,
+            "compact result",
+        )?;
+        next.serving_leases.merge_surviving_from(
+            &self.serving_leases,
+            Some(ledger_id),
+            &surviving_owners,
+        )?;
         next.serving_leases.set(ledger_id, post_leases)?;
-        next.column_leases = self.column_leases.clone();
+        next.column_leases = self
+            .column_leases
+            .retain_surviving(Some(ledger_id), &surviving_owners)?;
         next.forming = self.forming.take();
         *self = next;
         Ok(())

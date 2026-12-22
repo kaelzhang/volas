@@ -4,7 +4,7 @@ use volas_numeric::state_words::decode_unsigned;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use volas_core::budget::{MemoryHold, MemoryReservation};
+use volas_core::budget::{MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId};
 use volas_core::{Reduction, Result};
 use crate::buf::{HeldDeque, HeldVec};
 use crate::Clock;
@@ -215,18 +215,20 @@ struct Rows {
     // Field drop order is load-bearing (AR7 §5.2): `positions` drops before `_positions_hold`.
     positions: VecDeque<usize>,
     _positions_hold: MemoryHold,
+    positions_owner_id: OwnerId,
     values: RowValues,
     slots: usize,
 }
 
 enum RowValues {
-    Optional { values: VecDeque<Option<f64>>, _hold: MemoryHold },
+    Optional { values: VecDeque<Option<f64>>, _hold: MemoryHold, owner_id: OwnerId },
     Packed {
         payload: Vec<f64>,
         validity: Vec<u64>,
         head: usize,
         len: usize,
         _holds: [MemoryHold; 2],
+        owner_ids: [OwnerId; 2],
     },
 }
 
@@ -274,11 +276,36 @@ impl RowValues {
             Self::Packed { payload, validity, .. } => (payload.capacity() + validity.capacity()) as u128 * 8,
         }
     }
+
+    fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        match self {
+            Self::Optional { values, _hold, owner_id } => crate::buf::collect_hold_owner(
+                *owner_id,
+                _hold,
+                crate::buf::exact_array_bytes::<Option<f64>>(values.capacity()),
+                out,
+            ),
+            Self::Packed { payload, validity, _holds, owner_ids, .. } => {
+                crate::buf::collect_hold_owner(
+                    owner_ids[0],
+                    &_holds[0],
+                    crate::buf::exact_array_bytes::<f64>(payload.capacity()),
+                    out,
+                )?;
+                crate::buf::collect_hold_owner(
+                    owner_ids[1],
+                    &_holds[1],
+                    crate::buf::exact_array_bytes::<u64>(validity.capacity()),
+                    out,
+                )
+            }
+        }
+    }
 }
 
 enum Auxiliary {
-    Fixed { words: Vec<f64>, _hold: MemoryHold },
-    ScalarCapture { queues: [Vec<f64>; 2], _holds: [MemoryHold; 2] },
+    Fixed { words: Vec<f64>, _hold: MemoryHold, owner_id: OwnerId },
+    ScalarCapture { queues: [Vec<f64>; 2], _holds: [MemoryHold; 2], owner_ids: [OwnerId; 2] },
 }
 
 impl Auxiliary {
@@ -318,6 +345,31 @@ impl Auxiliary {
         };
         words as u128 * size_of::<f64>() as u128
     }
+
+    fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        match self {
+            Self::Fixed { words, _hold, owner_id } => crate::buf::collect_hold_owner(
+                *owner_id,
+                _hold,
+                crate::buf::exact_array_bytes::<f64>(words.capacity()),
+                out,
+            ),
+            Self::ScalarCapture { queues: [high, low], _holds, owner_ids } => {
+                crate::buf::collect_hold_owner(
+                    owner_ids[0],
+                    &_holds[0],
+                    crate::buf::exact_array_bytes::<f64>(high.capacity()),
+                    out,
+                )?;
+                crate::buf::collect_hold_owner(
+                    owner_ids[1],
+                    &_holds[1],
+                    crate::buf::exact_array_bytes::<f64>(low.capacity()),
+                    out,
+                )
+            }
+        }
+    }
 }
 
 pub(super) struct Window {
@@ -326,12 +378,30 @@ pub(super) struct Window {
     auxiliary: Auxiliary,
     composition: Vec<f64>,
     _composition_hold: MemoryHold,
+    composition_owner_id: OwnerId,
     width: usize,
     extent: usize,
     prior_close: [f64; Rolling::CLOSE_WORDS],
 }
 
 impl Window {
+    pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        crate::buf::collect_hold_owner(
+            self.rows.positions_owner_id,
+            &self.rows._positions_hold,
+            crate::buf::exact_array_bytes::<usize>(self.rows.positions.capacity()),
+            out,
+        )?;
+        self.rows.values.collect_owners(out)?;
+        self.auxiliary.collect_owners(out)?;
+        crate::buf::collect_hold_owner(
+            self.composition_owner_id,
+            &self._composition_hold,
+            crate::buf::exact_array_bytes::<f64>(self.composition.capacity()),
+            out,
+        )
+    }
+
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
         if self.rows.positions.capacity() < src.rows.positions.len()
             || self.composition.capacity() < src.composition.len()
@@ -421,7 +491,7 @@ impl Rows {
 
 pub(super) struct WindowGrowth {
     extent: usize,
-    positions: Option<(VecDeque<usize>, MemoryHold)>,
+    positions: Option<(VecDeque<usize>, MemoryHold, OwnerId)>,
     values: Option<RowValues>,
     auxiliary: Option<Auxiliary>,
     bytes: u128,
@@ -460,10 +530,11 @@ impl Window {
                 head: 0,
                 len: 0,
                 _holds: [data_hold, validity_hold],
+                owner_ids: [OwnerId::next(), OwnerId::next()],
             }
         } else {
             let (vals, vals_hold) = crate::buf::alloc_deque(payload, res)?;
-            RowValues::Optional { values: vals, _hold: vals_hold }
+            RowValues::Optional { values: vals, _hold: vals_hold, owner_id: OwnerId::next() }
         };
         let width = composition.map_or(0, FiniteComposition::state_words);
         let auxiliary = if packed {
@@ -474,24 +545,35 @@ impl Window {
             let (mut low, low_hold) = low.into_parts();
             high.extend([0.0; 2]);
             low.extend([0.0; 2]);
-            Auxiliary::ScalarCapture { queues: [high, low], _holds: [high_hold, low_hold] }
+            Auxiliary::ScalarCapture {
+                queues: [high, low],
+                _holds: [high_hold, low_hold],
+                owner_ids: [OwnerId::next(), OwnerId::next()],
+            }
         } else {
             let (mut words, words_hold) =
                 HeldVec::try_alloc(spec.auxiliary_width(), res, "window auxiliary")?.into_parts();
             words.resize(spec.auxiliary_width(), 0.0);
-            Auxiliary::Fixed { words, _hold: words_hold }
+            Auxiliary::Fixed { words, _hold: words_hold, owner_id: OwnerId::next() }
         };
         let (mut composition, _composition_hold) =
             HeldVec::try_alloc(width, res, "window composition")?.into_parts();
         composition.resize(width, 0.0);
         let (positions, _positions_hold) = positions.into_parts();
-        let rows = Rows { positions, _positions_hold, values, slots: spec.slots };
+        let rows = Rows {
+            positions,
+            _positions_hold,
+            positions_owner_id: OwnerId::next(),
+            values,
+            slots: spec.slots,
+        };
         Ok(Self {
             rows,
             math: Math { exact: ExactMath::for_window(spec), ..Math::default() },
             auxiliary,
             composition,
             _composition_hold,
+            composition_owner_id: OwnerId::next(),
             width,
             extent: spec.extent,
             prior_close: [0.0; Rolling::CLOSE_WORDS],
@@ -530,7 +612,7 @@ impl Window {
             let (mut next, hold) = crate::buf::alloc_deque::<usize>(spec.extent, res)?;
             next.extend(self.rows.positions.iter().copied());
             growth.bytes += next.capacity() as u128 * size_of::<usize>() as u128;
-            growth.positions = Some((next, hold));
+            growth.positions = Some((next, hold, OwnerId::next()));
         }
         match &self.rows.values {
             RowValues::Optional { values, .. } => {
@@ -538,7 +620,7 @@ impl Window {
                     let (mut next, hold) = crate::buf::alloc_deque::<Option<f64>>(payload, res)?;
                     next.extend(values.iter().copied());
                     growth.bytes += next.capacity() as u128 * size_of::<Option<f64>>() as u128;
-                    growth.values = Some(RowValues::Optional { values: next, _hold: hold });
+                    growth.values = Some(RowValues::Optional { values: next, _hold: hold, owner_id: OwnerId::next() });
                 }
             }
             RowValues::Packed { len, .. } => {
@@ -564,6 +646,7 @@ impl Window {
                     head: 0,
                     len: *len,
                     _holds: [p_hold, v_hold],
+                    owner_ids: [OwnerId::next(), OwnerId::next()],
                 });
             }
         }
@@ -582,7 +665,7 @@ impl Window {
                     } else {
                         next[..current.len()].copy_from_slice(current);
                     }
-                    growth.auxiliary = Some(Auxiliary::Fixed { words: next, _hold: hold });
+                    growth.auxiliary = Some(Auxiliary::Fixed { words: next, _hold: hold, owner_id: OwnerId::next() });
                 }
             }
             Auxiliary::ScalarCapture { queues: [high, low], .. } => {
@@ -603,7 +686,11 @@ impl Window {
                         dst.push(src[2 + (head + offset) % self.extent]);
                     }
                 }
-                growth.auxiliary = Some(Auxiliary::ScalarCapture { queues: [next_high, next_low], _holds: [h_hold, l_hold] });
+                growth.auxiliary = Some(Auxiliary::ScalarCapture {
+                    queues: [next_high, next_low],
+                    _holds: [h_hold, l_hold],
+                    owner_ids: [OwnerId::next(), OwnerId::next()],
+                });
             }
         }
         Ok(Some(growth))
@@ -619,10 +706,11 @@ impl Window {
             bytes: _,
             _resident_hold,
         } = growth;
-        if let Some((positions, hold)) = positions {
+        if let Some((positions, hold, owner_id)) = positions {
             // Drop old positions storage strictly before refunding its old MemoryHold (AR7 §5.2).
             self.rows.positions = positions;
             self.rows._positions_hold = hold;
+            self.rows.positions_owner_id = owner_id;
         }
         if let Some(values) = values { self.rows.values = values; }
         if let Some(auxiliary) = auxiliary { self.auxiliary = auxiliary; }

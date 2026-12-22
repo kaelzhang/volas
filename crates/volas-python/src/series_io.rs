@@ -3,7 +3,6 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
-use volas_core::budget::MemoryBudget;
 use volas_core::Series;
 
 use crate::convert::{borrowed, label_to_py, scalar_to_py};
@@ -111,6 +110,7 @@ impl PySeries {
         #[pyo3(from_py_with = crate::convert::extract_optional_i32_pair)] dl_device: Option<(i32, i32)>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let budget = crate::try_tracked()?;
         crate::dlpack::column_to_dlpack_in(
             py,
             self.inner.data(),
@@ -118,7 +118,7 @@ impl PySeries {
             dl_device,
             copy,
             stream.is_some(),
-            &MemoryBudget::tracked(),
+            &budget,
         )
     }
 
@@ -130,7 +130,8 @@ impl PySeries {
     /// `{label: value}` (pandas `to_dict`); a missing value is `volas.NA`.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let n = self.inner.len();
-        let mut build = self.dict_plan(py)?.admit_in("dict cells", &MemoryBudget::tracked())?;
+        let budget = crate::try_tracked()?;
+        let mut build = self.dict_plan(py)?.admit_in("dict cells", &budget)?;
         let d = build.dict(py, n)?;
         build.boxes(&[Planned::Objects(n), Planned::Objects(n)], n, |i| {
             d.set_item(label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?)
@@ -142,7 +143,8 @@ impl PySeries {
     /// `[(label, value), ...]` (pandas `items()`, materialised).
     pub(crate) fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
-        let mut build = self.items_plan(py)?.admit_in("item cells", &MemoryBudget::tracked())?;
+        let budget = crate::try_tracked()?;
+        let mut build = self.items_plan(py)?.admit_in("item cells", &budget)?;
         let list = build.list(py, n)?;
         build.boxes(&[Planned::Objects(n), Planned::Objects(n), Planned::Pairs(n)], n, |i| {
             list.set_item(i, (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?))
@@ -154,7 +156,8 @@ impl PySeries {
     /// Return the values in order as a Python list. Index labels are omitted.
     pub(crate) fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
-        let mut build = self.list_plan(py)?.admit_in("list cells", &MemoryBudget::tracked())?;
+        let budget = crate::try_tracked()?;
+        let mut build = self.list_plan(py)?.admit_in("list cells", &budget)?;
         let list = build.list(py, n)?;
         build.boxes(&[Planned::Objects(n)], n, |i| list.set_item(i, scalar_to_py(py, self.inner.data(), i)?))?;
         build.finish()?;
@@ -163,12 +166,13 @@ impl PySeries {
 
     /// Export values and their independent missing-value mask.
     pub(crate) fn to_masked_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let budget = crate::try_tracked()?;
         crate::numpy_export::to_masked_in(
             py,
             std::slice::from_ref(self.inner.data()),
             self.inner.len(),
             false,
-            &MemoryBudget::tracked(),
+            &budget,
         )
     }
 

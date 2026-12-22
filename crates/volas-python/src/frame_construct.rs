@@ -122,7 +122,8 @@ impl PyDataFrame {
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tz = tz_from_py(tz)?;
         self.require_fresh()?;
-        self.edit_frame(FrameEdit::Localize(Some(tz)), &mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.edit_frame(FrameEdit::Localize(Some(tz)), &mut budget)
     }
 
     /// Change the index display / matching tz without moving any instant (pandas
@@ -130,7 +131,8 @@ impl PyDataFrame {
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tz = tz_from_py(tz)?;
         self.require_fresh()?;
-        self.edit_frame(FrameEdit::Rezone(tz), &mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.edit_frame(FrameEdit::Rezone(tz), &mut budget)
     }
 
     /// The column names, in order.
@@ -171,7 +173,7 @@ impl PyDataFrame {
     ///     numpy.ndarray
     #[getter]
     pub(crate) fn index<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let index = self.meta().labels().index_in(&mut budget)?;
         index_values_in(py, &index, &budget)
     }
@@ -351,7 +353,7 @@ struct BuildSpec<'a, 'py> {
                 }
             };
             let cast_target = spec.dtype.map(parse_cast_target).transpose()?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan_in(
             &raw_values, spec.index, cast_target, &names, spec.float_mode, &mut budget,
         )?;
@@ -385,7 +387,7 @@ struct BuildSpec<'a, 'py> {
         require_directive: bool,
         mut spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let (revision, mut staged) = {
             let source = cell.try_borrow()?;
             if spec.index.is_some() || spec.dtype.is_some() || spec.has_window || spec.time_frame.is_some() {
@@ -421,7 +423,7 @@ struct BuildSpec<'a, 'py> {
         cell: &Bound<'_, PyDataFrame>,
         spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = {
             let source = cell.try_borrow()?;
             let remasked = source.remask_for_construction(spec.float_mode, &mut budget)?;

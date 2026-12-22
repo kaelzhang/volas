@@ -14,7 +14,8 @@ use super::super::lead::{HistoryCompat, Lead};
 use super::super::state_buffer::CarriedState;
 use super::super::window::WindowState;
 use super::super::{
-    Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedMeta, ServiceError,
+    Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedMeta, GenerationList,
+    ServiceError,
 };
 use super::{binding_err, column_digest, history_err, malformed, ContinuationIndexKind};
 
@@ -539,6 +540,8 @@ fn decode_binding(
         drop(res);
         return Err(malformed());
     }
+    let generations =
+        GenerationList::try_from_reserved(generations, &mut res, "decoded binding generations")?;
     drop(res);
     Ok(CheckpointBinding {
         key,

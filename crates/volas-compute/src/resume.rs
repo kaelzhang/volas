@@ -1,7 +1,7 @@
 //! Typed indicator activity and the current mathematical checkpoint format.
 
 use volas_core::budget::{
-    capacity_overflow, MemoryHold, MemoryReservation,
+    capacity_overflow, MemoryHold, MemoryReservation, OwnerId,
 };
 use volas_core::{Column, DType, NanPolicy, PhysicalRow, Reduction, Result, Scalar, VolasError};
 use crate::{Clock, IndicatorOptions};
@@ -294,6 +294,7 @@ enum Body {
         candidates: Vec<pipeline::Update>,
         // Drop backing Vecs above before refunding their MemoryHolds (AR7 §5.2).
         _holds: [MemoryHold; 2],
+        owner_ids: [OwnerId; 2],
     },
     TtmSqueeze,
 }

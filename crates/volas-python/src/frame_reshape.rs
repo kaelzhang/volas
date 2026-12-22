@@ -28,7 +28,8 @@ impl PyDataFrame {
     pub(crate) fn head(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.rows(), true);
-        self.derive_rows_in(&view, &RowSel::range(a, b), &mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.derive_rows_in(&view, &RowSel::range(a, b), &mut budget)
     }
 
     /// Last `n` rows (pandas `tail` = `iloc[-n:]`, so a negative `n` drops the
@@ -37,7 +38,8 @@ impl PyDataFrame {
     pub(crate) fn tail(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let (a, b) = head_tail_window(n, view.rows(), false);
-        self.derive_rows_in(&view, &RowSel::range(a, b), &mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.derive_rows_in(&view, &RowSel::range(a, b), &mut budget)
     }
     /// The `n` rows with the largest values in `column` (pandas `nlargest`).
     pub(crate) fn nlargest(
@@ -68,7 +70,7 @@ impl PyDataFrame {
         let view = self.read()?;
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let rows = {
                 let df = view.frame_in(&mut budget)?;
                 if df.width() == 0 {
@@ -95,7 +97,7 @@ impl PyDataFrame {
         let view = self.read()?;
         let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let df = view.frame_in(&mut budget)?;
             let dup = df.row_duplicated_funded(None, dup_keep, &budget).map_err(pyerr)?;
             Ok(PySeries {
@@ -108,7 +110,7 @@ impl PyDataFrame {
     pub(crate) fn mode(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let df = view.frame_in(&mut budget)?;
             let out = df.mode_funded(true, &budget).map_err(pyerr)?;
             PyDataFrame::plain_in(out, &budget)
@@ -118,7 +120,8 @@ impl PyDataFrame {
     /// MultiIndex, so only a single-column frame is supported — call it on the
     /// column (`df[col].value_counts()`) otherwise.
     pub(crate) fn value_counts(&self, py: Python<'_>) -> PyResult<PySeries> {
-        let df = self.data_view(&mut MemoryBudget::tracked())?;
+        let mut budget = crate::try_tracked()?;
+        let df = self.data_view(&mut budget)?;
         if df.width() != 1 {
             return Err(crate::errors::type_err(
                 "DataFrame.value_counts needs a single column (volas has no MultiIndex); \
@@ -134,7 +137,7 @@ impl PyDataFrame {
     pub(crate) fn sort_index(&self, py: Python<'_>, ascending: bool) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let labels = self.meta().labels();
             let rows = {
                 let index = labels.index_in(&mut budget)?;
@@ -158,7 +161,8 @@ impl PyDataFrame {
     pub(crate) fn reset_index(&self, drop: bool) -> PyResult<PyDataFrame> {
         self.require_fresh()?;
         let label = (!drop).then(|| self.inner.frame().index().name().unwrap_or("index"));
-        self.edit_frame(FrameEdit::ResetIndex { label }, &mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.edit_frame(FrameEdit::ResetIndex { label }, &mut budget)
     }
 
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
@@ -193,7 +197,7 @@ impl PyDataFrame {
             if axis == 1 {
                 let df = &pf.inner;
                 let width = df.frame().width();
-                let mut budget = MemoryBudget::tracked();
+                let mut budget = crate::try_tracked()?;
                 let mut dropped_res = budget.try_reserve(0, "dropped column flags").map_err(pyerr)?;
                 let mut dropped =
                     try_alloc_exact_vec::<bool>(width, &mut dropped_res, "dropped column flags")
@@ -231,7 +235,7 @@ impl PyDataFrame {
             let view = pf.read()?;
             let labels_view = pf.meta().labels();
             let height = view.rows();
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let selection = (|| -> Result<RowSel, crate::array_like::DeferredError<'py>> {
                 // Resolve only visible labels. Hidden rows cannot satisfy the drop.
                 let mut pending = None;
@@ -340,7 +344,8 @@ impl PyDataFrame {
         self.require_fresh()?;
         let spec = build_agg_spec_for(cumulators, self.inner.frame(), |name| self.inner.is_computed(name))?
             .with_reduction_options(options);
-        let live = py.detach(|| self.inner.cumulate(target, spec, &mut MemoryBudget::tracked()))
+        let mut budget = crate::try_tracked()?;
+        let live = py.detach(|| self.inner.cumulate(target, spec, &mut budget))
             .map_err(service_pyerr)?;
         Ok(Self::from_live(live))
     }
@@ -351,7 +356,7 @@ impl PyDataFrame {
     pub(crate) fn rename(&self, columns: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         self.require_fresh()?;
         let base = self.inner.frame();
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let role = "rename selectors";
         let count = columns.len();
         let mut map_res = budget.try_reserve(0, role).map_err(pyerr)?;
@@ -394,14 +399,16 @@ impl PyDataFrame {
     #[pyo3(signature = (keys))]
     pub(crate) fn set_index(&self, keys: &str) -> PyResult<PyDataFrame> {
         self.require_fresh()?;
-        self.edit_frame(FrameEdit::SetIndex(keys), &mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.edit_frame(FrameEdit::SetIndex(keys), &mut budget)
     }
 
     /// Cast columns to new dtypes (pandas `astype({col: dtype})`), returning a
     /// new frame — a new series: its data columns only, a cached directive being
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
-        self.astype_in(dtypes, &mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.astype_in(dtypes, &mut budget)
     }
 }
 
@@ -561,7 +568,7 @@ impl PyDataFrame {
 
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let pos = Self::column_position(df.view().physical_frame(), column)?;
         let values = df.column(pos);
         let phys = df.phys_range();
@@ -569,12 +576,9 @@ impl PyDataFrame {
         let order = if phys.start == 0 && phys.end == values.len() {
             top_positions_in(values, n, ascending, &mut budget)?
         } else {
-            let visible = crate::series_support::optional_gather_column_in(
-                values,
-                phys.map(Some),
-                "visible column values",
-                &mut budget,
-            ).map_err(pyerr)?;
+            let visible = values
+                .slice_in_budget(phys.start, phys.end, &budget)
+                .map_err(pyerr)?;
             top_positions_in(&visible, n, ascending, &mut budget)?
         };
         self.derive_rows_in(df, &RowSel::Positions(order), &mut budget)

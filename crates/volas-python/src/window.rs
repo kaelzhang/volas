@@ -16,7 +16,6 @@ use crate::series_support::{col_to_series, require_aligned};
 use pyo3::prelude::*;
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
 use volas_compute::{Clock, ObsCount, RowSpan, WindowSpan};
-use volas_core::budget::MemoryBudget;
 use volas_core::{NanPolicy, QuantileMethod, RankMethod, ReductionOptions, Series};
 
 /// Single owner of `rolling(window, min_periods, center, skipna, min_count, nan_policy)`
@@ -159,8 +158,9 @@ fn apply(
         other.inner.data().require_numeric().map_err(pyerr)?;
         Ok::<_, PyErr>(other.inner.data())
     }).transpose()?;
+    let mut budget = crate::try_tracked()?;
     let data = py.detach(|| {
-        request.run(series.data(), other, &mut MemoryBudget::tracked())
+        request.run(series.data(), other, &mut budget)
     }).map_err(pyerr)?;
     col_to_series(series, data)
 }

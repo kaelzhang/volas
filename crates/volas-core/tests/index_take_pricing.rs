@@ -46,7 +46,7 @@ fn series_drop_and_index_take_share_label_layout() {
     let name = || Some("labels".into());
     let zone = Tz::fixed(19_800).unwrap();
     let labels = ["élan", "", "日"];
-    let text = StrBuffer::try_from_slices(labels.into_iter()).unwrap();
+    let text: StrBuffer = labels.into_iter().collect();
     let indexes = [
         Index::new(name(), IndexKind::Range { start: 10, len: 3 }).unwrap(),
         Index::integer_range(name(), 10, -2, 3).unwrap(),

@@ -9,15 +9,13 @@ use std::sync::{
 };
 
 use volas_core::budget::{
-    try_alloc_exact_vec, MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId,
+    try_alloc_exact_vec, MemoryBudget, MemoryHold, MemoryReservation, OwnerDescriptor, OwnerId,
 };
-#[cfg(test)]
-use volas_core::budget::MemoryBudget;
 use volas_core::{Result, VolasError};
 
 use crate::types::Ast;
 
-use super::{CheckpointBinding, LiveFrame};
+use super::{CheckpointBinding, GenerationList, LiveFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SourceGeneration([u64; 3]);
@@ -82,11 +80,12 @@ fn generation_at(spans: &[GenerationSpan], absolute: usize) -> Option<SourceGene
     span.rows.contains(&absolute).then_some(span.generation)
 }
 
-fn spans_intersect_funded(
+fn spans_intersect_vec_in(
     spans: &[GenerationSpan],
     range: Range<usize>,
     res: &mut MemoryReservation,
-) -> Result<(Vec<GenerationSpan>, MemoryHold)> {
+    role: &'static str,
+) -> Result<Vec<GenerationSpan>> {
     let start_idx = spans.partition_point(|span| span.rows.end <= range.start);
     let mut count = 0usize;
     for span in &spans[start_idx..] {
@@ -100,9 +99,9 @@ fn spans_intersect_funded(
         }
     }
     if count == 0 {
-        return Ok((Vec::new(), MemoryHold::empty()));
+        return Ok(Vec::new());
     }
-    let mut out = try_alloc_exact_vec::<GenerationSpan>(count, res, "source directory")?;
+    let mut out = try_alloc_exact_vec::<GenerationSpan>(count, res, role)?;
     for span in &spans[start_idx..] {
         if span.rows.start >= range.end {
             break;
@@ -116,8 +115,27 @@ fn spans_intersect_funded(
             });
         }
     }
+    Ok(out)
+}
+
+fn spans_intersect_funded(
+    spans: &[GenerationSpan],
+    range: Range<usize>,
+    res: &mut MemoryReservation,
+) -> Result<(Vec<GenerationSpan>, MemoryHold)> {
+    let out = spans_intersect_vec_in(spans, range, res, "source directory")?;
+    if out.is_empty() {
+        return Ok((out, MemoryHold::empty()));
+    }
     let bytes = spans_vec_bytes(&out);
-    let hold = res.carve_retained(bytes, "source directory")?.into_hold()?;
+    let hold = match res.carve_retained(bytes, "source directory") {
+        Ok(carved) => carved.into_hold()?,
+        Err(err) => {
+            drop(out);
+            res.shrink(bytes);
+            return Err(err);
+        }
+    };
     Ok((out, hold))
 }
 
@@ -165,37 +183,6 @@ fn spans_match(
     true
 }
 
-fn spans_intersect(spans: &[GenerationSpan], range: Range<usize>) -> Vec<GenerationSpan> {
-    let mut out = Vec::new();
-    let start_idx = spans.partition_point(|span| span.rows.end <= range.start);
-    for span in &spans[start_idx..] {
-        if span.rows.start >= range.end {
-            break;
-        }
-        let s = span.rows.start.max(range.start);
-        let e = span.rows.end.min(range.end);
-        if s < e {
-            out.push(GenerationSpan {
-                rows: s..e,
-                generation: span.generation,
-            });
-        }
-    }
-    out
-}
-
-pub(super) fn trim_generations(generations: &mut Vec<GenerationSpan>, min_row: usize) {
-    let start_idx = generations.partition_point(|span| span.rows.end <= min_row);
-    if start_idx > 0 {
-        generations.drain(..start_idx);
-    }
-    if let Some(first) = generations.first_mut() {
-        if first.rows.start < min_row {
-            first.rows.start = min_row;
-        }
-    }
-}
-
 impl SourceHistory {
     pub(crate) fn validate(&self, retained: Range<usize>) -> Result<()> {
         let mut prior_end = 0;
@@ -222,7 +209,11 @@ impl SourceHistory {
 
     pub(crate) fn proves(&self, binding: &CheckpointBinding) -> bool {
         binding.valid_extent()
-            && spans_match(self.spans.as_slice(), &binding.covered, &binding.generations)
+            && spans_match(
+                self.spans.as_slice(),
+                &binding.covered,
+                binding.generations.as_slice(),
+            )
     }
 }
 
@@ -297,12 +288,23 @@ impl SourceDirectory {
         &self.spans
     }
 
-    pub(super) fn generations_for(&self, range: Range<usize>) -> Vec<GenerationSpan> {
-        spans_intersect(&self.spans, range)
+    pub(super) fn generations_for_in(
+        &self,
+        range: Range<usize>,
+        budget: &MemoryBudget,
+    ) -> Result<GenerationList> {
+        let mut res = budget.try_reserve(0, "checkpoint binding generations")?;
+        let spans =
+            spans_intersect_vec_in(&self.spans, range, &mut res, "checkpoint binding generations")?;
+        let list =
+            GenerationList::try_from_reserved(spans, &mut res, "checkpoint binding generations")?;
+        drop(res);
+        Ok(list)
     }
 
     pub(super) fn proves_binding(&self, binding: &CheckpointBinding) -> bool {
-        binding.valid_extent() && spans_match(&self.spans, &binding.covered, &binding.generations)
+        binding.valid_extent()
+            && spans_match(&self.spans, &binding.covered, binding.generations.as_slice())
     }
 
     #[cfg(test)]
@@ -367,13 +369,13 @@ impl SourceDirectory {
         Ok(())
     }
 
-    pub(super) fn bump_range_in(
-        &mut self,
+    pub(super) fn bumped_range_in(
+        &self,
         range: Range<usize>,
         res: &mut MemoryReservation,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         if range.is_empty() {
-            return Ok(());
+            return self.fork_in(res);
         }
         let fresh = SourceGeneration::issue()?;
         let mut next =
@@ -388,9 +390,9 @@ impl SourceDirectory {
             }
         };
         let mut inserted = false;
-        for span in self.spans.drain(..) {
+        for span in &self.spans {
             if span.rows.end <= range.start {
-                next.push(span);
+                next.push(span.clone());
             } else if span.rows.start >= range.end {
                 if !inserted {
                     next.push(GenerationSpan {
@@ -399,7 +401,7 @@ impl SourceDirectory {
                     });
                     inserted = true;
                 }
-                next.push(span);
+                next.push(span.clone());
             } else {
                 if span.rows.start < range.start {
                     next.push(GenerationSpan {
@@ -428,11 +430,24 @@ impl SourceDirectory {
                 generation: fresh,
             });
         }
-        // Drop old Vec strictly before refunding its old MemoryHold (AR7 §5.2).
-        let old = std::mem::replace(&mut self.spans, next);
-        drop(old);
-        self._hold = next_hold;
-        self.owner_id = OwnerId::next();
+        Ok(Self {
+            spans: next,
+            _hold: next_hold,
+            owner_id: OwnerId::next(),
+        })
+    }
+
+    pub(super) fn bump_range_in(
+        &mut self,
+        range: Range<usize>,
+        res: &mut MemoryReservation,
+    ) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let next = self.bumped_range_in(range, res)?;
+        // Field order on `SourceDirectory` drops old `spans` strictly before old `_hold` (AR7 §5.2).
+        *self = next;
         Ok(())
     }
 
@@ -531,8 +546,12 @@ impl<'a> SourceView<'a> {
         })
     }
 
-    pub(crate) fn generations_for(self, range: Range<usize>) -> Result<Vec<GenerationSpan>> {
-        Ok(self.live.source.generations_for(range))
+    pub(crate) fn generations_for_in(
+        self,
+        range: Range<usize>,
+        budget: &MemoryBudget,
+    ) -> Result<GenerationList> {
+        self.live.source.generations_for_in(range, budget)
     }
 
     pub(crate) fn proves_binding(self, binding: &CheckpointBinding) -> bool {

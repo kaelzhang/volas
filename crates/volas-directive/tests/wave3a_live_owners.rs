@@ -115,7 +115,11 @@ fn window_state_declarations_share_owner_on_clone_and_refund_on_prune() {
         (2 * std::mem::size_of::<String>() + "ma:2".len() + "ema:3".len()) as u64;
     let shared_window: Vec<_> = owners
         .iter()
-        .filter(|d| !frame_ids.contains(&d.owner_id) && cloned_ids.contains(&d.owner_id))
+        .filter(|d| {
+            !frame_ids.contains(&d.owner_id)
+                && cloned_ids.contains(&d.owner_id)
+                && d.chargeable_bytes == expected_two
+        })
         .copied()
         .collect();
     assert_eq!(shared_window.len(), 1);

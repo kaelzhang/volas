@@ -6,8 +6,7 @@ use std::cmp::Ordering;
 use volas_numeric::decimal;
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_vec, FundedStrBuilder, MemoryBudget,
-    MemoryReservation,
+    capacity_overflow, try_alloc_exact_vec, MemoryBudget, MemoryReservation,
 };
 use crate::buffer::{Buffer, Element};
 use crate::dtype::DType;
@@ -492,62 +491,6 @@ impl Column {
         } else {
             Validity::try_from_flags_funded((0..rows).map(|row| present(row).is_some()), &mut res)?
         };
-        Ok(Column { data, validity })
-    }
-
-    #[doc(hidden)]
-    pub fn mask_na_funded(&self, mask: &Column, budget: &MemoryBudget) -> Result<Column> {
-        if mask.len() != self.len() {
-            return Err(VolasError::Shape(format!(
-                "condition has {} entries but the operands have {}",
-                mask.len(),
-                self.len()
-            )));
-        }
-        if mask.dtype() != DType::Bool {
-            return Err(VolasError::DType("selection requires a Boolean condition".into()));
-        }
-        let n = self.len();
-        let keep = |i: usize| self.is_valid_in_bounds(i) && mask.truth_at(i) == Some(false);
-        if (0..n).all(|i| !self.is_valid_in_bounds(i) || mask.truth_at(i) == Some(false)) {
-            let mut out = self.clone();
-            out.admit_on(budget, "selected column bytes")?;
-            return Ok(out);
-        }
-        let mut res = budget.try_reserve(0, "selected column bytes")?;
-        macro_rules! mask_fixed {
-            ($v:expr, $ty:ty, $variant:ident) => {{
-                let mut out = try_alloc_exact_vec::<$ty>(n, &mut res, "selected column bytes")?;
-                for i in 0..n {
-                    out.push(if keep(i) { $v[i] } else { Default::default() });
-                }
-                ColumnValues::$variant(finish_vec_buffer(out, &mut res, "selected column bytes")?)
-            }};
-        }
-        let data = match &self.data {
-            ColumnValues::F64(v) => mask_fixed!(v, f64, F64),
-            ColumnValues::F32(v) => mask_fixed!(v, f32, F32),
-            ColumnValues::Bool(v) => mask_fixed!(v, bool, Bool),
-            ColumnValues::I64(v) => mask_fixed!(v, i64, I64),
-            ColumnValues::I32(v) => mask_fixed!(v, i32, I32),
-            ColumnValues::Datetime(v) => mask_fixed!(v, i64, Datetime),
-            ColumnValues::Str(v) => {
-                let mut payload = 0usize;
-                for i in 0..n {
-                    if keep(i) {
-                        payload = payload
-                            .checked_add(v.get(i).len())
-                            .ok_or_else(|| capacity_overflow("selected string bytes"))?;
-                    }
-                }
-                let mut builder = FundedStrBuilder::try_with_capacity(n, payload, &mut res)?;
-                for i in 0..n {
-                    builder.try_push(if keep(i) { v.get(i) } else { "" })?;
-                }
-                ColumnValues::Str(builder.finish()?)
-            }
-        };
-        let validity = Validity::try_from_flags_funded((0..n).map(keep), &mut res)?;
         Ok(Column { data, validity })
     }
 

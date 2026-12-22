@@ -621,7 +621,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
 
     fn admit_single(&self) -> PyResult<()> {
         let budget = &self.contract.budget();
-        let host = MemoryBudget::tracked();
+        let host = crate::try_tracked()?;
         match &self.read {
             PandasRead::Arrow { .. } | PandasRead::Datetime | PandasRead::ToNumpy => {
                 let _ = host.try_reserve(budget.peak, "NumPy values").map_err(pyerr)?;

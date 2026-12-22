@@ -1,13 +1,16 @@
 //! Wave 3A reproducing regression invariants for AR-05, AR-06, AR-07, and AR-08.
 
-use volas_core::budget::{try_alloc_exact_vec, LeaseBag, MemoryBudget};
+use volas_core::budget::{
+    try_alloc_exact_string, try_alloc_exact_vec, LeaseBag, MemoryBudget,
+};
+use volas_core::index::SharedIndex;
 use volas_core::test_support::{
     ar7_capped_budget_with_quantum, assert_ar7_reclaimed, measure, measure_layout, measure_peak,
     refuse_nth_allocation, CountingAllocator,
 };
 use volas_core::{
     Buffer, CastTarget, ClipBound, Column, DType, DataFrame, Index, IndexKind,
-    MemoryRefusalOrigin, UnaryOp, Validity, VolasError,
+    MemoryRefusalOrigin, Series, Tz, UnaryOp, Validity, VolasError,
 };
 
 #[global_allocator]
@@ -127,7 +130,6 @@ fn ar06_cross_ledger_admit_on_enforced_across_column_fast_and_validity_paths() {
     let f64_dense = funded_f64_col(&vec![2.5; n], None, &origin);
     let i64_null = funded_i64_col(&vec![-42; n], Some(&flags), &origin);
     let dt_null = funded_dt_col(&vec![1_000_000_000; n], Some(&flags), &origin);
-    let mask_false = funded_bool_col(&vec![false; n], None, &origin);
 
     let check = |label: &str, f: &dyn Fn(&MemoryBudget) -> volas_core::Result<Column>| {
         let serving = ar7_capped_budget_with_quantum(64 * 1024, 1);
@@ -157,7 +159,7 @@ fn ar06_cross_ledger_admit_on_enforced_across_column_fast_and_validity_paths() {
     check("round_bool_fast", &|b| bool_col.unary_funded(UnaryOp::Round { decimals: 1 }, b));
     check("round_f64_null", &|b| f64_null.unary_funded(UnaryOp::Round { decimals: 1 }, b));
     check("fill_dir_dense_fast", &|b| f64_dense.unary_funded(UnaryOp::FillDir { forward: true }, b));
-    check("mask_na_all_kept_fast", &|b| f64_dense.mask_na_funded(&mask_false, b));
+    check("na_mask_present", &|b| f64_dense.unary_funded(UnaryOp::NaMask { present: true }, b));
     check("clip_f64_null", &|b| {
         f64_null.clip_funded(Some(ClipBound::Float(-1.0)), Some(ClipBound::Float(1.0)), b)
     });
@@ -184,7 +186,7 @@ fn ar06_cross_ledger_admit_on_enforced_across_column_fast_and_validity_paths() {
     ));
     assert_eq!(vals_only.report().reserved_bytes, 0);
 
-    drop((bool_col, f64_null, f64_dense, i64_null, dt_null, mask_false));
+    drop((bool_col, f64_null, f64_dense, i64_null, dt_null));
     assert_ar7_reclaimed(&origin, 1024);
 }
 
@@ -294,4 +296,186 @@ fn ar08_try_new_funded_oom_sweep_drops_before_refund_and_leaks_zero_bytes() {
         }
     }
     assert!(fired_count >= 5, "expected at least 5 OOM points hit, saw {fired_count}");
+}
+
+fn assert_tz_named_admitted<T>(
+    label: &str,
+    rules_bytes: u64,
+    op: impl Fn(&MemoryBudget) -> volas_core::Result<T>,
+) {
+    let tight = ar7_capped_budget_with_quantum(1024, 1);
+    assert!(
+        matches!(op(&tight), Err(VolasError::Memory(_))),
+        "{label}: must refuse under 1024 B cap"
+    );
+    assert_eq!(tight.report().reserved_bytes, 0, "{label}: refusal must reclaim to 0");
+
+    let ok = ar7_capped_budget_with_quantum(rules_bytes + 64 * 1024, 1);
+    let out = op(&ok).unwrap_or_else(|e| panic!("{label}: failed under adequate budget: {e}"));
+    assert!(
+        ok.report().reserved_bytes >= rules_bytes,
+        "{label}: must charge at least rules.storage_bytes() ({rules_bytes}), got {}",
+        ok.report().reserved_bytes
+    );
+    drop(out);
+    assert_ar7_reclaimed(&ok, rules_bytes);
+}
+
+#[test]
+fn r2_03_tz_named_admission_across_index_and_series_funded_entry_points() {
+    let ny = Tz::parse("America/New_York").unwrap();
+    let empty_ny = Index::new(None, IndexKind::Datetime(Vec::new().into(), ny.clone())).unwrap();
+    let mut owners = Vec::new();
+    empty_ny.collect_owners(&mut owners).unwrap();
+    let rules_bytes: u64 = owners
+        .iter()
+        .filter(|d| !d.excluded)
+        .map(|d| d.chargeable_bytes)
+        .sum();
+    assert!(
+        rules_bytes > 1024,
+        "America/New_York ZoneRules ({rules_bytes} B) must exceed 1024 B cap"
+    );
+
+    let ts = volas_core::datetime::parse_ns("2024-01-02 09:30:00").unwrap();
+    let ts2 = ts + 3_600_000_000_000;
+    let naive_idx = Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Naive)).unwrap();
+    let ny_idx = Index::new(None, IndexKind::Datetime(vec![ts, ts2].into(), ny.clone())).unwrap();
+    let dt_col = Column::datetime(vec![ts]).unwrap();
+    let naive_series = Series::new(
+        Some("v".into()),
+        Column::f64(vec![1.0]),
+        SharedIndex::try_new(naive_idx.clone()).unwrap(),
+    )
+    .unwrap();
+    let ny_series_with_na = Series::new(
+        Some("v".into()),
+        Column::f64_with(
+            vec![1.0, 2.0],
+            Validity::from_valid_iter(2, [true, false]).unwrap(),
+        )
+        .unwrap(),
+        SharedIndex::try_new(ny_idx.clone()).unwrap(),
+    )
+    .unwrap();
+    let ny_series_dense = Series::new(
+        Some("v".into()),
+        Column::f64(vec![1.0, 2.0]),
+        SharedIndex::try_new(ny_idx.clone()).unwrap(),
+    )
+    .unwrap();
+
+    assert_tz_named_admitted("Index::tz_localize_funded", rules_bytes, |b| {
+        naive_idx.tz_localize_funded(Some(ny.clone()), b)
+    });
+    assert_tz_named_admitted("Index::from_column_tz_funded", rules_bytes, |b| {
+        Index::from_column_tz_funded(&dt_col, ny.clone(), b)
+    });
+    assert_tz_named_admitted("Index::slice_funded", rules_bytes, |b| {
+        ny_idx.slice_funded(0, 1, b)
+    });
+    assert_tz_named_admitted("Index::take_funded", rules_bytes, |b| {
+        ny_idx.take_funded(&[0], b)
+    });
+    assert_tz_named_admitted("Series::drop_missing_funded(drop)", rules_bytes, |b| {
+        ny_series_with_na.drop_missing_funded(b)
+    });
+    assert_tz_named_admitted("Series::drop_missing_funded(dense)", rules_bytes, |b| {
+        ny_series_dense.drop_missing_funded(b)
+    });
+    assert_tz_named_admitted("Series::tz_localize_funded", rules_bytes, |b| {
+        naive_series.tz_localize_funded(Some(ny.clone()), b)
+    });
+
+    // Already-admitted named TZ index must deduplicate ZoneRules on the same ledger.
+    let shared_budget = ar7_capped_budget_with_quantum(rules_bytes + 64 * 1024, 1);
+    let mut admitted_idx = ny_idx.clone();
+    admitted_idx.admit_on(&shared_budget, "pre-admit").unwrap();
+    let before = shared_budget.report().reserved_bytes;
+    let sliced = admitted_idx.slice_funded(0, 1, &shared_budget).unwrap();
+    let taken = admitted_idx.take_funded(&[0], &shared_budget).unwrap();
+    let delta = shared_budget.report().reserved_bytes - before;
+    assert!(
+        delta < rules_bytes,
+        "slice/take on same ledger must deduplicate ZoneRules lease (delta={delta}, rules={rules_bytes})"
+    );
+    drop((sliced, taken, admitted_idx));
+    assert_ar7_reclaimed(&shared_budget, rules_bytes);
+}
+
+#[test]
+fn r2_04_dataframe_funded_constructors_drop_columns_before_hold_refund() {
+    let budget = ar7_capped_budget_with_quantum(256 * 1024, 1);
+
+    // 1. try_from_funded_parts early error (mismatched names/columns)
+    {
+        let mut res = budget.try_reserve(0, "parts").unwrap();
+        let mut cols = try_alloc_exact_vec::<Column>(2, &mut res, "parts").unwrap();
+        cols.push(funded_i64_col(&[1, 2], None, &budget));
+        cols.push(funded_i64_col(&[3, 4], None, &budget));
+        let cols_bytes = (cols.capacity() * std::mem::size_of::<Column>()) as u64;
+        let hold = res.carve_retained(cols_bytes, "parts").unwrap().into_hold().unwrap();
+        let idx = SharedIndex::try_new_funded(Index::positional(2).unwrap()).unwrap();
+        let err = DataFrame::try_from_funded_parts(
+            vec!["only_one".into()],
+            cols,
+            hold,
+            idx,
+            Some(2),
+            &mut res,
+            &budget,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VolasError::Shape(_)));
+    }
+    assert_eq!(budget.report().reserved_bytes, 0);
+
+    // 2. try_from_funded_parts_with_funded_names early error (index len mismatch)
+    {
+        let mut res = budget.try_reserve(0, "parts_names").unwrap();
+        let mut names = try_alloc_exact_vec::<String>(1, &mut res, "parts_names").unwrap();
+        let mut s = try_alloc_exact_string(5, &mut res, "parts_names").unwrap();
+        s.push_str("alpha");
+        names.push(s);
+        let mut cols = try_alloc_exact_vec::<Column>(1, &mut res, "parts_names").unwrap();
+        cols.push(funded_i64_col(&[1, 2], None, &budget));
+        let cols_bytes = (cols.capacity() * std::mem::size_of::<Column>()) as u64;
+        let hold = res.carve_retained(cols_bytes, "parts_names").unwrap().into_hold().unwrap();
+        let bad_idx = SharedIndex::try_new_funded(Index::positional(3).unwrap()).unwrap();
+        let err = DataFrame::try_from_funded_parts_with_funded_names(
+            names,
+            cols,
+            hold,
+            bad_idx,
+            None,
+            &mut res,
+            &budget,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VolasError::Shape(_)));
+    }
+    assert_eq!(budget.report().reserved_bytes, 0);
+
+    // 3. same_schema_funded early error (column length mismatch)
+    {
+        let base = DataFrame::try_new_funded(
+            vec!["a".into()],
+            vec![funded_i64_col(&[1, 2], None, &budget)],
+            None,
+            None,
+            &budget,
+        )
+        .unwrap();
+        let mut res = budget.try_reserve(0, "same_schema").unwrap();
+        let mut cols = try_alloc_exact_vec::<Column>(1, &mut res, "same_schema").unwrap();
+        cols.push(funded_i64_col(&[1, 2, 3], None, &budget));
+        let cols_bytes = (cols.capacity() * std::mem::size_of::<Column>()) as u64;
+        let hold = res.carve_retained(cols_bytes, "same_schema").unwrap().into_hold().unwrap();
+        let idx = SharedIndex::try_new_funded(Index::positional(2).unwrap()).unwrap();
+        let err = base.same_schema_funded(cols, hold, idx, &budget).unwrap_err();
+        assert!(matches!(err, VolasError::Shape(_)));
+        drop(res);
+        drop(base);
+    }
+    assert_eq!(budget.report().reserved_bytes, 0);
 }

@@ -190,7 +190,9 @@ impl Series {
         drop(res);
         drop(out_res);
         let shared = SharedIndex::try_new_funded(index)?;
-        Self::new(self.name.clone(), data, shared)
+        let mut out = Self::new(self.name.clone(), data, shared)?;
+        out.admit_on(budget, "series drop_missing")?;
+        Ok(out)
     }
 
     /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the

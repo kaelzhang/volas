@@ -304,7 +304,7 @@ impl PyDataFrame {
     pub(crate) fn compare(&self, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PyDataFrame> {
         // Compare the logical M views (zero-cost borrow when unbounded) so the
         // result and the operand both span only the visible window.
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         if let Some(o) = borrowed::<PyDataFrame>(other)? {
             let odf = &o.data_view(&mut budget)?;
@@ -357,7 +357,7 @@ impl PyDataFrame {
     /// bool / str holes carry directionally too (like the Series version), not
     /// only float NaN. Backs `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         const ROLE: &str = "filled frame bytes";
         let op = volas_core::UnaryOp::FillDir { forward };
@@ -438,7 +438,7 @@ impl PyDataFrame {
         // Operate on the logical M view (zero-cost borrow when unbounded) so a
         // windowed frame's `cond` is matched against — and the result built from —
         // the visible rows, never the hidden margin.
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let base = &self.data_view(&mut budget)?;
         let cond_df = &cond.data_view(&mut budget)?;
         if cond_df.width() != base.width() || cond_df.height() != base.height() {
@@ -617,7 +617,7 @@ impl PyDataFrame {
     /// with the rows by the one alignment rule.
     pub(crate) fn assign_cell_mask(&mut self, cond: &PyDataFrame, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let len = self.inner.visible_view().height();
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let cview = cond.data_view(&mut budget)?;
         let frame = self.inner.frame();
         if cview.width() != frame.width() || cview.height() != len {
@@ -689,7 +689,7 @@ impl PyDataFrame {
     /// `notna`. Reads the column validity (every dtype), so an int/bool/str NA
     /// and a datetime NaT are detected, not just a float NaN.
     pub(crate) fn mask_na(&self, want_na: bool) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         crate::frame_transform::apply_column_op_with_floor(
             df,
@@ -757,11 +757,12 @@ impl PyDataFrame {
             names.push(name.clone());
         }
         for (key, v) in extras {
+            let mut budget = crate::try_tracked()?;
             cols.push(pyany_to_column_named_in(
                 &pyo3::types::PyList::new(dict.py(), [v])?.into_any(),
                 None,
                 None,
-                &mut MemoryBudget::tracked(),
+                &mut budget,
             )?);
             names.push(key);
         }

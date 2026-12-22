@@ -108,7 +108,7 @@ fn selection_routes() {
     }
 
     let name = || Some("labels".into());
-    let text = StrBuffer::try_from_slices(["a", "界", "long label"].into_iter()).unwrap();
+    let text: StrBuffer = ["a", "界", "long label"].into_iter().collect();
     let tz = Tz::fixed(19_800).unwrap();
     let indexes = [
         Index::new(name(), IndexKind::Range { start: 7, len: 3 }).unwrap(),

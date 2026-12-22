@@ -256,7 +256,7 @@ impl PyDataFrame {
         window_basis: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = crate::reduction::indicator_options(nan_policy, ignore_na, window_basis)?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let target = dtype.as_ref().map(|dtype| {
             self.prepare_exec_target(py, directive, dtype, na_value.as_ref(), &budget)
         }).transpose()?;
@@ -289,7 +289,7 @@ impl PyDataFrame {
             let name = self
                 .column_name(key)
                 .ok_or_else(|| pyerr(VolasError::ColumnNotFound(key.to_string())))?;
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             self.read_column_object_in(&name, &mut budget)
         })
     }
@@ -297,7 +297,8 @@ impl PyDataFrame {
     /// A copy of the frame — preserving the cached directive columns / cursor and
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyResult<PyDataFrame> {
-        self.copy_in(&mut MemoryBudget::tracked())
+        let mut budget = crate::try_tracked()?;
+        self.copy_in(&mut budget)
     }
 
     /// Convert to a `pandas.DataFrame`, keeping the index and its zone.
@@ -315,7 +316,7 @@ impl PyDataFrame {
         py: Python<'py>,
         dtype_backend: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let view = self.data_view(&mut budget)?;
         crate::pandas_export::frame_to_pandas(py, view.as_ref(), dtype_backend, &mut budget)
     }
@@ -345,7 +346,7 @@ impl PyDataFrame {
         columns: Option<&Bound<'_, PyAny>>,
         float_format: Option<&str>,
     ) -> PyResult<Option<Py<pyo3::types::PyString>>> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let (view, positions, ff, sep_byte) = {
             let columns = columns.map(|cols| {
                 crate::sequence::argument_strings_held(cols, "columns", "column labels", &mut budget)
@@ -413,7 +414,7 @@ impl PyDataFrame {
         py: Python<'py>,
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let view = self.data_view(&mut budget)?;
         let df = view.as_ref();
         crate::arrow::frame_c_stream(
@@ -469,7 +470,7 @@ impl PyDataFrame {
                 .unwrap_or(volas_core::FloatNaNMode::Preserve),
         };
         let frame = crate::arrow::frame_from_arrow_obj(data, options)?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let live = volas_directive::live::LiveFrame::new_in_budget(frame, &mut budget)
             .map_err(crate::errors::service_pyerr)?;
         Ok(Self::from_live(live))
@@ -500,7 +501,7 @@ impl PyDataFrame {
 
     /// Export visible rows with an independent boolean mask of missing cells.
     pub(crate) fn to_masked_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = self.data_view(&mut budget)?;
         crate::numpy_export::to_masked_in(py, df.columns(), df.height(), true, &budget)
     }
@@ -546,7 +547,7 @@ impl PyDataFrame {
         // Resolve every requested column first (so missing names raise KeyError
         // before dtype checks). Snapshot a mutable list when `na_value` may run
         // Python callbacks; otherwise keep the zero-allocation borrow.
-        let mut budget = na_value.is_some().then(MemoryBudget::tracked);
+        let mut budget = na_value.is_some().then(crate::try_tracked).transpose()?;
         let selection = if let (Some(budget), Some(FillNames::List(_))) = (budget.as_mut(), columns) {
             let len = columns.map_or(0, FillNames::len);
             let mut res = budget.try_reserve(0, "fill_into columns").map_err(pyerr)?;
@@ -614,7 +615,7 @@ impl PyDataFrame {
         let Some(other) = borrowed::<PyDataFrame>(other)? else {
             return Ok(false);
         };
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let a = self.data_view(&mut budget)?;
         let b = other.data_view(&mut budget)?;
         require_comparable_indexes(a.index(), b.index())?;
@@ -640,7 +641,7 @@ impl PyDataFrame {
         #[cfg(test)]
         crate::entry_budget::record_native_matrix_start();
         let visible = self.read()?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let target = dtype.map(|dtype| {
             let physical = visible.physical().frame();
             ExplicitTarget::prepare(py, dtype, na_value.as_ref(), physical.columns().iter().map(Column::dtype), &budget)

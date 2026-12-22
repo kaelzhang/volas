@@ -152,7 +152,7 @@ impl PyDataFrame {
     /// Element-wise membership in `values` -> a boolean frame (pandas `isin`),
     /// following `==` admission per column.
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         let out = crate::isin::with_membership(values, &mut budget, |inputs, budget| {
             py.detach(|| df.isin_many_funded(inputs, budget))
@@ -166,7 +166,7 @@ impl PyDataFrame {
         to_replace: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let frame = {
             let df = &self.data_view(&mut budget)?;
             let operand = CellScalar::of(to_replace)?;
@@ -236,7 +236,7 @@ impl PyDataFrame {
     }
     /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
     pub(crate) fn interpolate(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         let out = py
             .detach(|| df.interpolate_funded(&budget))
@@ -260,8 +260,9 @@ impl PyDataFrame {
         nan_policy: &str,
     ) -> PyResult<PyRollingFrame> {
         let spec = crate::window::parse_rolling_spec(window, min_periods, center, skipna, min_count, nan_policy)?;
+        let mut budget = crate::try_tracked()?;
         Ok(PyRollingFrame {
-            frame: self.data_view(&mut MemoryBudget::tracked())?.into_owned(),
+            frame: self.data_view(&mut budget)?.into_owned(),
             spec,
         })
     }
@@ -278,8 +279,9 @@ impl PyDataFrame {
         nan_policy: &str,
     ) -> PyResult<PyExpandingFrame> {
         let spec = crate::window::parse_expanding_spec(min_periods, skipna, min_count, nan_policy)?;
+        let mut budget = crate::try_tracked()?;
         Ok(PyExpandingFrame {
-            frame: self.data_view(&mut MemoryBudget::tracked())?.into_owned(),
+            frame: self.data_view(&mut budget)?.into_owned(),
             spec,
         })
     }
@@ -302,8 +304,9 @@ impl PyDataFrame {
         nan_policy: &str,
     ) -> PyResult<PyEwmFrame> {
         let spec = crate::window::parse_ewm_spec(com, span, halflife, alpha, min_periods, adjust, ignore_na, nan_policy)?;
+        let mut budget = crate::try_tracked()?;
         Ok(PyEwmFrame {
-            frame: self.data_view(&mut MemoryBudget::tracked())?.into_owned(),
+            frame: self.data_view(&mut budget)?.into_owned(),
             spec,
         })
     }
@@ -335,7 +338,7 @@ impl PyDataFrame {
 
     /// Replace valid NaN cells in each column.
     pub(crate) fn fill_nan(&self, value: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = self.data_view(&mut budget)?;
         let fill = FillScalar::of_frame(value)?;
         apply_column_op(&df, "fill NaN values", &budget, |_, col, b| {
@@ -377,7 +380,7 @@ impl PyDataFrame {
         value: &Bound<'_, PyAny>,
         #[pyo3(from_py_with = crate::convert::extract_optional_count)] limit: Option<crate::convert::PyCount>,
     ) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let view = self.data_view(&mut budget)?;
         // Per column, fill the missing cells with the typed scalar (str into str,
         // Timestamp / datetime string into datetime, number / bool into a numeric-
@@ -442,7 +445,7 @@ impl PyDataFrame {
     #[pyo3(signature = (decimals = DecimalPlaces(0)), text_signature = "($self, /, decimals=0)")]
     pub(crate) fn round(&self, py: Python<'_>, decimals: DecimalPlaces) -> PyResult<PyDataFrame> {
         let decimals = decimals.0;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         // Round numeric columns dtype-preservingly; leave bool / str / datetime
         // untouched, like pandas df.round.
@@ -528,7 +531,7 @@ impl PyDataFrame {
 
     /// Column-wise absolute value (pandas `abs`), dtype-preserving.
     pub(crate) fn abs(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         py.detach(|| {
             for col in df.columns() {
@@ -563,7 +566,7 @@ impl PyDataFrame {
             !columns.is_empty() && columns.iter().all(|col| col.dtype() == DType::Bool)
         })?;
         volas_core::ClipBound::validate_interval(lower, upper).map_err(pyerr)?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         py.detach(|| {
             let is_nan_bound = |b: &volas_core::ClipBound| {
@@ -603,7 +606,7 @@ impl PyDataFrame {
     /// is missing (`volas.NA` across every dtype).
     #[pyo3(signature = (n = 1))]
     pub(crate) fn diff(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         py.detach(|| {
             for col in df.columns() {
@@ -623,7 +626,7 @@ impl PyDataFrame {
     /// vacated cells are missing (`volas.NA` across every dtype).
     #[pyo3(signature = (n = 1))]
     pub(crate) fn shift(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         py.detach(|| {
             let op = volas_core::UnaryOp::Shift { n };
@@ -661,7 +664,7 @@ impl PyDataFrame {
     #[pyo3(signature = (method = "average", ascending = true, pct = false))]
     pub(crate) fn rank(&self, py: Python<'_>, method: &str, ascending: bool, pct: bool) -> PyResult<PyDataFrame> {
         let method = crate::series_transform::rank_method(method)?;
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = &self.data_view(&mut budget)?;
         py.detach(|| {
             let op = volas_core::UnaryOp::Rank { method, ascending, pct };
@@ -715,7 +718,7 @@ impl PyDataFrame {
     fn cumulative(
         &self, py: Python<'_>, operation: volas_core::Reduction, options: volas_core::ReductionOptions,
     ) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = self.data_view(&mut budget)?;
         py.detach(|| {
             const ROLE: &str = "cumulative frame values";
@@ -803,7 +806,7 @@ impl PyDataFrame {
         py: Python<'_>,
         classify: fn(&Column, &MemoryBudget) -> volas_core::Result<Column>,
     ) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let df = self.data_view(&mut budget)?;
         py.detach(|| {
             apply_column_op_with_floor(
@@ -827,7 +830,7 @@ impl PyDataFrame {
         }
         let view = self.read()?;
         py.detach(|| {
-            let mut budget = MemoryBudget::tracked();
+            let mut budget = crate::try_tracked()?;
             let phys = view.phys_range();
             let rows = view.rows();
             let cols = view.view().physical_frame().columns();

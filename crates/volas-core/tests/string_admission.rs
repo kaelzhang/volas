@@ -122,7 +122,7 @@ fn strbuf_builders_admit_total_bytes_before_allocating() {
     let big = "a".repeat(16_000_000);
     let rows = oversized_rows(big.len());
     assert!(matches!(
-        StrBuffer::try_from_slices(std::iter::repeat_n(big.as_str(), rows)),
+        StrBufferBuilder::try_with_total(rows, (rows as u128).saturating_mul(big.len() as u128)),
         Err(VolasError::Memory(m)) if m.message.contains("physical memory")
     ));
 

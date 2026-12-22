@@ -73,13 +73,11 @@ impl PySeries {
         &self, py: Python<'_>, operation: Reduction, other: Option<&Column>, options: ReductionOptions,
     ) -> PyResult<Py<PyAny>> {
         let data = self.inner.data();
+        let budget = crate::try_tracked()?;
         let result = py
-            .detach(|| {
-                let budget = MemoryBudget::tracked();
-                match other {
-                    None => data.reduce_funded(operation, options, &budget),
-                    Some(rhs) => reduce_paired_funded(data, rhs, operation, options, &budget),
-                }
+            .detach(|| match other {
+                None => data.reduce_funded(operation, options, &budget),
+                Some(rhs) => reduce_paired_funded(data, rhs, operation, options, &budget),
             })
             .map_err(pyerr)?;
         scalar_to_numpy(py, result)
@@ -90,8 +88,9 @@ impl PySeries {
     ) -> PyResult<Py<PyAny>> {
         let col = self.inner.data();
         if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
+            let budget = crate::try_tracked()?;
             let selected = py
-                .detach(|| col.reduce_extreme_funded(want_max, options, &MemoryBudget::tracked()))
+                .detach(|| col.reduce_extreme_funded(want_max, options, &budget))
                 .map_err(pyerr)?;
             return match selected {
                 Some(row) => np_scalar_to_py(py, col, row),
@@ -105,10 +104,11 @@ impl PySeries {
     pub(crate) fn describe_with(&self, py: Python<'_>, options: ReductionOptions) -> PyResult<PySeries> {
         let col = self.inner.data();
         col.require_numeric().map_err(pyerr)?;
+        let budget = crate::try_tracked()?;
         let (data, index) = py
             .detach(|| {
                 let frame = DataFrame::new(vec![String::new()], vec![col.clone()], None)?;
-                let described = frame.describe_funded(options, &MemoryBudget::tracked())?;
+                let described = frame.describe_funded(options, &budget)?;
                 Ok::<_, volas_core::VolasError>((described.columns()[0].clone(), described.index().clone()))
             })
             .map_err(pyerr)?;
@@ -431,9 +431,10 @@ impl PySeries {
 
     /// Count distinct values, using one key for valid NaNs.
     pub(crate) fn nunique(&self) -> PyResult<usize> {
+        let budget = crate::try_tracked()?;
         self.inner
             .data()
-            .nunique_funded(true, &MemoryBudget::tracked())
+            .nunique_funded(true, &budget)
             .map_err(pyerr)
     }
 }

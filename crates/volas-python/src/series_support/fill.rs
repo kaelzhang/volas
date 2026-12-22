@@ -208,7 +208,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
 }
 
 pub(super) fn apply_selection(col: &Column, keep: Keep<'_>, replacement: Replacement<'_>) -> PyResult<Column> {
-    let budget = MemoryBudget::tracked();
+    let budget = crate::try_tracked()?;
     Selection::new(col, keep, replacement)
         .map_err(pyerr)?
         .execute(&budget)
@@ -272,7 +272,7 @@ pub(crate) fn series_logical(
     other: &Bound<'_, PyAny>,
     op: BoolOp,
 ) -> PyResult<PySeries> {
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     let rhs = if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
         Rhs::Column(o.inner.data().clone())

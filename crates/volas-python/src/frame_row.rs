@@ -113,7 +113,8 @@ impl PyRow {
     /// dict, each column name and each value boxed, admitted together before
     /// the dict exists.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        self.export_dict(py, &MemoryBudget::tracked())
+        let budget = crate::try_tracked()?;
+        self.export_dict(py, &budget)
     }
 
     /// Vertical repr — `column   value` lines plus a `Name: <row label>` footer.
@@ -164,7 +165,10 @@ impl PyRow {
                 fill,
                 true,
             )?,
-            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill, &MemoryBudget::tracked())?,
+            None => {
+                let budget = crate::try_tracked()?;
+                crate::numpy_export::matrix_to_numpy(py, cols, 1, fill, &budget)?
+            }
         };
         matrix.get_item(0)
     }

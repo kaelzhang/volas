@@ -117,10 +117,11 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
         }
         Ok(())
     };
+    let budget = crate::try_tracked()?;
     if let Some(snap) = crate::sequence::SequenceSnapshot::try_from_container_in(
         labels,
         "list",
-        &MemoryBudget::tracked(),
+        &budget,
     )? {
         for item in snap.as_slice() {
             inspect(item)?;

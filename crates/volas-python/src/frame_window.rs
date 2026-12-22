@@ -3,7 +3,6 @@
 
 use pyo3::prelude::*;
 use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
-use volas_core::budget::MemoryBudget;
 use volas_core::DataFrame;
 
 use crate::convert::PyCount;
@@ -32,7 +31,7 @@ pub struct PyEwmFrame {
 }
 
 fn frame_window(py: Python<'_>, frame: &DataFrame, request: WindowRequest) -> PyResult<PyDataFrame> {
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     let output = py
         .detach(|| request.run_frame(frame, &mut budget))
         .map_err(pyerr)?;

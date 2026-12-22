@@ -22,7 +22,7 @@ impl PyDataFrame {
     /// (`display.max_rows` / `min_rows`) with a `[N rows x M columns]` footer.
     /// `str` and `repr` are identical.
     pub(crate) fn __repr__(&self) -> PyResult<String> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let view = self.data_view(&mut budget)?;
         let df = view.as_ref();
         let truncate = crate::format::repr_row_truncation(df.height());
@@ -66,7 +66,7 @@ impl PyDataFrame {
         #[pyo3(from_py_with = crate::convert::extract_optional_count)] min_rows: Option<crate::convert::PyCount>,
         show_dimensions: bool,
     ) -> PyResult<String> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let columns = columns.map(|columns| {
             crate::sequence::argument_strings_held(columns, "columns", "column labels", &mut budget)
         }).transpose()?;
@@ -112,7 +112,7 @@ impl PyDataFrame {
     /// DataFrame — a Series falls back to its text repr — so volas matches and
     /// exposes it on DataFrame alone.
     pub(crate) fn _repr_html_(&self) -> PyResult<String> {
-        let mut budget = MemoryBudget::tracked();
+        let mut budget = crate::try_tracked()?;
         let view = self.data_view(&mut budget)?;
         render_frame_html(&view, &budget)
     }

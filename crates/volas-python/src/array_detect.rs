@@ -68,11 +68,12 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     }
     if let Some(array_fn) = v.getattr_opt("__array__")? {
         if !array_fn.is_none() && array_fn.is_callable() {
+            let budget = crate::try_tracked()?;
             let _admitted = crate::sequence::admit_cells(
                 crate::sequence::declared_cells(v)?,
                 8,
                 "NumPy values",
-                &volas_core::budget::MemoryBudget::tracked(),
+                &budget,
             )?;
             let arr = array_fn.call0()?;
             if let Ok(array) = arr.cast::<PyUntypedArray>() {

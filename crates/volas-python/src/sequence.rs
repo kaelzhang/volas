@@ -258,10 +258,13 @@ impl<'py> std::ops::Deref for HeldPyList<'py> {
 pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>, planned: Planned) -> PyResult<HeldPyList<'py>> {
     match planned {
         Some(planned) => {
-            let budget = planned.open_budget();
+            let budget = planned.open_budget()?;
             listed_rows(v, Some(planned.rows()), planned.source(), &budget)
         }
-        None => listed_rows(v, declared_cells(v)?, "sequence", &MemoryBudget::tracked()),
+        None => {
+            let budget = crate::try_tracked()?;
+            listed_rows(v, declared_cells(v)?, "sequence", &budget)
+        }
     }
 }
 
@@ -375,7 +378,8 @@ pub(crate) fn sequence_items<'py, T: FromPyObjectOwned<'py> + Copy>(
             item.extract::<T>().map_err(Into::into)?,
         )))
     };
-    sequence_with_in(obj, storage, &MemoryBudget::tracked(), read).map(Option::unwrap_or_default)
+    let budget = crate::try_tracked()?;
+    sequence_with_in(obj, storage, &budget, read).map(Option::unwrap_or_default)
 }
 
 /// Whether `obj` is a binary buffer object (`bytes`, `bytearray`, or `memoryview`).
@@ -572,7 +576,7 @@ pub(crate) fn string_items(obj: &Bound<'_, PyAny>, storage: &'static str) -> PyR
     if obj.is_instance_of::<PyString>() {
         sequence_check(obj)?;
     }
-    let mut budget = MemoryBudget::tracked();
+    let mut budget = crate::try_tracked()?;
     string_items_in_budget(obj, &mut budget, 0, storage, |s| s)
 }
 

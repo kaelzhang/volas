@@ -85,6 +85,7 @@ mod timezone;
 mod window;
 
 use errors::{directive_pyerr, directive_value_err, pyerr};
+pub(crate) use errors::try_tracked;
 use frame::PyDataFrame;
 use frame_index::{DataFrameAt, DataFrameILoc, DataFrameIat, DataFrameLoc};
 use frame_row::PyRow;

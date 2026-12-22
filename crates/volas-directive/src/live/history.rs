@@ -4,7 +4,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use volas_compute::IndicatorOptions;
-use volas_core::budget::{MemoryReservation, OwnerDescriptor, TrackedHandle};
+use volas_core::budget::{
+    exact_array_bytes, try_alloc_exact_vec, MemoryReservation, OwnerDescriptor, TrackedHandle,
+};
 use volas_core::{Column, Result, VolasError};
 
 use super::generation::GenerationSpan;
@@ -33,6 +35,142 @@ impl CheckpointPhase {
     }
 }
 
+/// Shared, budget-admitted list of source generation spans.
+///
+/// Cloning is O(1) via [`TrackedHandle`] reference counting. Empty lists take 8
+/// bytes and perform zero heap allocations.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GenerationList(Option<TrackedHandle<Vec<GenerationSpan>>>);
+
+impl PartialEq for GenerationList {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for GenerationList {}
+
+impl GenerationList {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[GenerationSpan] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Wrap a `Vec<GenerationSpan>` whose backing capacity is already reserved
+    /// inside `res`, carving its retained hold into a [`TrackedHandle`] and
+    /// dropping `spans` strictly before shrinking `res` on error or empty input.
+    pub(crate) fn try_from_reserved(
+        spans: Vec<GenerationSpan>,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Self> {
+        let cap_bytes = exact_array_bytes::<GenerationSpan>(spans.capacity());
+        if spans.is_empty() {
+            drop(spans);
+            res.shrink(cap_bytes);
+            return Ok(Self(None));
+        }
+        let child = match res.carve_retained(cap_bytes, role) {
+            Ok(child) => child,
+            Err(err) => {
+                drop(spans);
+                res.shrink(cap_bytes);
+                return Err(err);
+            }
+        };
+        let handle = TrackedHandle::try_new(spans, child, cap_bytes, role)?;
+        Ok(Self(Some(handle)))
+    }
+
+    /// Allocate a funded `GenerationList` from a slice of spans under `res`.
+    pub(crate) fn try_from_slice_in(
+        spans: &[GenerationSpan],
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Self> {
+        if spans.is_empty() {
+            return Ok(Self(None));
+        }
+        let mut out = try_alloc_exact_vec::<GenerationSpan>(spans.len(), res, role)?;
+        out.extend(spans.iter().cloned());
+        Self::try_from_reserved(out, res, role)
+    }
+
+    /// Overwrite spans in place without allocating when uniquely owned with sufficient capacity.
+    pub(crate) fn try_copy_from_in_place(&mut self, spans: &[GenerationSpan]) -> bool {
+        if spans.is_empty() {
+            if self.0.is_none() {
+                return true;
+            }
+            if let Some(vec) = self.0.as_mut().and_then(TrackedHandle::get_mut) {
+                vec.clear();
+                return true;
+            }
+            return false;
+        }
+        let Some(vec) = self.0.as_mut().and_then(TrackedHandle::get_mut) else {
+            return false;
+        };
+        if vec.capacity() < spans.len() {
+            return false;
+        }
+        vec.clear();
+        vec.extend(spans.iter().cloned());
+        true
+    }
+
+    /// Trim spans starting before `min_row`, allocating a funded replacement
+    /// under `res` only when trimming actually changes the list.
+    pub(crate) fn trim_in(
+        &mut self,
+        min_row: usize,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<()> {
+        let slice = self.as_slice();
+        if slice.first().is_none_or(|s| s.rows.start >= min_row) {
+            return Ok(());
+        }
+        let start_idx = slice.partition_point(|span| span.rows.end <= min_row);
+        let kept = &slice[start_idx..];
+        if kept.is_empty() {
+            *self = Self(None);
+            return Ok(());
+        }
+        let mut out = try_alloc_exact_vec::<GenerationSpan>(kept.len(), res, role)?;
+        for span in kept {
+            out.push(span.clone());
+        }
+        if let Some(first) = out.first_mut() {
+            if first.rows.start < min_row {
+                first.rows.start = min_row;
+            }
+        }
+        *self = Self::try_from_reserved(out, res, role)?;
+        Ok(())
+    }
+
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        if let Some(handle) = &self.0 {
+            out.try_reserve(1)
+                .map_err(|_| VolasError::allocator_failure(1, "binding owner descriptors"))?;
+            out.push(handle.descriptor());
+        }
+        Ok(())
+    }
+}
+
 /// Source identity and coordinate coverage proving a checkpoint or endpoint state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckpointBinding {
@@ -41,7 +179,7 @@ pub(crate) struct CheckpointBinding {
     pub(crate) history_start: usize,
     pub(crate) covered: Range<usize>,
     pub(crate) phase: CheckpointPhase,
-    pub(crate) generations: Vec<GenerationSpan>,
+    pub(crate) generations: GenerationList,
 }
 
 impl CheckpointBinding {
@@ -57,6 +195,10 @@ impl CheckpointBinding {
 
     pub(crate) fn same_history(&self, key: &str, options: IndicatorOptions, since: usize) -> bool {
         self.key.as_ref() == key && self.options == options && self.history_start == since
+    }
+
+    pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.generations.collect_owners(out)
     }
 }
 
@@ -191,6 +333,7 @@ impl Checkpoint {
     }
 
     pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.binding.collect_owners(out)?;
         if let Some(state) = &self.state {
             state.collect_owners(out)?;
         }

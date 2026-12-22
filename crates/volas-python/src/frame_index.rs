@@ -421,6 +421,12 @@ fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudge
     ))
 }
 
+/// Field order is load-bearing (AR7 §5.2): `names` drops strictly before `res` refunds.
+struct FundedNames {
+    names: Vec<String>,
+    res: MemoryReservation,
+}
+
 enum ProjectionNames<'a> {
     Borrowed(&'a [String]),
     // Field order is load-bearing (AR7 §5.2): Vec<String> drops before MemoryReservation refunds.
@@ -435,9 +441,9 @@ impl ProjectionNames<'_> {
         }
     }
 
-    fn into_vec(self, budget: &MemoryBudget) -> PyResult<(Vec<String>, MemoryReservation)> {
+    fn into_vec(self, budget: &MemoryBudget) -> PyResult<FundedNames> {
         match self {
-            Self::Owned(v, res) => Ok((v, res)),
+            Self::Owned(names, res) => Ok(FundedNames { names, res }),
             Self::Borrowed(s) => {
                 let mut res = budget.try_reserve(0, "selected column names").map_err(pyerr)?;
                 let mut out =
@@ -450,7 +456,7 @@ impl ProjectionNames<'_> {
                     owned.push_str(name);
                     out.push(owned);
                 }
-                Ok((out, res))
+                Ok(FundedNames { names: out, res })
             }
         }
     }
@@ -534,7 +540,10 @@ fn select_2d(
         }
         (RowAxis::One(i), ColumnAxis::Projection(c)) => {
             let row = view.resolve_row(i).ok_or_else(|| crate::errors::index_err("index out of range"))?;
-            let (names, mut names_res) = projection_names(df, c.as_slice(), budget)?.into_vec(budget)?;
+            let funded = projection_names(df, c.as_slice(), budget)?.into_vec(budget)?;
+            // Declare `names_res` strictly before `names` so `names` drops before `names_res` refunds.
+            let mut names_res = funded.res;
+            let names = funded.names;
             let mut cols =
                 try_alloc_exact_vec::<Column>(c.len(), &mut names_res, "selected columns")
                     .map_err(pyerr)?;
