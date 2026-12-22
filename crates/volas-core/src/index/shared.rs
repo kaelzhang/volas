@@ -93,6 +93,17 @@ impl SharedIndex {
             self.cell
                 .for_each_owner_id(|id| filtered.attach_for_owner(id, &replacement))?;
         }
+        if self.cell.has_leases_for_ledger_or_dead(ledger_id) {
+            if let Some(index) = self.cell.get_mut() {
+                index.replace_leases_for_ledger(ledger_id, &filtered)?;
+            } else {
+                let mut cloned = self.cell.get().clone();
+                cloned.replace_leases_for_ledger(ledger_id, &filtered)?;
+                let slot = RefSlot::try_alloc((), "frame shared index")
+                    .map_err(|_| VolasError::allocator_failure(1, "frame shared index"))?;
+                self.cell = StateShare::from_ref_handle(slot.init(cloned));
+            }
+        }
         self.leases.replace_for_ledger(ledger_id, filtered)
     }
 

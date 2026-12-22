@@ -286,7 +286,15 @@ impl ObservationPlan {
         let selected = if dense_participating {
             None
         } else {
-            let mut selected = try_alloc_exact_vec(count, res, "observation rows")?;
+            let mut selected = match try_alloc_exact_vec(count, res, "observation rows") {
+                Ok(selected) => selected,
+                Err(err) => {
+                    if let Some(classes) = classes {
+                        crate::buf::drop_vec(classes, res);
+                    }
+                    return Err(err);
+                }
+            };
             if let Some(classes) = &classes {
                 for (offset, class) in classes.iter().enumerate() {
                     if *class != KernelRow::Gap {

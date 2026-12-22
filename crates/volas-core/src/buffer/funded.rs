@@ -186,8 +186,9 @@ impl<T: Element> Buffer<T> {
         match self.owner {
             Owner::Shared(shared) => match shared.try_into_sole_allocation() {
                 Ok(Some(mut alloc)) => {
-                    let values = alloc.take_vec(len);
+                    // Declaration order is load-bearing (AR7 §5.1): `values` drops before `hold` on error.
                     let hold = std::mem::replace(&mut alloc.hold, MemoryHold::empty());
+                    let values = alloc.take_vec(len);
                     drop(leases);
                     if !hold.is_empty() && res.budget().is_some_and(|b| hold.shares_ledger(&b)) {
                         Ok((values, hold))

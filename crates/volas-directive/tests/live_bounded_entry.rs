@@ -506,7 +506,16 @@ fn stale_refresh_presentation_failure_releases_leases_while_source_lives() {
 
 #[test]
 fn live_frame_clone_publish_mutate_merge_leases_without_premature_release() {
-    let source_df = close_frame(&(1..=32).map(|i| i as f64).collect::<Vec<_>>());
+    use volas_core::{Index, IndexKind};
+    // Give `source_df` a named Range index so `budget_b` retains a genuinely surviving
+    // shared owner (`IndexName`) even after `append_rows` COW-reallocates `close`.
+    let named_idx = Index::new(Some("row_id".into()), IndexKind::Range { start: 0, len: 32 }).unwrap();
+    let source_df = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64((1..=32).map(|i| i as f64).collect())],
+        Some(named_idx),
+    )
+    .unwrap();
     let retained_source = source_df.clone();
 
     // Ledger B owns initial LiveFrame serving leases on source_df.

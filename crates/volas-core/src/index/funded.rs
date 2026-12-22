@@ -811,6 +811,61 @@ impl Index {
         }
     }
 
+    /// Returns `true` if any inner lease bag on this index holds a lease on
+    /// `ledger_id` or a dead ledger.
+    pub(crate) fn has_leases_for_ledger_or_dead(&self, ledger_id: usize) -> bool {
+        let matches = |bag: &LeaseBag| {
+            bag.as_slice()
+                .iter()
+                .any(|h| h.ledger_id() == ledger_id || !h.is_ledger_live())
+        };
+        if self.name.as_ref().is_some_and(|name| matches(name.leases())) {
+            return true;
+        }
+        if matches(&self.tz_leases) {
+            return true;
+        }
+        match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => false,
+            IndexKind::Int64(values) | IndexKind::Datetime(values, _) => matches(values.leases()),
+            IndexKind::Str(values) => {
+                let (offsets, data) = values.buffers();
+                matches(offsets.leases()) || matches(data.leases())
+            }
+        }
+    }
+
+    /// Replace serving leases on `ledger_id` across this index's name, TZ rules,
+    /// and backing label buffers (per-owner).
+    pub(crate) fn replace_leases_for_ledger(
+        &mut self,
+        ledger_id: usize,
+        leases: &LeaseBag,
+    ) -> Result<()> {
+        if let Some(name) = &mut self.name {
+            name.replace_leases_for_ledger(ledger_id, leases)?;
+        }
+        if let IndexKind::Datetime(_, Tz::Named(rules)) = &self.kind {
+            if rules.storage_bytes() > 0 {
+                self.tz_leases
+                    .replace_for_ledger_owner(ledger_id, rules.owner_id(), leases)?;
+            } else {
+                self.tz_leases
+                    .replace_for_ledger(ledger_id, LeaseBag::empty())?;
+            }
+        } else {
+            self.tz_leases
+                .replace_for_ledger(ledger_id, LeaseBag::empty())?;
+        }
+        match &mut self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => Ok(()),
+            IndexKind::Int64(values) | IndexKind::Datetime(values, _) => {
+                values.replace_leases_for_ledger(ledger_id, leases.clone())
+            }
+            IndexKind::Str(values) => values.replace_leases_for_ledger(ledger_id, leases.clone()),
+        }
+    }
+
     /// Admit this index's backing owners onto `serving`.
     #[doc(hidden)]
     pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {

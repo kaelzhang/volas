@@ -276,48 +276,32 @@ pub(crate) fn numpy_str_column_on(
     } else {
         None
     };
-    let strbuf = {
-        let mut builder = match FundedStrBuilder::try_with_capacity(rows, data_bytes as usize, res)
-        {
-            Ok(b) => b,
-            Err(err) => {
-                drop(words);
-                let cur = res.logical_bytes();
-                if cur > before {
-                    res.shrink(cur - before);
-                }
-                return Err(pyerr(err));
-            }
-        };
+    let build_res: PyResult<_> = (|| {
+        let mut builder =
+            FundedStrBuilder::try_with_capacity(rows, data_bytes as usize, res).map_err(pyerr)?;
         for (at, cell) in list.iter().enumerate() {
-            let push_res: PyResult<()> = if present(&cell) {
+            if present(&cell) {
                 if let Some(w) = words.as_mut() {
                     w[at / 64] |= 1u64 << (at % 64);
                 }
-                builder.try_push(cell.cast::<PyString>()?.to_str()?).map_err(pyerr)
+                builder
+                    .try_push(cell.cast::<PyString>()?.to_str()?)
+                    .map_err(pyerr)?;
             } else {
-                builder.try_push("").map_err(pyerr)
-            };
-            if let Err(err) = push_res {
-                drop(builder);
-                drop(words);
-                let cur = res.logical_bytes();
-                if cur > before {
-                    res.shrink(cur - before);
-                }
-                return Err(err);
+                builder.try_push("").map_err(pyerr)?;
             }
         }
-        match builder.finish() {
-            Ok(sb) => sb,
-            Err(err) => {
-                drop(words);
-                let cur = res.logical_bytes();
-                if cur > before {
-                    res.shrink(cur - before);
-                }
-                return Err(pyerr(err));
+        builder.finish().map_err(pyerr)
+    })();
+    let strbuf = match build_res {
+        Ok(sb) => sb,
+        Err(err) => {
+            drop(words);
+            let cur = res.logical_bytes();
+            if cur > before {
+                res.shrink(cur - before);
             }
+            return Err(err);
         }
     };
     let validity = match words {

@@ -402,17 +402,48 @@ impl Window {
         Ok(())
     }
 
-    pub(super) fn copy_from(&mut self, src: &Self) -> bool {
-        if self.rows.positions.capacity() < src.rows.positions.len()
+    pub(super) fn can_copy_from(&self, src: &Self) -> bool {
+        if self.rows.positions.capacity() < src.extent
+            || self.rows.positions.capacity() < src.rows.positions.len()
             || self.composition.capacity() < src.composition.len()
         {
             return false;
         }
+        let values_ok = match (&self.rows.values, &src.rows.values) {
+            (RowValues::Optional { values: d, .. }, RowValues::Optional { values: s, .. }) => {
+                d.capacity() >= src.extent.saturating_mul(src.rows.slots)
+                    && d.capacity() >= s.len()
+            }
+            (
+                RowValues::Packed { payload: dp, validity: dv, .. },
+                RowValues::Packed { payload: sp, validity: sv, .. },
+            ) => dp.capacity() >= sp.len() && dv.capacity() >= sv.len(),
+            _ => false,
+        };
+        if !values_ok {
+            return false;
+        }
+        match (&self.auxiliary, &src.auxiliary) {
+            (Auxiliary::Fixed { words: d, .. }, Auxiliary::Fixed { words: s, .. }) => {
+                d.capacity() >= s.len()
+            }
+            (
+                Auxiliary::ScalarCapture { queues: [dh, dl], .. },
+                Auxiliary::ScalarCapture { queues: [sh, sl], .. },
+            ) => {
+                let needed = extrema::words(src.extent, true);
+                dh.capacity() >= sh.len().max(needed) && dl.capacity() >= sl.len().max(needed)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, src: &Self) -> bool {
+        if !self.can_copy_from(src) {
+            return false;
+        }
         match (&mut self.rows.values, &src.rows.values) {
             (RowValues::Optional { values: d, .. }, RowValues::Optional { values: s, .. }) => {
-                if d.capacity() < s.len() {
-                    return false;
-                }
                 d.clear();
                 d.extend(s.iter().copied());
             }
@@ -420,9 +451,6 @@ impl Window {
                 RowValues::Packed { payload: dp, validity: dv, head: dh, len: dl, .. },
                 RowValues::Packed { payload: sp, validity: sv, head: sh, len: sl, .. },
             ) => {
-                if dp.capacity() < sp.len() || dv.capacity() < sv.len() {
-                    return false;
-                }
                 dp.clear();
                 dp.extend_from_slice(sp);
                 dv.clear();
@@ -430,26 +458,20 @@ impl Window {
                 *dh = *sh;
                 *dl = *sl;
             }
-            _ => return false,
+            _ => unreachable!("checked by can_copy_from"),
         }
         match (&mut self.auxiliary, &src.auxiliary) {
             (Auxiliary::Fixed { words: d, .. }, Auxiliary::Fixed { words: s, .. }) => {
-                if d.capacity() < s.len() {
-                    return false;
-                }
                 d.clear();
                 d.extend_from_slice(s);
             }
             (Auxiliary::ScalarCapture { queues: [dh, dl], .. }, Auxiliary::ScalarCapture { queues: [sh, sl], .. }) => {
-                if dh.capacity() < sh.len() || dl.capacity() < sl.len() {
-                    return false;
-                }
                 dh.clear();
                 dh.extend_from_slice(sh);
                 dl.clear();
                 dl.extend_from_slice(sl);
             }
-            _ => return false,
+            _ => unreachable!("checked by can_copy_from"),
         }
         self.rows.positions.clear();
         self.rows.positions.extend(src.rows.positions.iter().copied());

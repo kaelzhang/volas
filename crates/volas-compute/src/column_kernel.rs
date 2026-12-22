@@ -81,13 +81,19 @@ pub(crate) fn output(
 ) -> Result<Column> {
     let role = "indicator column bytes";
     let mut values = try_alloc_exact_vec::<f64>(len, res, role)?;
-    let validity = {
+    let validity = match (|| {
         let mut vb = FundedValidityBuilder::new(len, res);
         for value in result {
             values.push(value.unwrap_or_default());
             vb.push(value.is_some())?;
         }
-        vb.finish()?
+        vb.finish()
+    })() {
+        Ok(validity) => validity,
+        Err(err) => {
+            crate::buf::drop_vec(values, res);
+            return Err(err);
+        }
     };
     f64_column_from_vec(values, validity, res, role)
 }

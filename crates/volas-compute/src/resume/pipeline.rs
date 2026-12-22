@@ -298,13 +298,18 @@ impl Pipeline {
     }
 
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
-        if self.stages.len() != src.stages.len() {
+        if self.stages.len() != src.stages.len()
+            || !self
+                .stages
+                .iter()
+                .zip(&src.stages)
+                .all(|(dst, s)| dst.state.can_copy_from(&s.state))
+        {
             return false;
         }
         for (dst, s) in self.stages.iter_mut().zip(&src.stages) {
-            if !dst.state.copy_from(&s.state) {
-                return false;
-            }
+            let copied = dst.state.copy_from(&s.state);
+            debug_assert!(copied);
             dst.last = s.last;
         }
         true

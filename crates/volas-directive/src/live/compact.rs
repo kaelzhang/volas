@@ -241,6 +241,8 @@ impl LiveFrame {
                 next_meta.state_before_last_binding = None;
             }
             if new_height == 0 {
+                next_meta.since = new_origin;
+                next_meta.first_present = None;
                 next_meta.checkpoint = None;
                 next_meta.pending = None;
                 next_meta.anchors.clear();
@@ -260,7 +262,7 @@ impl LiveFrame {
                 let has_valid_cp = next_meta
                     .checkpoint
                     .as_ref()
-                    .is_some_and(|cp| cp.at >= target_at && cp.at < new_end);
+                    .is_some_and(|cp| cp.at == target_at);
                 if !has_valid_cp && next_meta.lost.is_none() {
                     let reused_endpoint = [
                         (&meta.state, &meta.state_binding),

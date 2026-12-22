@@ -133,10 +133,15 @@ pub(super) fn try_lent_spill(
     bytes: u64,
     role: &'static str,
 ) -> Result<LentSpill> {
-    let loan = parent.carve_retained(bytes, role)?;
+    if bytes > parent.logical_bytes() {
+        return Err(VolasError::Value(format!(
+            "{role}: cannot carve {bytes} bytes from reservation with {} logical bytes",
+            parent.logical_bytes()
+        )));
+    }
     let state = StateShare::try_new(
         Mutex::new(LentSpillState {
-            _loan: loan,
+            _loan: MemoryReservation::empty(),
             lent_bytes: bytes,
             in_use: 0,
         }),
@@ -146,6 +151,12 @@ pub(super) fn try_lent_spill(
         state: StateShare::clone(&state),
     })
     .map_err(|_| VolasError::allocator_failure(1, role))?;
+    let loan = parent.carve_retained(bytes, role)?;
+    state
+        .get()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        ._loan = loan;
     Ok(LentSpill {
         budget: SpillBudget::with_account_handle(handle),
         state,

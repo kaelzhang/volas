@@ -252,6 +252,7 @@ impl<'a> WindowPlan<'a> {
     pub fn execute_on(&self, budget: &MemoryBudget) -> Result<Column> {
         let role = "windowed column bytes";
         let mut res = budget.try_reserve(self.peak_bytes, role)?;
+        self.request.validate_operands(self.source, self.other, 0)?;
         res.free();
         let mut shared_spill = None;
         Self::execute_route(

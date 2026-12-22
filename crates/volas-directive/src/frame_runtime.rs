@@ -415,6 +415,11 @@ fn replay_from_state_or_restart(
             ctx.meta.since,
         ),
         _ if ctx.meta.since >= rows_origin => (ctx.meta.since, None, ctx.meta.since),
+        _ if ctx.meta.reach.history.recursive() => {
+            return Err(ServiceError::Core(VolasError::Value(format!(
+                "history before row {rows_origin} is missing"
+            ))));
+        }
         _ => (rows_origin, None, ctx.meta.since),
     };
 
@@ -525,6 +530,38 @@ fn replay_from_state_or_restart(
                 &mut res,
             )?
         };
+        let checkpoint = if ctx.meta.lost.is_some() {
+            None
+        } else if let Some(cp) = &ctx.meta.checkpoint {
+            let binding = cp.binding();
+            if binding.options == ctx.meta.options
+                && binding.history_start == new_since
+                && ctx.live.source_view().proves_binding(binding)
+            {
+                if binding.key == ctx.current_key {
+                    Some(cp.clone())
+                } else if history::same_binding_lineage(&ctx.current_key, &binding.key) {
+                    if cp.state.is_some() {
+                        let mut rebound_binding = binding.clone();
+                        rebound_binding.key = Arc::clone(&ctx.current_key);
+                        let rebound = cp.with_binding(rebound_binding)?;
+                        let mut res = budget.try_reserve(0, "rebound computed checkpoint")?;
+                        let cp_ref =
+                            rebound.try_new_ref(&mut res, "rebound computed checkpoint")?;
+                        drop(res);
+                        Some(cp_ref)
+                    } else {
+                        Some(cp.clone())
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(CacheChange::Rebind(CacheRebind {
             previous_binding_key: Arc::clone(&ctx.meta.binding_key),
             new_binding_key: Arc::clone(&ctx.current_key),
@@ -533,7 +570,7 @@ fn replay_from_state_or_restart(
             state,
             state_before_last,
             anchors,
-            checkpoint: None,
+            checkpoint,
             pending: None,
         }))
     } else {

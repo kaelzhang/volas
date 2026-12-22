@@ -468,6 +468,16 @@ impl DataFrame {
             options,
             operation.minimum_observations(),
         )? {
+            if matches!(special, Scalar::NA(_))
+                && out_dtype == DType::F64
+                && !matches!(operation, Reduction::Min | Reduction::Max)
+            {
+                for &v in &values {
+                    if matches!(v, Scalar::I64(_)) {
+                        scalar_as_f64(v)?;
+                    }
+                }
+            }
             drop(values);
             drop(scratch);
             return Ok(special);

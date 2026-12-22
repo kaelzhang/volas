@@ -1,9 +1,9 @@
 //! Kernel publication storage and admitted output buffer helpers.
 
-use volas_core::budget::{capacity_overflow, try_alloc_exact_vec, MemoryHold, MemoryReservation};
+use volas_core::budget::{capacity_overflow, MemoryHold, MemoryReservation};
 use volas_core::{Column, Result, VolasError};
 
-use crate::buf::carve_vec_hold;
+use crate::buf::HeldVec;
 use crate::state_words::StateWordWriter;
 
 type PointRows = Vec<(usize, std::ops::Range<usize>)>;
@@ -51,10 +51,10 @@ impl KernelPoints {
     ) -> Result<Self> {
         crate::state_words::validate_checkpoint_layout::<(usize, std::ops::Range<usize>)>(count)?;
         crate::state_words::validate_checkpoint_layout::<f64>(words)?;
-        let rows = try_alloc_exact_vec(count, res, "kernel snapshots")?;
-        let words_buffer = try_alloc_exact_vec(words, res, "kernel snapshots")?;
-        let rows_hold = carve_vec_hold(&rows, res, "kernel snapshots")?;
-        let words_hold = carve_vec_hold(&words_buffer, res, "kernel snapshots")?;
+        let rows = HeldVec::try_alloc(count, res, "kernel snapshots")?;
+        let words_buffer = HeldVec::try_alloc(words, res, "kernel snapshots")?;
+        let (rows, rows_hold) = rows.into_parts();
+        let (words_buffer, words_hold) = words_buffer.into_parts();
         Ok(Self {
             rows,
             words: words_buffer,

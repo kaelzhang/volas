@@ -121,18 +121,40 @@ impl<'r> FundedValidityBuilder<'r> {
                 FundedValidityState::Packed(_) => {}
             }
         }
-        match self.state {
+        match std::mem::replace(&mut self.state, FundedValidityState::Dense) {
             FundedValidityState::Dense => Ok(Validity::dense()),
             FundedValidityState::Prefix { missing, .. } => {
                 Ok(Validity::missing_prefix(self.len, missing))
             }
             FundedValidityState::Packed(words) => {
                 let bytes = (words.capacity() as u128)
-                    .saturating_mul(std::mem::size_of::<u64>() as u128);
-                let carved = self
-                    .res
-                    .carve_retained(bytes.min(u64::MAX as u128) as u64, "validity words")?;
+                    .saturating_mul(std::mem::size_of::<u64>() as u128)
+                    .min(u64::MAX as u128) as u64;
+                let carved = match self.res.carve_retained(bytes, "validity words") {
+                    Ok(carved) => carved,
+                    Err(err) => {
+                        drop(words);
+                        self.res.shrink(bytes);
+                        return Err(err);
+                    }
+                };
                 Validity::from_words_funded(words, self.len, carved)
+            }
+        }
+    }
+}
+
+impl Drop for FundedValidityBuilder<'_> {
+    fn drop(&mut self) {
+        if let FundedValidityState::Packed(words) =
+            std::mem::replace(&mut self.state, FundedValidityState::Dense)
+        {
+            let bytes = (words.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<u64>() as u128)
+                .min(u64::MAX as u128) as u64;
+            drop(words);
+            if bytes > 0 {
+                self.res.shrink(bytes);
             }
         }
     }

@@ -390,7 +390,7 @@ impl LiveFrame {
             if let Some(forming) = &self.forming {
                 forming.collect_owners(&mut post_owners)?;
             }
-            let inv_row = (replaces && kept_height > 0).then_some(kept_height - 1);
+            let inv_row = (replaces && kept_height > 0).then(|| kept_height - 1);
             let post_visible_start = self
                 .window
                 .as_ref()
@@ -534,8 +534,14 @@ impl LiveFrame {
         }
         let last_row = self.frame.height() - 1;
         let incoming_row = leads.saturating_sub(1).min(incoming.height() - 1);
-        for (name, col) in incoming.names().iter().zip(incoming.columns()) {
-            let Some(existing) = self.frame.column(name).ok() else {
+        for (name, existing) in self.frame.names().iter().zip(self.frame.columns()) {
+            if self.is_computed(name) {
+                continue;
+            }
+            let Ok(col) = incoming.column(name) else {
+                if existing.is_valid(last_row) {
+                    return true;
+                }
                 continue;
             };
             if existing.is_valid(last_row) != col.is_valid(incoming_row) {
@@ -572,7 +578,10 @@ impl LiveFrame {
                 }
             }
         }
-        false
+        incoming
+            .names()
+            .iter()
+            .any(|name| !self.frame.has_column(name))
     }
 
     pub(super) fn stage_data_column(
@@ -591,6 +600,11 @@ impl LiveFrame {
         let prev_height = self.frame.height();
         let existed = self.frame.has_column(name);
         let was_computed = self.is_computed(name);
+        let dtype_changed = self
+            .frame
+            .column(name)
+            .ok()
+            .is_some_and(|c| c.dtype() != col.dtype());
         let trimmed_lead = if was_computed {
             if let Some(lead) = &self.lead {
                 let want = super::lead::wanted_of(
@@ -638,6 +652,13 @@ impl LiveFrame {
         if existed && new_height > protected_rows {
             self.stale_by = StaleCause::Write;
             self.invalidate_all_computed_from(protected_rows);
+        }
+        if dtype_changed {
+            for cname in self.frame.names() {
+                if let Some(meta) = self.computed.get_mut(cname.as_str()) {
+                    meta.clear_endpoints();
+                }
+            }
         }
         Ok(())
     }

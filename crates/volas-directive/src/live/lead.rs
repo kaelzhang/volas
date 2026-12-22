@@ -13,14 +13,18 @@ use super::{ComputedMeta, History, LiveFrame};
 
 pub(super) struct HistoryCompat<'a> {
     dtype: DType,
-    unchecked_i64: Vec<&'a Column>,
+    unchecked_i64: Vec<(&'a Column, usize, usize)>,
 }
 
 impl<'a> HistoryCompat<'a> {
     pub(super) fn of(column: &'a Column) -> Self {
+        Self::of_range(column, 0, column.len())
+    }
+
+    pub(super) fn of_range(column: &'a Column, start: usize, end: usize) -> Self {
         let mut unchecked_i64 = Vec::new();
         if column.dtype() == DType::I64 {
-            unchecked_i64.push(column);
+            unchecked_i64.push((column, start, end));
         }
         Self {
             dtype: column.dtype(),
@@ -40,8 +44,8 @@ impl<'a> HistoryCompat<'a> {
     ) -> Result<()> {
         let next = Column::history_join_dtype(self.dtype, column.dtype())?;
         if next == DType::F64 {
-            for prev in self.unchecked_i64.drain(..) {
-                if let Some(value) = prev.inexact_i64_for_float(0, prev.len()) {
+            for (prev, prev_start, prev_end) in self.unchecked_i64.drain(..) {
+                if let Some(value) = prev.inexact_i64_for_float(prev_start, prev_end) {
                     return Err(volas_core::numeric::err_precision_loss(
                         &value,
                         volas_core::numeric::ExactTarget::F64,
@@ -55,7 +59,7 @@ impl<'a> HistoryCompat<'a> {
                 ));
             }
         } else if column.dtype() == DType::I64 {
-            self.unchecked_i64.push(column);
+            self.unchecked_i64.push((column, start, end));
         }
         self.dtype = next;
         Ok(())
@@ -730,6 +734,8 @@ pub(crate) fn lead_frame_in(live: &LiveFrame, budget: &MemoryBudget) -> Result<D
 
 fn check_float_precision_compat(
     held: &Column,
+    held_start: usize,
+    held_end: usize,
     col: &Column,
     start: usize,
     end: usize,
@@ -742,7 +748,7 @@ fn check_float_precision_compat(
             ));
         }
     } else if col.dtype().is_float() {
-        if let Some(value) = held.inexact_i64_for_float(0, held.len()) {
+        if let Some(value) = held.inexact_i64_for_float(held_start, held_end) {
             return Err(volas_core::numeric::err_precision_loss(
                 &value,
                 volas_core::numeric::ExactTarget::F64,
@@ -771,10 +777,10 @@ pub(super) fn check_retained_values(
                     }
             });
             if has_warmed_lead {
-                let mut compat = HistoryCompat::of(lead_col);
+                let mut compat = HistoryCompat::of_range(lead_col, lead.from(), lead.to());
                 compat.admit_range(col, start, end)?;
             } else {
-                check_float_precision_compat(lead_col, col, start, end)?;
+                check_float_precision_compat(lead_col, lead.from(), lead.to(), col, start, end)?;
             }
         }
     }
@@ -782,7 +788,7 @@ pub(super) fn check_retained_values(
         if let Some(cp) = &meta.checkpoint {
             for (raw_name, raw_col) in cp.raw.iter() {
                 if raw_name == name {
-                    check_float_precision_compat(raw_col, col, start, end)?;
+                    check_float_precision_compat(raw_col, 0, raw_col.len(), col, start, end)?;
                 }
             }
         }

@@ -88,12 +88,13 @@ impl FormingTransition<'_, '_> {
             Publication::State {
                 destination,
                 leases_dst,
-                next: Some(next),
+                next,
             } => {
-                *destination = next;
+                if let Some(next) = next {
+                    *destination = next;
+                }
                 *leases_dst = self.leases;
             }
-            Publication::State { next: None, .. } => {}
             Publication::Refold {
                 aggregate,
                 leases_dst,

@@ -594,6 +594,7 @@ impl DataFrame {
                 leads,
                 plan,
                 staged_columns: None,
+                staged_columns_hold: MemoryHold::empty(),
                 staged_index: index,
             });
         }
@@ -630,32 +631,24 @@ impl DataFrame {
         } else {
             "column growth"
         };
-        let mut preflight = budget.try_reserve(peak, role)?;
-        let mut res = budget.try_reserve(0, role)?;
-        let mut staged_columns = None;
+        let mut res = budget.try_reserve(peak, role)?;
+        res.clear_logical_for_prepaid();
+        let mut staged_columns = if staged_count > 0 {
+            Some(try_alloc_exact_vec::<(usize, Column)>(
+                staged_count,
+                &mut res,
+                "staged frame columns",
+            )?)
+        } else {
+            None
+        };
         if !cols_ready {
             for (pos, column) in self.columns.iter().enumerate() {
                 let source = Self::source_of(&self.names[pos], pos, rows, leads)
                     .map(|idx| &rows.columns[idx]);
-                let (needs_stage, col_bytes) =
-                    column.row_growth_payload_bytes(added, source, replaces)?;
-                if needs_stage {
-                    preflight.shrink(col_bytes.min(u64::MAX as u128) as u64);
-                }
                 if let Some(candidate) =
                     column.stage_row_growth_funded(added, source, replaces, &mut res)?
                 {
-                    if staged_columns.is_none() {
-                        let dir_bytes = (staged_count as u128)
-                            .saturating_mul(std::mem::size_of::<(usize, Column)>() as u128)
-                            .min(u64::MAX as u128) as u64;
-                        preflight.shrink(dir_bytes);
-                        staged_columns = Some(try_alloc_exact_vec::<(usize, Column)>(
-                            staged_count,
-                            &mut res,
-                            "staged frame columns",
-                        )?);
-                    }
                     staged_columns
                         .as_mut()
                         .expect("staged directory")
@@ -665,9 +658,6 @@ impl DataFrame {
         }
         let staged_index = if let Some(p) = append {
             if stage_index || shared_index {
-                let idx_bytes =
-                    self.index.append_growth_payload_bytes(p)?.min(u64::MAX as u128) as u64;
-                preflight.shrink(idx_bytes);
                 let mut candidate = (*self.index).clone();
                 let prepared = candidate.prepare_append_funded(p, &mut res)?;
                 super::admit_prepare::PreparedFrameIndex::Staged(
@@ -689,7 +679,11 @@ impl DataFrame {
         } else {
             super::admit_prepare::PreparedFrameIndex::Unchanged
         };
-        drop(preflight);
+        res.trim_to_logical();
+        let staged_columns_hold = match &staged_columns {
+            Some(cols) => carve_vec_hold(cols, &mut res, "staged frame columns")?,
+            None => MemoryHold::empty(),
+        };
         drop(res);
         Ok(PreparedRowAppendFunded {
             frame: self,
@@ -697,6 +691,7 @@ impl DataFrame {
             leads,
             plan,
             staged_columns,
+            staged_columns_hold,
             staged_index,
         })
     }
@@ -715,7 +710,9 @@ pub struct PreparedRowAppendFunded<'frame, 'rows> {
     rows: &'rows DataFrame,
     leads: bool,
     plan: RowPlan<'rows>,
+    // Field order is load-bearing (AR7 §5.2): `staged_columns` drops before `staged_columns_hold`.
     staged_columns: Option<Vec<(usize, Column)>>,
+    staged_columns_hold: MemoryHold,
     staged_index: super::admit_prepare::PreparedFrameIndex,
 }
 
@@ -787,11 +784,13 @@ impl PreparedRowAppendFunded<'_, '_> {
             leads,
             plan,
             staged_columns,
+            staged_columns_hold,
             staged_index,
         } = self;
         if let Some(columns) = staged_columns {
             frame.install_staged_columns(columns);
         }
+        drop(staged_columns_hold);
         if plan.appended() != 0 || plan.replaces() {
             for column in &mut frame.columns {
                 column.mark_growth_prepared();

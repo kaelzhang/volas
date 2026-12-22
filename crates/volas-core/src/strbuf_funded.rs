@@ -31,7 +31,17 @@ impl<'r> FundedStrBuilder<'r> {
             .ok_or_else(|| capacity_overflow("string offsets"))?;
         let mut offsets = try_alloc_exact_vec::<i64>(off_cap, res, "string offsets")?;
         offsets.push(0);
-        let data = try_alloc_exact_vec::<u8>(data_bytes_hint, res, "string bytes")?;
+        let data = match try_alloc_exact_vec::<u8>(data_bytes_hint, res, "string bytes") {
+            Ok(data) => data,
+            Err(err) => {
+                let off_bytes = (offsets.capacity() as u128)
+                    .saturating_mul(std::mem::size_of::<i64>() as u128)
+                    .min(u64::MAX as u128) as u64;
+                drop(offsets);
+                res.shrink(off_bytes);
+                return Err(err);
+            }
+        };
         Ok(Self { offsets, data, res })
     }
 
@@ -68,13 +78,49 @@ impl<'r> FundedStrBuilder<'r> {
 
     /// Publish into a [`StrBuffer`], carving exact retained holds for `offsets`
     /// and `data` from `self.res` without releasing credit while storage is live.
-    pub fn finish(self) -> Result<StrBuffer> {
-        let Self { offsets, data, res } = self;
-        let off_bytes = (offsets.capacity() as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
-        let data_bytes = data.capacity() as u128;
-        let off_res = res.carve_retained(off_bytes.min(u64::MAX as u128) as u64, "string offsets")?;
-        let data_res = res.carve_retained(data_bytes.min(u64::MAX as u128) as u64, "string bytes")?;
+    pub fn finish(mut self) -> Result<StrBuffer> {
+        let offsets = std::mem::take(&mut self.offsets);
+        let data = std::mem::take(&mut self.data);
+        let off_bytes = (offsets.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<i64>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let data_bytes = (data.capacity() as u128).min(u64::MAX as u128) as u64;
+        let off_res = match self.res.carve_retained(off_bytes, "string offsets") {
+            Ok(r) => r,
+            Err(err) => {
+                drop(offsets);
+                drop(data);
+                self.res.shrink(off_bytes.saturating_add(data_bytes));
+                return Err(err);
+            }
+        };
+        let data_res = match self.res.carve_retained(data_bytes, "string bytes") {
+            Ok(r) => r,
+            Err(err) => {
+                drop(offsets);
+                drop(off_res);
+                drop(data);
+                self.res.shrink(data_bytes);
+                return Err(err);
+            }
+        };
         StrBuffer::try_from_vecs_with_reservations(offsets, off_res, data, data_res)
+    }
+}
+
+impl Drop for FundedStrBuilder<'_> {
+    fn drop(&mut self) {
+        let offsets = std::mem::take(&mut self.offsets);
+        let data = std::mem::take(&mut self.data);
+        let off_bytes = (offsets.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<i64>() as u128);
+        let data_bytes = data.capacity() as u128;
+        let total = off_bytes.saturating_add(data_bytes).min(u64::MAX as u128) as u64;
+        drop(offsets);
+        drop(data);
+        if total > 0 {
+            self.res.shrink(total);
+        }
     }
 }
 
@@ -155,6 +201,8 @@ impl StrBuffer {
         let rows = end.saturating_sub(start);
         let base = self.offsets[start];
         let tail = self.offsets[end];
+        let start_u = usize::try_from(base).map_err(|_| capacity_overflow(data_role))?;
+        let end_u = usize::try_from(tail).map_err(|_| capacity_overflow(data_role))?;
         let payload = usize::try_from(tail - base)
             .map_err(|_| capacity_overflow(data_role))?;
         let off_cap = rows
@@ -165,9 +213,17 @@ impl StrBuffer {
             .checked_add(spare_bytes)
             .ok_or_else(|| capacity_overflow(data_role))?;
         let mut offsets = try_alloc_exact_vec::<i64>(off_cap, res, off_role)?;
-        let mut data = try_alloc_exact_vec::<u8>(data_cap, res, data_role)?;
-        let start_u = usize::try_from(base).map_err(|_| capacity_overflow(data_role))?;
-        let end_u = usize::try_from(tail).map_err(|_| capacity_overflow(data_role))?;
+        let mut data = match try_alloc_exact_vec::<u8>(data_cap, res, data_role) {
+            Ok(data) => data,
+            Err(err) => {
+                let off_bytes = (offsets.capacity() as u128)
+                    .saturating_mul(std::mem::size_of::<i64>() as u128)
+                    .min(u64::MAX as u128) as u64;
+                drop(offsets);
+                res.shrink(off_bytes);
+                return Err(err);
+            }
+        };
         data.extend_from_slice(&self.data.as_slice()[start_u..end_u]);
         for &off in &self.offsets.as_slice()[start..=end] {
             offsets.push(off - base);

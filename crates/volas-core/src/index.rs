@@ -94,6 +94,21 @@ impl IndexName {
         }
         self.leases.attach_for_owner(desc.owner_id, leases)
     }
+
+    pub(super) fn replace_leases_for_ledger(
+        &mut self,
+        ledger_id: usize,
+        leases: &crate::budget::LeaseBag,
+    ) -> Result<()> {
+        let desc = self.descriptor();
+        if !desc.excluded && desc.chargeable_bytes > 0 {
+            self.leases
+                .replace_for_ledger_owner(ledger_id, desc.owner_id, leases)
+        } else {
+            self.leases
+                .replace_for_ledger(ledger_id, crate::budget::LeaseBag::empty())
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

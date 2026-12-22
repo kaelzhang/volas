@@ -181,6 +181,20 @@ impl ArrowInput {
         })
     }
 
+    /// Standalone counterpart to [`Self::from_c_capsules_in`] that maps explicit
+    /// and host cap refusals to `VolasError::Value`.
+    ///
+    /// # Safety
+    /// Same safety contract as [`Self::from_c_capsules_in`].
+    pub unsafe fn from_c_capsules_standalone_in(
+        array: *mut std::ffi::c_void,
+        schema: *const std::ffi::c_void,
+        budget: &MemoryBudget,
+    ) -> Result<Self> {
+        Self::from_c_capsules_in(array, schema, budget)
+            .map_err(|err| map_standalone_cap(true, err))
+    }
+
     /// Move the array out of its capsule — leaving an empty (already-released) struct
     /// so the capsule's own destructor becomes a no-op — reading the schema, which its
     /// capsule still owns, and admit it.
@@ -225,6 +239,16 @@ impl ArrowInput {
     /// Import the array, under the crate's ownership contract for `options.copy`.
     pub fn into_column(self, options: ImportOptions) -> Result<Column> {
         materialize_column(self.imported, options)
+    }
+
+    /// Import the array onto `budget` with standalone `ValueError` cap mapping,
+    /// sharing `budget` with any validation hold retained by this input.
+    pub fn into_column_standalone_in(
+        self,
+        options: BudgetImportOptions,
+        budget: &MemoryBudget,
+    ) -> Result<Column> {
+        materialize_column_in(self.imported, options, budget, true)
     }
 
     /// Planned `(peak, retained)` bytes for importing this single array.
@@ -516,20 +540,28 @@ impl ArrowColumnImport {
 }
 
 pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Result<Column> {
-    let rows = column.len();
-    let data_options = options.data_options();
     let budget = budget_for_standalone(options.max_bytes)?;
+    materialize_column_in(column, options.data_options(), &budget, true)
+}
+
+fn materialize_column_in(
+    column: Imported,
+    data_options: BudgetImportOptions,
+    budget: &MemoryBudget,
+    standalone: bool,
+) -> Result<Column> {
+    let rows = column.len();
     if let Some((src, layout)) = borrowable(&column, true, data_options) {
         let mask = chunks::needs_validity(&column, data_options.nan_to_na)?;
         let mut res = if mask {
             budget
                 .try_reserve(chunks::validity_bytes(src.len()), "Arrow import")
-                .map_err(|err| map_standalone_cap(true, err))?
+                .map_err(|err| map_standalone_cap(standalone, err))?
         } else {
             budget.try_reserve(0, "Arrow import")?
         };
         let col = borrow_funded(src, layout, mask, data_options.nan_to_na, &mut res)
-            .map_err(|err| map_standalone_cap(true, err))?;
+            .map_err(|err| map_standalone_cap(standalone, err))?;
         drop(res);
         return Ok(col);
     }
@@ -543,7 +575,7 @@ pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Re
         {
             let floor_check = budget
                 .try_reserve(floor_bytes, "Arrow import")
-                .map_err(|err| map_standalone_cap(true, err))?;
+                .map_err(|err| map_standalone_cap(standalone, err))?;
             let extra_mask =
                 !known_mask && chunks::needs_validity(&column, data_options.nan_to_na)?;
             let mask_bytes = if extra_mask {
@@ -562,7 +594,7 @@ pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Re
                 drop(floor_check);
                 budget
                     .try_reserve(total_bytes, "Arrow import")
-                    .map_err(|err| map_standalone_cap(true, err))?
+                    .map_err(|err| map_standalone_cap(standalone, err))?
             } else {
                 floor_check
             };
@@ -574,7 +606,7 @@ pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Re
             }
             let readable = column
                 .readable(&mut res)
-                .map_err(|err| map_standalone_cap(true, err))?;
+                .map_err(|err| map_standalone_cap(standalone, err))?;
             let writer = chunks::allocate_fixed_pre_funded(
                 column.data_type(),
                 rows,
@@ -582,14 +614,14 @@ pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Re
                 data_options.nan_to_na,
                 &mut res,
             )
-            .map_err(|err| map_standalone_cap(true, err))?;
+            .map_err(|err| map_standalone_cap(standalone, err))?;
             (res, readable, writer)
         } else {
             // M16(b): admit UTF-8 offsets floor from metadata before scanning string offsets/views.
             let offsets_floor = chunks::utf8_offsets_floor_bytes(rows)?;
             let floor_check = budget
                 .try_reserve(offsets_floor, "Arrow import")
-                .map_err(|err| map_standalone_cap(true, err))?;
+                .map_err(|err| map_standalone_cap(standalone, err))?;
             drop(floor_check);
             let owned = Owned::plan(
                 column.data_type(),
@@ -604,25 +636,25 @@ pub(crate) fn materialize_column(column: Imported, options: ImportOptions) -> Re
                 .ok_or_else(|| capacity_overflow("Arrow import"))?;
             let mut res = budget
                 .try_reserve(total_bytes, "Arrow import")
-                .map_err(|err| map_standalone_cap(true, err))?;
+                .map_err(|err| map_standalone_cap(standalone, err))?;
             if align_bytes > 0 {
                 res.shrink(align_bytes.min(u64::MAX as u128) as u64);
             }
             let readable = column
                 .readable(&mut res)
-                .map_err(|err| map_standalone_cap(true, err))?;
+                .map_err(|err| map_standalone_cap(standalone, err))?;
             let writer = owned
                 .allocate_pre_funded(&mut res)
-                .map_err(|err| map_standalone_cap(true, err))?;
+                .map_err(|err| map_standalone_cap(standalone, err))?;
             (res, readable, writer)
         };
     writer
         .copy(&readable)
-        .map_err(|err| map_standalone_cap(true, err))?;
+        .map_err(|err| map_standalone_cap(standalone, err))?;
     drop(readable);
     let col = writer
         .finish()
-        .map_err(|err| map_standalone_cap(true, err))?;
+        .map_err(|err| map_standalone_cap(standalone, err))?;
     drop(res);
     Ok(col)
 }

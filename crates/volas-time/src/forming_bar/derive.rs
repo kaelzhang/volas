@@ -177,7 +177,24 @@ impl FormingBar {
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let (state, spec) = match &self.state {
-            FormingState::Unseeded => (FormingState::Unseeded, self.spec.clone()),
+            FormingState::Unseeded => {
+                let (before, after): (Vec<String>, Vec<String>) = self
+                    .spec
+                    .override_names()
+                    .filter_map(|old| {
+                        mapping
+                            .get(old)
+                            .filter(|new| new.as_str() != old)
+                            .map(|new| (old.to_owned(), new.clone()))
+                    })
+                    .unzip();
+                let spec = if before.is_empty() {
+                    self.spec.clone()
+                } else {
+                    self.spec.renamed(&before, &after)
+                };
+                (FormingState::Unseeded, spec)
+            }
             FormingState::EmptySeed(raw) => {
                 let renamed = raw.rename_funded(mapping, budget)?;
                 let spec = self.spec.renamed(raw.names(), renamed.names());

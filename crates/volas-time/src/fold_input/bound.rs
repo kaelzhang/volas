@@ -357,12 +357,15 @@ fn build_branch_funded(
     mut text_preflight: Option<&mut MemoryReservation>,
     budget: &MemoryBudget,
 ) -> Result<Branch> {
-    let chargeable = (entries.capacity() as u128)
+    let mut chargeable = (entries.capacity() as u128)
         .saturating_mul(size_of::<Entry>() as u128)
         .min(u64::MAX as u128) as u64;
     for (i, (name, column)) in rows.names().iter().zip(rows.columns()).enumerate() {
         let op = spec.op_for(name);
         let dtype = column.dtype();
+        chargeable = chargeable.saturating_add(
+            ColumnFold::<FoldText>::heap_bytes(dtype, op).min(u64::MAX as u128) as u64,
+        );
         let (fold, text) = if base.is_none() && dtype == DType::Utf8 {
             let mut borrowed =
                 ColumnFold::<&str>::new_funded(dtype, op, spec.reduction_options(), budget)?;

@@ -478,6 +478,19 @@ impl StageState {
         }
     }
 
+    pub(super) fn can_copy_from(&self, src: &Self) -> bool {
+        match (self, src) {
+            (Self::Smooth(_), Self::Smooth(_))
+            | (Self::Mama(_), Self::Mama(_))
+            | (Self::Initialized(_), Self::Initialized(_))
+            | (Self::Streak(_), Self::Streak(_))
+            | (Self::GainLoss(_), Self::GainLoss(_))
+            | (Self::Momentum(_), Self::Momentum(_)) => true,
+            (Self::Window(d), Self::Window(s)) => d.can_copy_from(s),
+            _ => false,
+        }
+    }
+
     pub(super) fn copy_from(&mut self, src: &Self) -> bool {
         match (self, src) {
             (Self::Smooth(d), Self::Smooth(s)) => { **d = **s; true }

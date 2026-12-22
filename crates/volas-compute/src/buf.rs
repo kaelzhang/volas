@@ -593,8 +593,16 @@ fn stage_into<'a>(
     staged: &mut [ContiguousSlice<'a>],
     res: &mut MemoryReservation,
 ) -> Result<()> {
-    for (destination, input) in staged.iter_mut().zip(inputs) {
-        *destination = contiguous_input(input, res)?;
+    for (i, input) in inputs.iter().take(staged.len()).enumerate() {
+        match contiguous_input(input, res) {
+            Ok(slice) => staged[i] = slice,
+            Err(err) => {
+                for slice in &mut staged[..i] {
+                    std::mem::replace(slice, ContiguousSlice::Borrowed(&[])).drop_in(res);
+                }
+                return Err(err);
+            }
+        }
     }
     Ok(())
 }

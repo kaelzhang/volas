@@ -102,17 +102,25 @@ pub(crate) fn evaluate_projected_in<const N: usize>(
         let operands = stage_contiguous_inputs(inputs, res)?;
         let missing = lookback.min(len);
         let mut values = if len == 0 {
+            drop_contiguous_array(operands, res);
             Vec::new()
         } else {
-            let raw = kernel(
+            let raw = match kernel(
                 std::array::from_fn(|i| operands[i].as_ref()),
                 res,
                 &Layout::Positions(0..len),
-            )?;
+            ) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    drop_contiguous_array(operands, res);
+                    return Err(err);
+                }
+            };
+            drop_contiguous_array(operands, res);
             if raw.len() != len {
+                drop_vec(raw, res);
                 return Err(volas_core::VolasError::Value("incomplete contiguous indicator output".into()));
             }
-            drop_contiguous_array(operands, res);
             raw
         };
         values[..missing].fill(0.0);
@@ -147,99 +155,106 @@ pub(crate) fn evaluate_projected_in<const N: usize>(
         let count = layout.len();
         let class = |input: &Column, row| crate::missing::classify_row(&[input], row, options.nan_policy);
         let mut values: [ContiguousSlice<'_>; N] = std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]));
-        for (destination, input) in values.iter_mut().zip(inputs) {
-            if let Layout::Positions(rows) = &layout {
-                if plan.observed_before(rows.end) - plan.observed_before(rows.start) == rows.len() {
-                    if let Some(data) = input.as_f64() {
-                        *destination = ContiguousSlice::Borrowed(&data[rows.start..rows.end]);
-                        continue;
-                    }
-                }
-            }
-            let mut data = try_alloc_exact_vec::<f64>(count, res, role)?;
-            for row in 0..count {
-                let position = layout.position(row);
-                let row = if positional_support { class(input, position) } else { plan.row(position) };
-                let value = if row == KernelRow::Gap { 0.0 } else { input.get_f64(position) };
-                data.push(value);
-            }
-            *destination = ContiguousSlice::Owned(data);
-        }
-
-        // Tally the actual operand supports when they differ by lag.
         let mut classes = Vec::new();
         let mut operand_classes = Vec::new();
-        if (0..count).any(|i| plan.row(layout.position(i)) != KernelRow::Value) {
-            let capacity = count.checked_add(1).ok_or_else(|| capacity_overflow("indicator span"))?;
-            if support.is_some() {
-                operand_classes = try_alloc_exact_vec(capacity, res, "indicator span")?;
-                let mut counts = [(0, 0); N];
-                operand_classes.push(counts);
-                for i in 0..count {
-                    let row = layout.position(i);
-                    for (slot, input) in inputs.iter().enumerate() {
-                        match class(input, row) {
-                            KernelRow::Gap => counts[slot].0 += 1,
-                            KernelRow::NaN => counts[slot].1 += 1,
-                            KernelRow::Value => {}
+        let eval_result = (|| -> Result<Column> {
+            for (destination, input) in values.iter_mut().zip(inputs) {
+                if let Layout::Positions(rows) = &layout {
+                    if plan.observed_before(rows.end) - plan.observed_before(rows.start) == rows.len() {
+                        if let Some(data) = input.as_f64() {
+                            *destination = ContiguousSlice::Borrowed(&data[rows.start..rows.end]);
+                            continue;
                         }
                     }
+                }
+                let mut data = try_alloc_exact_vec::<f64>(count, res, role)?;
+                for row in 0..count {
+                    let position = layout.position(row);
+                    let row = if positional_support { class(input, position) } else { plan.row(position) };
+                    let value = if row == KernelRow::Gap { 0.0 } else { input.get_f64(position) };
+                    data.push(value);
+                }
+                *destination = ContiguousSlice::Owned(data);
+            }
+
+            // Tally the actual operand supports when they differ by lag.
+            if (0..count).any(|i| plan.row(layout.position(i)) != KernelRow::Value) {
+                let capacity = count.checked_add(1).ok_or_else(|| capacity_overflow("indicator span"))?;
+                if support.is_some() {
+                    operand_classes = try_alloc_exact_vec(capacity, res, "indicator span")?;
+                    let mut counts = [(0, 0); N];
                     operand_classes.push(counts);
-                }
-            } else {
-                classes = try_alloc_exact_vec(capacity, res, "indicator span")?;
-                let (mut gaps, mut nans) = (0, 0);
-                classes.push((gaps, nans));
-                for i in 0..count {
-                    match plan.row(layout.position(i)) {
-                        KernelRow::Gap => gaps += 1,
-                        KernelRow::NaN => nans += 1,
-                        KernelRow::Value => {}
+                    for i in 0..count {
+                        let row = layout.position(i);
+                        for (slot, input) in inputs.iter().enumerate() {
+                            match class(input, row) {
+                                KernelRow::Gap => counts[slot].0 += 1,
+                                KernelRow::NaN => counts[slot].1 += 1,
+                                KernelRow::Value => {}
+                            }
+                        }
+                        operand_classes.push(counts);
                     }
+                } else {
+                    classes = try_alloc_exact_vec(capacity, res, "indicator span")?;
+                    let (mut gaps, mut nans) = (0, 0);
                     classes.push((gaps, nans));
-                }
-            }
-        }
-        let result = kernel(std::array::from_fn(|i| values[i].as_ref()), res, &layout)?;
-        drop_contiguous_array(values, res);
-        let col = output(res, len, (0..len).map(|row| {
-            if !positional_support && plan.row(row) == KernelRow::Gap {
-                return None;
-            }
-            let i = layout.index(row, &plan)?;
-            if i < lookback {
-                return None;
-            }
-            if let Some(support) = support.filter(|_| !operand_classes.is_empty()) {
-                let mut nan = false;
-                for (slot, ranges) in support.iter().enumerate() {
-                    for &(nearest, farthest) in *ranges {
-                        let (before_gaps, before_nans) = operand_classes[i - farthest][slot];
-                        let (after_gaps, after_nans) = operand_classes[i - nearest + 1][slot];
-                        if after_gaps != before_gaps { return None; }
-                        nan |= after_nans != before_nans;
+                    for i in 0..count {
+                        match plan.row(layout.position(i)) {
+                            KernelRow::Gap => gaps += 1,
+                            KernelRow::NaN => nans += 1,
+                            KernelRow::Value => {}
+                        }
+                        classes.push((gaps, nans));
                     }
                 }
-                if nan { return Some(f64::NAN); }
-            } else if !classes.is_empty() {
-                let (before_gaps, before_nans) = classes[i - lookback];
-                let (after_gaps, after_nans) = classes[i + 1];
-                if after_gaps != before_gaps {
+            }
+            let result = kernel(std::array::from_fn(|i| values[i].as_ref()), res, &layout)?;
+            drop_contiguous_array(
+                std::mem::replace(&mut values, std::array::from_fn(|_| ContiguousSlice::Borrowed(&[]))),
+                res,
+            );
+            let col = output(res, len, (0..len).map(|row| {
+                if !positional_support && plan.row(row) == KernelRow::Gap {
                     return None;
                 }
-                if after_nans != before_nans {
-                    return Some(f64::NAN);
+                let i = layout.index(row, &plan)?;
+                if i < lookback {
+                    return None;
                 }
-            }
-            result.get(i).copied().and_then(&project)
-        }))?;
-        drop_vec(result, res);
+                if let Some(support) = support.filter(|_| !operand_classes.is_empty()) {
+                    let mut nan = false;
+                    for (slot, ranges) in support.iter().enumerate() {
+                        for &(nearest, farthest) in *ranges {
+                            let (before_gaps, before_nans) = operand_classes[i - farthest][slot];
+                            let (after_gaps, after_nans) = operand_classes[i - nearest + 1][slot];
+                            if after_gaps != before_gaps { return None; }
+                            nan |= after_nans != before_nans;
+                        }
+                    }
+                    if nan { return Some(f64::NAN); }
+                } else if !classes.is_empty() {
+                    let (before_gaps, before_nans) = classes[i - lookback];
+                    let (after_gaps, after_nans) = classes[i + 1];
+                    if after_gaps != before_gaps {
+                        return None;
+                    }
+                    if after_nans != before_nans {
+                        return Some(f64::NAN);
+                    }
+                }
+                result.get(i).copied().and_then(&project)
+            }));
+            drop_vec(result, res);
+            col
+        })();
+        drop_contiguous_array(values, res);
         drop_vec(classes, res);
         drop_vec(operand_classes, res);
-        col
+        eval_result
     };
     plan.drop_in(res);
-    Ok(col)
+    col
 }
 
 fn validate_positional_support<const N: usize>(

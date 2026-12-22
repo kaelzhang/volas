@@ -392,6 +392,7 @@ impl<T: Element> Buffer<T> {
         self.ptr = ptr;
         self.len = len;
         self.owner = Owner::Shared(owner);
+        self.leases = crate::budget::LeaseBag::empty();
         if self.nan_state() == super::IMMUTABLE_UNKNOWN {
             self.set_nan_state(super::UNKNOWN);
         }

@@ -417,7 +417,6 @@ pub(super) fn decode_computed_entries(
             options,
             &binding_key,
             since,
-            stale_by_write,
             source_history,
             expected_computed,
             lead,
@@ -434,7 +433,6 @@ pub(super) fn decode_computed_entries(
             options,
             &binding_key,
             since,
-            stale_by_write,
             source_history,
             expected_computed,
             lead,
@@ -611,7 +609,6 @@ fn decode_opt_checkpoint(
     options: IndicatorOptions,
     binding_key: &str,
     since: usize,
-    stale_by_write: bool,
     source_history: &SourceHistory,
     expected_computed: &ReservationHashSet<String>,
     lead: Option<&Lead>,
@@ -632,7 +629,6 @@ fn decode_opt_checkpoint(
         options,
         binding_key,
         since,
-        stale_by_write,
         source_history,
         expected_computed,
         lead,
@@ -653,7 +649,6 @@ fn decode_checkpoint(
     options: IndicatorOptions,
     binding_key: &str,
     since: usize,
-    stale_by_write: bool,
     source_history: &SourceHistory,
     expected_computed: &ReservationHashSet<String>,
     lead: Option<&Lead>,
@@ -667,8 +662,7 @@ fn decode_checkpoint(
     let b_bytes = read_slice(&mut cursor).map_err(|_| malformed())?;
     let binding = decode_binding(b_bytes, budget)?;
     let same_key = binding.key.as_ref() == binding_key
-        || (stale_by_write
-            && crate::exec_resume::history::same_binding_lineage(binding_key, &binding.key));
+        || crate::exec_resume::history::same_binding_lineage(binding_key, &binding.key);
     if !same_key
         || binding.options != options
         || binding.history_start != since

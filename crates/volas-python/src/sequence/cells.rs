@@ -763,19 +763,13 @@ impl<'py> CellLayout<'py> {
         check_str_column_bounds(self.rows, data, nulls, planned)?;
         let before = res.logical_bytes();
         let mut words = alloc_validity_words(self.rows, nulls, res)?;
-        let strbuf = {
-            let mut builder = match FundedStrBuilder::try_with_capacity(
+        let build_res: PyResult<Option<_>> = (|| {
+            let mut builder = FundedStrBuilder::try_with_capacity(
                 self.rows,
                 data as usize,
                 res,
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    drop(words);
-                    shrink_back(res, before);
-                    return Err(pyerr(err));
-                }
-            };
+            )
+            .map_err(pyerr)?;
             let mut held = self.held.iter().peekable();
             for (at, item) in cells.iter().enumerate() {
                 match self.text_of(item, at, &mut held) {
@@ -783,45 +777,28 @@ impl<'py> CellLayout<'py> {
                         if let Some(w) = words.as_mut() {
                             w[at / 64] |= 1u64 << (at % 64);
                         }
-                        let text = match s.to_str() {
-                            Ok(t) => t,
-                            Err(err) => {
-                                drop(builder);
-                                drop(words);
-                                shrink_back(res, before);
-                                return Err(err);
-                            }
-                        };
-                        if let Err(err) = builder.try_push(text) {
-                            drop(builder);
-                            drop(words);
-                            shrink_back(res, before);
-                            return Err(pyerr(err));
-                        }
+                        let text = s.to_str()?;
+                        builder.try_push(text).map_err(pyerr)?;
                     }
                     Some(None) => {
-                        if let Err(err) = builder.try_push("") {
-                            drop(builder);
-                            drop(words);
-                            shrink_back(res, before);
-                            return Err(pyerr(err));
-                        }
+                        builder.try_push("").map_err(pyerr)?;
                     }
-                    None => {
-                        drop(builder);
-                        drop(words);
-                        shrink_back(res, before);
-                        return Ok(None);
-                    }
+                    None => return Ok(None),
                 }
             }
-            match builder.finish() {
-                Ok(sb) => sb,
-                Err(err) => {
-                    drop(words);
-                    shrink_back(res, before);
-                    return Err(pyerr(err));
-                }
+            builder.finish().map(Some).map_err(pyerr)
+        })();
+        let strbuf = match build_res {
+            Ok(Some(sb)) => sb,
+            Ok(None) => {
+                drop(words);
+                shrink_back(res, before);
+                return Ok(None);
+            }
+            Err(err) => {
+                drop(words);
+                shrink_back(res, before);
+                return Err(err);
             }
         };
         let validity = finish_validity_words(words, self.rows, res)?;
