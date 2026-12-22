@@ -1,9 +1,9 @@
 //! Kernel publication storage and admitted output buffer helpers.
 
-use volas_core::budget::{capacity_overflow, MemoryHold, MemoryReservation};
+use volas_core::budget::{capacity_overflow, try_alloc_exact_vec, MemoryHold, MemoryReservation};
 use volas_core::{Column, Result, VolasError};
 
-use crate::buf::HeldVec;
+use crate::buf::{carve_vec_hold, drop_vec};
 use crate::state_words::StateWordWriter;
 
 type PointRows = Vec<(usize, std::ops::Range<usize>)>;
@@ -51,10 +51,31 @@ impl KernelPoints {
     ) -> Result<Self> {
         crate::state_words::validate_checkpoint_layout::<(usize, std::ops::Range<usize>)>(count)?;
         crate::state_words::validate_checkpoint_layout::<f64>(words)?;
-        let rows = HeldVec::try_alloc(count, res, "kernel snapshots")?;
-        let words_buffer = HeldVec::try_alloc(words, res, "kernel snapshots")?;
-        let (rows, rows_hold) = rows.into_parts();
-        let (words_buffer, words_hold) = words_buffer.into_parts();
+        let rows = try_alloc_exact_vec(count, res, "kernel snapshots")?;
+        let words_buffer = match try_alloc_exact_vec(words, res, "kernel snapshots") {
+            Ok(buf) => buf,
+            Err(err) => {
+                drop_vec(rows, res);
+                return Err(err);
+            }
+        };
+        let rows_hold = match carve_vec_hold(&rows, res, "kernel snapshots") {
+            Ok(hold) => hold,
+            Err(err) => {
+                drop_vec(words_buffer, res);
+                drop_vec(rows, res);
+                return Err(err);
+            }
+        };
+        let words_hold = match carve_vec_hold(&words_buffer, res, "kernel snapshots") {
+            Ok(hold) => hold,
+            Err(err) => {
+                drop_vec(words_buffer, res);
+                drop(rows);
+                drop(rows_hold);
+                return Err(err);
+            }
+        };
         Ok(Self {
             rows,
             words: words_buffer,

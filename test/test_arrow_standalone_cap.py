@@ -3,8 +3,9 @@
 Covers `[P4-I1]`:
 - Capsule validation refusals under standalone `max_bytes` map to `ValueError`
   (not `MemoryError`) for both single-array and chunked dictionary inputs.
-- Single-array `Series.from_arrow` shares one `max_bytes` budget across capsule
-  validation (`ArrayData` child directory hold) and column materialization.
+- Single-array `Series.from_arrow` preserves the exact payload `max_bytes`
+  contract (`max_bytes=output_bytes - 1` raises `ValueError`, `max_bytes=output_bytes`
+  succeeds; see `test_arrow_import_budget.py`).
 """
 
 import pytest
@@ -39,10 +40,7 @@ def test_series_from_arrow_chunked_dictionary_max_bytes_raises_value_error():
         volas.Series.from_arrow(chunked, max_bytes=256)
 
 
-def test_series_from_arrow_single_array_validation_and_output_share_one_cap():
-    # Output column alone is exactly 1024 * 8 = 8192 B (dense int64, no nulls),
-    # and dictionary validation `ArrayData` alone is <= 256 B, so each fits in
-    # 8192 B individually while validation + output together exceed 8192 B.
+def test_series_from_arrow_single_array_exact_payload_cap_contract():
     n = 1024
     output_bytes = n * 8
     arr = pa.DictionaryArray.from_arrays(
@@ -50,13 +48,8 @@ def test_series_from_arrow_single_array_validation_and_output_share_one_cap():
         pa.array([1], type=pa.int64()),
     )
 
-    plain = volas.Series.from_arrow(
-        pa.array([1] * n, type=pa.int64()), copy=True, max_bytes=output_bytes
-    )
-    assert len(plain) == n
+    with pytest.raises(ValueError, match=f"max_bytes={output_bytes - 1}"):
+        volas.Series.from_arrow(arr, max_bytes=output_bytes - 1)
 
-    with pytest.raises(ValueError, match=f"max_bytes={output_bytes}"):
-        volas.Series.from_arrow(arr, max_bytes=output_bytes)
-
-    imported = volas.Series.from_arrow(arr, max_bytes=256 * 1024)
+    imported = volas.Series.from_arrow(arr, max_bytes=output_bytes)
     assert imported.to_list() == [1] * n

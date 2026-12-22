@@ -241,16 +241,6 @@ impl ArrowInput {
         materialize_column(self.imported, options)
     }
 
-    /// Import the array onto `budget` with standalone `ValueError` cap mapping,
-    /// sharing `budget` with any validation hold retained by this input.
-    pub fn into_column_standalone_in(
-        self,
-        options: BudgetImportOptions,
-        budget: &MemoryBudget,
-    ) -> Result<Column> {
-        materialize_column_in(self.imported, options, budget, true)
-    }
-
     /// Planned `(peak, retained)` bytes for importing this single array.
     pub fn planned_bytes(&self, options: BudgetImportOptions) -> Result<(u128, u128)> {
         let imported = self.imported();

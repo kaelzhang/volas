@@ -123,7 +123,7 @@ pub(crate) fn column_from_arrow_obj(
         let input = arrow_input_with_cap(&method, &budget, true)?;
         return obj
             .py()
-            .detach(|| input.into_column_standalone_in(data_options, &budget))
+            .detach(|| input.into_column(options))
             .map_err(pyerr);
     }
     let (import, empty) = column_import_with_cap(obj, data_options, &budget, true, true)?;

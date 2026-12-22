@@ -226,6 +226,17 @@ fn p2_i5_capture_and_kernel_points_error_refunds_reservation() {
         );
     }
 
+    // Sub-case 1b: small KernelPoints must fit inside a single 64 KiB quantum cap.
+    {
+        let budget = MemoryBudget::with_cap(65_536);
+        let mut res = budget.try_reserve(0, "p2_i5 single quantum").unwrap();
+        let points = KernelPoints::try_with_in(10, 100, &mut res)
+            .expect("1 KiB KernelPoints must fit in single 64 KiB quantum cap");
+        assert_eq!(budget.report().reserved_bytes, 65_536);
+        drop((points, res));
+        assert_eq!(budget.report().reserved_bytes, 0);
+    }
+
     // Sub-case 2: TtmSqueeze capture failure under NanPolicy::Raise must refund `res`.
     {
         let valid = Validity::from_valid_iter(4, [false, true, true, true]).unwrap();
