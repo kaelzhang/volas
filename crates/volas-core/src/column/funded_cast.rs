@@ -515,7 +515,7 @@ impl Column {
             return Err(err);
         }
         let validity = if introduced_missing {
-            match Validity::try_from_flags_funded(values.iter().map(|&ns| ns != datetime::NAT), res) {
+            let v = match Validity::try_from_flags_funded(values.iter().map(|&ns| ns != datetime::NAT), res) {
                 Ok(v) => v,
                 Err(err) => {
                     drop_and_shrink_vec(values, res);
@@ -524,23 +524,24 @@ impl Column {
                     }
                     return Err(err);
                 }
+            };
+            if pre_reserved {
+                res.trim_to_logical();
             }
+            v
         } else {
+            if pre_reserved {
+                res.trim_to_logical();
+            }
             let mut v = self.validity.clone();
             if let Some(budget) = res.budget() {
                 if let Err(err) = v.admit_on(&budget, role) {
                     drop_and_shrink_vec(values, res);
-                    if pre_reserved {
-                        res.trim_to_logical();
-                    }
                     return Err(err);
                 }
             }
             v
         };
-        if pre_reserved {
-            res.trim_to_logical();
-        }
         for value in &mut values {
             if *value == datetime::NAT {
                 *value = 0;

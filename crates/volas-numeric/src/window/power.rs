@@ -53,7 +53,7 @@ impl<'a> SlidingPowerState<'a> {
     }
 
     pub fn try_read<const KURTOSIS: bool>(&self) -> Result<f64, SpillExhausted> {
-        if self.inf_count != 0 {
+        if self.n < 3 + usize::from(KURTOSIS) || self.inf_count != 0 {
             return Ok(f64::NAN);
         }
         let n = self.n as f64;

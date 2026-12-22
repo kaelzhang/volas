@@ -267,8 +267,8 @@ impl DataFrame {
         for existing in &self.columns { columns.push(existing.clone()); }
         columns.push(col);
         let out_names = clone_names_funded(width, self.names.iter().map(String::as_str).chain(std::iter::once(name)), &mut res)?;
-        let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         let index = if height == self.height { self.index.clone() } else { SharedIndex::try_new_funded(Index::positional(height)?)? };
+        let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         *self = Self::assemble_schema_funded(out_names, columns, cols_hold, index, height, Some(&mut res), budget)?;
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -325,8 +325,8 @@ impl DataFrame {
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "reset_index frame columns")?;
         if let Some(col) = label_col { columns.push(col); }
         for col in &self.columns { columns.push(col.clone()); }
-        let cols_hold = carve_vec_hold(&columns, &mut res, "reset_index frame columns")?;
         let index = SharedIndex::try_new_funded(Index::positional(self.height)?)?;
+        let cols_hold = carve_vec_hold(&columns, &mut res, "reset_index frame columns")?;
         Self::assemble_schema_funded(out_names, columns, cols_hold, index, self.height, Some(&mut res), budget)
     }
 
@@ -487,6 +487,16 @@ impl DataFrame {
             drop(values); drop(scratch);
             return out;
         }
+        if out_dtype == DType::F64
+            && has_i64
+            && !matches!(operation, Reduction::Min | Reduction::Max)
+        {
+            for &v in &values {
+                if matches!(v, Scalar::I64(_)) {
+                    scalar_as_f64(v)?;
+                }
+            }
+        }
         let mut parts = try_alloc_exact_vec::<(DType, Scalar)>(values.len(), &mut scratch, "whole-frame reduction input")?;
         for &s in &values { parts.push((source, s)); }
         let values_bytes = (values.capacity() as u128)
@@ -645,9 +655,10 @@ impl DataFrame {
             1
         };
         drop(winners); drop(winners_res);
+        let index = SharedIndex::try_new_funded(Index::positional(height)?)?;
         let cols_hold = carve_vec_hold(&cols, &mut cols_res, "mode columns")?;
         drop(cols_res);
-        self.same_schema_funded(cols, cols_hold, SharedIndex::try_new_funded(Index::positional(height)?)?, budget)
+        self.same_schema_funded(cols, cols_hold, index, budget)
     }
 
     /// Return a new `DataFrame` with duplicate rows removed across `subset` on `budget`.

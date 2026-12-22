@@ -71,7 +71,7 @@ impl CastTarget<'_> {
             return false;
         }
         match (self, source) {
-            (Self::Ingest { errors: DatetimeParseErrors::Coerce, .. }, DType::Utf8) => true,
+            (_, DType::Utf8) if self.dtype() == DType::Datetime => true,
             (Self::Ingest { errors, nan_to_na, .. }, s) if s.is_float() => {
                 errors == DatetimeParseErrors::Coerce || nan_to_na == FloatNaNMode::AsNA
             }
