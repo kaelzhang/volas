@@ -2,7 +2,7 @@
 //! kernels on [`Column`].
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_vec, MemoryBudget as Ar7Budget, MemoryReservation,
+    capacity_overflow, try_alloc_exact_vec, MemoryBudget, MemoryReservation,
 };
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
@@ -61,7 +61,7 @@ fn require_operand_rows(rows: usize, operand: Operand<'_>) -> Result<()> {
 fn pair_nulls_funded(
     pair: &Pair<'_>,
     res: &mut MemoryReservation,
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
 ) -> Result<Validity> {
     if pair.cell.is_none() && pair.left.has_missing() && pair.right.has_missing() {
         let a = pair.left.validity();
@@ -152,7 +152,7 @@ impl Column {
         &self,
         other: Operand<'_>,
         op: ArithOp,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         require_operand_rows(self.len(), other)?;
         let pair = Pair::of(self, other);
@@ -381,7 +381,7 @@ impl Column {
         &self,
         other: Operand<'_>,
         op: CmpOp,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         require_operand_rows(self.len(), other)?;
         let pair = Pair::of(self, other);
@@ -448,7 +448,7 @@ impl Column {
         &self,
         other: Operand<'_>,
         op: BoolOp,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         require_operand_rows(self.len(), other)?;
         let right = match other {
@@ -544,7 +544,7 @@ fn int_bitwise_funded<L: Copy, R: Copy, T: Default + crate::Element>(
     apply: impl Fn(Option<L>, Option<R>) -> Option<T>,
     build: fn(crate::Buffer<T>, Validity) -> Column,
     res: &mut MemoryReservation,
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
 ) -> Result<Column> {
     let mut out = try_alloc_exact_vec::<T>(rows, res, "column values")?;
     for i in 0..rows {

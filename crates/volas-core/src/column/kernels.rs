@@ -3,15 +3,9 @@ use std::cmp::Ordering;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::numeric::{cmp_i64_f64, Numeric};
-#[cfg(test)]
-use crate::numeric::overflow;
-#[cfg(test)]
-use crate::stats;
 use crate::validity::Validity;
 
 use super::{BoolOp, CmpOp, Scalar};
-#[cfg(test)]
-use super::BinOp;
 
 /// The row a cell at `i` reads after a shift by `n` (`i - n`), when the column of `len`
 /// rows holds it: every `n` is a shift, however large.
@@ -49,39 +43,6 @@ pub(super) fn ifloordiv(a: i64, b: i64) -> Option<i64> {
     let q = a.checked_div(b)?;
     let r = a % b;
     Some(if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q })
-}
-
-/// Element-wise `a ∘ b` for `Add` / `Sub` / `Mul` over the positions `valid`
-/// marks present: checked, so an integer overflow at a present position is an
-/// error; a missing position holds a `0` placeholder (masked by the
-/// result validity) and is never computed, so its payload cannot raise.
-#[cfg(test)]
-pub(super) fn binary_kernel<T: Numeric>(
-    n: usize,
-    pair_at: impl Fn(usize) -> (T, T),
-    op: BinOp,
-    valid: &Validity,
-    res: &mut crate::budget::MemoryReservation,
-) -> Result<Vec<T>> {
-    type Op<T> = fn(T, T) -> Option<T>;
-    let (f, name): (Op<T>, &str) = match op {
-        BinOp::Add => (T::checked_add, "`+`"),
-        BinOp::Sub => (T::checked_sub, "`-`"),
-        BinOp::Mul => (T::checked_mul, "`*`"),
-    };
-    let dense = !valid.has_nulls();
-    stats::try_collect(
-        n,
-        (0..n).map(|i| {
-            if dense || valid.is_valid_in_bounds(i) {
-                let (x, y) = pair_at(i);
-                f(x, y).ok_or_else(|| overflow(T::DTYPE, name))
-            } else {
-                Ok(T::ZERO)
-            }
-        }),
-        res,
-    )
 }
 
 pub fn compare_numeric(lhs: Scalar, rhs: Scalar, op: CmpOp) -> Result<Option<bool>> {

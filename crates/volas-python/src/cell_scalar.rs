@@ -258,12 +258,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 if source.dtype() == target {
                     return Ok(source);
                 }
-                let _src = crate::frame_budget::reserve_in_budget(
-                    budget,
-                    1,
-                    source.allocated_bytes(),
-                    "assignment scalar source",
-                )?;
+                let _src = budget
+                    .try_reserve(source.allocated_bytes(), "assignment scalar source")
+                    .map_err(pyerr)?;
                 let out = source.convert_lossless_funded(target, budget).map_err(pyerr)?;
                 drop(_src);
                 Ok(out)
@@ -301,12 +298,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         } else {
             self.comparison_in(col.dtype(), budget)?
         };
-        let _cell_guard = crate::frame_budget::reserve_in_budget(
-            budget,
-            1,
-            cell.allocated_bytes(),
-            "comparison scalar",
-        )?;
+        let _cell_guard = budget
+            .try_reserve(cell.allocated_bytes(), "comparison scalar")
+            .map_err(pyerr)?;
         col.compare_funded(Operand::Cell { cell: &cell, reflected: false }, op, budget)
             .map_err(pyerr)
     }
@@ -326,12 +320,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         } else {
             self.comparison_in(col.dtype(), budget)?
         };
-        let _cell_guard = crate::frame_budget::reserve_in_budget(
-            budget,
-            1,
-            cell.allocated_bytes(),
-            "comparison scalar",
-        )?;
+        let _cell_guard = budget
+            .try_reserve(cell.allocated_bytes(), "comparison scalar")
+            .map_err(pyerr)?;
         py.detach(|| col.compare_funded(Operand::Cell { cell: &cell, reflected: false }, op, budget))
             .map_err(pyerr)
     }

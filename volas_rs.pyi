@@ -17,7 +17,7 @@ from volas._timestamp import Timestamp as _Timestamp
 
 __all__ = [
     "DataFrame", "DatetimeAccessor", "_directive_bare_commands", "_directive_commands", "_directive_facts",
-    "_canonicalize_tz", "_dtypes", "_read_tzpath", "_unpickle", "Rolling", "Expanding", "Ewm", "RollingFrame", "ExpandingFrame", "EwmFrame",
+    "_dtypes", "_read_tzpath", "_unpickle", "Rolling", "Expanding", "Ewm", "RollingFrame", "ExpandingFrame", "EwmFrame",
     "DataFrameAt", "DataFrameILoc", "DataFrameIat", "DataFrameLoc", "NA", "NAType", "Row", "Series", "SeriesAt", "SeriesIat", "SeriesILoc", "SeriesLoc", "TimeFrame", "Timestamp",
     "directive_lookback", "directive_stringify", "read_csv", "to_datetime", "tz_database",
 ]
@@ -828,7 +828,6 @@ def directive_lookback(directive: str) -> int: ...
 # Internal reconstruction of version 9 pickle state.
 def _unpickle(state: dict[str, Any]) -> DataFrame | Series | Row | Timestamp: ...
 def _read_tzpath(directory: str, key: str) -> tuple[bytes, str | None] | None: ...
-def _canonicalize_tz(name: str) -> str: ...
 
 # Machine-readable vocabularies the test suite generates its matrices from: the dtype
 # names generated from the Rust DType enum, the directive command registry, the

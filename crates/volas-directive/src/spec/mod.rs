@@ -376,15 +376,8 @@ pub struct CommandSpec {
     resume_inputs: Option<Lookback>,
     resume: Resume,
     projected_difference: bool,
-    /// Fixed position-clock window (ignores `Clock::Observations`).
-    position_clock: bool,
-    packed_window: bool,
-    packed_ma: bool,
-    bounded_batch: bool,
     output_dtype: volas_core::DType,
     native_operands: bool,
-    /// Subset of `series` slots actually read by this sub-command (`None` = all slots).
-    read_slots: Option<(u8, std::num::NonZeroU8)>,
     /// The recursive command a line runs as under the given arguments, with its
     /// arguments — `ma` at a recursive MA type is exactly that average's command.
     runs_as: Option<RunsAs>,
@@ -409,13 +402,8 @@ impl CommandSpec {
             resume_inputs: None,
             resume: Resume::Recompute,
             projected_difference: false,
-            position_clock: false,
-            packed_window: false,
-            packed_ma: false,
-            bounded_batch: false,
             output_dtype: volas_core::DType::F64,
             native_operands: false,
-            read_slots: None,
             runs_as: None,
         }
     }
@@ -506,12 +494,6 @@ impl CommandSpec {
         self
     }
 
-    /// Its finite window always counts physical row positions.
-    pub(crate) fn position_clock(mut self) -> Self {
-        self.position_clock = true;
-        self
-    }
-
     /// An exact comparison or truth operation over native inputs.
     pub(crate) fn native_boolean(mut self) -> Self {
         self.native_operands = true;
@@ -519,7 +501,6 @@ impl CommandSpec {
         self
     }
 
-    #[allow(dead_code)]
     pub(crate) fn output_dtype(&self) -> volas_core::DType {
         self.output_dtype
     }
@@ -528,64 +509,6 @@ impl CommandSpec {
     /// whose values do not participate in this output's window.
     pub(crate) fn precision_slots(&self) -> std::ops::Range<usize> {
         0..if self.native_operands { 0 } else { self.series.len() }
-    }
-
-    /// Declare the subset of `series` slots read by this sub-command.
-    pub(crate) fn read_slots(mut self, slots: std::ops::Range<usize>) -> Self {
-        let start = u8::try_from(slots.start).expect("slot index fits u8");
-        let end = std::num::NonZeroU8::new(u8::try_from(slots.end).expect("slot end fits u8"))
-            .expect("read_slots range is non-empty");
-        self.read_slots = Some((start, end));
-        self
-    }
-
-    pub(crate) fn bounded_batch(mut self) -> Self {
-        self.bounded_batch = true;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn has_bounded_batch(&self) -> bool {
-        self.bounded_batch
-    }
-
-    pub(crate) fn packed_window(mut self) -> Self {
-        self.packed_window = true;
-        self
-    }
-
-    pub(crate) fn packed_ma(mut self) -> Self {
-        self.packed_ma = true;
-        self
-    }
-
-    /// Whether a batch output is exact from the trailing participating inputs.
-    #[allow(dead_code)]
-    pub(crate) fn bounded_window(&self, args: &[ArgValue]) -> bool {
-        use volas_compute::resume::MaKind;
-
-        let history = self.history(args);
-        history != History::Recursive && (self.has_bounded_batch()
-            || self.packed_window
-            || self.packed_ma && matches!(
-                MaKind::from_matype(volas_compute::generic_ma_type(args[0].as_usize(), args[1].as_usize())),
-                Some(MaKind::Finite(_)),
-            )
-            || history == History::Window
-                && (self.emits_position() || self.uses_position_clock() || self.lookback_of(args) == 0))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn uses_position_clock(&self) -> bool {
-        self.position_clock
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn read_slots_range(&self) -> std::ops::Range<usize> {
-        match self.read_slots {
-            Some((start, end)) => usize::from(start)..usize::from(end.get()),
-            None => 0..self.series.len(),
-        }
     }
 
     /// The history class under the bound arguments `args`.

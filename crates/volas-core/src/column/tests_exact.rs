@@ -117,7 +117,7 @@ fn change_detection_compares_present_bits_and_ignores_missing_payloads() {
     for (a, b) in pairs {
         assert_eq!(a.equals_exact(&b), a.dtype() == DType::I64);
         assert_eq!(b.equals_exact(&a), a.dtype() == DType::I64);
-        assert!(!a.equals_exact(&b.slice_in_ar7_budget(0, 1, &crate::MemoryBudget::tracked()).unwrap()));
+        assert!(!a.equals_exact(&b.slice_in_budget(0, 1, &crate::MemoryBudget::tracked()).unwrap()));
     }
     for (a, b) in [
         (Column::f64(vec![f64::NAN]), Column::f64(vec![0.0])),

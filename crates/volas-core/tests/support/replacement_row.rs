@@ -20,7 +20,7 @@ pub(crate) fn append_replacement(target: &mut DataFrame, source: &DataFrame, row
             columns.push(if source.height() == 1 {
                 column.clone()
             } else {
-                column.slice_in_ar7_budget(row, row + 1, &budget)?
+                column.slice_in_budget(row, row + 1, &budget)?
             });
         }
     }

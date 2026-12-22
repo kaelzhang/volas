@@ -273,10 +273,10 @@ fn na_shift_and_diff() {
 fn na_take_slice_append_preserve_validity() {
     let budget = crate::MemoryBudget::tracked();
     let c = na_i64(&[1, 0, 3, 0, 5], &[true, false, true, false, true]); // 1,NA,3,NA,5
-    assert_na(&c.slice_in_ar7_budget(1, 4, &budget).unwrap(), &[f64::NAN, 3.0, f64::NAN]);
+    assert_na(&c.slice_in_budget(1, 4, &budget).unwrap(), &[f64::NAN, 3.0, f64::NAN]);
     assert_na(&c.take(&[4, 1, 0]).unwrap(), &[5.0, f64::NAN, 1.0]);
     // dense slice / take stay dense (the validity fast path)
-    assert_eq!(Column::i64(vec![1, 2, 3]).slice_in_ar7_budget(0, 2, &budget).unwrap().null_count(), 0);
+    assert_eq!(Column::i64(vec![1, 2, 3]).slice_in_budget(0, 2, &budget).unwrap().null_count(), 0);
     assert_eq!(Column::i64(vec![1, 2, 3]).take(&[2, 0]).unwrap().null_count(), 0);
     // append concatenates validity (NA ++ NA)
     let mut a = na_i64(&[1, 0], &[true, false]);
@@ -593,7 +593,7 @@ fn na_str_carries_validity() {
     assert_eq!(sh.str_at(1).unwrap(), "a");
     // slice / take carry validity
     let budget = crate::MemoryBudget::tracked();
-    assert!(!s.slice_in_ar7_budget(1, 3, &budget).unwrap().is_valid(0) && s.slice_in_ar7_budget(1, 3, &budget).unwrap().is_valid(1));
+    assert!(!s.slice_in_budget(1, 3, &budget).unwrap().is_valid(0) && s.slice_in_budget(1, 3, &budget).unwrap().is_valid(1));
     assert!(!s.take(&[1, 0]).unwrap().is_valid(0) && s.take(&[1, 0]).unwrap().is_valid(1));
     // append concatenates validity
     let mut a = Column::str_masked(

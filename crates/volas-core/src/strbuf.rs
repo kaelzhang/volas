@@ -12,6 +12,7 @@ use std::fmt;
 
 use crate::buffer::{try_alloc_host_vec, Appender, Buffer};
 use crate::error::{Result, VolasError};
+#[cfg(test)]
 use crate::validity::Validity;
 
 #[path = "strbuf_funded.rs"]
@@ -25,9 +26,8 @@ pub struct StrBuffer {
     /// `len + 1` monotonic byte offsets into `data`, always **zero-based**:
     /// `offsets[0] == 0` and `offsets[len] == data.len()`, and every span
     /// `offsets[i]..offsets[i + 1]` is valid UTF-8. A volas-built buffer holds this
-    /// by construction; foreign buffers enter only through
-    /// [`try_from_buffers`](StrBuffer::try_from_buffers), which checks it (an Arrow
-    /// import of a *sliced* array is re-based to 0 by the caller first). The
+    /// by construction; foreign buffers enter only through validated constructors
+    /// (an Arrow import of a *sliced* array is re-based to 0 by the caller first). The
     /// unchecked accessors (`get` / `get_unchecked` / `iter`) and `extend` rely on it.
     offsets: Buffer<i64>,
     /// Concatenated UTF-8 bytes of every cell.
@@ -62,8 +62,8 @@ impl StrBuffer {
     /// (the Arrow format allows anything there), so when one is not valid UTF-8 the
     /// buffer is repacked with every missing cell as an empty span; a buffer that is
     /// already sound stays a zero-copy borrow.
-    #[doc(hidden)]
-    pub fn try_from_buffers(
+    #[cfg(test)]
+    pub(crate) fn try_from_buffers(
         offsets: Buffer<i64>,
         data: Buffer<u8>,
         validity: &Validity,
@@ -269,7 +269,7 @@ impl StrBuffer {
         })
     }
 
-    /// Whether [`prepare_growth_ar7`](Self::prepare_growth_ar7) has nothing to reserve.
+    /// Whether [`prepare_growth`](Self::prepare_growth) has nothing to reserve.
     #[inline]
     pub(crate) fn is_growth_prepared(&self, rows: usize, bytes: usize, replaces: bool) -> bool {
         let cells = self.len();
@@ -282,13 +282,6 @@ impl StrBuffer {
 
     pub(crate) fn releases_empty_payload(&self, rows: usize, bytes: usize, replaces: bool) -> bool {
         rows != 0 && bytes == 0 && !replaces && self.data.is_empty() && self.data.allocated_bytes() != 0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
-        let budget = crate::budget::MemoryBudget::tracked();
-        let mut res = budget.try_reserve(0, "string growth")?;
-        self.prepare_growth_ar7(rows, bytes, replaces, &mut res)
     }
 
     /// Append the cells of `items` **in place** — the offset and data buffers grow past
@@ -350,8 +343,7 @@ impl StrBuffer {
 
     /// Fallible form of [`Self::set_last`]: returns an error instead of panicking if
     /// reserving copy-on-write or payload growth fails.
-    #[doc(hidden)]
-    pub fn try_set_last(&mut self, s: &str) -> Result<()> {
+    pub(crate) fn try_set_last(&mut self, s: &str) -> Result<()> {
         let n = self.len();
         if n == 0 {
             return Ok(());

@@ -842,57 +842,142 @@ fn null_allocation_error(rows: usize, error: VolasError) -> VolasError {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Array, LargeStringArray, StringArray};
-    use volas_core::VolasError;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::Arc;
 
-    use super::{Imported, Owned};
+    use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, ArrayRef, Decimal128Array, Decimal256Array, DictionaryArray, Int32Array, NullArray,
+        StringArray, UInt64Array,
+    };
+    use arrow_buffer::i256;
+    use arrow_data::ArrayData;
+    use arrow_schema::DataType;
+    use volas_core::budget::MemoryBudget;
+    use volas_core::{FloatNaNMode, MemoryRefusalOrigin, VolasError};
+
+    use crate::c_abi::{RawArray, RawSchema};
+    use crate::{
+        column_from_arrow_with, ArrowColumnImport, ArrowInput, BudgetImportOptions, ColumnSchema,
+        ImportOptions,
+    };
+
+    unsafe extern "C" fn release_array(array: *mut RawArray) { unsafe { (*array).release = None }; }
+    unsafe extern "C" fn noop_schema(_: *mut RawSchema) {}
+
+    fn budgeted_import_err(data: &ArrayData, budget: &MemoryBudget) -> VolasError {
+        let (mut fa, fs) = to_ffi(data).unwrap();
+        let input = unsafe {
+            ArrowInput::from_c_capsules(
+                (&mut fa as *mut FFI_ArrowArray).cast(),
+                (&fs as *const FFI_ArrowSchema).cast(),
+            )
+        }
+        .unwrap();
+        let opts = BudgetImportOptions { copy: true, nan_to_na: FloatNaNMode::Preserve };
+        let mut import = ArrowColumnImport::new_funded(opts, budget);
+        import.push(input).unwrap();
+        import.finish_funded(budget).unwrap_err()
+    }
 
     #[test]
     fn offset_text_planning_rejects_a_chunk_without_readable_offsets() {
-        for data in [
-            StringArray::from(vec!["text"]).to_data(),
-            LargeStringArray::from(vec!["text"]).to_data(),
-        ] {
-            let dtype = data.data_type().clone();
-            // Exercise the planner boundary independently of the current alignment rules.
-            let chunk = Imported::from_unaligned(data);
-            assert!(matches!(
-                Owned::plan(&dtype, chunk.len(), std::iter::once(&chunk), volas_core::FloatNaNMode::Preserve),
-                Err(VolasError::Value(message)) if message == "string offsets must be aligned"
-            ));
+        #[repr(C, align(64))]
+        struct AlignedBlock([u8; 64]);
+        let block = AlignedBlock([0u8; 64]);
+        let values = *b"text";
+        let misaligned = unsafe { block.0.as_ptr().add(1) };
+
+        for dtype in [DataType::Utf8, DataType::LargeUtf8] {
+            let mut buffers: [*const c_void; 3] =
+                [std::ptr::null(), misaligned.cast(), values.as_ptr().cast()];
+            let raw = RawArray {
+                length: 1, null_count: 0, offset: 0, n_buffers: 3, n_children: 0,
+                buffers: buffers.as_mut_ptr(), children: null_mut(), dictionary: null_mut(),
+                release: Some(release_array), private_data: null_mut(),
+            };
+            let mut fa = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
+            let fs = FFI_ArrowSchema::try_from(&dtype).unwrap();
+            let err = unsafe {
+                ArrowInput::from_c_capsules(
+                    (&mut fa as *mut FFI_ArrowArray).cast(),
+                    (&fs as *const FFI_ArrowSchema).cast(),
+                )
+            }
+            .err()
+            .expect("misaligned string offsets must be rejected");
+            assert!(
+                matches!(err, VolasError::Value(ref msg) if msg.contains("offsets buffer is not aligned")),
+                "{dtype:?}: {err:?}"
+            );
         }
     }
 
     #[test]
     fn a_text_past_the_address_space_is_refused_before_any_reservation() {
-        let past = usize::MAX as u128 + 1;
-        let error = super::addressable_text(past).unwrap_err();
-        assert!(matches!(error, VolasError::Overflow(message)
-            if message == "cannot reserve Arrow string payload: capacity overflow"));
+        let payload = "a".repeat(1024);
+        let values: ArrayRef = Arc::new(StringArray::from(vec![payload.as_str()]));
+        let keys = Int32Array::from(vec![0i32; 1000]);
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values).unwrap());
+
+        let opts = ImportOptions { copy: false, max_bytes: Some(4096), nan_to_na: FloatNaNMode::Preserve };
+        let standalone_err = column_from_arrow_with(&dict, opts).unwrap_err();
+        assert!(matches!(standalone_err, VolasError::Value(ref m) if m.contains("max_bytes=4096")), "{standalone_err:?}");
+
+        let cap = (std::mem::size_of::<ArrowInput>() as u64).max(256) * 4;
+        let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
+        let err = budgeted_import_err(&dict.to_data(), &budget);
+        assert!(matches!(err, VolasError::Memory(ref f) if f.origin == MemoryRefusalOrigin::ExplicitCap), "{err:?}");
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 
     #[test]
     fn decimal_past_float_range_returns_volas_overflow() {
-        for mantissa in [
-            arrow_buffer::i256::from_i128(1),
-            arrow_buffer::i256::from_parts(0, 1),
-        ] {
-            let err = super::decimal_f64(mantissa, -400).unwrap_err();
-            assert!(matches!(
-                err,
-                VolasError::Overflow(msg) if msg.contains("past the float range")
-            ));
+        let dec128: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![1i128]).with_precision_and_scale(38, i8::MIN).unwrap(),
+        );
+        assert_eq!(column_from_arrow_with(&dec128, ImportOptions::default()).unwrap().get_f64(0), 1e128_f64);
+
+        let dec256: ArrayRef = Arc::new(
+            Decimal256Array::from(vec![i256::from_parts(0, 1)]).with_precision_and_scale(76, i8::MIN).unwrap(),
+        );
+        let col256 = column_from_arrow_with(&dec256, ImportOptions::default()).unwrap();
+        assert!(col256.get_f64(0).is_finite() && col256.get_f64(0) > 1e166_f64);
+
+        for format in [c"d:38,-400", c"d:76,-400,256"] {
+            let raw = RawSchema {
+                format: format.as_ptr(), name: std::ptr::null(), metadata: std::ptr::null(),
+                flags: 0, n_children: 0, children: null_mut(), dictionary: null_mut(),
+                release: Some(noop_schema), private_data: null_mut(),
+            };
+            let err = unsafe { ColumnSchema::from_c_schema((&raw as *const RawSchema).cast()) }.unwrap_err();
+            assert!(
+                matches!(err, VolasError::Value(ref m) if m.contains("scale is not an integer from -128 to 127")),
+                "{format:?}: {err:?}"
+            );
         }
+
+        let over_u64: ArrayRef = Arc::new(UInt64Array::from(vec![u64::MAX]));
+        let err = column_from_arrow_with(&over_u64, ImportOptions::default()).unwrap_err();
+        assert!(matches!(err, VolasError::Overflow(ref m) if m.contains("exceeds i64::MAX")), "{err:?}");
     }
 
     #[test]
     fn null_column_allocation_error_has_no_display_variant_prefix() {
-        let err = super::null_allocation_error(
-            64,
-            VolasError::Value("cannot allocate 512 bytes".into()),
-        );
+        let nulls: ArrayRef = Arc::new(NullArray::new(64));
+        let opts = ImportOptions { copy: true, max_bytes: Some(16), nan_to_na: FloatNaNMode::Preserve };
+        let err = column_from_arrow_with(&nulls, opts).unwrap_err();
         let detail = err.detail();
-        assert!(detail.contains("cannot hold 64 missing values:"), "{detail}");
-        assert!(!detail.contains("value error:"), "{detail}");
+        assert_eq!(detail.as_ref(), "the Arrow import would materialize 520 bytes, over max_bytes=16");
+        assert!(!detail.contains("value error:") && !detail.contains("memory error:"), "{detail}");
+
+        let cap = (std::mem::size_of::<ArrowInput>() as u64).max(256) * 4;
+        let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
+        let mem_err = budgeted_import_err(&NullArray::new(512).to_data(), &budget);
+        let mem_detail = mem_err.detail();
+        assert!(!mem_detail.contains("memory error:") && !mem_detail.contains("value error:"), "{mem_detail}");
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 }

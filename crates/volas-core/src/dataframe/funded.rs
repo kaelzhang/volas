@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use crate::budget::{
     capacity_overflow, carve_vec_hold, reservation_error, try_alloc_exact_string,
     try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec, FundedStrBuilder, HeldString,
-    LeaseBag, MemoryBudget as Ar7Budget, MemoryHold, MemoryReservation, OwnerId, RefSlot,
+    LeaseBag, MemoryBudget, MemoryHold, MemoryReservation, OwnerId, RefSlot,
     ReservationHashSet, StateShare, TrackedHandle,
 };
 use crate::buffer::{Buffer, Element};
@@ -85,7 +85,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn try_new_funded(
         names: Vec<String>, columns: Vec<Column>, index: Option<Index>,
-        nominal_height: Option<usize>, budget: &Ar7Budget,
+        nominal_height: Option<usize>, budget: &MemoryBudget,
     ) -> Result<Self> {
         if names.len() != columns.len() {
             return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
@@ -120,7 +120,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn try_from_funded_parts(
         names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
-        nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &Ar7Budget,
+        nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &MemoryBudget,
     ) -> Result<Self> {
         if names.len() != columns.len() {
             return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
@@ -138,7 +138,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn try_from_funded_parts_with_funded_names(
         names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
-        nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &Ar7Budget,
+        nominal_height: Option<usize>, res: &mut MemoryReservation, budget: &MemoryBudget,
     ) -> Result<Self> {
         if names.len() != columns.len() {
             return Err(VolasError::Shape(format!("{} names but {} columns", names.len(), columns.len())));
@@ -154,7 +154,7 @@ impl DataFrame {
 
     pub(crate) fn assemble_schema_funded(
         names: Vec<String>, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex,
-        height: usize, names_on_res: Option<&mut MemoryReservation>, budget: &Ar7Budget,
+        height: usize, names_on_res: Option<&mut MemoryReservation>, budget: &MemoryBudget,
     ) -> Result<Self> {
         match names_on_res {
             Some(res) => Self::assemble_schema_funded_with_res(names, columns_hold, columns, index, height, res, true, budget),
@@ -170,14 +170,14 @@ impl DataFrame {
         // `columns_hold` is declared BEFORE `columns` so on any error path `columns` drops
         // strictly before `columns_hold` refunds (AR7 drop-before-refund).
         names: Vec<String>, columns_hold: MemoryHold, columns: Vec<Column>, index: SharedIndex,
-        height: usize, res: &mut MemoryReservation, names_already_charged: bool, budget: &Ar7Budget,
+        height: usize, res: &mut MemoryReservation, names_already_charged: bool, budget: &MemoryBudget,
     ) -> Result<Self> {
         if names.is_empty() && columns.is_empty() {
             let (empty_names, empty_dir) = schema::empty_schema_parts();
             let mut frame = Self {
                 names: empty_names, columns, name_to_idx: empty_dir, index, height,
-                ar7_columns_owner_id: OwnerId::next(),
-                ar7_columns_hold: columns_hold, ar7_schema_hold: None, ar7_leases: LeaseBag::empty(),
+                columns_owner_id: OwnerId::next(),
+                columns_hold, schema_hold: None, leases: LeaseBag::empty(),
             };
             frame.admit_on(budget, "frame storage")?;
             #[cfg(debug_assertions)]
@@ -219,8 +219,8 @@ impl DataFrame {
         };
         let mut frame = Self {
             names: names_share, columns, name_to_idx: dir_share, index, height,
-            ar7_columns_owner_id: OwnerId::next(),
-            ar7_columns_hold: columns_hold, ar7_schema_hold: Some(schema_hold), ar7_leases: LeaseBag::empty(),
+            columns_owner_id: OwnerId::next(),
+            columns_hold, schema_hold: Some(schema_hold), leases: LeaseBag::empty(),
         };
         frame.admit_on(budget, "frame storage")?;
         #[cfg(debug_assertions)]
@@ -231,7 +231,7 @@ impl DataFrame {
     /// Share this frame's schema with zero schema copy; admit schema/index/columns onto `budget`.
     #[doc(hidden)]
     pub fn same_schema_funded(
-        &self, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex, budget: &Ar7Budget,
+        &self, columns: Vec<Column>, columns_hold: MemoryHold, index: SharedIndex, budget: &MemoryBudget,
     ) -> Result<Self> {
         if columns.len() != self.names.len() {
             return Err(VolasError::Shape(format!("{} names but {} columns", self.names.len(), columns.len())));
@@ -246,9 +246,9 @@ impl DataFrame {
         }
         let mut frame = Self {
             names: self.names.clone(), columns, name_to_idx: self.name_to_idx.clone(), index, height,
-            ar7_columns_owner_id: OwnerId::next(),
-            ar7_columns_hold: columns_hold, ar7_schema_hold: self.ar7_schema_hold.clone(),
-            ar7_leases: LeaseBag::empty(),
+            columns_owner_id: OwnerId::next(),
+            columns_hold, schema_hold: self.schema_hold.clone(),
+            leases: LeaseBag::empty(),
         };
         frame.admit_on(budget, "frame storage")?;
         #[cfg(debug_assertions)]
@@ -258,7 +258,7 @@ impl DataFrame {
 
     /// Clone this frame onto an AR7 `budget`, sharing schema and COW column/index storage.
     #[doc(hidden)]
-    pub fn try_clone_funded(&self, budget: &Ar7Budget) -> Result<Self> {
+    pub fn try_clone_funded(&self, budget: &MemoryBudget) -> Result<Self> {
         let mut res = budget.try_reserve(0, "frame columns")?;
         let (columns, cols_hold) = clone_columns_funded(&self.columns, &mut res, "frame columns")?;
         self.same_schema_funded(columns, cols_hold, self.index.clone(), budget)
@@ -268,7 +268,7 @@ impl DataFrame {
     /// when `None`), charging every temporary allocation on `budget` (AR7 §7).
     #[doc(hidden)]
     pub fn row_duplicated_funded(
-        &self, subset: Option<&[&str]>, keep: DuplicateKeep, budget: &Ar7Budget,
+        &self, subset: Option<&[&str]>, keep: DuplicateKeep, budget: &MemoryBudget,
     ) -> Result<Column> {
         if let Some(names) = subset {
             for &name in names { self.require_column_pos(name)?; }
@@ -390,7 +390,7 @@ impl DataFrame {
 
     /// Decode a physical frame record funded against an AR7 `budget`.
     #[doc(hidden)]
-    pub fn decode_record_funded(bytes: &[u8], budget: &Ar7Budget) -> Result<Self> {
+    pub fn decode_record_funded(bytes: &[u8], budget: &MemoryBudget) -> Result<Self> {
         let mut reader = FundedRecordReader::new(bytes);
         let index = read_index_funded(&mut reader, budget)?;
         let width = reader.len()?;
@@ -425,7 +425,7 @@ impl DataFrame {
 
     /// Admit `rows` against this frame's schema and dtypes, NA-padding omitted columns.
     #[doc(hidden)]
-    pub fn admit_data_rows_funded<'a>(&self, rows: &'a DataFrame, budget: &Ar7Budget) -> Result<Cow<'a, DataFrame>> {
+    pub fn admit_data_rows_funded<'a>(&self, rows: &'a DataFrame, budget: &MemoryBudget) -> Result<Cow<'a, DataFrame>> {
         let admitted = self.admit_rows_funded(rows, budget)?;
         if admitted.leads && admitted.rows.width() == self.width() { return Ok(admitted.rows); }
         let rows = admitted.rows.as_ref();
@@ -453,7 +453,7 @@ impl DataFrame {
     pub(super) fn convert_append_columns_funded(
         &self,
         rows: &DataFrame,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         let mut floor = col_vec_bytes(rows.width());
         for (name, col) in rows.names.iter().zip(&rows.columns) {
@@ -491,7 +491,7 @@ impl DataFrame {
         rows.same_schema_funded(columns, cols_hold, rows.index.clone(), budget)
     }
 
-    fn admit_rows_funded<'a, 't>(&'t self, rows: &'a DataFrame, budget: &Ar7Budget) -> Result<AdmittedFunded<'a, 't>> {
+    fn admit_rows_funded<'a, 't>(&'t self, rows: &'a DataFrame, budget: &MemoryBudget) -> Result<AdmittedFunded<'a, 't>> {
         let (prefix, convert) = check_append_columns(self, rows)?;
         let index = self.index.admit_input(&rows.index)?;
         if !convert { return Ok(AdmittedFunded { rows: Cow::Borrowed(rows), leads: prefix, index }); }
@@ -502,7 +502,7 @@ impl DataFrame {
     /// Append `other`'s rows in place with bounded-window retention `(from, shown)` on `budget`.
     #[doc(hidden)]
     pub fn append_in_window_funded(
-        &mut self, other: &DataFrame, from: usize, shown: usize, budget: &Ar7Budget,
+        &mut self, other: &DataFrame, from: usize, shown: usize, budget: &MemoryBudget,
     ) -> Result<()> {
         self.index.check_append_window(from, shown)?;
         let (rows, leads, plan) = {
@@ -522,7 +522,7 @@ impl DataFrame {
 
     /// Append strictly later rows funded on `budget`.
     #[doc(hidden)]
-    pub fn append_new_funded(&mut self, other: &DataFrame, budget: &Ar7Budget) -> Result<()> {
+    pub fn append_new_funded(&mut self, other: &DataFrame, budget: &MemoryBudget) -> Result<()> {
         let (rows, leads, row_plan) = {
             let AdmittedFunded { rows, leads, index } = self.admit_rows_funded(other, budget)?;
             (rows, leads, crate::index::AppendTail::new_rows(index.plan(AppendMode::NewRows)?))
@@ -541,7 +541,7 @@ impl DataFrame {
         rows: &'rows DataFrame,
         leads: bool,
         plan: RowPlan<'rows>,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<PreparedRowAppendFunded<'frame, 'rows>> {
         plan.validate_target(&self.index, &rows.index)?;
         if leads != self.leads_with(rows)
@@ -826,7 +826,7 @@ impl<'a> FundedRecordReader<'a> {
     fn require_items(&self, count: usize, min_bytes: usize) -> Result<()> {
         if count <= self.tail.len() / min_bytes { Ok(()) } else { Err(invalid_record("truncated item list")) }
     }
-    fn i64_buffer(&mut self, rows: usize, budget: &Ar7Budget) -> Result<Buffer<i64>> {
+    fn i64_buffer(&mut self, rows: usize, budget: &MemoryBudget) -> Result<Buffer<i64>> {
         self.require_items(rows, 8)?;
         let bytes = self.take(rows * 8)?;
         let mut res = budget.try_reserve(0, "record values")?;
@@ -834,7 +834,7 @@ impl<'a> FundedRecordReader<'a> {
         for chunk in bytes.chunks_exact(8) { values.push(i64::from_le_bytes(chunk.try_into().expect("8B"))); }
         Buffer::try_from_vec_with_reservation(values, res)
     }
-    fn strings(&mut self, rows: usize, budget: &Ar7Budget) -> Result<crate::StrBuffer> {
+    fn strings(&mut self, rows: usize, budget: &MemoryBudget) -> Result<crate::StrBuffer> {
         self.require_items(rows, 8)?;
         let mut scan = *self;
         let mut total = 0usize;
@@ -861,7 +861,7 @@ impl<'a> FundedRecordReader<'a> {
     }
 }
 
-fn read_index_funded(reader: &mut FundedRecordReader<'_>, budget: &Ar7Budget) -> Result<Index> {
+fn read_index_funded(reader: &mut FundedRecordReader<'_>, budget: &MemoryBudget) -> Result<Index> {
     let name = reader.optional_text()?;
     let rows = reader.len()?;
     crate::bounds::admit_rows(rows)?;
@@ -883,7 +883,7 @@ fn read_index_funded(reader: &mut FundedRecordReader<'_>, budget: &Ar7Budget) ->
     Index::new_funded(None, kind, budget)?.with_held_name(held_name)
 }
 
-fn read_tz_funded(reader: &mut FundedRecordReader<'_>, budget: &Ar7Budget) -> Result<Tz> {
+fn read_tz_funded(reader: &mut FundedRecordReader<'_>, budget: &MemoryBudget) -> Result<Tz> {
     match reader.byte()? {
         0 => Ok(Tz::Naive),
         1 => Ok(Tz::Utc),

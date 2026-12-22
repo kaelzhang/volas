@@ -136,7 +136,7 @@ fn ordinary_string_gather_keeps_first_append_capacity() {
     let idx: Vec<_> = (0..n).collect();
     let groups: Vec<Vec<_>> = (0..n).map(|i| vec![i]).collect();
     let budget = volas_core::MemoryBudget::tracked();
-    let bar = source.slice_in_ar7_budget(0, 1, &budget).unwrap();
+    let bar = source.slice_in_budget(0, 1, &budget).unwrap();
     for mut out in [
         source.take(&idx).unwrap(),
         volas_core::RowGroups::new(&groups, source.len())

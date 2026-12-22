@@ -116,7 +116,16 @@ fn frame_growth_from_immutable_range_tracks_appended_nan() {
     use volas_core::{Buffer, Column, DataFrame};
 
     let owner = Arc::new(vec![0., 1., 2.]);
-    let values = Buffer::from_shared_range(owner.clone(), 1..3).unwrap();
+    let ptr = std::ptr::NonNull::new(owner[1..3].as_ptr() as *mut f64).unwrap();
+    let keepalive = volas_core::budget::KeepAlive::try_new(
+        owner.clone(),
+        volas_core::MemoryHold::empty(),
+        volas_core::budget::LeaseBag::empty(),
+        "test foreign",
+    )
+    .unwrap();
+    // SAFETY: `keepalive` owns `owner` and keeps elements `[1..3]` alive and immutable.
+    let values = unsafe { Buffer::try_from_foreign_excluded(ptr, 2, keepalive).unwrap() };
     let mut frame = DataFrame::new(vec!["x".into()], vec![Column::from_f64_buffer(values, volas_core::Validity::dense()).unwrap()], None).unwrap();
     let src = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
     assert_eq!(frame.columns()[0].known_has_nan(), None);

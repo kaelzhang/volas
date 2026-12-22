@@ -2,7 +2,7 @@
 //! membership probing, and cell replacement kernels on [`Column`].
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_vec, FundedStrBuilder, MemoryBudget as Ar7Budget,
+    capacity_overflow, try_alloc_exact_vec, FundedStrBuilder, MemoryBudget,
     MemoryReservation, ReservationHashSet,
 };
 use crate::dtype::DType;
@@ -47,7 +47,7 @@ impl Column {
     // ── In-place mutations ───────────────────────────────────────────────────
 
     #[doc(hidden)]
-    pub fn append_funded(&mut self, other: &Column, budget: &Ar7Budget) -> Result<()> {
+    pub fn append_funded(&mut self, other: &Column, budget: &MemoryBudget) -> Result<()> {
         if self.dtype() != other.dtype() {
             let converted = other
                 .convert_lossless_funded(self.dtype(), budget)
@@ -57,7 +57,7 @@ impl Column {
         self.append_same_dtype_funded(other, budget)
     }
 
-    fn append_same_dtype_funded(&mut self, other: &Column, budget: &Ar7Budget) -> Result<()> {
+    fn append_same_dtype_funded(&mut self, other: &Column, budget: &MemoryBudget) -> Result<()> {
         if other.is_empty() {
             return Ok(());
         }
@@ -72,7 +72,7 @@ impl Column {
         &mut self,
         source: &Column,
         row: usize,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         source.check_row(row)?;
         let Some(last) = self.len().checked_sub(1) else {
@@ -100,7 +100,7 @@ impl Column {
         &mut self,
         rows: &[usize],
         source: &Column,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         self.scatter_funded(rows, source, budget)
     }
@@ -174,7 +174,7 @@ impl Column {
     pub(crate) fn scatter_str_batch_funded(
         &self,
         batch: &[(&[usize], &Column)],
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let ColumnValues::Str(old) = &self.data else {
             unreachable!("scatter_str_batch_funded requires a Utf8 column");
@@ -269,7 +269,7 @@ impl Column {
     pub(crate) fn scatter_str_batch_floor_bytes(
         &self,
         batch: &[(&[usize], &Column)],
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<u128> {
         let ColumnValues::Str(old) = &self.data else {
             return Ok(0);
@@ -315,7 +315,7 @@ impl Column {
     pub(crate) fn scatter_fixed_batch_cow_funded(
         &self,
         batch: &[(&[usize], &Column)],
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let len = self.len();
         let mut res = budget.try_reserve(0, "staged cell values")?;
@@ -382,7 +382,7 @@ impl Column {
         &mut self,
         positions: &[usize],
         values: &Column,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         let len = self.len();
         crate::bounds::check_positions(positions.iter().copied(), len, "Series assignment position")?;
@@ -450,7 +450,7 @@ impl Column {
     // ── NaN transforms & linear interpolation ────────────────────────────────
 
     #[doc(hidden)]
-    pub fn fill_nan_funded(&self, value: f64, budget: &Ar7Budget) -> Result<Column> {
+    pub fn fill_nan_funded(&self, value: f64, budget: &MemoryBudget) -> Result<Column> {
         if !self.dtype().accepts_write_from(DType::F64) {
             return Err(VolasError::DType(format!(
                 "cannot replace a {} column with {} values",
@@ -503,7 +503,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn drop_nans_funded(&self, budget: &Ar7Budget) -> Result<Column> {
+    pub fn drop_nans_funded(&self, budget: &MemoryBudget) -> Result<Column> {
         const ROLE: &str = "drop NaN values";
         if !self.dtype().is_float() || !self.has_nan() {
             let mut out = self.clone();
@@ -525,10 +525,10 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn interpolate_funded_ar7(
+    pub fn interpolate_funded(
         &self,
         limit: Option<usize>,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let mut res = budget.try_reserve(0, "interpolated column bytes")?;
         self.interpolate_on_res(limit, &mut res, budget)
@@ -538,7 +538,7 @@ impl Column {
         &self,
         limit: Option<usize>,
         res: &mut MemoryReservation,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         const ROLE: &str = "interpolated column bytes";
         self.require_numeric()?;
@@ -640,7 +640,7 @@ impl Column {
     pub fn isin_many_funded<'a>(
         &self,
         input: MembershipInput<'a>,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let dtype = self.dtype();
         let mut keys =
@@ -704,34 +704,12 @@ impl Column {
     }
 
     // ── Cell replacement ─────────────────────────────────────────────────────
-
-    #[doc(hidden)]
-    pub fn replace_cells_funded<F: Fn(usize) -> bool>(
-        &self,
-        replacements: &[CellReplacement<'_, F>],
-        budget: &Ar7Budget,
-    ) -> Result<Column> {
-        let mut current = self.clone();
-        if replacements.is_empty() {
-            current.admit_on(budget, "replacement values")?;
-            return Ok(current);
-        }
-        for rep in replacements {
-            current = apply_cell_replacement_funded(
-                &current,
-                &rep.hit,
-                rep.value.as_ref(),
-                budget,
-            )?;
-        }
-        Ok(current)
-    }
 }
 
 impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
-    /// Execute this planned scalar replacement funded on an AR7 [`Ar7Budget`].
+    /// Execute this planned scalar replacement funded on [`MemoryBudget`].
     #[doc(hidden)]
-    pub fn run_funded(self, budget: &Ar7Budget) -> Result<Column> {
+    pub fn run_funded(self, budget: &MemoryBudget) -> Result<Column> {
         apply_cell_replacement_funded(self.column, &self.hit, self.value.as_ref(), budget)
     }
 }
@@ -740,7 +718,7 @@ fn apply_cell_replacement_funded<F: Fn(usize) -> bool>(
     column: &Column,
     hit: &F,
     value: Option<&Column>,
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
 ) -> Result<Column> {
     let Some(raw_cell) = value else {
         let mut out = column.clone();

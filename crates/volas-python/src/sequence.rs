@@ -227,7 +227,9 @@ pub(crate) fn admit_cells(
     budget: &MemoryBudget,
 ) -> PyResult<MemoryReservation> {
     let count = count.unwrap_or(0);
-    crate::frame_budget::reserve_shared(budget, count, count as u128 * size as u128, storage)
+    budget
+        .try_reserve(count as u128 * size as u128, storage)
+        .map_err(pyerr)
 }
 
 /// A Python `list` paired with its admitted slot reservation.

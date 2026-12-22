@@ -1,16 +1,4 @@
-//! In-place compaction query for [`DataFrame`].
-
-use super::DataFrame;
-
-impl DataFrame {
-    /// Whether every column can compact `[start, end)` with `spare` in place without allocating.
-    #[doc(hidden)]
-    pub fn can_compact_in_place(&self, start: usize, end: usize, spare: usize) -> bool {
-        self.columns
-            .iter()
-            .all(|c| c.can_compact_in_place(start, end, spare))
-    }
-}
+//! Budget rollback tests for row slicing and compaction.
 
 #[cfg(test)]
 mod tests_budget_rollback {

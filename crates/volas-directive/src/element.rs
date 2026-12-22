@@ -282,8 +282,8 @@ mod traversal_tests {
             for right in &columns {
                 for (op, cmp) in comparisons {
                     for (start, end) in [(0, 0), (0, 3), (1, 3)] {
-                        let l = left.slice_in_ar7_budget(start, end, &budget).unwrap();
-                        let r = right.slice_in_ar7_budget(start, end, &budget).unwrap();
+                        let l = left.slice_in_budget(start, end, &budget).unwrap();
+                        let r = right.slice_in_budget(start, end, &budget).unwrap();
                         let expected = l.compare_funded((&r).into(), cmp, &budget).unwrap();
                         let actual = binary_column(op, &l, &r, 0, &budget).unwrap();
                         assert_eq!(actual.as_bool(), expected.as_bool(), "{op:?}, range {start}..{end}");

@@ -24,19 +24,26 @@ fn a_checked_constructor_rejects_a_mask_of_another_length() {
 
 #[test]
 fn a_frame_rejects_a_column_whose_mask_does_not_cover_it() {
-    // Crate-local corruption is rejected defensively; external code cannot construct it.
-    let forged = Column { data: ColumnValues::I64(Buffer::from_vec(vec![1, 2, 3])), validity: na(97, &[5]) };
-    assert!(matches!(forged.check_layout(), Err(VolasError::Shape(_))));
-    let err = crate::DataFrame::new(vec!["x".into()], vec![forged], None).unwrap_err();
+    let err = Column::i64_with(vec![1, 2, 3], na(97, &[5])).unwrap_err();
     assert_eq!(
         err,
-        VolasError::Shape("column \"x\": validity mask covers 97 values but the column has 3".into())
+        VolasError::Shape("validity mask covers 97 values but the column has 3".into())
     );
     assert!(Column::f64(vec![1.0]).check_layout().is_ok());
-    // nor through set_column, which leaves the frame unchanged
+    let df_err = crate::DataFrame::new(
+        vec!["a".into(), "b".into()],
+        vec![Column::f64(vec![1.0, 2.0, 3.0]), Column::i64(vec![1, 2])],
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(df_err, VolasError::Shape(_)));
+    // nor through set_column_funded, which leaves the frame unchanged
     let mut df = crate::DataFrame::new(vec!["a".into()], vec![Column::f64(vec![1.0, 2.0, 3.0])], None).unwrap();
-    let forged = Column { data: ColumnValues::I64(Buffer::from_vec(vec![1, 2, 3])), validity: na(2, &[1]) };
-    assert!(matches!(df.set_column_funded("x", forged, &crate::MemoryBudget::tracked()), Err(VolasError::Shape(_))));
+    let short_col = Column::i64_with(vec![1, 2], na(2, &[1])).unwrap();
+    assert!(matches!(
+        df.set_column_funded("x", short_col, &crate::MemoryBudget::tracked()),
+        Err(VolasError::Shape(_))
+    ));
     assert_eq!(df.width(), 1);
 }
 
@@ -45,11 +52,10 @@ fn a_shared_datetime_payload_is_checked_under_each_validity_view() {
     let values = Buffer::from_vec(vec![i64::MIN, 2]);
     let masked = Column::from_datetime_buffer(values.clone(), na(2, &[0])).unwrap();
     let names = vec!["x".into(), "y".into()];
-    let accepted = crate::DataFrame::new(names.clone(), vec![masked.clone(), masked.clone()], None).unwrap();
+    let accepted = crate::DataFrame::new(names, vec![masked.clone(), masked], None).unwrap();
     assert_eq!(accepted.width(), 2);
-    let exposed = Column { data: ColumnValues::Datetime(values), validity: Validity::dense() };
-    let error = crate::DataFrame::new(names, vec![masked, exposed], None).unwrap_err();
-    assert_eq!(error, VolasError::Overflow("column \"y\": datetime epoch is out of range".into()));
+    let error = Column::from_datetime_buffer(values, Validity::dense()).unwrap_err();
+    assert_eq!(error, VolasError::Overflow("datetime epoch is out of range".into()));
 }
 
 #[test]
@@ -82,7 +88,7 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
         assert_eq!((out.dtype(), out.is_valid(0), out.is_valid(1)), (col.dtype(), true, false));
         assert_eq!(out.validity_mask(false).unwrap(), mask);
         assert_eq!(out.validity_mask(true).unwrap(), [true, false]);
-        assert_eq!(out.slice_in_ar7_budget(1, 2, &MemoryBudget::tracked()).unwrap().validity_mask(false).unwrap(), [true]);
+        assert_eq!(out.slice_in_budget(1, 2, &MemoryBudget::tracked()).unwrap().validity_mask(false).unwrap(), [true]);
         let err = col.with_missing_mask(&[false; 3]).unwrap_err();
         assert_eq!(err, VolasError::Shape("missing mask has 3 entries but the column has 2".into()));
     }
@@ -164,13 +170,26 @@ fn row_order_is_exact_and_missing_aware() {
 
 #[test]
 fn reduction_scalars_keep_bool_and_missing() {
-    use crate::dataframe::funded_ops::column_from_scalars_funded;
+    use crate::{BoolReduction, DataFrame, Reduction, ReductionOptions};
     let budget = crate::MemoryBudget::tracked();
-    let bools = column_from_scalars_funded(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))], &budget).unwrap();
+    let bool_df = DataFrame::new(
+        vec!["a".into(), "b".into()],
+        vec![Column::bool(vec![true, false]), Column::bool_from_options([Some(false), None])],
+        None,
+    )
+    .unwrap();
+    let bools = bool_df.reduce_bool_columns_funded(BoolReduction::Any, false, &budget).unwrap().into_data();
     assert_eq!((bools.dtype(), bools.truth_at(0), bools.is_valid(1)), (DType::Bool, Some(true), false));
-    let mixed = column_from_scalars_funded(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))], &budget).unwrap();
+    let mixed_df = DataFrame::new(
+        vec!["a".into(), "b".into()],
+        vec![Column::bool(vec![true, true]), Column::i64(vec![3, 5])],
+        None,
+    )
+    .unwrap();
+    let mixed = mixed_df.reduce_columns_funded(Reduction::Min, ReductionOptions::default(), &budget).unwrap().into_data();
     assert_eq!(mixed, Column::i64(vec![1, 3]));
-    let ints = column_from_scalars_funded(&[(DType::I64, Scalar::NA(DType::I64))], &budget).unwrap();
+    let ints_df = DataFrame::new(vec!["a".into()], vec![Column::i64_from_options([None])], None).unwrap();
+    let ints = ints_df.reduce_columns_funded(Reduction::Min, ReductionOptions::default(), &budget).unwrap().into_data();
     assert!(!ints.is_valid(0));
 }
 
@@ -212,8 +231,8 @@ fn default_rank_keeps_missing_and_orders_large_integers_exactly() {
     let a = 1_i64 << 53;
     let col = Column::i64_from_options([Some(a + 1), None, Some(a), Some(a + 1)]);
     for (method, ascending, pct, expected) in [
-        (stats::RankMethod::Average, true, false, [2.5_f64, f64::NAN, 1.0, 2.5]),
-        (stats::RankMethod::Dense, false, true, [0.5, f64::NAN, 1.0, 0.5]),
+        (crate::RankMethod::Average, true, false, [2.5_f64, f64::NAN, 1.0, 2.5]),
+        (crate::RankMethod::Dense, false, true, [0.5, f64::NAN, 1.0, 0.5]),
     ] {
         let ranks = col.rank(method, ascending, pct).unwrap();
         for (&actual, expected) in ranks.as_f64().unwrap().iter().zip(expected) {
@@ -289,12 +308,13 @@ fn a_float64_export_reads_only_an_in_bounds_range_for_every_dtype() {
         Column::str(vec!["a".into(), "b".into()]),
         Column::datetime(vec![1, 2]).unwrap(),
     ];
+    let budget = MemoryBudget::tracked();
     for col in &columns {
-        assert_eq!(col.export_f64(0..2, None, export::CollectF64).unwrap().unwrap().len(), 2, "{}", col.dtype());
+        assert_eq!(col.slice_in_budget(0, 2, &budget).unwrap().to_f64_vec().unwrap().len(), 2, "{}", col.dtype());
         #[allow(clippy::reversed_empty_ranges)]
         for range in [0..3, 2..3, 3..3, 2..1] {
-            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| col.export_f64(range.clone(), None, export::CollectF64)));
-            assert!(read.is_err(), "{} read {range:?} of 2 rows", col.dtype());
+            let read = col.slice_in_budget(range.start, range.end, &budget);
+            assert!(matches!(read, Err(VolasError::Index(_))), "{} read {range:?} of 2 rows", col.dtype());
         }
     }
 }
@@ -313,7 +333,7 @@ fn a_float32_fill_is_stored_by_the_lossless_conversion() {
 #[test]
 fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     use crate::budget::{fail_next_alloc_vec, MemoryBudget};
-    use crate::stats::RankMethod;
+    use crate::RankMethod;
 
     let f64_col = Column::f64(vec![1.0, 2.0, 3.0]);
     let i64_col = Column::i64(vec![1, 0, 2]);

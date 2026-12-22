@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use crate::budget::{LeaseBag, MemoryBudget as Ar7Budget, OwnerDescriptor, OwnerId, TrackedHandle};
+use crate::budget::{LeaseBag, MemoryBudget, OwnerDescriptor, OwnerId, TrackedHandle};
 use crate::column::Column;
 use crate::error::{Result, VolasError};
 
@@ -44,7 +44,7 @@ fn push_owner(out: &mut Vec<OwnerDescriptor>, desc: OwnerDescriptor) -> Result<(
 impl DataFrame {
     /// Layout-free byte sum of `names` and `name_to_idx` storage capacity.
     #[doc(hidden)]
-    pub fn schema_storage_bytes_ar7(&self) -> u64 {
+    pub fn schema_storage_bytes(&self) -> u64 {
         compute_schema_bytes(self.names.get(), self.name_to_idx.get())
     }
 
@@ -52,11 +52,11 @@ impl DataFrame {
     /// excluding index and column backing owners (which attach their own leases).
     fn for_each_frame_owner_id(&self, mut f: impl FnMut(OwnerId) -> Result<()>) -> Result<()> {
         if self.columns.capacity() > 0 {
-            f(self.ar7_columns_owner_id)?;
+            f(self.columns_owner_id)?;
         }
-        if let Some(id) = self.ar7_schema_hold.as_ref().map(TrackedHandle::owner_id) {
+        if let Some(id) = self.schema_hold.as_ref().map(TrackedHandle::owner_id) {
             f(id)?;
-        } else if self.schema_storage_bytes_ar7() > 0 {
+        } else if self.schema_storage_bytes() > 0 {
             f(self.names.owner_id())?;
         }
         Ok(())
@@ -72,16 +72,16 @@ impl DataFrame {
             push_owner(
                 out,
                 OwnerDescriptor::from_hold(
-                    self.ar7_columns_owner_id,
-                    &self.ar7_columns_hold,
+                    self.columns_owner_id,
+                    &self.columns_hold,
                     cols_bytes,
                 ),
             )?;
         }
-        if let Some(handle) = &self.ar7_schema_hold {
+        if let Some(handle) = &self.schema_hold {
             push_owner(out, handle.descriptor())?;
         } else {
-            let schema_bytes = self.schema_storage_bytes_ar7();
+            let schema_bytes = self.schema_storage_bytes();
             if schema_bytes > 0 {
                 push_owner(
                     out,
@@ -115,14 +115,13 @@ impl DataFrame {
     }
 
     /// Attach cross-ledger serving leases onto frame, index, and every column (AR7 §4.3).
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
-        let mut next = self.ar7_leases.clone();
+        let mut next = self.leases.clone();
         self.for_each_frame_owner_id(|id| next.attach_for_owner(id, leases))?;
-        self.ar7_leases = next;
+        self.leases = next;
         self.index.attach_leases(leases)?;
         for col in &mut self.columns {
             col.attach_leases(leases)?;
@@ -132,7 +131,7 @@ impl DataFrame {
 
     /// Admit all backing owners of this frame onto `serving`.
     #[doc(hidden)]
-    pub fn admit_on(&mut self, serving: &Ar7Budget, role: &'static str) -> Result<()> {
+    pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {
         let mut owners = Vec::new();
         self.collect_owners(&mut owners)?;
         let bag = LeaseBag::admit_owners(owners, serving, role)?;
@@ -150,7 +149,7 @@ impl DataFrame {
         if !replacement.is_empty() {
             self.for_each_frame_owner_id(|id| filtered.attach_for_owner(id, &replacement))?;
         }
-        self.ar7_leases.replace_for_ledger(ledger_id, filtered)?;
+        self.leases.replace_for_ledger(ledger_id, filtered)?;
         self.index
             .replace_leases_for_ledger(ledger_id, replacement.clone())?;
         for col in &mut self.columns {
@@ -161,7 +160,7 @@ impl DataFrame {
 
     #[doc(hidden)]
     #[inline]
-    pub fn ar7_leases(&self) -> &LeaseBag {
-        &self.ar7_leases
+    pub fn leases(&self) -> &LeaseBag {
+        &self.leases
     }
 }

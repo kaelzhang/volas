@@ -113,7 +113,7 @@ fn project_slices_columns_and_rows() {
     let names = ["ema".to_string(), "close".to_string()];
     let public = tail.project_funded(&names, 1, 3, &budget).unwrap();
     assert_eq!(public.index().label_at(0), tail.index().label_at(1));
-    assert!(public.column("ema").unwrap().equals(&tail.column("ema").unwrap().slice_in_ar7_budget(1, 3, &budget).unwrap()));
+    assert!(public.column("ema").unwrap().equals(&tail.column("ema").unwrap().slice_in_budget(1, 3, &budget).unwrap()));
     assert_eq!(tail.project_funded(&names, 20, 1, &budget).unwrap().height(), 0);
     assert!(tail.project_funded(&["absent".into()], 0, 3, &budget).is_err());
 }

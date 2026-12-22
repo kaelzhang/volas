@@ -54,12 +54,9 @@ impl PyDataFrame {
                     "boolean mask must match the frame height",
                 ));
             }
-            let _mask_guard = crate::frame_budget::reserve_in_budget(
-                &budget,
-                mask.len(),
-                mask.scratch_bytes(),
-                "boolean selection",
-            )?;
+            let _mask_guard = budget
+                .try_reserve(mask.scratch_bytes(), "boolean selection")
+                .map_err(pyerr)?;
             this.assign_row_mask(mask.write_values()?, value, &mut budget)?;
             return Ok(());
         }
@@ -68,12 +65,9 @@ impl PyDataFrame {
         );
         let key = key.cast::<pyo3::types::PyString>().map_err(invalid_key)?;
         let bytes = crate::sequence::Utf8Counter::default().count(key)?;
-        let _name_guard = crate::frame_budget::reserve_in_budget(
-            &budget,
-            1,
-            bytes as u128,
-            "assigned column name",
-        )?;
+        let _name_guard = budget
+            .try_reserve(bytes as u128, "assigned column name")
+            .map_err(pyerr)?;
         let name = key.to_str().map_err(|_| crate::errors::type_err(
             "DataFrame key must be a column name or a boolean mask",
         ))?;

@@ -452,49 +452,6 @@ mod tests {
         ObservationPlan::classify(rows, res, |row| classify_row(inputs, row, options.nan_policy))
     }
 
-    impl ObservationPlan {
-        fn publish(
-            &self,
-            values: Vec<f64>,
-            validity: Validity,
-            res: &mut MemoryReservation,
-        ) -> Result<Column> {
-            let count = self.observed_before(self.rows.end);
-            if values.len() != count || !validity.covers(count) {
-                return Err(VolasError::Shape("result does not match its observations".into()));
-            }
-            if count == self.rows.len() {
-                return Column::f64_with(values, validity);
-            }
-            let len = self.rows.len();
-            let mut output = try_alloc_exact_vec::<f64>(len, res, "observation output")?;
-            let mut observed = 0;
-            for absolute in self.rows.clone() {
-                if self.row(absolute) != KernelRow::Gap {
-                    let ok = validity.is_valid(observed);
-                    output.push(if ok { values[observed] } else { 0.0 });
-                    observed += 1;
-                } else {
-                    output.push(0.0);
-                }
-            }
-            let out_validity = {
-                let mut out_validity = FundedValidityBuilder::new(len, res);
-                let mut observed = 0;
-                for absolute in self.rows.clone() {
-                    if self.row(absolute) != KernelRow::Gap {
-                        out_validity.push(validity.is_valid(observed))?;
-                        observed += 1;
-                    } else {
-                        out_validity.push(false)?;
-                    }
-                }
-                out_validity.finish()?
-            };
-            f64_column_from_vec(output, out_validity, res, "observation output")
-        }
-    }
-
     const NAN: f64 = f64::NAN;
 
     #[test]
@@ -513,13 +470,26 @@ mod tests {
         assert_eq!(rows.row(1), KernelRow::Value);
         assert_eq!(rows.row(2), KernelRow::Gap);
         assert_eq!(rows.row(3), KernelRow::NaN);
-        let validity = Validity::from_valid_iter(3, [true, true, false]).unwrap();
-        let output = rows.publish(vec![f64::INFINITY, NAN, 0.0], validity, &mut res).unwrap();
         rows.drop_in(&mut res);
         drop(res);
-        assert_eq!(output.validity_mask(true).unwrap(), [true, false, true, false]);
-        assert_eq!(output.get_f64(0), f64::INFINITY);
-        assert!(output.get_f64(2).is_nan());
+
+        let output = crate::column_kernel::batch::evaluate(
+            [&source],
+            1,
+            0,
+            IndicatorOptions::default(),
+            &budget,
+            |[xs], res| {
+                let mut out = try_alloc_exact_vec::<f64>(xs.len(), res, "observation test output")?;
+                out.extend_from_slice(xs);
+                Ok(out)
+            },
+        ).unwrap();
+        assert_eq!(output.validity_mask(true).unwrap(), [false, true, false, true, true]);
+        assert_eq!(output.get_f64(1), f64::INFINITY);
+        assert!(output.get_f64(3).is_nan() && output.get_f64(4).is_nan());
+        drop(output);
+        assert_eq!(budget.report().reserved_bytes, 0);
     }
 
     fn bits(v: &[f64]) -> Vec<u64> {

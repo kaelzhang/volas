@@ -1,15 +1,13 @@
 use super::*;
-use crate::c_abi::{
-    check_raw_array, check_schema_kind as check_schema, format_spec, is_column_format, RawArray,
-    RawSchema, SchemaKind,
-};
+use crate::c_abi::{check_raw_array, format_spec, is_column_format, RawArray, RawSchema};
 use crate::column_to_arrow;
 use crate::import::ImportOptions;
 use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::Array;
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr::null_mut;
 use volas_core::Column;
 
@@ -30,21 +28,67 @@ fn raw(format: *const c_char, name: *const c_char) -> RawSchema {
 }
 
 fn check(s: &RawSchema) -> String {
-    // SAFETY: `s` is a live, fully initialised RawSchema.
-    match unsafe { check_schema((s as *const RawSchema).cast(), SchemaKind::Column) } {
-        Ok(()) => "ok".into(),
+    // SAFETY: `s` is a live, fully initialised RawSchema with identical C-ABI layout to FFI_ArrowSchema.
+    match unsafe { crate::ColumnSchema::from_c_schema((s as *const RawSchema).cast()) } {
+        Ok(_) => "ok".into(),
         Err(e) => e.to_string(),
     }
+}
+
+fn check_stream_schema(mut schema: FFI_ArrowSchema) -> String {
+    unsafe extern "C" fn get_schema(
+        stream: *mut FFI_ArrowArrayStream,
+        out: *mut FFI_ArrowSchema,
+    ) -> c_int {
+        // SAFETY: `private_data` points at `schema` on the caller's stack; move ownership into `*out`.
+        let src = unsafe { &mut *(*stream).private_data.cast::<FFI_ArrowSchema>() };
+        unsafe { *out = std::mem::replace(src, FFI_ArrowSchema::empty()) };
+        0
+    }
+    unsafe extern "C" fn get_next(
+        _: *mut FFI_ArrowArrayStream,
+        out: *mut FFI_ArrowArray,
+    ) -> c_int {
+        // SAFETY: empty array signals end of stream.
+        unsafe { *out = FFI_ArrowArray::empty() };
+        0
+    }
+    unsafe extern "C" fn release_stream(stream: *mut FFI_ArrowArrayStream) {
+        // SAFETY: mark this stack-backed stream released.
+        unsafe { (*stream).release = None };
+    }
+    let stream = FFI_ArrowArrayStream {
+        get_schema: Some(get_schema),
+        get_next: Some(get_next),
+        get_last_error: None,
+        release: Some(release_stream),
+        private_data: (&mut schema as *mut FFI_ArrowSchema).cast(),
+    };
+    // SAFETY: `schema` outlives `import_frame_stream` and its release callback owns its storage.
+    unsafe { crate::import_frame_stream(stream, ImportOptions::default()) }
+        .unwrap_err()
+        .to_string()
 }
 
 #[test]
 fn foreign_schemas_are_checked_before_arrow_reads_them() {
     let (fmt, bad) = (c"l".as_ptr(), c"\xff".as_ptr());
-    assert_eq!(check(&raw(fmt, c"x".as_ptr())), "ok");
+    let valid_schema = raw(fmt, c"x".as_ptr());
+    assert_eq!(check(&valid_schema), "ok");
+    // SAFETY: `valid_schema` is live and describes an Int64 column.
+    assert_eq!(
+        unsafe { crate::ColumnSchema::from_c_schema((&valid_schema as *const RawSchema).cast()) }
+            .unwrap()
+            .dtype(),
+        volas_core::DType::I64
+    );
     // SAFETY: `noop` ignores its argument (it only stands in for a live release).
     unsafe { noop(null_mut()) };
     // SAFETY: a null pointer is rejected before any read.
-    assert!(unsafe { check_schema(std::ptr::null(), SchemaKind::Column) }.unwrap_err().to_string().contains("released"));
+    assert!(unsafe { crate::ColumnSchema::from_c_schema(std::ptr::null()) }
+        .unwrap_err()
+        .to_string()
+        .contains("released"));
     let mut released = raw(fmt, std::ptr::null());
     released.release = None;
     assert!(check(&released).contains("released"));
@@ -57,20 +101,39 @@ fn foreign_schemas_are_checked_before_arrow_reads_them() {
     let mut missing = raw(fmt, std::ptr::null());
     missing.n_children = 1;
     assert!(check(&missing).contains("children"));
+
+    // Capsule import checks the foreign schema before consuming the array capsule.
+    let (mut live_array, _) = to_ffi(&arrow_array::Int64Array::from(vec![1i64]).to_data()).unwrap();
+    // SAFETY: `live_array` is live; `released` is an already-released schema rejected before reading.
+    let capsule_err = unsafe {
+        ArrowInput::from_c_capsules(
+            (&mut live_array as *mut FFI_ArrowArray).cast(),
+            (&released as *const RawSchema).cast(),
+        )
+    }
+    .err()
+    .expect("released schema must fail capsule import")
+    .to_string();
+    assert!(capsule_err.contains("released"), "{capsule_err}");
+    assert!(!live_array.is_released());
+    drop(live_array);
+
     // a column has no children: only a stream's struct envelope does
-    let stream = |s: &RawSchema| {
-        // SAFETY: `s` is a live, fully initialised RawSchema.
-        unsafe { check_schema((s as *const RawSchema).cast(), SchemaKind::Stream) }.unwrap_err().to_string()
+    let stream_raw = |s: RawSchema| {
+        // SAFETY: `RawSchema` matches `FFI_ArrowSchema` field for field and uses `noop` release.
+        check_stream_schema(unsafe { std::mem::transmute::<RawSchema, FFI_ArrowSchema>(s) })
     };
     let mut slots: [*mut RawSchema; 1] = [null_mut()];
     let mut null_child = raw(c"+s".as_ptr(), std::ptr::null());
     null_child.n_children = 1;
     null_child.children = slots.as_mut_ptr();
-    assert!(stream(&null_child).contains("child schema is null"));
+    assert!(stream_raw(null_child).contains("child schema is null"));
     let mut child = raw(bad, std::ptr::null());
-    // SAFETY: `children` points at the live one-slot array above.
-    unsafe { *null_child.children = &mut child };
-    assert!(stream(&null_child).contains("format"));
+    slots[0] = &mut child;
+    let mut bad_child_struct = raw(c"+s".as_ptr(), std::ptr::null());
+    bad_child_struct.n_children = 1;
+    bad_child_struct.children = slots.as_mut_ptr();
+    assert!(stream_raw(bad_child_struct).contains("format"));
     let mut dict_value = raw(bad, std::ptr::null());
     let mut with_dict = raw(fmt, std::ptr::null());
     with_dict.dictionary = &mut dict_value;
@@ -79,9 +142,8 @@ fn foreign_schemas_are_checked_before_arrow_reads_them() {
     assert!(check(&with_dict).contains(r#"unsupported Arrow column format "g""#));
 
     let column = FFI_ArrowSchema::try_from(&DataType::Int64).unwrap();
-    // SAFETY: a live column schema handed to the stream admission check.
-    let wrong_root = unsafe { check_schema(&column, SchemaKind::Stream) }.unwrap_err();
-    assert!(wrong_root.to_string().contains(r#"unsupported Arrow stream format "l""#));
+    let wrong_root = check_stream_schema(column);
+    assert!(wrong_root.contains(r#"unsupported Arrow stream format "l""#));
 }
 
 unsafe extern "C" fn released(array: *mut RawArray) {

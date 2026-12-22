@@ -31,8 +31,9 @@ pub use lease::{
     admit_owner_on, LeaseBag, OwnerChargeClass, OwnerDescriptor, OwnerId, ServingLeaseHandle,
     TrackedHandle,
 };
+pub(crate) use refcount::RefSlot;
 #[doc(hidden)]
-pub use refcount::{share_bytes, try_box, RefHandle, RefSlot, StateShare};
+pub use refcount::{try_box, RefHandle, StateShare};
 #[doc(hidden)]
 pub use spill::LentSpill;
 

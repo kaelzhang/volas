@@ -180,8 +180,8 @@ fn visible_observations_displace_evicted_prices_before_a_finite_period_is_select
         }
         let mut state = codec.restore_mavp(&evicted.after, &source, room).unwrap();
         let slice_budget = MemoryBudget::tracked();
-        let tail_prices = prices.slice_in_ar7_budget(5, 9, &slice_budget).unwrap();
-        let tail_selectors = selectors.slice_in_ar7_budget(5, 9, &slice_budget).unwrap();
+        let tail_prices = prices.slice_in_budget(5, 9, &slice_budget).unwrap();
+        let tail_selectors = selectors.slice_in_budget(5, 9, &slice_budget).unwrap();
         let tail = MavpSource::new(&tail_prices, &tail_selectors, 5..9, 5).unwrap();
         assert_eq!(
             codec.advance_mavp(&mut state, &tail, room).unwrap(),

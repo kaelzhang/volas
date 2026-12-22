@@ -152,13 +152,13 @@ fn slice_index_and_column_alloc_failures_return_memory_error_atomically() {
     ];
     let budget = volas_core::MemoryBudget::tracked();
     for col in &cols {
-        let (res, fired) = fail_alloc(1024, 0, || col.slice_in_ar7_budget(0, col.len(), &budget));
+        let (res, fired) = fail_alloc(1024, 0, || col.slice_in_budget(0, col.len(), &budget));
         assert!(fired && matches!(res, Err(VolasError::Memory(_))), "col={col:?} res={res:?}");
     }
     // Validity::try_slice and try_take_indices fail cleanly on bitmap word allocation NULL.
     let big_valid = Validity::from_valid_iter(8192, (0..8192).map(|i| i != 1)).unwrap();
     let col_null_bool = Column::bool_with(vec![true; 8192], big_valid).unwrap();
-    let (res, fired) = fail_alloc(1024, 1, || col_null_bool.slice_in_ar7_budget(0, 8192, &budget));
+    let (res, fired) = fail_alloc(1024, 1, || col_null_bool.slice_in_budget(0, 8192, &budget));
     assert!(fired && matches!(res, Err(VolasError::Memory(_))));
     let idx_all: Vec<usize> = (0..8192).collect();
     let (res, fired) = fail_alloc(1024, 0, || col_null_bool.take(&idx_all));

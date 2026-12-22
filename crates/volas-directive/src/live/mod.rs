@@ -126,19 +126,6 @@ impl LedgerLeases {
             None => self.bag.merge_from(&other.bag),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn distinct_ledger_count(&self) -> usize {
-        let mut ids: Vec<usize> = self
-            .bag
-            .as_slice()
-            .iter()
-            .map(volas_core::budget::ServingLeaseHandle::ledger_id)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.len()
-    }
 }
 
 /// Per-column serving leases so replacing or refreshing a column replaces only
@@ -364,14 +351,6 @@ impl LiveFrame {
         Ok(live)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_window(frame: DataFrame, window: WindowState) -> Result<Self> {
-        let budget = MemoryBudget::try_tracked()?;
-        let mut live = Self::new_untracked_in(frame, &budget)?;
-        live.window = Some(Box::new(window));
-        Ok(live)
-    }
-
     /// Underlying physical tabular frame.
     #[inline]
     pub fn frame(&self) -> &DataFrame {
@@ -556,10 +535,6 @@ impl LiveFrame {
         })
     }
 
-    pub(super) fn clone_untracked(&self, budget: &MemoryBudget) -> Result<Self> {
-        self.clone_for_transaction(budget)
-    }
-
     /// Fallible clone sharing copy-on-write column buffers and continuation state within `budget`.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let ledger_id = budget.ledger_id();
@@ -644,12 +619,50 @@ mod size_tests {
             drop(b2);
         }
 
-        // Only the live external ledger plus at most the last call's ledger may remain.
-        assert!(
-            live.serving_leases.distinct_ledger_count() <= 2,
-            "dead ephemeral ledgers leaked into serving_leases: {} ledgers",
-            live.serving_leases.distinct_ledger_count(),
-        );
+        let assert_exact_clone_footprint = |live: &LiveFrame, label: &str| {
+            let mut measure = MemoryBudget::tracked_with_quantum(1);
+            let measured = live.try_clone(&mut measure).unwrap();
+            let peak = measure.report().peak_reserved_bytes;
+            let reserved = measure.report().reserved_bytes;
+            assert!(reserved > 0, "{label}: live frame must reserve bytes on clone");
+            drop(measured);
+            assert_eq!(
+                measure.report().reserved_bytes,
+                0,
+                "{label}: dropping measured clone must reclaim all bytes"
+            );
+
+            let mut tight = MemoryBudget::with_cap_and_quantum(peak.saturating_sub(1), 1);
+            assert!(
+                matches!(
+                    live.try_clone(&mut tight),
+                    Err(volas_core::VolasError::Memory(_))
+                ),
+                "{label}: clone below exact live footprint must be refused"
+            );
+            assert_eq!(
+                tight.report().reserved_bytes,
+                0,
+                "{label}: refused clone must leave zero reserved bytes"
+            );
+
+            let mut probe_budget = MemoryBudget::with_cap_and_quantum(peak, 1);
+            let cloned = live.try_clone(&mut probe_budget).unwrap();
+            assert_eq!(
+                probe_budget.report().reserved_bytes,
+                reserved,
+                "{label}: fresh capped budget must match exact live footprint"
+            );
+            drop(cloned);
+            assert_eq!(
+                probe_budget.report().reserved_bytes,
+                0,
+                "{label}: dropping probed clone must reclaim all bytes"
+            );
+        };
+
+        // Dead ephemeral ledgers must not inflate the frame's live serving footprint.
+        assert_exact_clone_footprint(&live, "after 64 ephemeral append+refresh rounds");
         assert!(
             external_budget.report().reserved_bytes > 0,
             "live external ledger lease was prematurely evicted"
@@ -663,11 +676,7 @@ mod size_tests {
             live.assign_column("extra", col, &mut b).unwrap();
             drop(b);
         }
-        assert!(
-            live.serving_leases.distinct_ledger_count() <= 2,
-            "dead ephemeral ledgers leaked after assign_column: {} ledgers",
-            live.serving_leases.distinct_ledger_count(),
-        );
+        assert_exact_clone_footprint(&live, "after 32 ephemeral assign_column rounds");
         assert!(
             external_budget.report().reserved_bytes > 0,
             "live external ledger lease must survive column churn"

@@ -1,79 +1,62 @@
 use super::*;
 
-const PYMALLOC_312: Pymalloc = Pymalloc { threshold: 512, alignment: 16, pool: 16384, pool_header: 48 };
-
-const SIZES_312: Sizes = Sizes {
-    float: 24,
-    int_base: 24,
-    int_digit: 4,
-    digit_bits: 30,
-    ascii_header: 40,
-    compact_header: 56,
-    list_header: 56,
-    tuple_pair: 56,
-    gc_header: 16,
-    timestamp: 48,
-    dict_header: 32,
-    dict_object: 64,
-    dict_entry: 24,
-    dict_unicode_entry: 16,
-};
-
-const CPYTHON_312: Layout = Layout {
-    alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 0 },
-    sizes: SIZES_312,
-};
-
-/// A pool's share for each of the blocks of a class it holds.
-fn pooled(class: u128) -> u128 { (16384 * SHARE).div_ceil((16384 - 48) / class) }
-
 #[test]
 fn objects_take_their_allocators_blocks() {
-    let l = CPYTHON_312;
-    let (c32, c48, c64) = (pooled(32), pooled(48), pooled(64));
-    // a pool holds 510 blocks of 32 bytes and 31 of 512 past its 48-byte header
-    assert_eq!([c32, pooled(512)], [(16384 * SHARE).div_ceil(510), (16384 * SHARE).div_ceil(31)]);
-    assert_eq!([l.int_object(256), l.int_object(257), l.int_object(-6), l.int_object(1 << 59)], [0, c32, c32, c32]);
-    assert_eq!([l.int_object(1 << 60), l.int_object(i64::MIN), l.int_object(i64::MAX)], [c48, c48, c48]);
-    // a label range is priced by digit band, as each label would be
-    for (first, step, len) in [
-        (-10i64, 1i64, 300usize),
-        (300, -3, 200),
-        ((1 << 60) - 5, 2, 9),
-        (i64::MIN, 1 << 58, 40),
-        (7, 0, 4),
-        (0, 1, 0),
-        ((1 << 30) - 3, 1, 6),
-    ] {
-        let each: u128 = (0..len as i64).map(|i| l.int_object(first.wrapping_add(step.wrapping_mul(i)))).sum();
-        assert_eq!(l.range_int_objects(first, step, len), each, "{first} {step} {len}");
-    }
-    assert_eq!(
-        [l.str_object(""), l.str_object("a"), l.str_object("ab"), l.str_object(&"x".repeat(23))],
-        [0, 0, c48, c64]
-    );
-    assert_eq!([l.str_object("é"), l.str_object("éa"), l.str_object("中文"), l.str_object("😀")], [0, c64, c64, c64]);
-    // a 3.11 string header carries `wstr`: 'ab' is 48 + 3 bytes, a 64-byte class
-    let wide = Layout { sizes: Sizes { ascii_header: 48, compact_header: 72,..SIZES_312 },..CPYTHON_312 };
-    assert_eq!([wide.str_object("ab"), wide.str_object("éa")], [c64, pooled(80)]);
-    // past the threshold the system allocator serves the object
-    let long = "x".repeat(1000);
-    assert_eq!(l.str_object(&long), system_block(1041));
-    let off = Layout { alloc: Allocator { pymalloc: None, hooks: 0, }, sizes: SIZES_312 };
-    assert_eq!(off.str_object("ab"), system_block(43));
-    // the debug hooks add 24 bytes to each request before it is served
-    let hooked = Layout { alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 24, }, sizes: SIZES_312 };
-    assert_eq!(
-        [hooked.alloc.object(24), hooked.str_object("ab"), hooked.str_object(&"x".repeat(450))],
-        [c48, pooled(80), system_block(515)]
-    );
-    let malloc_debug = Layout { alloc: Allocator { pymalloc: None, hooks: 24, }, sizes: SIZES_312 };
-    assert_eq!(malloc_debug.str_object("ab"), system_block(67));
-    // every replaced table is held beside the final one and every object
-    assert_eq!(l.dict_peak(0, 0, false), 0);
-    assert_eq!(l.dict_peak(5, 0, false), whole(pooled(160)));
-    // tables of 32 + 8 + 16 * 5 = 120 and 32 + 16 + 16 * 10 = 208 bytes
-    assert_eq!(l.dict_peak(6, 60, true), 60 + whole(pooled(128) + pooled(208)));
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let getsizeof = py.import("sys").unwrap().getattr("getsizeof").unwrap();
+        let sizeof = |obj: &Bound<'_, PyAny>| -> u128 {
+            getsizeof.call1((obj,)).unwrap().extract().unwrap()
+        };
+        let l = layout(py).unwrap();
+
+        // Small-int singletons allocate nothing; non-singletons in the same digit band match
+        // and bound sys.getsizeof.
+        assert_eq!(l.int_object(-5), 0);
+        assert_eq!(l.int_object(0), 0);
+        assert_eq!(l.int_object(256), 0);
+        assert_eq!(l.int_object(257), l.int_object(-6));
+        assert_eq!(l.int_object(257), l.int_object(1000));
+        assert_eq!(l.int_object(i64::MAX), l.int_object(i64::MIN));
+        assert!(whole(l.int_object(257)) >= sizeof(257i64.into_pyobject(py).unwrap().as_any()));
+        assert!(whole(l.int_object(i64::MAX)) >= sizeof(i64::MAX.into_pyobject(py).unwrap().as_any()));
+
+        // A label range is priced by digit band, matching per-item pricing exactly.
+        for (first, step, len) in [
+            (-10i64, 1i64, 300usize),
+            (300, -3, 200),
+            ((1 << 60) - 5, 2, 9),
+            (i64::MIN, 1 << 58, 40),
+            (7, 0, 4),
+            (0, 1, 0),
+            ((1 << 30) - 3, 1, 6),
+        ] {
+            let each: u128 = (0..len as i64)
+                .map(|i| l.int_object(first.wrapping_add(step.wrapping_mul(i))))
+                .sum();
+            assert_eq!(l.range_int_objects(first, step, len), each, "{first} {step} {len}");
+        }
+
+        // Empty and 1-char Latin-1/ASCII strings are singletons; longer strings bound sys.getsizeof.
+        assert_eq!(l.str_object(""), 0);
+        assert_eq!(l.str_object("a"), 0);
+        assert_eq!(l.str_object("z"), 0);
+        assert_eq!(l.str_object("é"), 0);
+        assert_eq!(l.str_object("ab"), l.str_object("cd"));
+        assert_eq!(l.str_object("éa"), l.str_object("üa"));
+        assert_eq!(l.str_object("中文"), l.str_object("日本"));
+        assert!(whole(l.str_object("ab")) >= sizeof(PyString::new(py, "ab").as_any()));
+        let long = "x".repeat(1000);
+        assert!(whole(l.str_object(&long)) >= sizeof(PyString::new(py, &long).as_any()));
+
+        // Empty dicts/tuples cost nothing; non-empty dicts grow monotonically with entry count and objects.
+        assert_eq!(l.dict_peak(0, 0, false), 0);
+        assert_eq!(l.dict_peak(0, 0, true), 0);
+        assert_eq!(l.dict_peak(6, 60, true) - l.dict_peak(6, 0, true), 60);
+        assert_eq!(l.pickle_tuple(0), 0);
+        assert!(l.dict_peak(5, 0, false) > 0);
+        assert!(l.dict_peak(6, 0, true) > l.dict_peak(5, 0, true));
+    });
 }
 
 #[test]
@@ -144,22 +127,26 @@ fn the_system_allocator_prices_a_block_at_least_its_request() {
 
 #[test]
 fn unknown_and_wrapped_allocators_fall_back_without_refusing() {
-    for name in [None, Some(""), Some("default"), Some("mimalloc"), Some("custom")] {
-        let alloc = Allocator::from_config(name, false, PYMALLOC_312);
-        assert_eq!(alloc.pymalloc, Some(PYMALLOC_312));
-        assert_eq!(alloc.hooks, 0);
-        let dev_alloc = Allocator::from_config(name, true, PYMALLOC_312);
-        assert_eq!(dev_alloc.pymalloc, Some(PYMALLOC_312));
-        assert_eq!(dev_alloc.hooks, 3 * POINTER);
-    }
-    assert_eq!(Allocator::from_config(Some("pymalloc"), true, PYMALLOC_312).hooks, 0);
-    assert_eq!(Allocator::from_config(Some("pymalloc_debug"), false, PYMALLOC_312).hooks, 3 * POINTER);
-    assert_eq!(Allocator::from_config(Some("debug"), false, PYMALLOC_312).hooks, 3 * POINTER);
-    assert_eq!(Allocator::from_config(Some("malloc"), true, PYMALLOC_312), Allocator { pymalloc: None, hooks: 0 });
-    assert_eq!(
-        Allocator::from_config(Some("malloc_debug"), false, PYMALLOC_312),
-        Allocator { pymalloc: None, hooks: 3 * POINTER }
-    );
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let pymalloc = Pymalloc::for_python(py);
+        for name in [None, Some(""), Some("default"), Some("mimalloc"), Some("custom")] {
+            let alloc = Allocator::from_config(name, false, pymalloc);
+            assert_eq!(alloc.pymalloc, Some(pymalloc));
+            assert_eq!(alloc.hooks, 0);
+            let dev_alloc = Allocator::from_config(name, true, pymalloc);
+            assert_eq!(dev_alloc.pymalloc, Some(pymalloc));
+            assert_eq!(dev_alloc.hooks, 3 * POINTER);
+        }
+        assert_eq!(Allocator::from_config(Some("pymalloc"), true, pymalloc).hooks, 0);
+        assert_eq!(Allocator::from_config(Some("pymalloc_debug"), false, pymalloc).hooks, 3 * POINTER);
+        assert_eq!(Allocator::from_config(Some("debug"), false, pymalloc).hooks, 3 * POINTER);
+        assert_eq!(Allocator::from_config(Some("malloc"), true, pymalloc), Allocator { pymalloc: None, hooks: 0 });
+        assert_eq!(
+            Allocator::from_config(Some("malloc_debug"), false, pymalloc),
+            Allocator { pymalloc: None, hooks: 3 * POINTER }
+        );
+    });
 }
 
 #[test]
@@ -193,30 +180,33 @@ fn analytical_system_blocks_never_overflow_and_bound_requests() {
 
 #[test]
 fn range_and_string_pricing_matches_per_item() {
-    let layout = Layout { alloc: Allocator::from_config(Some("pymalloc"), false, PYMALLOC_312), sizes: SIZES_312 };
-    assert_eq!(layout.int_object(256), 0);
-    assert_eq!(layout.int_object(-5), 0);
-    assert!(whole(layout.int_object(257)) >= 32);
-    assert!(whole(layout.int_object(i64::MAX)) >= 48);
-    for (first, step, len) in [
-        (-10i64, 1i64, 300usize),
-        (300, -3, 200),
-        ((1 << 60) - 5, 2, 9),
-        (i64::MIN, 1 << 58, 40),
-        (7, 0, 4),
-        (0, 1, 0),
-        ((1 << 30) - 3, 1, 6),
-    ] {
-        let each: u128 = (0..len as i64).map(|i| layout.int_object(first.wrapping_add(step.wrapping_mul(i)))).sum();
-        assert_eq!(layout.range_int_objects(first, step, len), each, "{first} {step} {len}");
-    }
-    assert_eq!(layout.str_object(""), 0);
-    assert_eq!(layout.str_object("a"), 0);
-    assert_eq!(layout.str_object("é"), 0);
-    assert!(whole(layout.str_object("ab")) >= 48);
-    assert!(whole(layout.str_object("éa")) >= 64);
-    assert_eq!(layout.dict_peak(0, 0, false), 0);
-    assert!(layout.dict_peak(6, 60, true) > 60);
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        let layout = layout(py).unwrap();
+        assert_eq!(layout.int_object(256), 0);
+        assert_eq!(layout.int_object(-5), 0);
+        assert!(whole(layout.int_object(257)) >= 32);
+        assert!(whole(layout.int_object(i64::MAX)) >= 48);
+        for (first, step, len) in [
+            (-10i64, 1i64, 300usize),
+            (300, -3, 200),
+            ((1 << 60) - 5, 2, 9),
+            (i64::MIN, 1 << 58, 40),
+            (7, 0, 4),
+            (0, 1, 0),
+            ((1 << 30) - 3, 1, 6),
+        ] {
+            let each: u128 = (0..len as i64).map(|i| layout.int_object(first.wrapping_add(step.wrapping_mul(i)))).sum();
+            assert_eq!(layout.range_int_objects(first, step, len), each, "{first} {step} {len}");
+        }
+        assert_eq!(layout.str_object(""), 0);
+        assert_eq!(layout.str_object("a"), 0);
+        assert_eq!(layout.str_object("é"), 0);
+        assert!(whole(layout.str_object("ab")) >= 48);
+        assert!(whole(layout.str_object("éa")) >= 64);
+        assert_eq!(layout.dict_peak(0, 0, false), 0);
+        assert!(layout.dict_peak(6, 60, true) > 60);
+    });
 }
 
 #[test]

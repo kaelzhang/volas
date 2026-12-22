@@ -11,7 +11,7 @@ fn a_refused_restore_keeps_the_existing_charge_and_the_transport_reusable() {
         let source = PyDataFrame::plain(data).unwrap();
         let state = source.pickle_state_in(py, &mut MemoryBudget::tracked()).unwrap();
         let mut budget = MemoryBudget::with_cap(512);
-        let held = crate::frame_budget::reserve_in_budget(&budget, 1, 64, "test input").unwrap();
+        let held = budget.try_reserve(64, "test input").unwrap();
         let before = budget.report().reserved_bytes;
         let error = PyDataFrame::from_pickle_state(&state, &mut budget).err().unwrap();
         assert!(error.is_instance_of::<PyMemoryError>(py));

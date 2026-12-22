@@ -87,9 +87,9 @@ fn ar05_set_column_funded_immediately_refunds_replaced_column_serving_lease() {
 
     df.admit_on(&budget_b, "frame_b").unwrap();
     assert!(
-        df.ar7_leases().len() <= 2,
-        "DataFrame.ar7_leases must hold ONLY frame-own leases, got {}",
-        df.ar7_leases().len()
+        df.leases().len() <= 2,
+        "DataFrame.leases must hold ONLY frame-own leases, got {}",
+        df.leases().len()
     );
     let reserved_b_before = budget_b.report().reserved_bytes;
     assert!(reserved_b_before >= 4096);
@@ -108,7 +108,7 @@ fn ar05_set_column_funded_immediately_refunds_replaced_column_serving_lease() {
 
     df.replace_leases_for_ledger(budget_b.ledger_id(), LeaseBag::empty())
         .unwrap();
-    assert!(df.ar7_leases().is_empty());
+    assert!(df.leases().is_empty());
     assert_eq!(budget_b.report().reserved_bytes, 2048);
 
     drop(df);

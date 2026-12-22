@@ -53,26 +53,6 @@ pub(crate) struct FrameBudget<'a> {
     cast: Option<CastTarget<'a>>,
 }
 
-/// Reserve `bytes` on `budget` for an external allocation and return the live guard.
-pub(crate) fn reserve_in_budget(
-    budget: &MemoryBudget,
-    _count: usize,
-    bytes: u128,
-    role: &'static str,
-) -> PyResult<MemoryReservation> {
-    budget.try_reserve(bytes, role).map_err(pyerr)
-}
-
-/// Reserve `bytes` on `budget`'s ledger and return the live guard.
-pub(crate) fn reserve_shared(
-    budget: &MemoryBudget,
-    _count: usize,
-    bytes: u128,
-    role: &'static str,
-) -> PyResult<MemoryReservation> {
-    budget.try_reserve(bytes, role).map_err(pyerr)
-}
-
 /// The frame's peak envelope as a pending sequence plan holds `h` bytes:
 /// `max(before + h, building + h + payload, after + payload)` — callers grow and hold
 /// one continuous [`MemoryReservation`] across each allocation step.
@@ -81,8 +61,6 @@ pub(crate) struct PeakEnvelope {
     before: u128,
     building: u128,
     after: u128,
-    /// The frame's most rows (the count a refusal names).
-    rows: usize,
 }
 
 impl PeakEnvelope {
@@ -108,19 +86,6 @@ impl PeakEnvelope {
     ) -> PyResult<()> {
         let needed = self.peak_bytes(held, payload).saturating_sub(already_held);
         grow_reservation_to(envelope, needed, role)
-    }
-
-    /// Reserve the peak before, during, or after building the column from its held cells,
-    /// returning a live guard that stays held across the allocation.
-    #[allow(dead_code)]
-    pub(crate) fn reserve(
-        self,
-        held: u128,
-        payload: u128,
-        budget: &MemoryBudget,
-        role: &'static str,
-    ) -> PyResult<MemoryReservation> {
-        reserve_shared(budget, self.rows, self.peak_bytes(held, payload), role)
     }
 }
 
@@ -188,16 +153,6 @@ impl<'a> FrameBudget<'a> {
         self.columns
             .iter()
             .fold(0, |bytes, b| bytes.saturating_add(b.retained))
-    }
-
-    /// The most rows of an input (the count a refusal names).
-    fn rows(&self) -> usize {
-        self.columns
-            .iter()
-            .chain(&self.index)
-            .map(|b| b.rows)
-            .max()
-            .unwrap_or(0)
     }
 
     /// Plan the frame of the columns `values` and the index `index`, its columns to be
@@ -339,20 +294,17 @@ impl<'a> FrameBudget<'a> {
         };
         let (terms, index) = frame.terms();
         let most = |terms: &[u128]| terms.iter().copied().fold(0, u128::max);
-        let rows = self.rows();
         match at {
             // building it and every column before it, while it holds what it read
             Some(at) => PeakEnvelope {
                 before: most(&terms[..at]),
                 building: terms[at],
                 after: most(&terms[at + 1..]).max(index),
-                rows,
             },
             None => PeakEnvelope {
                 before: most(&terms),
                 building: index,
                 after: 0,
-                rows,
             },
         }
     }
@@ -381,7 +333,7 @@ impl<'a> FrameBudget<'a> {
             .peak()?
             .saturating_add(dir_bytes)
             .saturating_sub(already_live);
-        let envelope = reserve_shared(budget, frame.rows(), peak, STORAGE)?;
+        let envelope = budget.try_reserve(peak, STORAGE).map_err(pyerr)?;
         Ok((frame, envelope))
     }
 }
@@ -453,7 +405,7 @@ fn admit_single_in(
 ) -> PyResult<ColumnBudget> {
     let b = plan.budget();
     let already = u128::from(plan.live_reserved_bytes(budget));
-    match reserve_shared(budget, b.rows, b.peak.saturating_sub(already), role) {
+    match budget.try_reserve(b.peak.saturating_sub(already), role).map_err(pyerr) {
         Ok(_guard) => Ok(b),
         Err(err) => {
             plan.admit_single()?;

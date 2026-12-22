@@ -346,7 +346,7 @@ fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
     assert_eq!(plan.retained_bytes(), retained_col);
 
     let short_frame = DataFrame::new(vec!["x".into()], vec![input()], None).unwrap();
-    let schema_index_lease = u128::from(short_frame.schema_storage_bytes_ar7());
+    let schema_index_lease = u128::from(short_frame.schema_storage_bytes());
     let work_peak = work_col + dir_bytes;
     let publish_peak = retained_col + dir_bytes + schema_index_lease;
     let cap = u64::try_from(work_peak.max(publish_peak)).unwrap();

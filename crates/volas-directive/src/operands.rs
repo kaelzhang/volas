@@ -53,7 +53,6 @@ pub(crate) struct Frame<'a> {
     source: Option<SourceView<'a>>,
     slots: &'a [Column],
     offset: usize,
-    retain_stage_inputs: bool,
     options: IndicatorOptions,
 }
 
@@ -77,7 +76,6 @@ impl<'a> Frame<'a> {
             source: Some(live.source_view()),
             slots: &[],
             offset: 0,
-            retain_stage_inputs: false,
             options: IndicatorOptions::default(),
         }
     }
@@ -89,7 +87,6 @@ impl<'a> Frame<'a> {
             source: None,
             slots,
             offset: 0,
-            retain_stage_inputs: false,
             options: IndicatorOptions::default(),
         }
     }
@@ -113,28 +110,12 @@ impl<'a> Frame<'a> {
             source: self.source,
             slots: self.slots,
             offset: self.offset + start,
-            retain_stage_inputs: self.retain_stage_inputs,
             options: self.options,
         }
     }
 
-    /// Keep prices needed by a later selection when a stage's inputs can move out of reach.
-    #[allow(dead_code)]
-    pub(crate) fn with_retained_stage_inputs(mut self) -> Self {
-        self.retain_stage_inputs = true;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn retains_stage_inputs(self) -> bool { self.retain_stage_inputs }
-
     pub(crate) fn slot(self, slot: usize) -> (&'a Column, usize) {
         (&self.slots[slot], self.offset)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn try_slot(self, slot: usize) -> Option<(&'a Column, usize)> {
-        Some((self.slots.get(slot)?, self.offset))
     }
 
     pub(crate) fn origin(self) -> usize { self.origin }

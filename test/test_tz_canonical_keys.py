@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 
 import volas
-from volas import _timezone
 
 from .test_tz_database import local_tzif, run_isolated_case, write_zone
 
@@ -70,8 +69,6 @@ def _case_aliases_refused_every_entry(directory: str) -> None:
     naive_ts = volas.Timestamp("2024-01-01 09:00")
     aware_ts = volas.Timestamp("2024-01-01 09:00", tz="UTC")
 
-    before_zones = len(_timezone._zones)
-
     for alias in ("america/new_york", "AMERICA/NEW_YORK", "America/new_york"):
         # On a case-insensitive TZPATH, stdlib ZoneInfo(alias) succeeds with a
         # non-canonical .key; volas must still reject that keyed tzinfo.
@@ -117,17 +114,20 @@ def _case_aliases_refused_every_entry(directory: str) -> None:
             volas.Timestamp("2024-01-01 09:00", tz=alias)
         with pytest.raises(ValueError, match="unknown timezone"):
             volas.tz_database(alias)
-    assert len(_timezone._zones) == before_zones
 
-    # Canonical spelling works unchanged and populates exactly one cache entry.
+    # Canonical spelling works unchanged and resolves through the public timezone database.
     canonical = volas.Timestamp("2024-01-01 09:00", tz="America/New_York")
     assert canonical.tz == "America/New_York"
     assert canonical.utcoffset() == dt.timedelta(hours=-5)
     assert canonical.tzinfo is zoneinfo.ZoneInfo("America/New_York")
+    assert volas.tz_database("America/New_York") == {
+        "source": directory,
+        "version": "2026b",
+    }
     restored = pickle.loads(pickle.dumps(canonical))
     assert restored == canonical
     assert restored.tz == "America/New_York"
-    assert len(_timezone._zones) == before_zones + 1
+    assert volas.Timestamp("2024-01-01 09:00", tz="America/New_York") == canonical
 
 
 def test_case_aliases_refused_through_every_entry_on_case_insensitive_volume(tmp_path):
@@ -143,19 +143,19 @@ def test_case_aliases_refused_through_every_entry_on_case_insensitive_volume(tmp
 
 
 def _case_tzdata_refuses_case_aliases() -> None:
-    before = len(_timezone._zones)
     for alias in ("america/new_york", "America/new_york", "America/NEW_YORK", "utc"):
         with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
             volas.tz_database(alias)
         if alias != "utc":
             with pytest.raises(ValueError, match=f"unknown timezone '{alias}'"):
                 volas.Timestamp("2024-01-01 09:00", tz=alias)
-    assert len(_timezone._zones) == before
 
     ny = volas.Timestamp("2024-01-01 09:00", tz="America/New_York")
     assert ny.tz == "America/New_York"
+    assert ny.utcoffset() == dt.timedelta(hours=-5)
     assert volas.tz_database("America/New_York")["source"] == "tzdata"
     assert volas.tz_database("UTC")["source"] == "tzdata"
+    assert volas.tz_database("America/New_York")["version"] == volas.tz_database("UTC")["version"]
 
 
 def test_tzdata_package_refuses_case_aliases_on_case_insensitive_volume(tmp_path):

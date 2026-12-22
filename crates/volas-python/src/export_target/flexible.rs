@@ -253,9 +253,9 @@ const PROBE_OVERHEAD: u128 = 128 * size_of::<usize>() as u128;
 fn probe<T>(
     budget: &MemoryBudget, payload: usize, operation: impl FnOnce() -> PyResult<T>,
 ) -> PyResult<T> {
-    let _probe = crate::frame_budget::reserve_shared(
-        budget, 1, PROBE_OVERHEAD + 8 * payload as u128, "NumPy dtype probe",
-    )?;
+    let _probe = budget
+        .try_reserve(PROBE_OVERHEAD + 8 * payload as u128, "NumPy dtype probe")
+        .map_err(crate::pyerr)?;
     operation()
 }
 

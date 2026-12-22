@@ -100,21 +100,6 @@ impl StrBuffer {
         Ok(Self { offsets, data })
     }
 
-    /// Build a [`StrBuffer`] from an iterator of `Result<&str>` cells on `res`.
-    #[doc(hidden)]
-    pub fn try_build_funded<'a>(
-        rows_hint: usize,
-        data_bytes_hint: usize,
-        cells: impl Iterator<Item = Result<&'a str>>,
-        res: &mut MemoryReservation,
-    ) -> Result<Self> {
-        let mut builder = FundedStrBuilder::try_with_capacity(rows_hint, data_bytes_hint, res)?;
-        for cell in cells {
-            builder.try_push(cell?)?;
-        }
-        builder.finish()
-    }
-
     /// Build `count` empty string cells with zero UTF-8 payload bytes on `res`.
     #[doc(hidden)]
     pub fn try_empty_cells_funded(
@@ -137,8 +122,7 @@ impl StrBuffer {
 
     /// Copy `[start, end)` into a fresh owned [`StrBuffer`] with optional
     /// trailing row/byte spare capacity funded on `res`.
-    #[doc(hidden)]
-    pub fn try_slice_funded(
+    pub(crate) fn try_slice_funded(
         &self,
         start: usize,
         end: usize,
@@ -197,7 +181,7 @@ impl StrBuffer {
 
     /// Prepare in-place geometric capacity for appending `rows` strings totaling
     /// `bytes` net UTF-8 bytes (or replacing the last row) funded on `res`.
-    pub(crate) fn prepare_growth_ar7(
+    pub(crate) fn prepare_growth(
         &mut self,
         rows: usize,
         bytes: usize,
@@ -233,15 +217,13 @@ impl StrBuffer {
     }
 
     /// Attach serving leases onto both `offsets` and `data` buffers (per-owner).
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         self.offsets.attach_leases(leases)?;
         self.data.attach_leases(leases)
     }
 
     /// Replace serving leases on `ledger_id` for both `offsets` and `data` buffers (per-owner).
-    #[doc(hidden)]
-    pub fn replace_leases_for_ledger(
+    pub(crate) fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,
@@ -253,9 +235,8 @@ impl StrBuffer {
 
     /// Returns `true` if both backing buffers are already admitted onto `serving`
     /// without performing any heap allocations.
-    #[doc(hidden)]
     #[inline]
-    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+    pub(crate) fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
         self.offsets.is_admitted_on(serving) && self.data.is_admitted_on(serving)
     }
 

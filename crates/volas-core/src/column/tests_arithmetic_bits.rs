@@ -21,18 +21,23 @@ fn homogeneous_arithmetic_keeps_every_float_bit() {
     pairs32.extend(pairs.iter().map(|&(a, b)| (a as u32, b as u32)));
     let af: Vec<_> = pairs32.iter().map(|p| f32::from_bits(p.0)).collect();
     let bf: Vec<_> = pairs32.iter().map(|p| f32::from_bits(p.1)).collect();
-    let budget = MemoryBudget::tracked();
     for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
-        let mut res = budget.try_reserve(0, "arithmetic bits test").unwrap();
-        let want = binary_kernel(a.len(), |i| (a[i], b[i]), op, &Validity::dense(), &mut res).unwrap();
+        let want: Vec<u64> = a.iter().zip(&b).map(|(&x, &y)| match op {
+            BinOp::Add => x + y,
+            BinOp::Sub => x - y,
+            BinOp::Mul => x * y,
+        }.to_bits()).collect();
         let out = Column::f64(a.clone()).binary(&Column::f64(b.clone()), op).unwrap();
         assert_eq!(out.dtype(), DType::F64);
-        assert_eq!(out.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-        let want = binary_kernel(af.len(), |i| (af[i], bf[i]), op, &Validity::dense(), &mut res).unwrap();
-        drop(res);
+        assert_eq!(out.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
+        let want: Vec<u32> = af.iter().zip(&bf).map(|(&x, &y)| match op {
+            BinOp::Add => x + y,
+            BinOp::Sub => x - y,
+            BinOp::Mul => x * y,
+        }.to_bits()).collect();
         let out = Column::f32(af.clone()).binary(&Column::f32(bf.clone()), op).unwrap();
         assert_eq!(out.dtype(), DType::F32);
-        assert_eq!(match &out.data { ColumnValues::F32(v) => v.iter(), _ => unreachable!() }.map(|v| v.to_bits()).collect::<Vec<_>>(), want.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(match out.view() { ColumnView::F32(v, _) => v.iter(), _ => unreachable!() }.map(|v| v.to_bits()).collect::<Vec<_>>(), want);
     }
     for (a, b) in [(Column::f64(a), Column::f64(b)), (Column::f32(af), Column::f32(bf))] {
         let av = a.to_f64_vec().unwrap(); let bv = b.to_f64_vec().unwrap();

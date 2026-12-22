@@ -314,8 +314,7 @@ impl AggSpec {
     }
 
     /// Keep per-column assignments for data columns that survive a projection.
-    #[doc(hidden)]
-    pub fn retain_columns(&mut self, frame: &DataFrame) {
+    pub(crate) fn retain_columns(&mut self, frame: &DataFrame) {
         self.retain_overrides(|name| frame.has_column(name));
     }
 

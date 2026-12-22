@@ -31,11 +31,6 @@ pub(crate) fn _read_tzpath<'py>(
     Ok(zone.map(|zone| (PyBytes::new(py, &zone.bytes), zone.release)))
 }
 
-#[pyfunction]
-pub(crate) fn _canonicalize_tz(name: &str) -> PyResult<String> {
-    Tz::canonicalize(name).map_err(pyerr)
-}
-
 fn adapter(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     py.import("volas._timezone")
 }

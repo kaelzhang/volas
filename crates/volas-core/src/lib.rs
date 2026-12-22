@@ -33,7 +33,6 @@ pub mod index;
 pub mod missing;
 pub mod numeric;
 mod series;
-mod stats;
 mod strbuf;
 pub mod tz;
 #[doc(hidden)]

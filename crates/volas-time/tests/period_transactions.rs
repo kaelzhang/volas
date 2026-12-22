@@ -228,7 +228,7 @@ fn restore_then_resend_uses_the_prior_fold_and_releases_receipt_storage() {
     live.encode_state_funded(&mut record, &mut rec_res).unwrap();
 
     let mut restored_budget = ar7_tracked_budget();
-    let mut restored = FormingBar::restore(&display, &record, &mut restored_budget).unwrap();
+    let mut restored = FormingBar::restore_funded(&display, &record, &restored_budget).unwrap();
     let replacement = fine(&[2], &[-2], &Tz::Utc);
     for (holder, budget) in [(&mut live, &mut source), (&mut restored, &mut restored_budget)] {
         let FoldOutcome::Updated {

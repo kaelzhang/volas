@@ -243,8 +243,8 @@ impl Index {
     }
 
     /// Materialize this index's labels as a [`Column`] (for `reset_index`), funded on `budget`.
-    #[doc(hidden)]
-    pub fn to_column_funded(&self, budget: &MemoryBudget) -> Result<Column> {
+    #[cfg(test)]
+    pub(crate) fn to_column_funded(&self, budget: &MemoryBudget) -> Result<Column> {
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let mut res = budget.try_reserve(0, "integer index labels")?;
@@ -770,15 +770,13 @@ impl Index {
 
     /// Returns `true` if every chargeable backing owner of this index is already
     /// admitted onto `serving` without performing any heap allocations.
-    #[doc(hidden)]
     #[inline]
-    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+    pub(crate) fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
         self.is_admitted_on_with_bag(serving, &LeaseBag::empty())
     }
 
     /// Attach serving leases onto this index's backing buffers, name, and TZ rules (per-owner).
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
@@ -796,38 +794,6 @@ impl Index {
                 values.attach_leases(leases)
             }
             IndexKind::Str(values) => values.attach_leases(leases),
-        }
-    }
-
-    /// Replace serving leases on `ledger_id` for this index's backing buffers, name, and TZ rules.
-    #[doc(hidden)]
-    pub fn replace_leases_for_ledger(
-        &mut self,
-        ledger_id: usize,
-        replacement: LeaseBag,
-    ) -> Result<()> {
-        if let Some(name) = &mut self.name {
-            name.replace_leases_for_ledger(ledger_id, &replacement)?;
-        }
-        match &self.kind {
-            IndexKind::Datetime(_, Tz::Named(rules)) if rules.storage_bytes() > 0 => {
-                self.tz_leases.replace_for_ledger_owner(
-                    ledger_id,
-                    rules.owner_id(),
-                    &replacement,
-                )?;
-            }
-            _ => {
-                self.tz_leases
-                    .replace_for_ledger(ledger_id, LeaseBag::empty())?;
-            }
-        }
-        match &mut self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => Ok(()),
-            IndexKind::Int64(values) | IndexKind::Datetime(values, _) => {
-                values.replace_leases_for_ledger(ledger_id, replacement)
-            }
-            IndexKind::Str(values) => values.replace_leases_for_ledger(ledger_id, replacement),
         }
     }
 

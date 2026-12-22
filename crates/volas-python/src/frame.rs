@@ -562,12 +562,12 @@ impl PyDataFrame {
             drop(preflight);
         }
         let role = "Python cell writes";
-        let _directory = crate::frame_budget::reserve_in_budget(
-            budget,
-            writes.len(),
-            writes.len() as u128 * size_of::<volas_core::CellWrite>() as u128,
-            role,
-        )?;
+        let _directory = budget
+            .try_reserve(
+                writes.len() as u128 * size_of::<volas_core::CellWrite>() as u128,
+                role,
+            )
+            .map_err(pyerr)?;
         let mut typed = Vec::new();
         crate::errors::reserve_exact_vec(&mut typed, writes.len(), role)?;
         typed.extend(writes.into_iter().map(|(col, rows, values)| volas_core::CellWrite { col, rows, values }));
@@ -666,12 +666,9 @@ impl PyDataFrame {
         }
         let pos_bytes = total_true.saturating_mul(std::mem::size_of::<usize>() as u128);
         let frame = self.inner.frame();
-        let _pos_guard = crate::frame_budget::reserve_in_budget(
-            &budget,
-            frame.width(),
-            pos_bytes,
-            "cell-write positions",
-        )?;
+        let _pos_guard = budget
+            .try_reserve(pos_bytes, "cell-write positions")
+            .map_err(pyerr)?;
         let mut scalar_cache = crate::frame_index::CachedScalar::new();
         let mut writes = Vec::new();
         for (j, (col, cond_col)) in frame.columns().iter().zip(cond_df.columns()).enumerate() {

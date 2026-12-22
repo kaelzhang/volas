@@ -70,7 +70,7 @@ fn refresh_rolls_back_the_first_cache_when_the_second_cache_fails() {
         assert!(live.frame().column(name).unwrap().equals(&expected));
     }
     assert!(!live.refresh_cached(None, &mut budget).unwrap().changed);
-    assert!(old_view.data().equals(&live.frame().column("signal").unwrap().slice_in_ar7_budget(0, 3, &budget).unwrap()));
+    assert!(old_view.data().equals(&live.frame().column("signal").unwrap().slice_in_budget(0, 3, &budget).unwrap()));
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn bounded_compaction_and_equivalent_contiguous_selections_continue_the_same_his
     ] {
         let selected = live.select_rows(selection, &mut budget).unwrap();
         assert_eq!(selected.origin(), 22);
-        assert!(selected.frame().column(request).unwrap().equals(&reference.slice_in_ar7_budget(22, 24, &budget).unwrap()));
+        assert!(selected.frame().column(request).unwrap().equals(&reference.slice_in_budget(22, 24, &budget).unwrap()));
     }
     let disjoint = live.select_rows(RowSelection::Positions(&[0, 2]), &mut budget).unwrap();
     assert_eq!(disjoint.origin(), 0);

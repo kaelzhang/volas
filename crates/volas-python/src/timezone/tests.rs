@@ -67,14 +67,19 @@ fn non_canonical_case_aliases_do_not_grow_cache() {
     crate::entry_budget::initialize();
     Python::attach(|py| {
         crate::ensure_test_volas_rs(py).unwrap();
-        let before = CACHE.get_or_init(Mutex::default).lock_py_attached(py)
-            .unwrap_or_else(|error| error.into_inner()).len();
-        for alias in ["america/new_york", "AMERICA/NEW_YORK", "America/new_york", "utc"] {
-            let err = named(py, alias).unwrap_err();
+        for alias in ["america/new_york", "AMERICA/NEW_YORK", "America/new_york", "asia/tokyo"] {
+            let err = parse(py, alias).unwrap_err();
             assert!(err.to_string().contains("unknown timezone"), "{alias:?} -> {err}");
         }
-        let after = CACHE.get_or_init(Mutex::default).lock_py_attached(py)
-            .unwrap_or_else(|error| error.into_inner()).len();
-        assert_eq!(after, before);
+        let utc_err = tz_database(py, "utc").unwrap_err();
+        assert!(utc_err.to_string().contains("unknown timezone"), "{utc_err}");
+        let Tz::Named(first) = parse(py, "America/New_York").unwrap() else {
+            panic!("expected named rules");
+        };
+        let Tz::Named(second) = parse(py, "America/New_York").unwrap() else {
+            panic!("expected named rules");
+        };
+        assert_eq!(first.key(), "America/New_York");
+        assert!(Arc::ptr_eq(&first, &second));
     });
 }

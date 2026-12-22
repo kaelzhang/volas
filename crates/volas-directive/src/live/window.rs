@@ -116,21 +116,6 @@ impl WindowState {
         Ok(())
     }
 
-    /// Construct a restored retention with its `declared` columns.
-    #[allow(dead_code)]
-    pub fn restored(window: usize, lookback: usize, declared: Vec<String>) -> Result<Self> {
-        let mut state = Self::new(window, lookback)?;
-        if !declared.is_empty() {
-            let bytes = declared_bytes(&declared);
-            state.declared = Some(TrackedHandle::try_new_untracked(
-                declared,
-                bytes,
-                "window declarations",
-            )?);
-        }
-        Ok(state)
-    }
-
     /// Construct a restored retention while retaining the budget owner of `declared`.
     pub fn restored_admitted(
         window: usize,
@@ -692,18 +677,6 @@ impl LiveFrame {
         Ok(())
     }
 
-    /// Install a bounded [`WindowState`], verify every already-cached computed column fits
-    /// within its lookback margin.
-    #[allow(dead_code)]
-    pub(crate) fn install_window(
-        &mut self,
-        state: WindowState,
-        budget: &MemoryBudget,
-    ) -> Result<()> {
-        self.install_window_structured(state, budget)
-            .map_err(VolasError::from)
-    }
-
     /// Verify that `node` fits within this frame's bounded lookback margin (no-op when unbounded).
     pub fn check_kept(&self, node: &Ast, text: &str) -> Result<()> {
         match self.window.as_ref() {
@@ -912,9 +885,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = live
-            .install_window(WindowState::new(3, 5).unwrap(), &budget)
-            .unwrap_err();
+        let err = VolasError::from(
+            live.install_window_structured(WindowState::new(3, 5).unwrap(), &budget)
+                .unwrap_err(),
+        );
         assert!(matches!(
             err,
             VolasError::Value(ref m)
@@ -923,7 +897,7 @@ mod tests {
         ));
         assert!(live.window().is_none());
 
-        live.install_window(WindowState::new(3, 7).unwrap(), &budget)
+        live.install_window_structured(WindowState::new(3, 7).unwrap(), &budget)
             .unwrap();
         assert_eq!(live.window().unwrap().lookback(), 7);
     }
@@ -940,7 +914,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let live = LiveFrame::with_window(df, WindowState::new(2, 3).unwrap()).unwrap();
+        let mut live = LiveFrame::new(df).unwrap();
+        live.install_window_structured(WindowState::new(2, 3).unwrap(), &MemoryBudget::tracked())
+            .unwrap();
 
         let mut budget = MemoryBudget::tracked();
         let (col, protected) = live

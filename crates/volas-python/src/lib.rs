@@ -313,7 +313,6 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(timezone::tz_database, m)?)?;
     m.add_function(wrap_pyfunction!(timezone::_read_tzpath, m)?)?;
-    m.add_function(wrap_pyfunction!(timezone::_canonicalize_tz, m)?)?;
     m.add_function(wrap_pyfunction!(directive_stringify, m)?)?;
     m.add_function(wrap_pyfunction!(directive_lookback, m)?)?;
     m.add_function(wrap_pyfunction!(_directive_facts, m)?)?;

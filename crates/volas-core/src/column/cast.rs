@@ -88,8 +88,7 @@ enum EpochConversion {
 
 impl DType {
     /// Whether casting a column of this dtype to `to` is allowed at the dtype level.
-    #[doc(hidden)]
-    pub fn check_cast(self, to: DType) -> Result<()> {
+    pub(crate) fn check_cast(self, to: DType) -> Result<()> {
         match (self, to) {
             (from, to) if from == to => Ok(()),
             (DType::Datetime, DType::F64 | DType::F32) => Err(VolasError::DType(
@@ -114,8 +113,7 @@ impl DType {
     }
 
     /// Whether epoch casting reads a column of this dtype as int64 epoch numbers.
-    #[doc(hidden)]
-    pub fn check_epoch_cast(self) -> Result<()> {
+    pub(crate) fn check_epoch_cast(self) -> Result<()> {
         self.check_epoch(EpochConversion::Cast)
     }
 

@@ -3,7 +3,7 @@
 
 use crate::budget::{
     capacity_overflow, try_alloc_exact_vec, FundedStrBuilder, FundedValidityBuilder, KeepAlive,
-    LeaseBag, MemoryBudget as Ar7Budget, MemoryHold, MemoryReservation, OwnerDescriptor,
+    LeaseBag, MemoryBudget, MemoryHold, MemoryReservation, OwnerDescriptor,
 };
 use crate::buffer::{Buffer, Element};
 use crate::dtype::DType;
@@ -116,8 +116,7 @@ impl Column {
         self.validity.collect_owners(out)
     }
 
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
@@ -134,7 +133,7 @@ impl Column {
 
     #[doc(hidden)]
     #[inline]
-    pub fn is_admitted_on(&self, serving: &Ar7Budget) -> bool {
+    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
         let data_ok = match &self.data {
             ColumnValues::F64(b) => b.is_admitted_on(serving),
             ColumnValues::F32(b) => b.is_admitted_on(serving),
@@ -147,7 +146,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn admit_on(&mut self, serving: &Ar7Budget, role: &'static str) -> Result<()> {
+    pub fn admit_on(&mut self, serving: &MemoryBudget, role: &'static str) -> Result<()> {
         if self.is_admitted_on(serving) {
             return Ok(());
         }
@@ -157,8 +156,7 @@ impl Column {
         self.attach_leases(&bag)
     }
 
-    #[doc(hidden)]
-    pub fn replace_leases_for_ledger(
+    pub(crate) fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,
@@ -288,11 +286,11 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn slice_in_ar7_budget(
+    pub fn slice_in_budget(
         &self,
         start: usize,
         end: usize,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let mut res = budget.try_reserve(0, "column slice")?;
         self.slice_funded(start, end, 0, &mut res)
@@ -614,7 +612,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn prepend_missing_funded(&self, missing: usize, budget: &Ar7Budget) -> Result<Column> {
+    pub fn prepend_missing_funded(&self, missing: usize, budget: &MemoryBudget) -> Result<Column> {
         let total = missing
             .checked_add(self.len())
             .ok_or_else(|| capacity_overflow("padded column bytes"))?;

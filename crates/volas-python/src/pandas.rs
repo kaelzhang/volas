@@ -275,8 +275,9 @@ impl<'py> PandasColumnPlan<'py> {
                     DType::Bool => n,
                 })
             };
-            let decl_guard =
-                crate::frame_budget::reserve_shared(budget, len, declared_min, "column values")?;
+            let decl_guard = budget
+                .try_reserve(declared_min, "column values")
+                .map_err(pyerr)?;
             let values = pandas_array(obj)?.call_method0("__arrow_array__")?;
             drop(decl_guard);
             let actual_type = values.getattr("type")?;
@@ -623,35 +624,20 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         let host = MemoryBudget::tracked();
         match &self.read {
             PandasRead::Arrow { .. } | PandasRead::Datetime | PandasRead::ToNumpy => {
-                let _ = crate::frame_budget::reserve_in_budget(
-                    &host,
-                    budget.rows,
-                    budget.peak,
-                    "NumPy values",
-                )?;
+                let _ = host.try_reserve(budget.peak, "NumPy values").map_err(pyerr)?;
                 Ok(())
             }
             PandasRead::DirectMasked { .. }
             | PandasRead::DirectText { .. }
             | PandasRead::Categorical { .. }
             | PandasRead::SparseMissing { .. } => {
-                let _ = crate::frame_budget::reserve_in_budget(
-                    &host,
-                    budget.rows,
-                    budget.peak,
-                    "column values",
-                )?;
+                let _ = host.try_reserve(budget.peak, "column values").map_err(pyerr)?;
                 Ok(())
             }
             PandasRead::PublicList { declared, .. } | PandasRead::ObjectList { declared, .. } => {
                 let _admitted = admit_cells(*declared, LIST_SLOT, "column values", &host)?;
-                if let Some(n) = *declared {
-                    let _guard = crate::frame_budget::reserve_in_budget(
-                        &host,
-                        n,
-                        budget.peak,
-                        "column values",
-                    )?;
+                if declared.is_some() {
+                    let _guard = host.try_reserve(budget.peak, "column values").map_err(pyerr)?;
                 }
                 Ok(())
             }

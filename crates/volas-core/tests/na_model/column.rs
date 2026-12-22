@@ -44,7 +44,7 @@ fn slice_gather_and_cow_preserve_float_validity_across_word_boundary() {
     ).unwrap();
     let snapshot = source.clone();
     let budget = MemoryBudget::tracked_with_quantum(1);
-    let sliced = snapshot.slice_in_ar7_budget(63, 130, &budget).unwrap();
+    let sliced = snapshot.slice_in_budget(63, 130, &budget).unwrap();
     assert_eq!(sliced.null_count(), 2);
     source.scatter_funded(&[64, 65], &Column::f64_with(vec![99.0, f64::INFINITY], mask(&[true, false])).unwrap(), &budget).unwrap();
     assert_eq!(scalars(&source.take(&[63, 64, 65]).unwrap()),
@@ -94,7 +94,7 @@ fn nullable_float_facts_stay_known_during_append_and_follow_mask_writes() {
 
     live.set_last_na().unwrap();
     assert!(!live.has_nan() && live.valid_float_facts().has_infinity);
-    let finite = live.slice_in_ar7_budget(snapshot.len(), snapshot.len() + 1, &budget).unwrap();
+    let finite = live.slice_in_budget(snapshot.len(), snapshot.len() + 1, &budget).unwrap();
     assert_eq!(finite.input_fact_with_floor(), InputFact::Bounded);
 
     let masked = Column::f32_with(vec![f32::NAN, f32::INFINITY], mask(&[false, true])).unwrap();
@@ -522,7 +522,18 @@ fn column_capacity_counts_shared_storage_and_reserved_slots() {
     let mut slab = Vec::with_capacity(96);
     slab.extend([1.0, 2.0, 3.0]);
     let slab_bytes = slab.capacity() as u128 * size_of::<f64>() as u128;
-    let view = Buffer::from_shared_range(std::sync::Arc::new(slab), 1..2).unwrap();
+    let slab = std::sync::Arc::new(slab);
+    let ptr = std::ptr::NonNull::new(slab[1..2].as_ptr() as *mut f64).unwrap();
+    let keepalive = volas_core::budget::KeepAlive::try_new(
+        slab,
+        volas_core::MemoryHold::empty(),
+        volas_core::budget::LeaseBag::empty(),
+        "test slab",
+    )
+    .unwrap();
+    let res = MemoryBudget::tracked().try_reserve(slab_bytes, "test slab").unwrap();
+    // SAFETY: `keepalive` owns the `Arc<Vec<f64>>` backing element `1`.
+    let view = unsafe { Buffer::try_from_foreign_tracked(ptr, 1, keepalive, res, slab_bytes as u64).unwrap() };
     assert_eq!(Column::from_f64_buffer(view, Validity::dense()).unwrap().allocated_bytes(), slab_bytes);
     let strings = Column::str(vec!["a".into(), "abc".into()]);
     assert!(strings.allocated_bytes() >= 3 * size_of::<i64>() as u128 + 4);

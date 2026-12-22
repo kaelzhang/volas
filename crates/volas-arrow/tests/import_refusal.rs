@@ -358,7 +358,7 @@ fn standalone_quantized_refusal_formats_exact_ar7_wording() {
         },
         &budget,
     );
-    let err = import.push_standalone(input, &budget).unwrap_err();
+    let err = import.push_standalone(input).unwrap_err();
     let expected = format!(
         "the Arrow import requested {req} bytes (requiring {q} additional reserved bytes, only {available} available under max_bytes={limit})"
     );

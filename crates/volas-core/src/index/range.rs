@@ -43,20 +43,6 @@ impl RowStride {
     pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = usize> + Clone {
         (0..self.len).map(move |i| self.first.wrapping_add_signed(self.step.wrapping_mul(i as isize)))
     }
-
-    /// Materialize the positions funded on `res` only when the caller actually needs a gather.
-    #[doc(hidden)]
-    pub fn positions_funded(self, res: &mut crate::budget::MemoryReservation) -> Result<Vec<usize>> {
-        if usize::try_from(self.last()?).is_err() {
-            return Err(VolasError::Index("row stride is out of bounds".into()));
-        }
-        let mut positions =
-            crate::budget::try_alloc_exact_vec::<usize>(self.len, res, "strided row positions")?;
-        for pos in self.iter() {
-            positions.push(pos);
-        }
-        Ok(positions)
-    }
 }
 
 /// A selection of rows in traversal order.
@@ -303,11 +289,6 @@ mod tests {
             let mut res = b.try_reserve(0, "labels").unwrap();
             idx.to_i64_labels_funded(&mut res).unwrap()
         };
-        let positions = |stride: RowStride| {
-            let b = crate::MemoryBudget::tracked();
-            let mut res = b.try_reserve(0, "positions")?;
-            stride.positions_funded(&mut res)
-        };
         let extremes = Index::integer_range(None, i64::MIN, u64::MAX as i128, 2).unwrap();
         assert_eq!(i64_labels(&extremes), [i64::MIN, i64::MAX]);
         assert!(matches!(
@@ -334,11 +315,12 @@ mod tests {
                 .unwrap(),
             (0, 0)
         );
-        assert_eq!(positions(RowStride::new(8, 3, -3)).unwrap(), [8, 5, 2]);
-        assert!(positions(RowStride::new(8, 4, -3)).is_err());
+        let valid_stride = RowStride::new(8, 3, -3);
+        assert!(valid_stride.check(9).is_ok());
+        assert_eq!(valid_stride.iter().collect::<Vec<_>>(), [8, 5, 2]);
         assert!(RowStride::new(8, 4, -3).check(9).is_err());
-        assert!(positions(RowStride::new(1, 1, 0)).is_err());
-        assert!(positions(RowStride::new(0, MAX_ROWS, 1)).is_err());
+        assert!(RowStride::new(1, 1, 0).check(9).is_err());
+        assert!(RowStride::new(0, MAX_ROWS, 1).check(MAX_ROWS - 1).is_err());
     }
 
     #[test]

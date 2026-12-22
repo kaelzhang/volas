@@ -397,7 +397,7 @@ fn loc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame, budget: &mut MemoryBudge
     if let Some(positions) = crate::sequence::probe(crate::sequence::sequence_with_in(
         sel, "column positions", budget, |item| {
             let text = item.cast::<PyString>()?;
-            let _label = crate::frame_budget::reserve_shared(budget, 1, utf8.count(text)? as u128, "column label")?;
+            let _label = budget.try_reserve(utf8.count(text)? as u128, "column label").map_err(pyerr)?;
             let name = crate::sequence::code_point_copy(text, "column label")?;
             Ok(std::ops::ControlFlow::Continue(Some(pos_of(&name)?)))
         },

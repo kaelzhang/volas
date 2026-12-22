@@ -1,21 +1,30 @@
 use super::*;
+use std::sync::Arc;
+
+fn slab_of<T: Element + Send + Sync + 'static>(
+    values: Vec<T>,
+) -> impl Fn(std::ops::Range<usize>, bool, Option<InputFact>) -> Option<Buffer<T>> {
+    let budget = crate::MemoryBudget::tracked();
+    let res = budget.try_reserve(0, "test slab").unwrap();
+    Buffer::try_slab_with_reservation(values, res).unwrap()
+}
 
 #[test]
 fn copied_ranges_preserve_absence_facts_and_forget_presence() {
-    let owner = Arc::new(vec![1.0, f64::INFINITY, 3.0]);
-    let structural = Buffer::from_shared_known_range(Arc::clone(&owner), 0..3, true, None).unwrap();
+    let slab = slab_of(vec![1.0, f64::INFINITY, 3.0]);
+    let structural = slab(0..3, true, None).unwrap();
     assert_eq!(structural.known_has_nan(), Some(false));
     assert_eq!(structural.known_has_nonfinite(), None);
     assert!(structural.has_nonfinite());
-    let mut clean = Buffer::from_shared_known_range(Arc::clone(&owner), 2..3, true, Some(InputFact::Bounded)).unwrap();
+    let mut clean = slab(2..3, true, Some(InputFact::Bounded)).unwrap();
     assert_eq!(clean.known_has_nonfinite(), Some(false));
     clean.set(0, f64::NEG_INFINITY);
     assert_eq!(clean.known_has_nonfinite(), Some(true));
-    assert_eq!(owner[2], 3.0);
+    assert_eq!(structural[2], 3.0);
     let selected = structural.slice(2, 3).unwrap();
     assert_eq!(selected.known_has_nonfinite(), None);
     assert!(!selected.has_nonfinite());
-    assert!(Buffer::from_shared_known_range(owner, 0..4, false, None).is_none());
+    assert!(slab(0..4, false, None).is_none());
 }
 
 #[test]
@@ -27,11 +36,11 @@ fn immutable_and_foreign_ranges_keep_distinct_computation_facts() {
     foreign.set(1, 2.0);
     assert!(!foreign.has_nonfinite());
     assert_eq!(foreign.known_has_nonfinite(), Some(false));
-    let owner = Arc::new(vec![1.0, f64::NEG_INFINITY, 3.0]);
-    let clean = Buffer::from_shared_range(owner.clone(), 2..3).unwrap();
+    let slab = slab_of(vec![1.0, f64::NEG_INFINITY, 3.0]);
+    let clean = slab(2..3, false, None).unwrap();
     assert!(!clean.has_nonfinite());
     assert_eq!(clean.known_has_nonfinite(), Some(false));
-    let dirty = Buffer::from_shared_range(owner, 0..3).unwrap();
+    let dirty = slab(0..3, false, None).unwrap();
     assert!(dirty.has_nonfinite());
     assert_eq!(dirty.known_has_nonfinite(), Some(true));
     assert_eq!(dirty.slice(2, 3).unwrap().known_has_nonfinite(), None);
@@ -69,62 +78,75 @@ fn computation_facts_follow_every_write_and_leave_nan_validity_alone() {
 
 #[test]
 fn shared_ranges_keep_only_their_values_independent_of_owner_writes() {
-    let mut owner = Arc::new(vec![9.0, 1.0, 2.0, 8.0]);
-    let mut range = Buffer::from_shared_range(Arc::clone(&owner), 1..3).unwrap();
-    let old = Arc::downgrade(&owner);
-    Arc::make_mut(&mut owner)[1] = 7.0;
+    let slab = slab_of(vec![9.0, 1.0, 2.0, 8.0]);
+    let sibling = slab(1..3, false, None).unwrap();
+    let mut range = slab(1..3, false, None).unwrap();
+    drop(slab);
     assert_eq!(range.as_slice(), &[1.0, 2.0]);
     assert!(!range.has_nan());
     assert_eq!(range.known_has_nan(), Some(false));
     range.set(0, 3.0);
     assert!(!range.is_borrowed());
     assert_eq!(range.as_slice(), &[3.0, 2.0]);
-    assert_eq!(owner.as_slice(), &[9.0, 7.0, 2.0, 8.0]);
-    assert!(old.upgrade().is_none());
+    assert_eq!(sibling.as_slice(), &[1.0, 2.0]);
+    assert_eq!(sibling.known_has_nan(), None);
 }
 
 #[test]
 fn shared_ranges_validate_bounds_and_keep_exports_alive() {
-    let owner = Arc::new(vec![1.0, f64::NAN]);
-    assert!(Buffer::from_shared_range(Arc::clone(&owner), 2..2).unwrap().is_empty());
-    assert!(Buffer::from_shared_range(Arc::clone(&owner), 2..3).is_none());
+    let budget = crate::MemoryBudget::tracked_with_quantum(1);
+    let values = vec![1.0, f64::NAN];
+    let bytes = (values.capacity() * size_of::<f64>()) as u64;
+    let res = budget.try_reserve(u128::from(bytes), "test slab").unwrap();
+    let slab = Buffer::try_slab_with_reservation(values, res).unwrap();
+    assert!(slab(2..2, false, None).unwrap().is_empty());
+    assert!(slab(2..3, false, None).is_none());
     let reversed = std::ops::Range { start: 1, end: 0 };
-    assert!(Buffer::from_shared_range(Arc::clone(&owner), reversed).is_none());
-    let range = Buffer::from_shared_range(Arc::clone(&owner), 1..2).unwrap();
+    assert!(slab(reversed, false, None).is_none());
+    let range = slab(1..2, false, None).unwrap();
     assert!(range.has_nan());
     assert_eq!(range.known_has_nan(), Some(true));
-    let weak = Arc::downgrade(&owner);
-    let export = range.keepalive();
-    drop(owner);
+    let ptr = range.as_ptr();
+    let export = range.try_keepalive().unwrap();
+    drop(slab);
     drop(range);
-    assert!(weak.upgrade().unwrap()[1].is_nan());
+    assert_eq!(budget.report().reserved_bytes, bytes);
+    // SAFETY: `export` keeps the slab allocation alive and immutable.
+    assert!(unsafe { *ptr }.is_nan());
     drop(export);
-    assert!(weak.upgrade().is_none());
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
 fn shared_range_nan_facts_describe_only_the_selected_range() {
-    let owner = Arc::new(vec![f64::NAN, 1.0, 2.0]);
-    let missing = Buffer::from_shared_range(Arc::clone(&owner), 0..1).unwrap();
-    let clean = Buffer::from_shared_range(Arc::clone(&owner), 1..3).unwrap();
+    let slab = slab_of(vec![f64::NAN, 1.0, 2.0]);
+    let missing = slab(0..1, false, None).unwrap();
+    let clean = slab(1..3, false, None).unwrap();
     assert_eq!(missing.known_has_nan(), None);
     assert_eq!(clean.known_has_nan(), None);
     assert!(missing.has_nan());
     assert!(!clean.has_nan());
     assert_eq!(missing.clone().known_has_nan(), Some(true));
     assert_eq!(clean.clone().known_has_nan(), Some(false));
-    let known = Buffer::from_shared_known_range(owner, 1..2, true, None).unwrap();
+    let known = slab(1..2, true, None).unwrap();
     assert_eq!(known.known_has_nan(), Some(false));
 }
 
-/// A `Borrowed` buffer that points into `v`'s data, with `v` (as an `Arc`) as
-/// the guard keeping it alive — the shape an Arrow import produces.
+/// A `Borrowed` buffer that points into `v`'s data, with `v` (as an `Arc`) inside
+/// a [`KeepAlive`] keeping it alive — the shape an Arrow import produces.
 pub(super) fn borrowed(v: Vec<f64>) -> Buffer<f64> {
     let arc = Arc::new(v);
     let ptr = NonNull::new(arc.as_slice().as_ptr() as *mut f64).unwrap();
     let len = arc.len();
-    // SAFETY: `arc` owns the `len` f64 and is moved in as the guard.
-    unsafe { Buffer::from_foreign(ptr, len, arc) }
+    let keepalive = crate::budget::KeepAlive::try_new(
+        arc,
+        crate::budget::MemoryHold::empty(),
+        crate::budget::LeaseBag::empty(),
+        "test foreign",
+    )
+    .unwrap();
+    // SAFETY: `keepalive` owns the `arc` backing the `len` f64 values.
+    unsafe { Buffer::try_from_foreign_excluded(ptr, len, keepalive).unwrap() }
 }
 
 #[test]
@@ -213,10 +235,7 @@ fn the_nan_fact_is_computed_once_and_remembered() {
 /// and once copied in by a write, the owned copy may remember again.
 #[test]
 fn a_borrowed_buffer_never_remembers() {
-    let arc = Arc::new(vec![NAN, 2.0]);
-    let ptr = NonNull::new(arc.as_ptr() as *mut f64).unwrap();
-    // SAFETY: `arc` owns the 2 f64 and is the guard.
-    let b = unsafe { Buffer::from_foreign(ptr, 2, arc.clone()) };
+    let b = borrowed(vec![NAN, 2.0]);
     assert!(b.has_nan());
     assert_eq!(b.known_has_nan(), None);
     assert!(b.has_nan());

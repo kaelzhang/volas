@@ -330,7 +330,7 @@ pub(crate) fn slice_operand(
     if start > end || end > column.len() {
         return Err(VolasError::Index(format!("column slice {start}..{end} is outside {} rows", column.len())));
     }
-    column.slice_in_ar7_budget(start, end, budget)
+    column.slice_in_budget(start, end, budget)
 }
 
 // --- argument accessors -----------------------------------------------------

@@ -75,7 +75,7 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
     let mut same_budget = (!fresh_caller).then_some(budget);
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     let check_budget = MemoryBudget::tracked();
-    let expected_last = expected.slice_in_ar7_budget(height - 1, height, &check_budget).unwrap();
+    let expected_last = expected.slice_in_budget(height - 1, height, &check_budget).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
     for _ in 0..1000 {
         let mut fresh = MemoryBudget::tracked();
@@ -94,7 +94,7 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
             .frame()
             .column(d)
             .unwrap()
-            .slice_in_ar7_budget(height - 1, height, &check_budget)
+            .slice_in_budget(height - 1, height, &check_budget)
             .unwrap();
         assert!(value.equals(&expected_last), "{d}");
     }

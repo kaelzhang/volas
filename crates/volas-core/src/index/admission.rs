@@ -2,8 +2,8 @@
 //! plan; construction, contiguous derivation and append publish through this owner.
 use super::*;
 mod growth;
-pub use growth::{AppendMode, AppendPlan, AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
-pub(crate) use growth::PreparedIndex;
+pub(crate) use growth::{AppendMode, AppendPlan, PreparedIndex};
+pub use growth::{AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
 
 fn index_reservation_error(error: VolasError, rows: usize, role: &str) -> VolasError {
     match error {

@@ -142,7 +142,6 @@ impl Checkpoint {
 
     #[cold]
     fn promote(&mut self, narrow: [Csum; ORDER]) {
-        count_work(0, 1, 0);
         self.sums = Sums::Wide(narrow.map(coefficients::from_sum));
     }
 
@@ -236,11 +235,6 @@ impl Checkpoint {
     }
 
     fn write(&self, next: &mut [f64], order: usize) {
-        let active = match &self.sums {
-            Sums::Narrow(_) => HEADER + order * Csum::STATE,
-            Sums::Wide(_) => next.len(),
-        };
-        count_work(0, 0, active);
         let (header, words) = next.split_at_mut(HEADER);
         crate::state_words::write_integer(self.end, &mut header[1..3]);
         crate::state_words::write_integer(self.bad, &mut header[3..]);
@@ -458,7 +452,6 @@ impl LinearComposition {
     fn state_words(&self) -> usize { HEADER + self.order * WIDE_WORDS }
 
     fn read(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>) -> Option<[f64; 4]> {
-        count_work(self.sources, 0, 0);
         let mut values = [0.0; 4];
         for (slot, value) in values[..self.sources].iter_mut().enumerate() {
             *value = at(slot, row)?;
@@ -783,27 +776,4 @@ impl FiniteComposition {
     }
 
 
-}
-
-#[inline]
-fn count_work(reads: usize, rebuilds: usize, copies: usize) {
-    #[cfg(test)]
-    work_counter::record(reads, rebuilds, copies);
-    #[cfg(not(test))]
-    let _ = (reads, rebuilds, copies);
-}
-
-#[cfg(test)]
-pub(crate) mod work_counter {
-    thread_local! {
-        static WORK: std::cell::Cell<Option<[usize; 3]>> = const { std::cell::Cell::new(None) };
-    }
-
-    pub(super) fn record(reads: usize, rebuilds: usize, copies: usize) {
-        WORK.with(|work| {
-            if let Some([r, b, c]) = work.get() {
-                work.set(Some([r + reads, b + rebuilds, c + copies]));
-            }
-        });
-    }
 }

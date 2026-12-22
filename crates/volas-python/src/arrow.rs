@@ -6,8 +6,6 @@ use std::ffi::{c_void, CStr};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
-#[cfg(test)]
-use volas_arrow::import_frame_stream_in;
 use volas_arrow::{
     check_column_request, check_frame_request, column_to_c_data, column_to_c_data_in,
     column_to_c_schema, frame_to_c_stream_in_budget, import_frame_stream, take_c_stream,
@@ -176,7 +174,7 @@ fn column_import_with_cap(
             return Err(crate::errors::val_err("Arrow array length differs from its capsule"));
         }
         if standalone {
-            import.push_standalone(input, budget).map_err(pyerr)?;
+            import.push_standalone(input).map_err(pyerr)?;
         } else {
             import.push(input).map_err(pyerr)?;
         }
@@ -202,7 +200,7 @@ fn column_import_with_cap(
             pyerr(volas_core::budget::capacity_overflow("Arrow chunk row count"))
         })?;
         if standalone {
-            import.push_standalone(input, budget).map_err(pyerr)?;
+            import.push_standalone(input).map_err(pyerr)?;
         } else {
             import.push(input).map_err(pyerr)?;
         }
@@ -303,22 +301,6 @@ pub(crate) fn frame_from_arrow_obj(
         .map_err(pyerr)
 }
 
-/// A frame from any object exposing `__arrow_c_stream__` (a pyarrow
-/// `Table` / `RecordBatchReader`, a polars `DataFrame`, …) — the import half of the
-/// frame `from_arrow`.
-#[cfg(test)]
-pub(crate) fn frame_from_arrow_obj_in(
-    obj: &Bound<'_, PyAny>,
-    options: BudgetImportOptions,
-    budget: &mut MemoryBudget,
-) -> PyResult<volas_core::DataFrame> {
-    let stream = take_stream(obj)?;
-    // SAFETY: take_stream moved the valid stream out of its capsule under the GIL.
-    obj.py()
-        .detach(move || unsafe { import_frame_stream_in(stream, options, budget) })
-        .map_err(pyerr)
-}
-
 fn take_stream(obj: &Bound<'_, PyAny>) -> PyResult<FFI_ArrowArrayStream> {
     let method = obj
         .getattr_opt("__arrow_c_stream__")?
@@ -372,11 +354,6 @@ mod tests {
     use volas_arrow::{FFI_ArrowArray, FFI_ArrowArrayStream, FFI_ArrowSchema};
 
     use super::*;
-
-    fn testing_import_options() -> BudgetImportOptions {
-        let options = ImportOptions::default();
-        BudgetImportOptions { copy: options.copy, nan_to_na: options.nan_to_na }
-    }
 
     struct StreamSpy {
         inner: FFI_ArrowArrayStream,
@@ -442,7 +419,7 @@ mod tests {
             )
             .unwrap();
             let provider = module.getattr("OnceStream").unwrap().call1((cap,)).unwrap();
-            let frame = frame_from_arrow_obj_in(&provider, testing_import_options(), &mut MemoryBudget::tracked()).unwrap();
+            let frame = frame_from_arrow_obj(&provider, ImportOptions::default()).unwrap();
             assert_eq!(frame.names(), ["x"]);
             assert_eq!(frame.height(), 2);
             assert_eq!(frame.columns()[0].as_i64().unwrap(), &[10, 20]);
@@ -495,11 +472,11 @@ mod tests {
             )
             .unwrap();
             let shared = module.getattr("SharedStream").unwrap().call1((cap,)).unwrap();
-            let frame = frame_from_arrow_obj_in(&shared, testing_import_options(), &mut MemoryBudget::tracked()).unwrap();
+            let frame = frame_from_arrow_obj(&shared, ImportOptions::default()).unwrap();
             assert_eq!(frame.names(), ["a"]);
             assert_eq!(frame.height(), 2);
             assert_eq!(frame.columns()[0].as_i64().unwrap(), &[4, 5]);
-            let err = frame_from_arrow_obj_in(&shared, testing_import_options(), &mut MemoryBudget::tracked())
+            let err = frame_from_arrow_obj(&shared, ImportOptions::default())
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("already released"), "{err}");

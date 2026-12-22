@@ -669,15 +669,13 @@ impl MemoryReservation {
     /// (e.g., right after pre-reserving an aggregate multi-column floor or
     /// carving from an envelope). Subsequent `try_grow` calls consume the
     /// prepaid headroom lock-free, and `Drop` still refunds `held` on unwind.
-    #[doc(hidden)]
     #[inline]
-    pub fn clear_logical_for_prepaid(&mut self) {
+    pub(crate) fn clear_logical_for_prepaid(&mut self) {
         self.logical = 0;
     }
 
     /// Refund any unspent prepaid headroom above `Q(self.logical)` back to the ledger.
-    #[doc(hidden)]
-    pub fn trim_to_logical(&mut self) {
+    pub(crate) fn trim_to_logical(&mut self) {
         let Some(share) = &self.ledger else {
             return;
         };
@@ -746,9 +744,8 @@ impl MemoryHold {
         self.ledger.as_ref().map(StateShare::identity)
     }
 
-    #[doc(hidden)]
     #[inline]
-    pub fn shares_ledger(&self, budget: &MemoryBudget) -> bool {
+    pub(crate) fn shares_ledger(&self, budget: &MemoryBudget) -> bool {
         self.ledger_id() == Some(budget.ledger_id())
     }
 }

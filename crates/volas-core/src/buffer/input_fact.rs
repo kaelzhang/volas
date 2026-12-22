@@ -55,7 +55,6 @@ impl ValidFloatFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
     fn a_float64_band_fact_follows_the_visible_values_after_writes() {
@@ -71,8 +70,13 @@ mod tests {
         owned.set(3, f64::INFINITY);
         assert_eq!(owned.input_fact_with_floor(), InputFact::NonFinite);
 
-        let owner = Arc::new(vec![f64::from_bits(1), 100.0]);
-        let immutable = Buffer::from_shared_range(owner, 1..2).unwrap();
+        let budget = crate::MemoryBudget::tracked();
+        let slab = Buffer::try_slab_with_reservation(
+            vec![f64::from_bits(1), 100.0],
+            budget.try_reserve(0, "test slab").unwrap(),
+        )
+        .unwrap();
+        let immutable = slab(1..2, false, None).unwrap();
         assert_eq!(immutable.input_fact_with_floor(), InputFact::WithinBand);
         assert_eq!(immutable.known_input_fact(), Some(InputFact::WithinBand));
         let foreign = super::super::tests::borrowed(vec![100.0, -0.0]);

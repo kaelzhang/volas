@@ -67,8 +67,6 @@ pub(crate) const fn words_for(len: usize) -> usize {
 }
 
 impl Bitmap {
-    pub(crate) const SHARED_BYTES: usize = StateShare::<Self>::allocation_bytes() as usize;
-
     /// A mask of `len` bits from all of its packed words (the last one included).
     fn from_words(words: Vec<u64>, len: usize, nulls: usize) -> Bitmap {
         debug_assert_eq!(words.len(), words_for(len));
@@ -305,8 +303,7 @@ impl Validity {
 
     /// Wrap a bitmap, collapsing an all-present one back to dense so the dense
     /// fast path is always taken when there are no missing values.
-    #[doc(hidden)]
-    pub fn from_bitmap(bm: Bitmap) -> Validity {
+    pub(crate) fn from_bitmap(bm: Bitmap) -> Validity {
         if bm.null_count() == 0 { Self::dense() } else { Self(ValidityStorage::Packed(StateShare::new_infallible(bm))) }
     }
 
@@ -462,60 +459,18 @@ impl Validity {
             return Ok(bits.strong_count() != 1 || bits.growth_range(total, replacement)
                 .is_some_and(|(from, spare)| !bits.full.is_reserved_from(from, spare)));
         }
-        Ok(self.growth_bytes_for_edit(len, added, missing, replacement)? != 0)
+        if self.is_unmasked_storage() && !missing {
+            return Ok(false);
+        }
+        let _ = len.checked_add(added)
+            .ok_or_else(|| crate::budget::capacity_overflow("validity words"))?;
+        Ok(true)
     }
 
     pub(crate) fn mark_growth_prepared(&mut self) {
         if let Some(bits) = self.packed_mut().and_then(StateShare::get_mut) {
             bits.prepared = true;
         }
-    }
-
-    /// Bytes [`prepare_growth_ar7`](Self::prepare_growth_ar7) will require for its full-word
-    /// storage (`0` when no bitmap allocation or growth is needed).
-    pub(crate) fn growth_bytes_for_edit(
-        &self, len: usize, added: usize, missing: bool, replacement: Option<bool>,
-    ) -> Result<u128> {
-        if self.is_unmasked_storage() && !missing {
-            return Ok(0);
-        }
-        let total = len.checked_add(added)
-            .ok_or_else(|| crate::budget::capacity_overflow("validity words"))?;
-        if let Some(arc) = self.packed() {
-            let shared = arc.strong_count() > 1;
-            let owner_bytes = if shared { Bitmap::SHARED_BYTES as u128 } else { 0 };
-            let words_bytes = match arc.growth_range(total, replacement) {
-                None => 0,
-                Some((from, add)) => {
-                    if shared {
-                        arc.full.growth_bytes_after_clone(from, add)?
-                    } else {
-                        arc.full.growth_bytes(from, add)?
-                    }
-                }
-            };
-            return owner_bytes
-                .checked_add(words_bytes)
-                .ok_or_else(|| crate::budget::capacity_overflow("validity words"));
-        }
-        let target = crate::budget::growth_capacity(words_for(len), words_for(total));
-        Self::new_bitmap_bytes(target)
-    }
-
-    fn new_bitmap_bytes(words: usize) -> Result<u128> {
-        let payload = std::alloc::Layout::array::<u64>(words)
-            .map_err(|_| crate::budget::capacity_overflow("validity words"))?
-            .size() as u128;
-        let buf_bytes = if words == 0 {
-            0
-        } else {
-            payload
-                .checked_add(Buffer::<u64>::VEC_OWNER_BYTES as u128)
-                .ok_or_else(|| crate::budget::capacity_overflow("validity words"))?
-        };
-        buf_bytes
-            .checked_add(Bitmap::SHARED_BYTES as u128)
-            .ok_or_else(|| crate::budget::capacity_overflow("validity owner"))
     }
 
     /// Fallibly make bits from `from` on exclusively writable without publishing
@@ -561,13 +516,6 @@ impl Validity {
         let staged = self.stage_scatter(len, from, missing)?;
         self.install_staged(staged);
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_growth(&mut self, len: usize, added: usize, missing: bool) -> Result<()> {
-        let budget = crate::budget::MemoryBudget::tracked();
-        let mut res = budget.try_reserve(0, "validity words")?;
-        self.prepare_growth_ar7(len, added, missing, None, &mut res)
     }
 
     pub(crate) fn finish_growth(&mut self) {

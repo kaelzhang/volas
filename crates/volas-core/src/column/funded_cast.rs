@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::budget::{
     capacity_overflow, try_alloc_exact_vec, try_grow_exact_vec, FundedStrBuilder,
-    MemoryBudget as Ar7Budget, MemoryReservation,
+    MemoryBudget, MemoryReservation,
 };
 use crate::buffer::{Buffer, Element};
 use crate::datetime;
@@ -121,7 +121,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn decode_record_funded(bytes: &[u8], budget: &Ar7Budget) -> Result<Column> {
+    pub fn decode_record_funded(bytes: &[u8], budget: &MemoryBudget) -> Result<Column> {
         let mut reader = RecordReader::new(bytes);
         let tag = reader.byte()?;
         let rows = reader.len()?;
@@ -195,7 +195,7 @@ impl Column {
     // ── Casting ──────────────────────────────────────────────────────────────
 
     #[doc(hidden)]
-    pub fn astype_funded(&self, target: CastTarget<'_>, budget: &Ar7Budget) -> Result<Column> {
+    pub fn astype_funded(&self, target: CastTarget<'_>, budget: &MemoryBudget) -> Result<Column> {
         target.check(self.dtype())?;
         if self.dtype() == target.dtype() {
             let mut out = self.clone();
@@ -269,7 +269,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn convert_lossless_funded(&self, target: DType, budget: &Ar7Budget) -> Result<Column> {
+    pub fn convert_lossless_funded(&self, target: DType, budget: &MemoryBudget) -> Result<Column> {
         if !target.accepts_write_from(self.dtype()) {
             return Err(VolasError::DType(format!(
                 "cannot store {} values in a {target} column",

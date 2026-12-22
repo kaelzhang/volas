@@ -1,8 +1,8 @@
-//! Decoder-boundary invariant tests for `FormingBar::restore`.
+//! Decoder-boundary invariant tests for `FormingBar::restore_funded`.
 //!
 //! Each test encodes a valid `FormingBar` through `FormingBar::encode_state_funded`,
 //! mutates a single invariant in the decoded binary record, and verifies that
-//! `FormingBar::restore` returns the expected `TimeError` without leaking budget.
+//! `FormingBar::restore_funded` returns the expected `TimeError` without leaking budget.
 
 mod support;
 use support::ar7_tracked_budget;
@@ -45,9 +45,9 @@ fn assert_restore_refused_budget_neutral(
     _budget: &mut MemoryBudget,
     check: impl FnOnce(&TimeError),
 ) {
-    let mut restore_budget = ar7_tracked_budget();
-    let err = match FormingBar::restore(display, bytes, &mut restore_budget) {
-        Ok(_) => panic!("expected FormingBar::restore to refuse invalid record"),
+    let restore_budget = ar7_tracked_budget();
+    let err = match FormingBar::restore_funded(display, bytes, &restore_budget) {
+        Ok(_) => panic!("expected FormingBar::restore_funded to refuse invalid record"),
         Err(err) => err,
     };
     assert_eq!(
@@ -360,7 +360,7 @@ fn empty_time_frame_raw_seed_invariants_and_roundtrip() {
 
     // Positive round-trip preserves raw schema (float32, int32) for count display (int64, int64).
     let encoded = encode_forming(&forming, &mut budget);
-    let restored = FormingBar::restore(&display, &encoded, &mut budget).expect("restore empty seed");
+    let restored = FormingBar::restore_funded(&display, &encoded, &budget).expect("restore empty seed");
     let reencoded = encode_forming(&restored, &mut budget);
     assert_eq!(reencoded, encoded, "empty seed must round-trip bit-for-bit");
 

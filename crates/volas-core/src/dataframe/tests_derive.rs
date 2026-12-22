@@ -43,7 +43,16 @@ fn interior_float_copies_keep_column_nan_facts_and_independent_writes() {
 fn an_interior_float_copy_releases_its_source_and_memoizes_only_its_own_bytes() {
     let owner = Arc::new(vec![1.0, 2.0, 3.0, 4.0]);
     let weak = Arc::downgrade(&owner);
-    let buffer = crate::buffer::Buffer::from_shared_range(Arc::clone(&owner), 0..4).unwrap();
+    let ptr = std::ptr::NonNull::new(owner.as_ptr() as *mut f64).unwrap();
+    let keepalive = crate::budget::KeepAlive::try_new(
+        Arc::clone(&owner),
+        crate::budget::MemoryHold::empty(),
+        crate::budget::LeaseBag::empty(),
+        "test foreign",
+    )
+    .unwrap();
+    // SAFETY: `keepalive` owns `owner` and keeps its 4 f64 values alive and immutable.
+    let buffer = unsafe { crate::buffer::Buffer::try_from_foreign_excluded(ptr, 4, keepalive).unwrap() };
     let mut df = DataFrame::new(
         vec!["a".into(), "b".into()],
         vec![Column::from_f64_buffer(buffer, crate::Validity::dense()).unwrap(), Column::f64(vec![0.0; 4])],

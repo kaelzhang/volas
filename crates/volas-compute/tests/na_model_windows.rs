@@ -574,12 +574,11 @@ fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
 
     let mut values = Vec::with_capacity(128);
     values.extend([1.0, 2.0, 3.0]);
-    let owner = std::sync::Arc::new(values);
-    let full = volas_core::Buffer::from_shared_range(owner.clone(), 0..3).unwrap();
-    let view = volas_core::Buffer::from_shared_range(owner, 1..2).unwrap();
-    let column = Column::from_f64_buffer(full, Validity::dense()).unwrap();
-    let view = Column::from_f64_buffer(view, Validity::dense()).unwrap();
     let _ws_budget = MemoryBudget::tracked();
+    let slab_res = _ws_budget.try_reserve((values.capacity() * 8) as u128, "slab").unwrap();
+    let slab = volas_core::Buffer::try_slab_with_reservation(values, slab_res).unwrap();
+    let column = Column::from_f64_buffer(slab(0..3, false, None).unwrap(), Validity::dense()).unwrap();
+    let view = Column::from_f64_buffer(slab(1..2, false, None).unwrap(), Validity::dense()).unwrap();
     let mut ws = _ws_budget.try_reserve(0, "kernel pass test").unwrap();
     let mut points = KernelPoints::try_with_in(1, 3, &mut ws).unwrap();
     drop(ws);

@@ -13,6 +13,8 @@ import pytest
 import volas
 from volas import NA, DataFrame, DirectiveValueError, TimeFrame, Timestamp
 
+from .test_tz_database import run_isolated_case
+
 UTC = Timestamp('2024-01-01', tz='UTC')
 NAIVE = Timestamp('2024-01-01')
 HOUR = 3_600_000_000_000
@@ -271,22 +273,32 @@ def test_zone_names_are_read_trimmed_everywhere():
     assert dated().tz_localize(' Asia/Shanghai ').tz == 'Asia/Shanghai'
 
 
-def test_the_tzdata_package_resolves_zones_when_no_system_file_does(monkeypatch):
-    from volas import _timezone
-    monkeypatch.setattr(_timezone.zoneinfo, 'TZPATH', ())
-    data, source, version = _timezone._resolve('Asia/Tokyo')
-    assert data[:4] == b'TZif' and source == 'tzdata' and version
+def _case_tzdata_resolves_without_tzpath():
+    info = volas.tz_database('Asia/Tokyo')
+    assert info['source'] == 'tzdata' and info['version']
+    ts = Timestamp('2024-01-01 00:00', tz='Asia/Tokyo')
+    assert ts.tz == 'Asia/Tokyo' and ts.utcoffset() == datetime.timedelta(hours=9)
     for key in ('America', '__init__.py', 'Asia/__init__.py', 'America/Nowhere', 'Nowhere/Tokyo'):
         with pytest.raises(ValueError, match='unknown timezone'):
-            _timezone._resolve(key)
+            volas.tz_database(key)
+        with pytest.raises(ValueError, match='unknown timezone'):
+            Timestamp('2024-01-01', tz=key)
 
 
-def test_a_non_zone_file_on_the_search_path_is_no_zone(tmp_path, monkeypatch):
-    from volas import _timezone
-    (tmp_path / 'notes.txt').write_bytes(b'not a zone file')
-    monkeypatch.setattr(_timezone.zoneinfo, 'TZPATH', (str(tmp_path),))
+def test_the_tzdata_package_resolves_zones_when_no_system_file_does():
+    run_isolated_case('_case_tzdata_resolves_without_tzpath', tzpath=[], module=__name__)
+
+
+def _case_non_zone_file_on_tzpath():
     with pytest.raises(ValueError, match="unknown timezone 'notes.txt'"):
-        _timezone._resolve('notes.txt')
+        volas.tz_database('notes.txt')
+    with pytest.raises(ValueError, match="unknown timezone 'notes.txt'"):
+        Timestamp('2024-01-01', tz='notes.txt')
+
+
+def test_a_non_zone_file_on_the_search_path_is_no_zone(tmp_path):
+    (tmp_path / 'notes.txt').write_bytes(b'not a zone file')
+    run_isolated_case('_case_non_zone_file_on_tzpath', tzpath=[tmp_path], module=__name__)
 
 
 @pytest.mark.parametrize('key', ['America\\New_York', 'America/New_York\x00'])

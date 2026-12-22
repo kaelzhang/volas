@@ -54,13 +54,12 @@ pub(crate) struct CacheRebind {
     pub(crate) pending: Option<CheckpointRef>,
 }
 
-/// All cache mutations flow through these four typed transitions.
-#[allow(clippy::large_enum_variant, dead_code)]
+/// All cache mutations flow through these three typed transitions.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CacheChange {
     Install(CacheInstall),
     Advance(CacheAdvance),
     Rebind(CacheRebind),
-    Invalidate { first_stale_row: usize },
 }
 
 fn admit_column_leases(col: &Column, budget: &MemoryBudget, role: &'static str) -> volas_core::Result<LeaseBag> {
@@ -80,14 +79,6 @@ impl LiveFrame {
             CacheChange::Install(install) => self.stage_install(name, install, budget),
             CacheChange::Advance(advance) => self.stage_advance(name, advance, budget),
             CacheChange::Rebind(rebind) => self.stage_rebind(name, rebind, budget),
-            CacheChange::Invalidate { first_stale_row } => {
-                let Some(meta) = self.computed.get_mut(name) else {
-                    return Ok(false);
-                };
-                let prev = meta.valid_rows;
-                meta.invalidate_from(first_stale_row, self.origin);
-                Ok(meta.valid_rows != prev)
-            }
         }
     }
 

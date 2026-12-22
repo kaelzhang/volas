@@ -35,10 +35,10 @@ pub struct DataFrame {
     height: usize,
     // Declared AFTER `columns`, `names`, and `name_to_idx` so physical storage
     // frees strictly before AR7 holds and serving leases refund.
-    ar7_columns_owner_id: crate::budget::OwnerId,
-    ar7_columns_hold: crate::budget::MemoryHold,
-    ar7_schema_hold: Option<crate::budget::TrackedHandle<()>>,
-    ar7_leases: crate::budget::LeaseBag,
+    columns_owner_id: crate::budget::OwnerId,
+    columns_hold: crate::budget::MemoryHold,
+    schema_hold: Option<crate::budget::TrackedHandle<()>>,
+    leases: crate::budget::LeaseBag,
 }
 
 impl Clone for DataFrame {
@@ -71,38 +71,6 @@ impl DataFrame {
         self.columns
             .get_mut(col_pos)
             .is_some_and(|col| col.try_set_scalar_in_place(row, scalar))
-    }
-
-    /// Copy the frame into pre-reserved column storage without allocating when
-    /// `columns.capacity() >= self.width()`.
-    #[doc(hidden)]
-    pub fn clone_into_vec(&self, mut columns: Vec<Column>) -> Self {
-        columns.clear();
-        columns.extend_from_slice(&self.columns);
-        let mut ar7_leases = crate::budget::LeaseBag::empty();
-        if !self.ar7_leases.is_empty() {
-            let schema_owner = self
-                .ar7_schema_hold
-                .as_ref()
-                .map(crate::budget::TrackedHandle::owner_id)
-                .or_else(|| (self.schema_storage_bytes_ar7() > 0).then(|| self.names.owner_id()));
-            if let Some(id) = schema_owner {
-                if ar7_leases.attach_for_owner(id, &self.ar7_leases).is_err() {
-                    ar7_leases = self.ar7_leases.clone();
-                }
-            }
-        }
-        Self {
-            names: self.names.clone(),
-            columns,
-            name_to_idx: self.name_to_idx.clone(),
-            index: self.index.clone(),
-            height: self.height,
-            ar7_columns_owner_id: crate::budget::OwnerId::next(),
-            ar7_columns_hold: crate::budget::MemoryHold::empty(),
-            ar7_schema_hold: self.ar7_schema_hold.clone(),
-            ar7_leases,
-        }
     }
 }
 
@@ -209,12 +177,6 @@ impl DataFrame {
         &self.index
     }
 
-    /// Physical bytes of this frame's separate column descriptors.
-    #[doc(hidden)]
-    pub fn column_directory_bytes(&self) -> u128 {
-        (self.columns.capacity() as u128).saturating_mul(std::mem::size_of::<Column>() as u128)
-    }
-
     /// Columns in order.
     pub fn columns(&self) -> &[Column] {
         &self.columns
@@ -287,7 +249,7 @@ impl DataFrame {
         let budget = MemoryBudget::tracked();
         Ok(Series::from_frame_parts(
             Some(name),
-            col.slice_in_ar7_budget(start, end, &budget)?,
+            col.slice_in_budget(start, end, &budget)?,
             SharedIndex::try_new_funded(self.index.slice_funded(start, end, &budget)?)?,
         ))
     }
@@ -322,8 +284,6 @@ mod record;
 mod schema;
 #[doc(hidden)]
 pub use funded::PreparedRowAppendFunded;
-#[doc(hidden)]
-pub use funded_ops::StagedCellWritesFunded;
 #[doc(hidden)]
 pub mod reduce;
 

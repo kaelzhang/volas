@@ -225,8 +225,23 @@ mod tests {
         frame
             .install_computed("ema:5", node, Default::default(), &mut budget)
             .unwrap();
-        let empty = frame.slice_rows(usize::MAX, usize::MAX, &mut budget).unwrap();
+        let mut empty = frame.slice_rows(usize::MAX, usize::MAX, &mut budget).unwrap();
         assert_eq!(empty.height(), 0);
-        assert!(empty.computed_checkpoint("ema:5").is_none());
+        assert!(!empty.computed_warmed_at("ema:5", empty.origin()));
+
+        let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0])], None).unwrap();
+        empty.append_rows(&row, &mut budget).unwrap();
+        empty.refresh_cached(None, &mut budget).unwrap();
+
+        let mut fresh = LiveFrame::new(row).unwrap();
+        let fresh_node = crate::bind_live_frame(&fresh, &crate::parse("ema:5").unwrap()).unwrap();
+        fresh
+            .install_computed("ema:5", fresh_node, Default::default(), &mut budget)
+            .unwrap();
+        assert!(empty
+            .frame()
+            .column("ema:5")
+            .unwrap()
+            .equals(fresh.frame().column("ema:5").unwrap()));
     }
 }

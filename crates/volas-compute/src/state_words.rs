@@ -13,7 +13,6 @@ pub(crate) struct StateWordWriter<'a> {
     target: &'a mut Vec<f64>,
     start: usize,
     limit: usize,
-    overrun: bool,
 }
 
 impl<'a> StateWordWriter<'a> {
@@ -25,7 +24,7 @@ impl<'a> StateWordWriter<'a> {
         if width > target.capacity() - start {
             return Err(Self::over_limit());
         }
-        Ok(Self { target, start, limit: width, overrun: false })
+        Ok(Self { target, start, limit: width })
     }
 
     pub fn len(&self) -> usize { self.target.len() - self.start }
@@ -33,29 +32,6 @@ impl<'a> StateWordWriter<'a> {
     #[cold]
     fn over_limit() -> VolasError {
         VolasError::Value("checkpoint words exceed their admitted range".into())
-    }
-
-    #[cfg(test)]
-    fn check(&mut self, added: usize) -> Result<()> {
-        if added > self.limit - self.len() {
-            self.overrun = true;
-            return Err(Self::over_limit());
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn push(&mut self, word: f64) -> Result<()> {
-        self.check(1)?;
-        self.target.push(word);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn extend_from_slice(&mut self, words: &[f64]) -> Result<()> {
-        self.check(words.len())?;
-        self.target.extend_from_slice(words);
-        Ok(())
     }
 
     pub(crate) fn fixed_slice(&mut self) -> &mut [f64] {
@@ -68,9 +44,7 @@ impl<'a> StateWordWriter<'a> {
     ) -> Result<Option<usize>> {
         let start = words.len();
         let mut writer = StateWordWriter::new(words, width)?;
-        let result = write(&mut writer).and_then(|written| {
-            if written && writer.overrun { Err(StateWordWriter::over_limit()) } else { Ok(written) }
-        });
+        let result = write(&mut writer);
         if !matches!(result, Ok(true)) {
             words.truncate(start);
         }

@@ -144,46 +144,69 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
 
 #[test]
 fn check_export_owns_the_complete_dtype_matrix() {
-    use crate::export_target::{check_export, ExportFamily};
-    use volas_core::VolasError;
+    use crate::series::PySeries;
+    use volas_core::{Column, Series};
 
-    for family in [
-        ExportFamily::Float,
-        ExportFamily::Integer,
-        ExportFamily::Bool,
-        ExportFamily::Instant,
-        ExportFamily::Duration,
-    ] {
-        assert!(matches!(
-            check_export(DType::Utf8, family),
-            Err(VolasError::DType(_))
-        ));
-    }
-    for family in [ExportFamily::Instant, ExportFamily::Duration] {
-        assert!(matches!(
-            check_export(DType::F64, family),
-            Err(VolasError::DType(_))
-        ));
-        assert!(matches!(
-            check_export(DType::F32, family),
-            Err(VolasError::DType(_))
-        ));
-        assert!(matches!(
-            check_export(DType::Bool, family),
-            Err(VolasError::DType(_))
-        ));
-    }
-    assert!(matches!(
-        check_export(DType::Datetime, ExportFamily::Duration),
-        Err(VolasError::DType(_))
-    ));
-    assert!(matches!(
-        check_export(DType::Datetime, ExportFamily::Bool),
-        Err(VolasError::DType(_))
-    ));
-    assert!(check_export(DType::Datetime, ExportFamily::Instant).is_ok());
-    assert!(check_export(DType::I64, ExportFamily::Instant).is_ok());
-    assert!(check_export(DType::Bool, ExportFamily::Bool).is_ok());
+    crate::entry_budget::initialize();
+    Python::attach(|py| {
+        crate::ensure_test_volas_rs(py).unwrap();
+        let np = py.import("numpy").unwrap();
+        let dtype_error = py.import("volas.errors").unwrap().getattr("DTypeError").unwrap();
+        let series_of = |col: Column| PySeries {
+            inner: Series::from_column(None, col).unwrap(),
+        };
+        let export = |s: &PySeries, target: &str| {
+            let descr = np.call_method1("dtype", (target,)).unwrap();
+            s.to_numpy(py, Some(descr), None)
+        };
+
+        let utf8 = series_of(Column::str(vec!["a".into()]));
+        for target in ["float64", "int64", "bool", "datetime64[ns]", "timedelta64[ns]"] {
+            let err = export(&utf8, target).unwrap_err();
+            assert!(
+                err.value(py).is_instance(&dtype_error).unwrap(),
+                "Utf8 -> {target}: expected DTypeError, got {err}"
+            );
+        }
+
+        let f64_s = series_of(Column::f64(vec![1.0]));
+        let f32_s = series_of(Column::f32(vec![1.0]));
+        let bool_s = series_of(Column::bool(vec![true]));
+        for (label, s) in [("F64", &f64_s), ("F32", &f32_s), ("Bool", &bool_s)] {
+            for target in ["datetime64[ns]", "timedelta64[ns]"] {
+                let err = export(s, target).unwrap_err();
+                assert!(
+                    err.value(py).is_instance(&dtype_error).unwrap(),
+                    "{label} -> {target}: expected DTypeError, got {err}"
+                );
+            }
+        }
+
+        let dt_s = series_of(Column::datetime(vec![0]).unwrap());
+        for target in ["timedelta64[ns]", "bool"] {
+            let err = export(&dt_s, target).unwrap_err();
+            assert!(
+                err.value(py).is_instance(&dtype_error).unwrap(),
+                "Datetime -> {target}: expected DTypeError, got {err}"
+            );
+        }
+
+        let i64_s = series_of(Column::i64(vec![0]));
+        for (s, target) in [
+            (&dt_s, "datetime64[ns]"),
+            (&i64_s, "datetime64[ns]"),
+            (&bool_s, "bool"),
+            (&f64_s, "float64"),
+            (&f32_s, "float64"),
+            (&i64_s, "int64"),
+        ] {
+            let arr = export(s, target).unwrap();
+            assert_eq!(
+                arr.getattr("dtype").unwrap().str().unwrap().to_str().unwrap(),
+                target
+            );
+        }
+    });
 }
 
 #[test]

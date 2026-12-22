@@ -247,7 +247,7 @@ impl PySeries {
     /// `interpolate(method='linear')`); leading/trailing gaps stay missing.
     pub(crate) fn interpolate(&self, py: Python<'_>) -> PyResult<PySeries> {
         let data = py
-            .detach(|| self.inner.data().interpolate_funded_ar7(None, &MemoryBudget::tracked()))
+            .detach(|| self.inner.data().interpolate_funded(None, &MemoryBudget::tracked()))
             .map_err(pyerr)?;
         col_to_series(&self.inner, data)
     }

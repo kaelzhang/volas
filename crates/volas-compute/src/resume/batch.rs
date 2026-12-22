@@ -313,7 +313,7 @@ impl IndicatorCodec {
             let hl = [(0, period - 1)];
             let cl = [(0, period)];
             let omit = self.options.nan_policy == NanPolicy::Omit;
-            crate::column_kernel::batch::evaluate_projected_admitted_in(
+            crate::column_kernel::batch::evaluate_projected_in(
                 [high, low, close], period, Some([hl.as_slice(), hl.as_slice(), cl.as_slice()]),
                 origin, self.options, res, !omit,
                 |value| (!omit || !value.is_nan()).then_some(value),

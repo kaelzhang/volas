@@ -2,7 +2,6 @@
 //! fallible export keepalives, and cross-ledger serving leases for [`Buffer<T>`].
 
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
 
 use crate::budget::{
     capacity_overflow, try_alloc_exact_vec, KeepAlive, LeaseBag, MemoryBudget, MemoryHold,
@@ -15,11 +14,6 @@ use super::{
     Allocation, Buffer, Element, ForeignAllocation, Owner, SharedAllocation, SlabAllocation,
     IMMUTABLE_UNKNOWN, NO_NAN, UNKNOWN,
 };
-
-fn empty_arc_guard() -> Arc<dyn std::any::Any + Send + Sync> {
-    static EMPTY: OnceLock<Arc<dyn std::any::Any + Send + Sync>> = OnceLock::new();
-    EMPTY.get_or_init(|| Arc::new(())).clone()
-}
 
 impl<T: Element> Buffer<T> {
     /// Atomically publish a newly allocated `Vec<T>` together with its backing
@@ -49,7 +43,7 @@ impl<T: Element> Buffer<T> {
         };
         let len = values.len();
         let mut alloc = Allocation::new(values);
-        alloc.ar7_hold = res.into_hold_infallible();
+        alloc.hold = res.into_hold_infallible();
         let ptr = alloc.ptr();
         let shared = SharedAllocation::from_ref_handle(slot.init(alloc));
         Ok(Self::with(ptr, len, Owner::Shared(shared), UNKNOWN))
@@ -86,8 +80,7 @@ impl<T: Element> Buffer<T> {
 
     /// Copy `self[start..start + len]` into a fresh owned `Buffer<T>` with
     /// `spare` trailing capacity funded from `res`.
-    #[doc(hidden)]
-    pub fn try_copy_range_funded(
+    pub(crate) fn try_copy_range_funded(
         &self,
         start: usize,
         len: usize,
@@ -117,9 +110,9 @@ impl<T: Element> Buffer<T> {
     /// [`OwnerChargeClass::ExcludedProducer`] (M10: 0 chargeable bytes).
     ///
     /// # Safety
-    /// Same pointer, alignment, initialization, and immutability requirements
-    /// as [`Buffer::from_foreign`]. `keepalive` must keep `[ptr, ptr + len)`
-    /// alive and immutable until dropped.
+    /// `ptr` must point to `len` initialized, contiguous, aligned `T` elements
+    /// forming a valid Rust slice (`len * size_of::<T>() <= isize::MAX`).
+    /// `keepalive` must keep `[ptr, ptr + len)` alive and immutable until dropped.
     #[doc(hidden)]
     pub unsafe fn try_from_foreign_excluded(
         ptr: NonNull<T>,
@@ -135,9 +128,8 @@ impl<T: Element> Buffer<T> {
         };
         let bytes = (len as u128).saturating_mul(std::mem::size_of::<T>() as u128);
         let foreign = StateShare::from_ref_handle(slot.init(ForeignAllocation {
-            guard: empty_arc_guard(),
-            ar7_keepalive: keepalive,
-            ar7_class: OwnerChargeClass::ExcludedProducer,
+            keepalive,
+            charge_class: OwnerChargeClass::ExcludedProducer,
             bytes,
         }));
         Ok(Self::with(ptr, len, Owner::Foreign(foreign), UNKNOWN))
@@ -151,7 +143,7 @@ impl<T: Element> Buffer<T> {
     ///
     /// # Safety
     /// Same pointer, alignment, initialization, and immutability requirements
-    /// as [`Buffer::from_foreign`].
+    /// as [`Buffer::try_from_foreign_excluded`].
     #[doc(hidden)]
     pub unsafe fn try_from_foreign_tracked(
         ptr: NonNull<T>,
@@ -170,9 +162,8 @@ impl<T: Element> Buffer<T> {
         };
         let hold = res.into_hold_infallible();
         let foreign = StateShare::from_ref_handle(slot.init(ForeignAllocation {
-            guard: empty_arc_guard(),
-            ar7_keepalive: keepalive,
-            ar7_class: OwnerChargeClass::Tracked {
+            keepalive,
+            charge_class: OwnerChargeClass::Tracked {
                 hold,
                 chargeable_bytes,
             },
@@ -196,7 +187,7 @@ impl<T: Element> Buffer<T> {
             Owner::Shared(shared) => match shared.try_into_sole_allocation() {
                 Ok(Some(mut alloc)) => {
                     let values = alloc.take_vec(len);
-                    let hold = std::mem::replace(&mut alloc.ar7_hold, MemoryHold::empty());
+                    let hold = std::mem::replace(&mut alloc.hold, MemoryHold::empty());
                     drop(leases);
                     if !hold.is_empty() && res.budget().is_some_and(|b| hold.shares_ledger(&b)) {
                         Ok((values, hold))
@@ -267,17 +258,17 @@ impl<T: Element> Buffer<T> {
     pub fn is_excluded_producer(&self) -> bool {
         matches!(
             &self.owner,
-            Owner::Foreign(owner) if matches!(owner.ar7_class, OwnerChargeClass::ExcludedProducer)
+            Owner::Foreign(owner) if matches!(owner.charge_class, OwnerChargeClass::ExcludedProducer)
         )
     }
 
-    /// Chargeable backing capacity in bytes for AR7 cross-ledger serving admission.
+    /// Chargeable backing capacity in bytes for cross-ledger serving admission.
     #[doc(hidden)]
     #[inline]
     pub fn chargeable_bytes(&self) -> u64 {
         match &self.owner {
             Owner::Shared(_) => self.allocated_bytes().min(u64::MAX as u128) as u64,
-            Owner::Foreign(owner) => match &owner.ar7_class {
+            Owner::Foreign(owner) => match &owner.charge_class {
                 OwnerChargeClass::Tracked { chargeable_bytes, .. }
                 | OwnerChargeClass::UntrackedChargeable { chargeable_bytes } => *chargeable_bytes,
                 OwnerChargeClass::ExcludedProducer => 0,
@@ -288,9 +279,8 @@ impl<T: Element> Buffer<T> {
         }
     }
 
-    /// AR7 backing-owner descriptor for cross-ledger serving admission.
-    #[doc(hidden)]
-    pub fn owner_descriptor(&self) -> Option<OwnerDescriptor> {
+    /// Backing-owner descriptor for cross-ledger serving admission.
+    pub(crate) fn owner_descriptor(&self) -> Option<OwnerDescriptor> {
         match &self.owner {
             Owner::Shared(shared) => {
                 let arc = shared.arc()?;
@@ -298,7 +288,7 @@ impl<T: Element> Buffer<T> {
                 if bytes == 0 {
                     return None;
                 }
-                let ledger_id = arc.ar7_hold.ledger_id();
+                let ledger_id = arc.hold.ledger_id();
                 Some(OwnerDescriptor {
                     owner_id: arc.owner_id(),
                     ledger_id,
@@ -306,7 +296,7 @@ impl<T: Element> Buffer<T> {
                     excluded: false,
                 })
             }
-            Owner::Foreign(owner) => Some(owner.ar7_class.descriptor(owner.owner_id())),
+            Owner::Foreign(owner) => Some(owner.charge_class.descriptor(owner.owner_id())),
             Owner::Slab(slab) => {
                 let bytes = self.chargeable_bytes();
                 if bytes == 0 {
@@ -314,7 +304,7 @@ impl<T: Element> Buffer<T> {
                 }
                 Some(OwnerDescriptor {
                     owner_id: slab.owner_id(),
-                    ledger_id: slab.ar7_hold.ledger_id(),
+                    ledger_id: slab.hold.ledger_id(),
                     chargeable_bytes: bytes,
                     excluded: false,
                 })
@@ -330,8 +320,7 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Attach live cross-ledger serving leases belonging to this buffer's backing owner.
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
@@ -346,9 +335,8 @@ impl<T: Element> Buffer<T> {
 
     /// Returns `true` if this buffer's backing owner is already admitted onto `serving`
     /// without performing any heap allocations.
-    #[doc(hidden)]
     #[inline]
-    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+    pub(crate) fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
         let Some(desc) = self.owner_descriptor() else {
             return true;
         };
@@ -374,8 +362,7 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Replace any serving leases on `ledger_id` for this buffer's backing owner.
-    #[doc(hidden)]
-    pub fn replace_leases_for_ledger(
+    pub(crate) fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,
@@ -438,7 +425,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         let hold = res.into_hold_infallible();
         let slab = StateShare::from_ref_handle(slot.init(SlabAllocation {
             values,
-            ar7_hold: hold,
+            hold,
         }));
         Ok(
             move |range: std::ops::Range<usize>, nan_free: bool, input: Option<InputFact>| {

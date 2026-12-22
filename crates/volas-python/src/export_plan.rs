@@ -85,16 +85,14 @@ enum Step {
 /// The buffers an export builds, in order, and the most it holds at once.
 pub(crate) struct ExportPlan {
     steps: Vec<Step>,
-    /// The cells the export's admission names.
-    cells: usize,
 }
 
 /// A listed buffer, affine (move-only) so it can be released at most once.
 pub(crate) struct Listed(usize);
 
 impl ExportPlan {
-    pub(crate) fn new(cells: usize) -> Self {
-        Self { steps: Vec::new(), cells }
+    pub(crate) fn new(_cells: usize) -> Self {
+        Self { steps: Vec::new() }
     }
 
     /// List `buffer`, whose cells fix its size, held until released.
@@ -156,7 +154,7 @@ impl ExportPlan {
         role: &'static str,
         budget: &volas_core::budget::MemoryBudget,
     ) -> PyResult<Build> {
-        let credit = crate::frame_budget::reserve_shared(budget, self.cells, self.peak(), role)?;
+        let credit = budget.try_reserve(self.peak(), role).map_err(crate::pyerr)?;
         let count = self.steps.iter().filter(|step| matches!(step, Step::Build(..))).count();
         let mut listed = Vec::new();
         crate::errors::reserve_exact_vec(&mut listed, count, "export plan entries")?;

@@ -56,13 +56,13 @@ fn every_dtype_replaces_its_last_cell() {
     let budget = crate::MemoryBudget::tracked();
     for (name, col) in df.names().iter().zip(df.columns()) {
         let want = &src.columns()[src.column_pos(name).unwrap()];
-        assert!(col.slice_in_ar7_budget(2, 3, &budget).unwrap().equals(want), "{name}");
+        assert!(col.slice_in_budget(2, 3, &budget).unwrap().equals(want), "{name}");
     }
     // the rows before are untouched
     assert!(df
         .column("str")
         .unwrap()
-        .slice_in_ar7_budget(0, 2, &budget)
+        .slice_in_budget(0, 2, &budget)
         .unwrap()
         .equals(&Column::str(vec!["s0".into(), "s1".into()])));
 }

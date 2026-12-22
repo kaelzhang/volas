@@ -2,9 +2,8 @@
 
 use super::*;
 
-#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub enum AppendMode {
+pub(crate) enum AppendMode {
     Extend,
     Rows { from: usize, shown: usize },
     NewRows,
@@ -138,8 +137,7 @@ impl<'rows> IndexInput<'_, 'rows> {
 /// Proof that the appended portion is disjoint from all retained labels. Only
 /// this module constructs one. Frame admission holds it until its single commit;
 /// it never re-routes or rechecks individual labels after writing values.
-#[doc(hidden)]
-pub struct AppendPlan<'a> {
+pub(crate) struct AppendPlan<'a> {
     source: &'a Index,
     target_len: usize,
     mode: AppendMode,
@@ -174,8 +172,7 @@ impl Index {
         self.order = LabelOrder::ascending(step.len);
     }
 
-    #[doc(hidden)]
-    pub fn plan_append<'a>(&self, other: &'a Index, mode: AppendMode) -> Result<AppendPlan<'a>> {
+    pub(crate) fn plan_append<'a>(&self, other: &'a Index, mode: AppendMode) -> Result<AppendPlan<'a>> {
         self.admit_input(other)?.plan(mode)
     }
 
@@ -471,7 +468,7 @@ impl Index {
             (IndexKind::Str(values), Labels::Str(rows)) => {
                 if added != 0 {
                     values
-                        .prepare_growth_ar7(added, rows.byte_len(), false, res)
+                        .prepare_growth(added, rows.byte_len(), false, res)
                         .map_err(|err| index_reservation_error(err, added, "string index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)

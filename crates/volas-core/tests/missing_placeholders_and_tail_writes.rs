@@ -38,7 +38,7 @@ fn every_dtype_takes_missing_placeholders_and_a_tail_write() {
         col.write_rows_funded(&[2, 3], &tail, &budget).unwrap();
         let want_last = tail.is_valid(1);
         assert_eq!(present(&col), [true, true, true, want_last], "{}", col.dtype());
-        let tail_fit = tail.slice_in_ar7_budget(0, 1, &budget).unwrap();
+        let tail_fit = tail.slice_in_budget(0, 1, &budget).unwrap();
         col.write_rows_funded(&[3], &tail_fit, &budget).unwrap(); // a tail running past the end writes what fits
         assert_eq!(col.len(), 4);
         assert!(

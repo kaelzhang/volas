@@ -413,9 +413,9 @@ impl IndicatorKernel {
                     let prior_output = if inputs.iter().all(|input| input.len() == rows.end) {
                         codec.column(inputs, volas_core::PhysicalRow(0), budget)?
                     } else {
-                        let high = inputs[0].slice_in_ar7_budget(0, rows.end, budget)?;
-                        let low = inputs[1].slice_in_ar7_budget(0, rows.end, budget)?;
-                        let close = inputs[2].slice_in_ar7_budget(0, rows.end, budget)?;
+                        let high = inputs[0].slice_in_budget(0, rows.end, budget)?;
+                        let low = inputs[1].slice_in_budget(0, rows.end, budget)?;
+                        let close = inputs[2].slice_in_budget(0, rows.end, budget)?;
                         codec.column(&[&high, &low, &close], volas_core::PhysicalRow(0), budget)?
                     };
                     first = crate::missing::observation_end(

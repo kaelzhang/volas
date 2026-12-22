@@ -598,7 +598,7 @@ fn map_columns_planned_invokes_plan_once_per_column_and_streaming_avoids_extrapo
     // 1. map_columns_funded enforces the caller cap across all columns and reclaims on refusal.
     let probe = MemoryBudget::tracked_with_quantum(1);
     let mapped_probe = frame
-        .map_columns_funded(&probe, |_, col, b| col.slice_in_ar7_budget(0, col.len(), b))
+        .map_columns_funded(&probe, |_, col, b| col.slice_in_budget(0, col.len(), b))
         .unwrap()
         .unwrap();
     assert_eq!(mapped_probe.width(), 3);
@@ -608,14 +608,14 @@ fn map_columns_planned_invokes_plan_once_per_column_and_streaming_avoids_extrapo
 
     let short = MemoryBudget::with_cap_and_quantum(exact_peak - 1, 1);
     let refused = frame.map_columns_funded(&short, |_, col, b| {
-        col.slice_in_ar7_budget(0, col.len(), b)
+        col.slice_in_budget(0, col.len(), b)
     });
     assert!(matches!(refused, Err(VolasError::Memory(_)) | Ok(Err(VolasError::Memory(_)))));
     assert_eq!(short.report().reserved_bytes, 0);
 
     let exact = MemoryBudget::with_cap_and_quantum(exact_peak, 1);
     let mapped = frame
-        .map_columns_funded(&exact, |_, col, b| col.slice_in_ar7_budget(0, col.len(), b))
+        .map_columns_funded(&exact, |_, col, b| col.slice_in_budget(0, col.len(), b))
         .unwrap()
         .unwrap();
     assert_eq!(mapped.width(), 3);
@@ -651,7 +651,7 @@ fn operations_that_materialize_columns_refuse_a_zero_budget() {
     let budget = MemoryBudget::with_cap_and_quantum(0, 1);
     let membership = volas_core::MembershipInput::Column(&values);
     for result in [
-        values.interpolate_funded_ar7(None, &budget),
+        values.interpolate_funded(None, &budget),
         values.isin_many_funded(membership, &budget),
         values.compare_funded(Operand::Column(&values), CmpOp::Eq, &budget),
         flags.logical_funded(Operand::Column(&flags), BoolOp::And, &budget),

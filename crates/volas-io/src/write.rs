@@ -14,7 +14,7 @@ use volas_core::datetime::{self, FractionalSeconds, StrftimeFunded};
 use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Result, VolasError};
 
 use crate::error::IoError;
-use crate::float_format::{fmt_into_funded, CtxFmt, FloatFormat, FundedCtx};
+use crate::float_format::{fmt_into_funded, FloatFormat, FundedFmt};
 use crate::read::check_delimiter;
 use crate::records::try_push_str_bounded;
 
@@ -636,23 +636,13 @@ fn cell_to_csv<'a>(
     match col.view() {
         ColumnView::F64(v, _) if v[i].is_nan() => return Ok(Cow::Borrowed("NaN")),
         ColumnView::F64(v, _) => match ff {
-            Some(ff) => {
-                let mut ctx = FundedCtx {
-                    res,
-                    role: "CSV field formatting",
-                };
-                ff.write_formatted(v[i], field, rounded, &mut ctx)?;
-            }
+            Some(ff) => ff.write_formatted(v[i], field, rounded, res, "CSV field formatting")?,
             None => fmt_into_funded(field, res, "CSV field formatting", format_args!("{:?}", v[i]))?,
         },
         ColumnView::F32(v, _) if v[i].is_nan() => return Ok(Cow::Borrowed("NaN")),
         ColumnView::F32(v, _) => match ff {
             Some(ff) => {
-                let mut ctx = FundedCtx {
-                    res,
-                    role: "CSV field formatting",
-                };
-                ff.write_formatted(v[i] as f64, field, rounded, &mut ctx)?;
+                ff.write_formatted(v[i] as f64, field, rounded, res, "CSV field formatting")?
             }
             None => fmt_into_funded(field, res, "CSV field formatting", format_args!("{:?}", v[i]))?,
         },
@@ -666,13 +656,10 @@ fn cell_to_csv<'a>(
         ColumnView::Str(v, _) => return Ok(Cow::Borrowed(v.get(i))),
         ColumnView::Datetime(v, _) => {
             {
-                let mut ctx = FundedCtx {
+                let mut writer = FundedFmt {
+                    out: field,
                     res,
                     role: "CSV field formatting",
-                };
-                let mut writer = CtxFmt {
-                    out: field,
-                    ctx: &mut ctx,
                     err: None,
                 };
                 if datetime::write_ns(&mut writer, v[i]).is_err() {

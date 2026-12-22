@@ -446,13 +446,13 @@ fn unicode_extrema_admit_owned_text_and_typed_missing_values() {
     let tight = MemoryBudget::with_cap_and_quantum(cap - 1, 1);
     let row = source.reduce_extreme_funded(false, options, &tight).unwrap().unwrap();
     assert_eq!(row, 0);
-    let (refused, _, allocated) = measure(|| source.slice_in_ar7_budget(row, row + 1, &tight));
+    let (refused, _, allocated) = measure(|| source.slice_in_budget(row, row + 1, &tight));
     assert!(matches!(refused, Err(VolasError::Memory(_))));
     assert!(allocated < 1024);
     assert_eq!(tight.report().reserved_bytes, 0);
 
     let exact = MemoryBudget::with_cap_and_quantum(cap, 1);
-    let (selected, live) = measure_peak(|| source.slice_in_ar7_budget(row, row + 1, &exact).unwrap());
+    let (selected, live) = measure_peak(|| source.slice_in_budget(row, row + 1, &exact).unwrap());
     assert!(live <= cap as usize + 1024);
     assert_eq!(exact.report().reserved_bytes, cap);
     assert_eq!(selected.str_at(0), Some(text.as_str()));

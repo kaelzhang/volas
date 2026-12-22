@@ -94,15 +94,10 @@ fn rejected_extension_leaves_each_kind_unchanged() {
 
 #[test]
 fn frame_admission_checks_the_stored_order_fact() {
-    // Only the owning crate can forge this representation. Admission still
-    // refuses a corrupt construction fact without scanning all labels again.
-    let index = Index {
-        name: None,
-        kind: IndexKind::Datetime(vec![2, 1].into(), Tz::Utc),
-        order: LabelOrder::NONE,
-        tz_leases: crate::budget::LeaseBag::empty(),
-    };
-    assert!(DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2])], Some(index)).is_err());
+    let unordered = Index::new(None, IndexKind::Datetime(vec![2, 1].into(), Tz::Utc));
+    assert!(matches!(unordered, Err(VolasError::Value(ref m)) if m.contains("monotonic")));
+    let duplicate = Index::new(None, IndexKind::Datetime(vec![1, 1].into(), Tz::Utc));
+    assert!(matches!(duplicate, Err(VolasError::Value(ref m)) if m.contains("duplicate")));
 }
 
 #[test]

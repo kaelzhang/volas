@@ -246,7 +246,7 @@ fn nullable_columns_preserve_invalid_cells_through_slices_and_copy_on_write() {
     let validity = Validity::from_valid_iter(130, (0..130).map(|row| row >= 65)).unwrap();
     let mut column = Column::f64_with(vec![7.0; 130], validity).unwrap();
     let budget = MemoryBudget::tracked_with_quantum(1);
-    let slice = column.slice_in_ar7_budget(63, 67, &budget).unwrap();
+    let slice = column.slice_in_budget(63, 67, &budget).unwrap();
     let snapshot = column.clone();
     column
         .scatter_funded(&[0, 129], &Column::f64(vec![9.0, f64::NAN]), &budget)
@@ -366,14 +366,14 @@ fn interpolation_recovery_refusal_preserves_na_and_valid_floats() {
     .unwrap();
     let budget = MemoryBudget::with_cap_and_quantum(32, 1);
     assert!(matches!(
-        column.interpolate_funded_ar7(None, &budget),
+        column.interpolate_funded(None, &budget),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(budget.report().reserved_bytes, 0);
     assert!(budget.report().refusal_count >= 1);
     assert_eq!(column.numeric_scalar_at(1).unwrap(), Scalar::NA(DType::F64));
     let out = column
-        .interpolate_funded_ar7(None, &MemoryBudget::tracked())
+        .interpolate_funded(None, &MemoryBudget::tracked())
         .unwrap();
     assert_eq!(out.get_f64(0).to_bits(), f64::MAX.to_bits());
     assert_eq!(out.get_f64(2).to_bits(), 1);

@@ -1,6 +1,6 @@
 use super::{coefficients,
     Checkpoint, Coeff, Divisor, HEADER, Sums, WIDE_WORDS,
-    count_work, trima_windows,
+    trima_windows,
 };
 use volas_numeric::exact::Csum;
 use volas_numeric::state_words::{decode_u64, encode_u64};
@@ -89,11 +89,7 @@ impl TrimaNumerator {
         if row.min(period) != checkpoint.end { return None; }
         checkpoint.end = row.checked_add(1)?.min(period);
         let (a, b) = trima_windows(period);
-        let read = |j| {
-            count_work(1, 0, 0);
-            term(j)
-        };
-        let incoming = read(row);
+        let incoming = term(row);
         checkpoint.shift(Self::ORDER);
         if incoming.is_finite() {
             checkpoint.add_trima_term(0, incoming);
@@ -105,12 +101,12 @@ impl TrimaNumerator {
         // Its two falling edges remove one value each from the difference.
         for lag in [a - 1, b - 1].into_iter().filter(|&lag| lag != 0) {
             if let Some(j) = row.checked_sub(lag) {
-                let value = read(j);
+                let value = term(j);
                 if value.is_finite() { checkpoint.add_trima_term(1, -value); }
             }
         }
         if let Some(j) = row.checked_sub(period) {
-            let leaving = read(j);
+            let leaving = term(j);
             if leaving.is_finite() {
                 checkpoint.add_trima_term(1, leaving);
             } else {
@@ -166,7 +162,6 @@ impl TrimaNumerator {
     #[inline(always)]
     fn write_compact(words: &mut [f64], end: usize, bad: usize, numerator: [f64; 2]) {
         const ACTIVE: usize = HEADER + Csum::STATE;
-        count_work(0, 0, ACTIVE);
         // The slice reserves space for a promotion. In compact mode only
         // the prefix is state. Clear a former wide payload on demotion so
         // ordinary publications have a canonical zero-filled tail.

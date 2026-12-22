@@ -146,7 +146,7 @@ fn a_dense_optional_gather_never_builds_a_validity_mask() {
     for source in [Column::bool(vec![false, true]), Column::i64(vec![11, 13])] {
         let result = gather_positions(&source, &[Some(1)]).unwrap();
         let expected = source
-            .slice_in_ar7_budget(1, 2, &MemoryBudget::tracked())
+            .slice_in_budget(1, 2, &MemoryBudget::tracked())
             .unwrap();
         assert!(result.equals(&expected));
         assert_eq!(result.null_count(), 0);

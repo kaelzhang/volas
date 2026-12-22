@@ -27,7 +27,7 @@ fn restore_checks_grid_schema_period_and_complete_record() {
     let display = aggregate_period(&source, &spec, interval, &Tz::Utc).unwrap();
     let mut owner = MemoryBudget::tracked();
     let forming = FormingBar::from_bars(source, interval, spec, &mut owner).unwrap();
-    let mut budget = ar7_tracked_budget();
+    let budget = ar7_tracked_budget();
     let mut rec_res = owner.try_reserve(0, "period record").unwrap();
     let mut record = Vec::new();
     forming.encode_state_funded(&mut record, &mut rec_res).unwrap();
@@ -75,7 +75,7 @@ fn restore_checks_grid_schema_period_and_complete_record() {
     assert!(FormingBar::restore_funded(&display, &trailing, &budget).is_err());
     assert_eq!(budget.report().reserved_bytes, 0);
 
-    let restored = FormingBar::restore(&display, &record, &mut budget).unwrap();
+    let restored = FormingBar::restore_funded(&display, &record, &budget).unwrap();
     assert_eq!(restored.spec().op_for("label"), CombineOp::Keep);
     assert!(restored.bars().unwrap().equals(forming.bars().unwrap()));
     assert!(budget.report().reserved_bytes > 0);
@@ -99,7 +99,7 @@ fn empty_seed_round_trip_keeps_raw_count_dtype_and_validates_overrides() {
     holder.encode_state_funded(&mut record, &mut rec_res).unwrap();
 
     let mut serving = MemoryBudget::tracked();
-    let mut holder = FormingBar::restore(&display, &record, &mut serving).unwrap();
+    let mut holder = FormingBar::restore_funded(&display, &record, &serving).unwrap();
     let fine = text(&[1, 2], vec!["".into(), "data".into()]);
     let next = holder
         .prepare(
@@ -201,7 +201,7 @@ fn override_insertion_order_produces_one_canonical_record() {
     reverse.encode_state_funded(&mut right, &mut rec_res).unwrap();
     assert_eq!(left, right);
     let display = aggregate_period(&raw, forward.spec(), interval, &Tz::Utc).unwrap();
-    let restored = FormingBar::restore(&display, &left, &mut budget).unwrap();
+    let restored = FormingBar::restore_funded(&display, &left, &budget).unwrap();
     let projected_disp = display
         .project_funded(&["b".into()], 0, display.height(), &budget)
         .unwrap();

@@ -256,8 +256,7 @@ impl Series {
     }
 
     /// Attach cross-ledger serving leases onto this series's column and index.
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &crate::budget::LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &crate::budget::LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
@@ -267,9 +266,8 @@ impl Series {
 
     /// Returns `true` if this series's column and index are already admitted onto
     /// `serving` without performing any heap allocations.
-    #[doc(hidden)]
     #[inline]
-    pub fn is_admitted_on(&self, serving: &crate::budget::MemoryBudget) -> bool {
+    pub(crate) fn is_admitted_on(&self, serving: &crate::budget::MemoryBudget) -> bool {
         self.data.is_admitted_on(serving) && self.index.is_admitted_on(serving)
     }
 
@@ -307,8 +305,8 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert!(!s.is_empty());
         assert_eq!(s.dtype(), DType::F64);
-        assert_eq!(s.name.as_deref(), Some("x"));
-        assert_eq!(s.index.len(), 3);
+        assert_eq!(s.name(), Some("x"));
+        assert_eq!(s.index().len(), 3);
     }
 
     #[test]
@@ -321,7 +319,7 @@ mod tests {
         assert_eq!(s.index().len(), 2);
         let renamed = s.with_name(Some("next".into()));
         assert_eq!(renamed.name(), Some("next"));
-        assert_eq!(renamed.into_data(), s.data);
+        assert_eq!(renamed.into_data(), *s.data());
 
         let empty = Series::from_f64(None, vec![]).unwrap();
         assert!(empty.is_empty());

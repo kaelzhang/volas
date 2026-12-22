@@ -3,7 +3,7 @@
 //! gathering, compaction, and casting kernels.
 
 use crate::budget::{
-    capacity_overflow, carve_vec_hold, try_alloc_exact_vec, MemoryBudget as Ar7Budget,
+    capacity_overflow, carve_vec_hold, try_alloc_exact_vec, MemoryBudget,
     ReservationHashSet,
 };
 use crate::buffer::Buffer;
@@ -140,7 +140,7 @@ pub(super) fn compute_schema_bytes(
 pub(super) fn validate_schema_names_funded<'a>(
     names: impl Iterator<Item = &'a str>,
     mut check: impl FnMut(&str) -> Result<()>,
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
 ) -> Result<()> {
     let mut inline = [""; 16];
     let mut inline_len = 0usize;
@@ -264,7 +264,7 @@ pub(super) fn check_append_columns(target: &DataFrame, rows: &DataFrame) -> Resu
 fn validate_cast_positions_funded(
     width: usize,
     targets: &[(usize, CastTarget<'_>)],
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
 ) -> Result<()> {
     let mut inline = [0usize; 16];
     let mut seen: Option<ReservationHashSet<usize>> = None;
@@ -308,7 +308,7 @@ impl DataFrame {
         rows: &'a DataFrame,
         from: usize,
         shown: usize,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<(std::borrow::Cow<'a, DataFrame>, bool)> {
         let (leads, convert) = check_append_columns(self, rows)?;
         let _ = self.index.admit_input(&rows.index)?.row_plan(from, shown)?;
@@ -349,7 +349,7 @@ impl DataFrame {
         start: usize,
         end: usize,
         mode: SliceMode,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         let kept = crate::bounds::check_range(start, end, self.height, "frame row range")?;
         if mode == SliceMode::ReadOnly && start == 0 && end == self.height {
@@ -424,7 +424,7 @@ impl DataFrame {
         start: usize,
         end: usize,
         mut index: Index,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<()> {
         let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
         index.validate()?;
@@ -473,7 +473,7 @@ impl DataFrame {
 
     /// Gather rows at `rows` funded on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn take_funded(&self, rows: &[usize], budget: &Ar7Budget) -> Result<Self> {
+    pub fn take_funded(&self, rows: &[usize], budget: &MemoryBudget) -> Result<Self> {
         self.index.validate_take_funded(rows, budget)?;
         let count = rows.len();
         let (cols_meta, has_str_col) = gather_columns_meta_floor(&self.columns, count)?;
@@ -516,7 +516,7 @@ impl DataFrame {
 
     /// Gather a positional stride funded on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn take_data_stride_funded(&self, rows: RowStride, budget: &Ar7Budget) -> Result<Self> {
+    pub fn take_data_stride_funded(&self, rows: RowStride, budget: &MemoryBudget) -> Result<Self> {
         rows.check(self.height)?;
         let (first, len, step) = rows.parts();
         if let Some(mut index) = self.strided_index_without_label_storage(rows)? {
@@ -604,7 +604,7 @@ impl DataFrame {
     pub fn cast_columns_funded(
         &self,
         targets: &[(usize, CastTarget<'_>)],
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         self.cast_columns_with_role_funded(targets, "cast columns", budget)
     }
@@ -617,7 +617,7 @@ impl DataFrame {
         &self,
         targets: &[(usize, CastTarget<'_>)],
         role: &'static str,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         validate_cast_positions_funded(self.width(), targets, budget)?;
         for &(pos, target) in targets {

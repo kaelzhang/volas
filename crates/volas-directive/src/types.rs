@@ -59,10 +59,6 @@ pub enum Op {
 }
 
 impl Op {
-    pub(crate) fn is_arithmetic(self) -> bool {
-        matches!(self, Self::Add | Self::Sub | Self::Mul | Self::Div)
-    }
-
     /// Binding priority (higher binds tighter), mirroring the parser's
     /// precedence levels — used by `stringify` to decide parenthesization.
     pub fn priority(&self) -> u8 {
@@ -297,38 +293,6 @@ impl Ast {
     /// The minimum raw frame rows a continuation needs before its first new row
     /// when finite-window nodes read their carried tails from state.
     pub fn resume_inputs(&self) -> usize { self.resume_inputs }
-
-    /// Heap storage for the bound tree retained through an execution pass.
-    #[allow(dead_code)]
-    pub(crate) fn binding_bytes(&self) -> u128 {
-        fn command_bytes(command: &Command<Bound>) -> u128 {
-            (command.name.capacity() + command.sub.as_ref().map_or(0, String::capacity)
-                + size_of_val(command.args.values.as_ref())
-                + command.args.bare.as_ref().map_or(0, |name| name.len())) as u128
-                + command.series.capacity() as u128 * size_of::<BoundNode>() as u128
-                + command.series.iter().map(node_bytes).sum::<u128>()
-        }
-        fn node_bytes(node: &BoundNode) -> u128 {
-            let branch = size_of::<BoundNode>() as u128;
-            match node {
-                Node::Data(name) | Node::Name(name) => name.capacity() as u128,
-                Node::Scalar(_) => 0,
-                Node::Command(command) => command_bytes(command),
-                Node::Unary { operand, .. } => branch + node_bytes(operand),
-                Node::Binary { left, right, .. } => 2 * branch + node_bytes(left) + node_bytes(right),
-            }
-        }
-        let continuation = match &self.continuation {
-            Continuation::None => 0,
-            Continuation::Own(command) => size_of::<Command<Bound>>() as u128 + command_bytes(command),
-            Continuation::Chain(chain) => {
-                size_of::<BoundNode>() as u128 + node_bytes(&chain.top)
-                    + chain.nodes.capacity() as u128 * size_of::<Ast>() as u128
-                    + chain.nodes.iter().map(Ast::binding_bytes).sum::<u128>()
-            }
-        };
-        node_bytes(&self.root) + continuation
-    }
 }
 
 impl PartialEq for Ast {
@@ -356,8 +320,6 @@ pub struct ChainPlan {
     pub(crate) span: usize,
     pub(crate) frame_span: usize,
     pub(crate) input_span: usize,
-    #[allow(dead_code)]
-    pub(crate) integer_result: bool,
 }
 
 /// A directive form bound leniently (`directive_stringify`): every supplied argument

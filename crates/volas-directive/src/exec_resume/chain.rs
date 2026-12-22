@@ -65,7 +65,7 @@ fn slice_tail(col: &Column, end_rel: usize, span: usize, budget: &MemoryBudget) 
     if start == 0 && end_rel == col.len() {
         return Ok(col.clone());
     }
-    col.slice_in_ar7_budget(start, end_rel, budget)
+    col.slice_in_budget(start, end_rel, budget)
 }
 
 /// Capture values, end state, and mark states for a chained directive over `rows`.
@@ -122,7 +122,7 @@ pub(super) fn capture_chain(
             let slot_skip = stage_origin - slot_origin;
             slot_columns
                 .iter()
-                .map(|c| c.slice_in_ar7_budget(slot_skip, slot_skip + stage_len, budget))
+                .map(|c| c.slice_in_budget(slot_skip, slot_skip + stage_len, budget))
                 .collect::<Result<_>>()?
         };
         let stage_frame = Frame::with_slots(stage_data, &aligned_slots)
@@ -230,7 +230,7 @@ pub(super) fn capture_chain(
         let slot_offset = eval_start - slot_origin;
         let trimmed_slots: Vec<Column> = slot_columns
             .iter()
-            .map(|c| c.slice_in_ar7_budget(slot_offset, slot_offset + eval_len, budget))
+            .map(|c| c.slice_in_budget(slot_offset, slot_offset + eval_len, budget))
             .collect::<Result<_>>()?;
         slot_columns = trimmed_slots;
         Frame::with_slots(&sliced_data, &slot_columns)
@@ -312,7 +312,7 @@ pub(super) fn step_chain(
                             Ok(col.clone())
                         } else {
                             let start = col.len() - common_len;
-                            col.slice_in_ar7_budget(start, col.len(), budget)
+                            col.slice_in_budget(start, col.len(), budget)
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -393,7 +393,7 @@ pub(super) fn step_chain(
             let sub = if win_start == 0 && rel_row + 1 == ccol.len() {
                 Cow::Borrowed(ccol)
             } else {
-                Cow::Owned(ccol.slice_in_ar7_budget(win_start, rel_row + 1, budget)?)
+                Cow::Owned(ccol.slice_in_budget(win_start, rel_row + 1, budget)?)
             };
             let joined = sub.prepend_missing_funded(data_pad, budget)?;
             let mut name_buf =
@@ -423,7 +423,7 @@ pub(super) fn step_chain(
                 if start == 0 {
                     Ok(col.clone())
                 } else {
-                    col.slice_in_ar7_budget(start, col.len(), budget)
+                    col.slice_in_budget(start, col.len(), budget)
                 }
             } else {
                 // `pad > 0` implies `take == col.len()` and `start == 0`.

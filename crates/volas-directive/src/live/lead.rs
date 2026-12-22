@@ -842,51 +842,95 @@ impl LiveFrame {
 #[cfg(test)]
 mod tests {
     use volas_core::budget::MemoryBudget;
-    use volas_core::column::ColumnSegment;
-    use volas_core::{Column, VolasError};
+    use volas_core::{Column, DataFrame, VolasError};
+
+    use super::LiveFrame;
+    use crate::live::ServiceError;
 
     #[test]
     fn multi_column_join_refused_below_exact_bytes_and_succeeds_at_exact_cost() {
         let k = 16usize;
         let rows = 32usize;
-        let src: Vec<Column> = (0..k)
-            .map(|c| Column::f64((0..rows).map(|r| (c * rows + r) as f64).collect()))
-            .collect();
+        let keep = 16usize;
+        let make_live = || {
+            let mut setup = MemoryBudget::tracked_with_quantum(1);
+            let names: Vec<String> = (0..k).map(|c| format!("col_{c}")).collect();
+            let cols: Vec<Column> = (0..k)
+                .map(|c| Column::f64((0..rows).map(|r| (c * rows + r) as f64).collect()))
+                .collect();
+            let df = DataFrame::new(names, cols, None).unwrap();
+            let mut live = LiveFrame::new_in_budget(df, &mut setup).unwrap();
+            let ast = crate::bind_live_frame(&live, &crate::parse("ma:4@col_0").unwrap()).unwrap();
+            live.install_computed("ma:4@col_0", ast, Default::default(), &mut setup)
+                .unwrap();
+            (live, setup)
+        };
 
-        let exact_total: u64 = src
-            .iter()
-            .map(|col| {
-                Column::join_segments_bytes(&[ColumnSegment::Slice(col, 0..rows)], col.dtype())
-                    .unwrap() as u64
-            })
-            .sum();
-        assert_eq!(exact_total, (k * rows * std::mem::size_of::<f64>()) as u64);
+        // Measure exact multi-column lead+slice peak for `slice_rows`.
+        let (live, _setup) = make_live();
+        let mut measure_slice = MemoryBudget::tracked_with_quantum(1);
+        let probed_slice = live.slice_rows(keep, rows, &mut measure_slice).unwrap();
+        let slice_peak = measure_slice.report().peak_reserved_bytes;
+        let slice_retained = measure_slice.report().reserved_bytes;
+        assert_eq!(probed_slice.height(), rows - keep);
+        assert_eq!(probed_slice.origin(), keep);
+        assert_eq!(probed_slice.lead_rows(), 4);
+        assert!(slice_retained > 0);
+        drop(probed_slice);
+        assert_eq!(measure_slice.report().reserved_bytes, 0);
 
-        // Short by 1 byte: refused upfront before materializing any column.
-        let short = MemoryBudget::with_cap_and_quantum(exact_total - 1, 1);
-        let err = short
-            .try_reserve(u128::from(exact_total), "multi-column join")
-            .unwrap_err();
+        // Short by 1 byte: `slice_rows` refuses and leaves zero reserved bytes.
+        let mut short_slice = MemoryBudget::with_cap_and_quantum(slice_peak - 1, 1);
+        let err = live
+            .slice_rows(keep, rows, &mut short_slice)
+            .err()
+            .expect("expected slice refusal below exact peak");
+        assert!(matches!(err, ServiceError::Core(VolasError::Memory(_))), "{err:?}");
+        assert_eq!(short_slice.report().reserved_bytes, 0);
+        assert!(short_slice.report().refusal_count >= 1);
+
+        // Exact budget: `slice_rows` succeeds and reclaims cleanly on drop.
+        let mut exact_slice = MemoryBudget::with_cap_and_quantum(slice_peak, 1);
+        let sliced = live.slice_rows(keep, rows, &mut exact_slice).unwrap();
+        assert_eq!(sliced.height(), rows - keep);
+        assert_eq!(sliced.origin(), keep);
+        assert_eq!(sliced.lead_rows(), 4);
+        assert_eq!(exact_slice.report().reserved_bytes, slice_retained);
+        assert_eq!(exact_slice.report().refusal_count, 0);
+        drop(sliced);
+        assert_eq!(exact_slice.report().reserved_bytes, 0);
+        drop(live);
+
+        // Measure exact multi-column lead+compaction peak for `compact_to`.
+        let (mut probe_live, _probe_setup) = make_live();
+        let mut measure_compact = MemoryBudget::tracked_with_quantum(1);
+        probe_live.compact_to(keep, &mut measure_compact).unwrap();
+        let compact_peak = measure_compact.report().peak_reserved_bytes;
+        let compact_retained = measure_compact.report().reserved_bytes;
+        assert_eq!(probe_live.height(), keep);
+        assert_eq!(probe_live.origin(), rows - keep);
+        assert_eq!(probe_live.lead_rows(), 4);
+        drop(probe_live);
+        assert_eq!(measure_compact.report().reserved_bytes, 0);
+
+        // Tight vs exact budget for `compact_to`.
+        let (mut compact_live, _compact_setup) = make_live();
+        let mut short_compact = MemoryBudget::with_cap_and_quantum(compact_peak - 1, 1);
+        let err = compact_live.compact_to(keep, &mut short_compact).unwrap_err();
         assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-        let short_report = short.report();
-        assert_eq!(short_report.reserved_bytes, 0);
-        assert_eq!(short_report.peak_reserved_bytes, 0);
-        assert_eq!(short_report.refusal_count, 1);
+        assert_eq!(compact_live.height(), rows);
+        assert_eq!(compact_live.origin(), 0);
+        assert_eq!(short_compact.report().reserved_bytes, 0);
+        assert!(short_compact.report().refusal_count >= 1);
 
-        // Exact payload bytes: succeeds and commits exact_total.
-        let exact = MemoryBudget::with_cap_and_quantum(exact_total, 1);
-        let mut res = exact.try_reserve(0, "multi-column join").unwrap();
-        let mut joined = Vec::with_capacity(k);
-        for col in &src {
-            joined.push(Column::join_segments_funded(&[(col, 0, rows)], 0, &mut res).unwrap());
-        }
-        drop(res);
-        assert_eq!(joined.len(), k);
-        let exact_report = exact.report();
-        assert_eq!(exact_report.reserved_bytes, exact_total);
-        assert_eq!(exact_report.peak_reserved_bytes, exact_total);
-        assert_eq!(exact_report.refusal_count, 0);
-        drop(joined);
-        assert_eq!(exact.report().reserved_bytes, 0);
+        let mut exact_compact = MemoryBudget::with_cap_and_quantum(compact_peak, 1);
+        compact_live.compact_to(keep, &mut exact_compact).unwrap();
+        assert_eq!(compact_live.height(), keep);
+        assert_eq!(compact_live.origin(), rows - keep);
+        assert_eq!(compact_live.lead_rows(), 4);
+        assert_eq!(exact_compact.report().reserved_bytes, compact_retained);
+        assert_eq!(exact_compact.report().refusal_count, 0);
+        drop(compact_live);
+        assert_eq!(exact_compact.report().reserved_bytes, 0);
     }
 }

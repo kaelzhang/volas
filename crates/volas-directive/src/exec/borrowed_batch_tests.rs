@@ -26,19 +26,21 @@ fn borrowed_batch_matches_evaluate_node_and_admits_its_output() {
     ] {
         for expr in ["ma:8", "ma:8@open", "ema:8", "sum:8", "sum:8@open"] {
             let node = parse(expr).unwrap();
-            let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-            let view = Frame::new(&df).with_origin(391).with_options(options);
-            let short = MemoryBudget::with_cap(1);
-            let rejected = execute_borrowed_batch(view, bound.node(), &short).unwrap();
-            assert!(matches!(rejected, Err(VolasError::Memory(_))), "{expr}");
+            let bound = crate::bind_dataframe(&df, &node).unwrap();
+            let mut short = MemoryBudget::with_cap(1);
+            let rejected = execute_in(&df, &bound, options, &mut short).unwrap_err();
+            assert!(matches!(rejected, ServiceError::Core(VolasError::Memory(_))), "{expr}");
             assert_eq!(short.report().reserved_bytes, 0, "{expr}");
 
             let direct = execute(&df, &bound, options).unwrap();
-            let budget = MemoryBudget::tracked();
-            let evaluated = evaluate_node(Frame::new(&df).with_options(options), bound.node(), &budget).unwrap();
+            let mut tracked = MemoryBudget::tracked();
+            let evaluated = execute_in(&df, &bound, options, &mut tracked).unwrap();
+            assert_eq!(direct.len(), df.height(), "{expr}");
             assert_eq!(direct.validity(), evaluated.validity(), "{expr}");
             assert!(direct.as_f64().unwrap().iter().map(|v| v.to_bits())
                 .eq(evaluated.as_f64().unwrap().iter().map(|v| v.to_bits())), "{expr}");
+            drop(evaluated);
+            assert_eq!(tracked.report().reserved_bytes, 0, "{expr}");
         }
     }
 }
@@ -46,13 +48,25 @@ fn borrowed_batch_matches_evaluate_node_and_admits_its_output() {
 #[test]
 fn borrowed_batch_leaves_other_inputs_and_errors_to_general_evaluation() {
     let df = frame(Column::f64(vec![1.0, 2.0, 4.0, 5.0]));
-    let view = Frame::new(&df);
-    let budget = MemoryBudget::tracked();
-    for expr in ["ma:3,7", "ema:2@(close + 1)", "sum:2@(ma:2)", "sum:2@missing", "sum:2 + 1", "beta:2@close,open"] {
+    let default_options = IndicatorOptions::default();
+    let mut budget = MemoryBudget::tracked();
+    for expr in ["ma:3,7", "ema:2@(close + 1)", "sum:2@(ma:2)", "sum:2 + 1", "beta:2@close,open"] {
         let node = parse(expr).unwrap();
-        let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-        assert!(execute_borrowed_batch(view, bound.node(), &budget).is_none(), "{expr}");
+        let out = execute_in(&df, &node, default_options, &mut budget).unwrap();
+        assert_eq!(out.len(), df.height(), "{expr}");
+        drop(out);
+        assert_eq!(budget.report().reserved_bytes, 0, "{expr}");
     }
+    let nested_sum = execute(&df, &parse("sum:2@(ma:2)").unwrap(), default_options).unwrap();
+    assert!(!nested_sum.is_valid(1));
+    assert_eq!(nested_sum.get_f64(2), 4.5);
+    assert_eq!(nested_sum.get_f64(3), 7.5);
+    let shifted_sum = execute(&df, &parse("sum:2 + 1").unwrap(), default_options).unwrap();
+    assert_eq!(shifted_sum.get_f64(1), 4.0);
+    assert_eq!(shifted_sum.get_f64(3), 10.0);
+
+    let missing = execute(&df, &parse("sum:2@missing").unwrap(), default_options).unwrap_err();
+    assert!(matches!(missing, ServiceError::Directive(crate::DirectiveError::Directive(ref msg)) if msg.contains("missing")), "{missing:?}");
     assert!(matches!(parse("sum:0"), Err(crate::DirectiveError::Directive(_))));
     assert!(matches!(parse("sum:2@close,open"), Err(crate::DirectiveError::Directive(_))));
 
@@ -67,29 +81,42 @@ fn borrowed_batch_leaves_other_inputs_and_errors_to_general_evaluation() {
 
 #[test]
 fn borrowed_batch_requires_dense_bounded_raw_f64() {
-    for close in [
-        Column::f32(vec![1.0, 2.0, 4.0]),
-        Column::f64_with(
-            vec![1.0, 0.0, 4.0],
-            volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap(),
-        ).unwrap(),
-        Column::f64(vec![1.0, f64::NAN, 4.0]),
-        Column::f64(vec![1.0, f64::MAX, 4.0]),
-    ] {
-        let df = frame(close);
-        let node = parse("sum:2").unwrap();
-        let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-        assert!(execute_borrowed_batch(Frame::new(&df), bound.node(), &MemoryBudget::tracked()).is_none());
-    }
+    let options = IndicatorOptions::default();
+    let sum_node = parse("sum:2").unwrap();
+
+    let f32_out = execute(&frame(Column::f32(vec![1.0, 2.0, 4.0])), &sum_node, options).unwrap();
+    assert!(!f32_out.is_valid(0));
+    assert_eq!(f32_out.get_f64(1), 3.0);
+    assert_eq!(f32_out.get_f64(2), 6.0);
+
+    let masked = Column::f64_with(
+        vec![1.0, 0.0, 4.0],
+        volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap(),
+    ).unwrap();
+    let masked_out = execute(&frame(masked), &sum_node, options).unwrap();
+    assert!(!masked_out.is_valid(0));
+    assert!(!masked_out.is_valid(1));
+    assert_eq!(masked_out.get_f64(2), 5.0);
+
+    let nan_out = execute(&frame(Column::f64(vec![1.0, f64::NAN, 4.0])), &sum_node, options).unwrap();
+    assert!(!nan_out.is_valid(0));
+    assert!(nan_out.is_valid(1) && nan_out.get_f64(1).is_nan());
+    assert!(nan_out.is_valid(2) && nan_out.get_f64(2).is_nan());
+
+    let max_out = execute(&frame(Column::f64(vec![1.0, f64::MAX, 4.0])), &sum_node, options).unwrap();
+    assert!(!max_out.is_valid(0));
+    assert_eq!(max_out.get_f64(1), f64::MAX);
+    assert_eq!(max_out.get_f64(2), f64::MAX);
 
     let mut df = crate::live::LiveFrame::new(frame(Column::f64(vec![1.0, 2.0, 4.0]))).unwrap();
-    let options = IndicatorOptions::default();
     let cached = parse("close").unwrap();
     df.install_computed("cached", (*cached).clone(), options, &mut MemoryBudget::tracked()).unwrap();
     let node = parse("sum:2@cached").unwrap();
     let bound = crate::bind_frame(&node, &|name| df.frame().has_column(name)).unwrap();
-    assert!(execute_borrowed_batch(Frame::new(df.frame()).with_source(Some(df.source_view())), bound.node(), &MemoryBudget::tracked()).is_none());
-    assert_eq!(execute(df.frame(), &bound, options).unwrap().get_f64(2), 6.0);
+    let cached_out = execute(df.frame(), &bound, options).unwrap();
+    assert!(!cached_out.is_valid(0));
+    assert_eq!(cached_out.get_f64(1), 3.0);
+    assert_eq!(cached_out.get_f64(2), 6.0);
 }
 
 #[test]

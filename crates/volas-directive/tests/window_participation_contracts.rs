@@ -94,7 +94,7 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
             let mut sliced = parent.slice_rows(45, 48, &mut budget).unwrap();
             sliced.append_rows(&df.slice_rows_funded(48, n, volas_core::SliceMode::ReadOnly, &budget).unwrap(), &mut budget).unwrap();
             sliced.refresh_cached(None, &mut budget).unwrap();
-            assert_column_bits_equal(sliced.frame().column(expr).unwrap(), &oracle.slice_in_ar7_budget(45, n, &budget).unwrap(), &format!("slice {expr} gap={gap}"));
+            assert_column_bits_equal(sliced.frame().column(expr).unwrap(), &oracle.slice_in_budget(45, n, &budget).unwrap(), &format!("slice {expr} gap={gap}"));
             // Bounded lazy multi-append
             let mut bounded = LiveFrame::bounded(df.slice_rows_funded(0, 12, volas_core::SliceMode::ReadOnly, &budget).unwrap(), 4, &[expr], obs_opts, &mut budget).unwrap();
             for chunk in (12..n).step_by(4) {
@@ -105,8 +105,8 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
             let (o, h) = (bounded.origin(), bounded.height());
             let col_name = bounded.frame().names().last().unwrap().as_str();
             assert_column_bits_equal(
-                &bounded.frame().column(col_name).unwrap().slice_in_ar7_budget(vis, h, &budget).unwrap(),
-                &oracle.slice_in_ar7_budget(o + vis, o + h, &budget).unwrap(),
+                &bounded.frame().column(col_name).unwrap().slice_in_budget(vis, h, &budget).unwrap(),
+                &oracle.slice_in_budget(o + vis, o + h, &budget).unwrap(),
                 &format!("bounded lazy {expr} gap={gap}"),
             );
         }
@@ -124,8 +124,8 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
         let vis = bounded.visible_view().resolve_visible_row(volas_directive::live::VisRow(0)).map_or(0, |p| p.0);
         let (o, h) = (bounded.origin(), bounded.height());
         assert_column_bits_equal(
-            &bounded.frame().column(expr).unwrap().slice_in_ar7_budget(vis, h, &budget).unwrap(),
-            &oracle.slice_in_ar7_budget(o + vis, o + h, &budget).unwrap(),
+            &bounded.frame().column(expr).unwrap().slice_in_budget(vis, h, &budget).unwrap(),
+            &oracle.slice_in_budget(o + vis, o + h, &budget).unwrap(),
             &format!("bounded lazy NaN {expr}"),
         );
     }
@@ -144,8 +144,8 @@ fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
     let (o, h) = (bounded.origin(), bounded.height());
     let col_name = bounded.frame().names().last().unwrap().as_str();
     assert_column_bits_equal(
-        &bounded.frame().column(col_name).unwrap().slice_in_ar7_budget(vis, h, &budget).unwrap(),
-        &oracle.slice_in_ar7_budget(o + vis, o + h, &budget).unwrap(),
+        &bounded.frame().column(col_name).unwrap().slice_in_budget(vis, h, &budget).unwrap(),
+        &oracle.slice_in_budget(o + vis, o + h, &budget).unwrap(),
         "bounded lazy mavp Positions",
     );
 }

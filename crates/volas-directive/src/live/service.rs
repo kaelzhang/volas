@@ -210,7 +210,7 @@ impl LiveFrame {
                             && self.visible_view().phys_start().as_usize() <= meta.reach.lookback
                     }) =>
             {
-                let mut probe = self.clone_untracked(budget)?;
+                let mut probe = self.clone_for_transaction(budget)?;
                 probe.lead = None;
                 crate::frame_runtime::prepare_refresh_change(&probe, name, budget)
             }

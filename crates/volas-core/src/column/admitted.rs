@@ -21,19 +21,6 @@ impl<'a> From<&'a Column> for Operand<'a> {
 }
 
 impl Column {
-    /// The values as float64 for a float64 computation (`op` names it in the
-    /// error): a dense (all-valid) float64 column is read in place, any other
-    /// column (including a nullable float64 column) is converted once so missing
-    /// cells read as `NaN` rather than raw storage placeholders (see
-    /// [`to_f64_domain`](Self::to_f64_domain)).
-    #[doc(hidden)]
-    pub fn f64_domain(&self, op: &str) -> Result<std::borrow::Cow<'_, [f64]>> {
-        match &self.data {
-            ColumnValues::F64(v) if !self.validity.has_nulls() => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
-            _ => self.to_f64_domain(op).map(std::borrow::Cow::Owned),
-        }
-    }
-
     /// [`unary_funded`](Self::unary_funded) against the host's physical memory.
     #[doc(hidden)]
     pub fn unary(&self, op: UnaryOp) -> Result<Column> {
@@ -122,11 +109,5 @@ impl Column {
     #[doc(hidden)]
     pub fn rank(&self, method: RankMethod, ascending: bool, pct: bool) -> Result<Column> {
         self.unary(UnaryOp::Rank { method, ascending, pct })
-    }
-
-    /// The Boolean mask of valid (`present = true`) or missing cells for any dtype.
-    #[doc(hidden)]
-    pub fn na_mask(&self, present: bool) -> Result<Column> {
-        self.unary(UnaryOp::NaMask { present })
     }
 }

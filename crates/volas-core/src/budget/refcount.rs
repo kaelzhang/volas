@@ -47,8 +47,7 @@ pub(super) struct RefBlock<T, C> {
 /// Pre-allocated, uninitialized [`RefBlock`] slot that can be initialized
 /// infallibly via [`Self::init`]. Dropping before `init` frees the physical
 /// block before dropping `meta`.
-#[doc(hidden)]
-pub struct RefSlot<T, C> {
+pub(crate) struct RefSlot<T, C> {
     ptr: NonNull<RefBlock<T, C>>,
     meta: ManuallyDrop<C>,
 }
@@ -57,8 +56,7 @@ pub struct RefSlot<T, C> {
 unsafe impl<T: Send, C: Send> Send for RefSlot<T, C> {}
 
 impl<T, C> RefSlot<T, C> {
-    #[doc(hidden)]
-    pub fn try_alloc(meta: C, role: &'static str) -> Result<Self> {
+    pub(crate) fn try_alloc(meta: C, role: &'static str) -> Result<Self> {
         let layout = Layout::new::<RefBlock<T, C>>();
         debug_assert!(layout.size() > 0, "RefBlock always contains AtomicUsize");
         // SAFETY: `layout` has non-zero size (`AtomicUsize`).
@@ -70,8 +68,7 @@ impl<T, C> RefSlot<T, C> {
         })
     }
 
-    #[doc(hidden)]
-    pub fn init(mut self, value: T) -> RefHandle<T, C> {
+    pub(crate) fn init(mut self, value: T) -> RefHandle<T, C> {
         let ptr = self.ptr;
         // SAFETY: `self` is forgotten immediately after taking `meta`, so `Drop`
         // will not double-drop `meta` or free `ptr`.
@@ -222,8 +219,7 @@ impl<T, C> RefHandle<T, C> {
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn try_unwrap(self) -> std::result::Result<T, Self> {
+    pub(crate) fn try_unwrap(self) -> std::result::Result<T, Self> {
         if self.block().refs.load(Ordering::Acquire) != 1 {
             return Err(self);
         }
@@ -272,12 +268,6 @@ impl<T, C> Drop for RefHandle<T, C> {
             unsafe { drop(Box::from_raw(self.0.as_ptr())) };
         }
     }
-}
-
-/// Layout of a shared allocation including its reference count and padding.
-#[doc(hidden)]
-pub const fn share_bytes<T>() -> usize {
-    std::mem::size_of::<RefBlock<T, ()>>()
 }
 
 /// Reference-counted state allocation with a fallible constructor. There are
@@ -329,9 +319,8 @@ impl<T> StateShare<T> {
         self.0.ptr_eq(&other.0)
     }
 
-    #[doc(hidden)]
     #[inline]
-    pub fn try_unwrap(self) -> std::result::Result<T, Self> {
+    pub(crate) fn try_unwrap(self) -> std::result::Result<T, Self> {
         self.0.try_unwrap().map_err(Self)
     }
 

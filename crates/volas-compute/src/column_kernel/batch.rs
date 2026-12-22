@@ -54,14 +54,6 @@ pub(crate) fn evaluate<const N: usize>(
     evaluate_with_layout(inputs, lookback, None, origin, options, budget, |inputs, res, _| kernel(inputs, res))
 }
 
-/// Zero-copy alias of [`evaluate`] (every AR7 kernel allocates its returned `Vec<f64>` on `res`).
-pub(crate) fn evaluate_admitted<const N: usize>(
-    inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation) -> Result<Vec<f64>>,
-) -> Result<Column> {
-    evaluate(inputs, lookback, origin, options, budget, kernel)
-}
-
 /// A position window can read different lag ranges from its operands.
 pub(crate) fn evaluate_with_support<const N: usize>(
     inputs: [&Column; N], lookback: usize, lags: [&[(usize, usize)]; N],
@@ -70,28 +62,6 @@ pub(crate) fn evaluate_with_support<const N: usize>(
 ) -> Result<Column> {
     evaluate_with_layout(inputs, lookback, Some(lags), origin, options, budget,
         |inputs, res, _| kernel(inputs, res))
-}
-
-/// Alias of [`evaluate_with_support`] for kernels returning a `Vec<f64>` allocated on `res`.
-pub(crate) fn evaluate_with_support_admitted<const N: usize>(
-    inputs: [&Column; N], lookback: usize, lags: [&[(usize, usize)]; N],
-    origin: usize, options: IndicatorOptions, budget: &MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation) -> Result<Vec<f64>>,
-) -> Result<Column> {
-    evaluate_with_support(inputs, lookback, lags, origin, options, budget, kernel)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_projected_admitted_in<const N: usize>(
-    inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
-    origin: usize, options: IndicatorOptions, res: &mut MemoryReservation,
-    preserves_validity: bool,
-    project: impl Fn(f64) -> Option<f64>,
-    kernel: impl FnOnce([&[f64]; N], &mut MemoryReservation, &Layout<'_>) -> Result<Vec<f64>>,
-) -> Result<Column> {
-    evaluate_projected_in(
-        inputs, lookback, support, origin, options, res, preserves_validity, project, kernel,
-    )
 }
 
 pub(crate) fn evaluate_with_layout<const N: usize>(

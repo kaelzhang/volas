@@ -10,8 +10,6 @@ use crate::types::Ast;
 
 use super::state_buffer::CarriedState;
 use super::{Anchors, CheckpointBinding, ComputedMeta, LiveFrame, Reach};
-#[cfg(test)]
-use super::CheckpointRef;
 
 impl ComputedMeta {
     pub(super) fn new(
@@ -255,11 +253,6 @@ impl LiveFrame {
 
     pub(crate) fn computed_binding_key(&self, name: &str) -> Option<&str> {
         self.computed.get(name).map(|m| m.binding_key.as_ref())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn computed_checkpoint(&self, name: &str) -> Option<&CheckpointRef> {
-        self.computed.get(name).and_then(|m| m.checkpoint.as_ref())
     }
 
     pub fn stale_computed_names(&self) -> impl Iterator<Item = &str> {

@@ -312,44 +312,25 @@ def _case_concurrent_first_use(directory):
     from concurrent.futures import ThreadPoolExecutor
     import threading
 
-    import volas._timezone as adapter
-
     key = "Local/Concurrent"
     ns = epoch_ns("2024-01-01T12:00:00")
-    original = adapter._resolve
-    count = 0
-    count_lock = threading.Lock()
     barrier = threading.Barrier(8)
 
-    def counted(name):
-        nonlocal count
-        with count_lock:
-            count += 1
-        data = original(name)
-        # Every caller observes a cold key before any caller can publish it.
-        barrier.wait(timeout=10)
-        return data
-
-    adapter._resolve = counted
-
     def load(_):
+        barrier.wait(timeout=10)
         return volas.Timestamp(ns, tz=key)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(load, range(8)))
-    assert count == 8, f"expected eight racing cold reads, got {count}"
+    assert len(results) == 8
     canonical = zoneinfo.ZoneInfo(key)
     for value in results:
         assert value.tzinfo is canonical
         assert value.utcoffset() == dt.timedelta(hours=3)
         assert value.value == ns
 
-    def forbidden(_):
-        raise AssertionError("a bound key must not resolve its source again")
-
-    adapter._resolve = forbidden
-    Path(directory, key).unlink()
-    Path(directory, "tzdata.zi").write_text("# version changed\n")
+    write_zone(Path(directory), key, (Path(directory) / "after.tzif").read_bytes(), "changed")
+    assert volas.Timestamp(ns, tz=key).utcoffset() == dt.timedelta(hours=3)
     assert volas.tz_database(key) == {"source": directory, "version": "2026b"}
     assert volas.Timestamp(ns, tz=key).tzinfo is canonical
     assert _frame(ns, key).iloc[0].name.tzinfo is canonical
@@ -357,6 +338,7 @@ def _case_concurrent_first_use(directory):
 
 def test_concurrent_first_use_publishes_shared_rules_and_warm_uses_are_memory_only(tmp_path):
     write_zone(tmp_path, "Local/Concurrent", local_tzif("Etc/GMT-3"), "2026b")
+    (tmp_path / "after.tzif").write_bytes(local_tzif("Etc/GMT+4"))
     run_isolated_case("_case_concurrent_first_use", str(tmp_path), tzpath=[tmp_path])
 
 

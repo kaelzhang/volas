@@ -133,8 +133,8 @@ pub struct FoldAccumulator<S> {
     options: ReductionOptions,
     pub(in crate::column) participation: Participation,
     state: FoldState<S>,
-    _ar7_hold: crate::budget::MemoryHold,
-    _ar7_values_hold: crate::budget::MemoryHold,
+    _hold: crate::budget::MemoryHold,
+    _values_hold: crate::budget::MemoryHold,
 }
 
 enum FoldState<S> {
@@ -162,7 +162,7 @@ impl NumericFold {
             hold = res.into_hold_infallible();
             Ok(sum)
         })?;
-        fold._ar7_hold = hold;
+        fold._hold = hold;
         Ok(fold)
     }
 
@@ -170,13 +170,13 @@ impl NumericFold {
     #[doc(hidden)]
     pub fn try_clone_funded(&self, budget: &crate::budget::MemoryBudget) -> Result<Self> {
         const ROLE: &str = "reduction state copy";
-        let mut ar7_hold = crate::budget::MemoryHold::empty();
-        let mut ar7_values_hold = crate::budget::MemoryHold::empty();
+        let mut hold = crate::budget::MemoryHold::empty();
+        let mut values_hold = crate::budget::MemoryHold::empty();
         let state = match &self.state {
             FoldState::Sum(sum) => {
                 let res = budget.try_reserve(size_of::<SliceSum>() as u128, ROLE)?;
                 let boxed = crate::budget::try_box((**sum).clone(), ROLE)?;
-                ar7_hold = res.into_hold_infallible();
+                hold = res.into_hold_infallible();
                 FoldState::Sum(boxed)
             }
             FoldState::Product(product) => FoldState::Product(product.clone()),
@@ -186,7 +186,7 @@ impl NumericFold {
                 let mut res = budget.try_reserve(0, ROLE)?;
                 let mut copy = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, ROLE)?;
                 copy.extend_from_slice(values);
-                ar7_values_hold = res.into_hold_infallible();
+                values_hold = res.into_hold_infallible();
                 FoldState::Values(copy)
             }
         };
@@ -197,8 +197,8 @@ impl NumericFold {
             options: self.options,
             participation: self.participation,
             state,
-            _ar7_hold: ar7_hold,
-            _ar7_values_hold: ar7_values_hold,
+            _hold: hold,
+            _values_hold: values_hold,
         })
     }
 }
@@ -348,8 +348,8 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             options,
             participation: Participation::default(),
             state,
-            _ar7_hold: crate::budget::MemoryHold::empty(),
-            _ar7_values_hold: crate::budget::MemoryHold::empty(),
+            _hold: crate::budget::MemoryHold::empty(),
+            _values_hold: crate::budget::MemoryHold::empty(),
         })
     }
 
@@ -397,7 +397,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                     replacement.extend_from_slice(values);
                     let old = std::mem::replace(values, replacement);
                     drop(old);
-                    self._ar7_values_hold = res.into_hold_infallible();
+                    self._values_hold = res.into_hold_infallible();
                 }
                 values.push(value);
             }

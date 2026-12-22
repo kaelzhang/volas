@@ -62,12 +62,9 @@ pub(crate) fn with_membership<R>(
         Source::Column => {
             let input = crate::frame_input::Inspected::inspect(values, None, budget)?;
             let column = crate::frame_budget::materialize_input_in_budget(input, None, Some(VALUES), budget)?;
-            let _credit = crate::frame_budget::reserve_in_budget(
-                budget,
-                column.len(),
-                column.allocated_bytes(),
-                VALUES,
-            )?;
+            let _credit = budget
+                .try_reserve(column.allocated_bytes(), VALUES)
+                .map_err(pyerr)?;
             run(&[MembershipInput::Column(&column)], budget)
         }
         Source::Items { values, as_list, mode } => {
@@ -75,12 +72,9 @@ pub(crate) fn with_membership<R>(
                 .ok_or_else(|| isin_values_type_error(&values))?;
             let snap_budget = budget.clone();
             let mut res = budget.try_reserve(0, VALUES).map_err(pyerr)?;
-            let _snapshot = crate::frame_budget::reserve_in_budget(
-                budget,
-                len,
-                len as u128 * crate::sequence::LIST_SLOT as u128,
-                VALUES,
-            )?;
+            let _snapshot = budget
+                .try_reserve(len as u128 * crate::sequence::LIST_SLOT as u128, VALUES)
+                .map_err(pyerr)?;
             let items = if as_list {
                 let list = values.call_method0("tolist")?.cast_into::<PyList>()?;
                 if list.len() != len {

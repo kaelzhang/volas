@@ -8,16 +8,14 @@
 //! `vec![f64::NAN; n]` then overwrite, writes the valid region twice: a redundant
 //! NaN memset over `[lookback, n)` plus the real value.
 //!
-//! [`build_f64`] gets the single-write speed back without the hazard. It hands the
-//! caller `n` uninitialized slots as `&mut [MaybeUninit<f64>]` (so the type system
-//! forces an explicit `.write()` per slot) and `set_len`s only after the closure
-//! returns. In debug / test builds it first poisons every slot and then asserts
-//! none survived, so a future code path that forgets a slot aborts the test
-//! deterministically — regardless of what the allocator happened to hand out.
-//! Release builds compile the poison + assert away (`debug_assertions` off), so the
-//! generated code is identical to the retired `set_len` pattern (proven by a
-//! release disassembly: same instruction count, the only delta being where the
-//! length store lands).
+//! [`OutBuf`] gets the single-write speed back without the hazard. It hands the
+//! caller `n` uninitialized slots (via [`OutBuf::writable`] or [`OutBuf::set`])
+//! and `set_len`s only in [`OutBuf::finish`]. In debug / test builds it first
+//! poisons every valid slot and then asserts none survived, so a future code path
+//! that forgets a slot aborts the test deterministically — regardless of what the
+//! allocator happened to hand out. Release builds compile the poison + assert
+//! away (`debug_assertions` off), so the generated code is identical to the
+//! retired `set_len` pattern.
 //!
 //! Pair this with `MallocPreScribble=1` (macOS) / `MALLOC_PERTURB_` (glibc) when
 //! running the suite, and `cargo miri test` in CI, for three independent,
@@ -185,11 +183,6 @@ impl<T> HeldVec<T> {
         }
         self.data.push(value);
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn clear(&mut self) {
-        self.data.clear();
     }
 }
 
@@ -626,11 +619,9 @@ pub(crate) fn try_dense_batch_output(
 #[cfg(debug_assertions)]
 const POISON: f64 = f64::from_bits(0x7ff8_0000_dead_beef);
 
-/// A single-write output buffer with `vec![f64::NAN; n]`-style ergonomics — for the
-/// many kernels whose loop already writes `out[i]` (or walks a raw pointer) and would
-/// otherwise need re-indenting into [`build_f64`]'s closure. `[0, warm)` is NaN; the
-/// valid region `[warm, n)` is written once each via [`OutBuf::set`] (or via the raw
-/// [`OutBuf::ptr`]), then [`OutBuf::finish`] yields the column.
+/// A single-write output buffer with `vec![f64::NAN; n]`-style ergonomics.
+/// `[0, warm)` is NaN; the valid region `[warm, n)` is written once each via
+/// [`OutBuf::set`] or [`OutBuf::writable`], then [`OutBuf::finish`] yields the column.
 ///
 /// Release codegen matches the retired `set_len` pattern (no prefill memset of the
 /// valid region, raw stores). The Vec stays empty until `finish`. Debug poisons the valid region and `finish` asserts none
@@ -737,53 +728,16 @@ impl OutBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::MaybeUninit;
-
-    fn build_f64(n: usize, fill: impl FnOnce(&mut [MaybeUninit<f64>])) -> Vec<f64> {
-        let mut v = Vec::<f64>::with_capacity(n);
-        {
-            let slots = &mut v.spare_capacity_mut()[..n];
-            #[cfg(debug_assertions)]
-            for s in slots.iter_mut() {
-                s.write(POISON);
-            }
-            fill(slots);
-            #[cfg(debug_assertions)]
-            for (i, s) in slots.iter().enumerate() {
-                // SAFETY: every slot was poisoned before `fill`, so it is initialized for read-back.
-                let bits = unsafe { s.assume_init() }.to_bits();
-                assert!(
-                    bits != POISON.to_bits(),
-                    "indicator output slot {i} of {n} left unwritten (build_f64 contract)"
-                );
-            }
-        }
-        // SAFETY: `fill` initialized all `n <= v.capacity()` slots (checked above in debug).
-        unsafe {
-            v.set_len(n);
-        }
-        v
-    }
-
-    impl OutBuf {
-        fn warmup(n: usize, warm: usize) -> Self {
-            Self::from_reserved(Vec::with_capacity(n), n, warm)
-        }
-
-        fn ptr(&mut self) -> *mut f64 {
-            self.v.as_mut_ptr()
-        }
-    }
 
     #[test]
     fn outbuf_does_not_expose_uninitialized_elements() {
-        let out = OutBuf::warmup(5, 2);
+        let out = OutBuf::from_reserved(Vec::with_capacity(5), 5, 2);
         assert_eq!(out.v.len(), 0);
     }
 
     #[test]
     fn outbuf_set_and_finish() {
-        let mut out = OutBuf::warmup(5, 2);
+        let mut out = OutBuf::from_reserved(Vec::with_capacity(5), 5, 2);
         for i in 2..5 {
             // SAFETY: `i < 5`, the buffer's length.
             unsafe { out.set(i, i as f64 * 10.0) };
@@ -795,14 +749,10 @@ mod tests {
     }
 
     #[test]
-    fn outbuf_ptr_walk() {
-        let mut out = OutBuf::warmup(4, 1);
-        let p = out.ptr();
-        // SAFETY: writes the valid region [1, 4).
-        unsafe {
-            for i in 1..4 {
-                *p.add(i) = i as f64;
-            }
+    fn outbuf_writable_span_walk() {
+        let mut out = OutBuf::from_reserved(Vec::with_capacity(4), 4, 1);
+        for (offset, slot) in out.writable(1..4).iter_mut().enumerate() {
+            slot.write((offset + 1) as f64);
         }
         // SAFETY: all slots in warm..n were written above.
         let v = unsafe { out.finish() };
@@ -814,7 +764,7 @@ mod tests {
     #[should_panic(expected = "left unwritten")]
     #[cfg(debug_assertions)]
     fn outbuf_catches_a_missed_slot() {
-        let mut out = OutBuf::warmup(3, 0);
+        let mut out = OutBuf::from_reserved(Vec::with_capacity(3), 3, 0);
         // SAFETY: both rows are below the buffer's length 3.
         unsafe {
             out.set(0, 1.0);
@@ -825,35 +775,44 @@ mod tests {
     }
 
     #[test]
-    fn build_f64_writes_every_slot() {
-        let out = build_f64(5, |s| {
-            for (i, slot) in s.iter_mut().enumerate() {
-                slot.write(i as f64 * 2.0);
-            }
-        });
-        assert_eq!(out, vec![0.0, 2.0, 4.0, 6.0, 8.0]);
+    fn outbuf_from_reserved_handles_empty_and_clamped_warmup() {
+        let empty = OutBuf::from_reserved(Vec::new(), 0, 0);
+        // SAFETY: zero-length buffer has no valid slots to initialize.
+        assert_eq!(unsafe { empty.finish() }, Vec::<f64>::new());
+
+        let all_warm = OutBuf::from_reserved(Vec::with_capacity(3), 3, 10);
+        // SAFETY: warmup clamps to n = 3, initializing all slots to NaN.
+        let values = unsafe { all_warm.finish() };
+        assert_eq!(values.len(), 3);
+        assert!(values.iter().all(|v| v.is_nan()));
     }
 
     #[test]
-    fn build_f64_warmup_then_valid() {
-        let out = build_f64(4, |s| {
-            s[0].write(f64::NAN);
-            s[1].write(f64::NAN);
-            s[2].write(10.0);
-            s[3].write(20.0);
-        });
-        assert!(out[0].is_nan() && out[1].is_nan());
-        assert_eq!(&out[2..], &[10.0, 20.0]);
+    fn outbuf_from_initialized_and_initialized_borrow() {
+        let mut out = OutBuf::from_initialized(vec![f64::NAN; 4], 2);
+        // SAFETY: indices 2 and 3 are within the buffer length 4.
+        unsafe {
+            out.set(2, 10.0);
+            out.set(3, 20.0);
+            assert_eq!(&out.initialized()[2..], &[10.0, 20.0]);
+        }
+        // SAFETY: warmup [0..2) is NaN and valid [2..4) was written above.
+        let v = unsafe { out.finish() };
+        assert!(v[0].is_nan() && v[1].is_nan());
+        assert_eq!(&v[2..], &[10.0, 20.0]);
     }
 
     #[test]
     #[should_panic(expected = "left unwritten")]
     #[cfg(debug_assertions)]
-    fn build_f64_catches_a_missed_slot() {
-        // Deliberately skip slot 1 — the poison survives, so debug aborts.
-        let _ = build_f64(3, |s| {
-            s[0].write(1.0);
-            s[2].write(3.0);
-        });
+    fn outbuf_from_initialized_catches_a_missed_slot() {
+        let mut out = OutBuf::from_initialized(vec![0.0; 3], 0);
+        // SAFETY: both rows are below the buffer's length 3.
+        unsafe {
+            out.set(0, 1.0);
+            out.set(2, 3.0); // skip slot 1
+        }
+        // SAFETY: test exercises the debug poison assertion; all slots initialized in release.
+        let _ = unsafe { out.finish() };
     }
 }

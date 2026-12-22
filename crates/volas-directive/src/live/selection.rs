@@ -190,7 +190,7 @@ impl LiveFrame {
                     .project_funded(&names, phys.start, phys.end, budget)
                     .map_err(ServiceError::from)
             } else {
-                let mut staged = self.clone_untracked(budget)?;
+                let mut staged = self.clone_for_transaction(budget)?;
                 staged
                     .materialize_projection(&names, None, budget)
                     .map(|(df, _)| df)
@@ -228,7 +228,7 @@ impl LiveFrame {
                     }));
                 }
             }
-            let mut source = self.clone_untracked(budget)?;
+            let mut source = self.clone_for_transaction(budget)?;
             for name in self.frame.names() {
                 if self.is_computed(name) && !names.contains(&name.as_str()) {
                     source.refresh_cached_funded(Some(name), budget)?;

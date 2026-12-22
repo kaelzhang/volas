@@ -27,7 +27,7 @@ fn appends_stay_in_place_while_a_clone_or_an_export_is_held() {
     let mut live = roomy(&[1.0, 2.0], 64);
     let at = live.as_ptr();
     let series = live.clone();
-    let export = live.keepalive();
+    let export = live.try_keepalive().unwrap();
     for i in 0..10 {
         live.append(&[i as f64]);
         live.append_repeated(-1.0, 2);
@@ -123,7 +123,7 @@ fn published_rows_are_written_in_place_once_the_other_views_are_gone() {
     let mut live = roomy(&[1.0, 2.0], 8);
     let at = live.as_ptr();
     drop(live.clone());
-    drop(live.keepalive());
+    drop(live.try_keepalive().unwrap());
     live.set(0, 5.0);
     live.write_at(&[1], |_| 6.0);
     live.append(&[7.0]);
@@ -201,8 +201,9 @@ fn an_empty_append_never_copies() {
     b.extend_from_slice(&[]);
     b.extend_repeated(0.0, 0);
     assert_eq!((b.as_slice(), b.as_ptr()), (&[1.0][..], at));
-    let owner = Arc::new(vec![1i64, 2]);
-    let mut range = Buffer::from_shared_range(owner, 0..2).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let slab = Buffer::try_slab_with_reservation(vec![1i64, 2], budget.try_reserve(0, "test slab").unwrap()).unwrap();
+    let mut range = slab(0..2, false, None).unwrap();
     range.extend_from_slice(&[]);
     assert!(range.is_borrowed());
 }
@@ -235,7 +236,9 @@ fn truncation_narrows_the_view_and_frees_only_unpublished_rows() {
     assert!(dirty.has_nonfinite());
     dirty.truncate(1);
     assert_eq!(dirty.known_has_nonfinite(), None);
-    let mut range = Buffer::from_shared_range(Arc::new(vec![1i64, 2, 3]), 0..3).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let slab = Buffer::try_slab_with_reservation(vec![1i64, 2, 3], budget.try_reserve(0, "test slab").unwrap()).unwrap();
+    let mut range = slab(0..3, false, None).unwrap();
     range.truncate(1);
     assert!(range.is_borrowed());
     assert_eq!((range.as_slice(), range.capacity()), (&[1][..], 1));
@@ -276,7 +279,10 @@ fn an_impossible_append_panics_before_writing() {
 #[test]
 fn string_cells_append_in_place_while_a_view_is_held() {
     let mut live: crate::StrBuffer = ["ab", "c"].into_iter().collect();
-    live.prepare_growth(64, 256, false).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "string growth").unwrap();
+    live.prepare_growth(64, 256, false, &mut res).unwrap();
+    drop(res);
     let (offsets, data) = (live.buffers().0.as_ptr(), live.buffers().1.as_ptr());
     let series = live.clone();
     live.extend(["def", ""]);
@@ -377,7 +383,9 @@ fn a_run_of_appends_holds_the_end_and_gives_the_rest_back() {
     let mut sole = roomy(&[1.0], 1);
     sole.extend([2.0, 3.0, 4.0]);
     assert_eq!(sole.as_slice(), &[1.0, 2.0, 3.0, 4.0]);
-    let mut range = Buffer::from_shared_range(Arc::new(vec![1i64, 2]), 0..2).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let slab = Buffer::try_slab_with_reservation(vec![1i64, 2], budget.try_reserve(0, "test slab").unwrap()).unwrap();
+    let mut range = slab(0..2, false, None).unwrap();
     range.extend([]);
     assert!(range.is_borrowed());
     range.extend([3]);
@@ -405,7 +413,7 @@ fn a_unique_buffer_can_be_shared_from_two_threads() {
         });
         let b = scope.spawn(|| {
             start.wait();
-            buffer.keepalive()
+            buffer.try_keepalive().unwrap()
         });
         (a.join().unwrap(), b.join().unwrap())
     });

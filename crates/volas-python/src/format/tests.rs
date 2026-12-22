@@ -3,39 +3,28 @@ use super::*;
 use pyo3::exceptions::PyMemoryError;
 use pyo3::Python;
 
-fn reserve_text_in(out: &mut String, bytes: usize, role: &'static str, budget: &MemoryBudget) -> PyResult<()> {
-    let capacity = out.capacity();
-    if bytes <= capacity - out.len() {
-        return Ok(());
-    }
-    let old_cap = capacity as u128;
-    let needed = (out.len() as u128).saturating_add(bytes as u128);
-    let report = budget.report();
-    let remaining = report
-        .limit_bytes
-        .saturating_sub(u128::from(report.reserved_bytes))
-        .min(isize::MAX as u128);
-    let max_grown = remaining.saturating_sub(old_cap);
-    let grown = old_cap.saturating_mul(2).min(max_grown).max(needed);
-    let peak = old_cap.saturating_add(grown);
-    let _guard = crate::frame_budget::reserve_shared(budget, bytes, peak, role)?;
-    let additional = grown
-        .saturating_sub(out.len() as u128)
-        .min(usize::MAX as u128) as usize;
-    crate::errors::reserve_exact_string(out, additional, role)
-}
-
 #[test]
-fn reserve_text_rejects_reallocation_peak_over_budget() {
-    let budget = MemoryBudget::with_cap(100);
-    let mut out = String::new();
-    out.try_reserve_exact(60).unwrap();
-    out.push_str(&"a".repeat(60));
-    let err = reserve_text_in(&mut out, 1, "index text bytes", &budget)
-        .expect_err("expected reallocation peak to exceed budget");
+fn render_frame_rejects_tight_budget_without_leaking_reservation() {
+    crate::entry_budget::initialize();
+    let df = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::f64(vec![1.25, 2.5])],
+        None,
+    )
+    .unwrap();
+    let opts = DisplayOpts {
+        header: true,
+        index: true,
+        na_rep: NA_REPR,
+        float_format: None,
+        dimensions: Dimensions::Never,
+        truncate: None,
+    };
+    let budget = MemoryBudget::with_cap(16);
+    let err = render_frame_in(&df, &[0], &opts, &budget)
+        .expect_err("tight budget must refuse frame rendering");
     assert_eq!(budget.report().reserved_bytes, 0);
     assert_eq!(budget.report().refusal_count, 1);
-    crate::entry_budget::initialize();
     Python::attach(|py| {
         assert!(
             err.is_instance_of::<PyMemoryError>(py),
@@ -45,17 +34,40 @@ fn reserve_text_rejects_reallocation_peak_over_budget() {
 }
 
 #[test]
-fn reserve_text_clamps_doubling_growth_to_transient_peak_budget() {
-    let budget = MemoryBudget::with_cap(160);
-    let mut out = String::new();
-    out.try_reserve_exact(64).unwrap();
-    out.push_str(&"a".repeat(64));
-    reserve_text_in(&mut out, 16, "index text bytes", &budget)
-        .expect("clamped growth should fit within transient peak budget");
+fn render_series_and_truncated_frame_release_all_reservations() {
+    let df = DataFrame::new(
+        vec!["x".into(), "y".into()],
+        vec![
+            Column::i64(vec![10, 20, 30, 40]),
+            Column::i64(vec![1, 2, 3, 4]),
+        ],
+        None,
+    )
+    .unwrap();
+    let opts = DisplayOpts {
+        header: true,
+        index: true,
+        na_rep: NA_REPR,
+        float_format: None,
+        dimensions: Dimensions::OnTruncate,
+        truncate: row_truncation(df.height(), Some(2), None),
+    };
+    let budget = MemoryBudget::tracked();
+    let rendered_frame = render_frame_in(&df, &[0], &opts, &budget).unwrap();
+    assert_eq!(
+        rendered_frame,
+        "     x\n0   10\n..  ..\n3   40\n\n[4 rows x 1 columns]"
+    );
     assert_eq!(budget.report().reserved_bytes, 0);
-    assert_eq!(budget.report().peak_reserved_bytes, 160);
-    assert!(out.capacity() >= 80);
-    assert!(out.capacity() <= 96, "capacity {} exceeded clamped peak budget", out.capacity());
+
+    let series = Series::from_column(Some("x".into()), Column::i64(vec![10, 20, 30, 40])).unwrap();
+    let rendered_series =
+        render_series_in(&series, NA_REPR, None, Some((1, 1)), true, &budget).unwrap();
+    assert_eq!(
+        rendered_series,
+        "0    10\n     ..\n3    40\nName: x, Length: 4, dtype: int64"
+    );
+    assert_eq!(budget.report().reserved_bytes, 0);
 }
 
 #[test]
@@ -80,23 +92,32 @@ fn render_frame_and_series_admit_exact_rendered_bytes_including_index() {
         dimensions: Dimensions::Never,
         truncate: None,
     };
-    let rendered = render_frame_in(&df, &[0], &opts, &MemoryBudget::tracked()).unwrap();
+    let tracked = MemoryBudget::tracked();
+    let rendered = render_frame_in(&df, &[0], &opts, &tracked).unwrap();
     let expected = "                       x\nlong_index_label_0  1.25\nlong_index_label_1  2.50";
     assert_eq!(rendered, expected);
-    let exact = (expected.len() + 64 + size_of::<(ColFmt, usize, usize)>()) as u64;
+    assert_eq!(tracked.report().reserved_bytes, 0);
+    let exact = tracked.report().peak_reserved_bytes;
     assert!(render_frame_in(&df, &[0], &opts, &MemoryBudget::with_cap(exact)).is_ok());
-    let err = render_frame_in(&df, &[0], &opts, &MemoryBudget::with_cap(exact - 1))
+    let tight = MemoryBudget::with_cap(exact - 1);
+    let err = render_frame_in(&df, &[0], &opts, &tight)
         .expect_err("budget below exact rendered bytes must fail before materialising");
+    assert_eq!(tight.report().reserved_bytes, 0);
     Python::attach(|py| {
         assert!(err.is_instance_of::<PyMemoryError>(py), "expected MemoryError, got {err}");
     });
 
     let series = Series::new(Some("x".into()), Column::f64(vec![1.25, 2.5]), SharedIndex::try_new(idx).unwrap()).unwrap();
-    let s_rendered = render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::tracked()).unwrap();
-    let s_exact = s_rendered.len() as u64;
+    let s_tracked = MemoryBudget::tracked();
+    let s_rendered = render_series_in(&series, NA_REPR, None, None, true, &s_tracked).unwrap();
+    assert_eq!(s_tracked.report().reserved_bytes, 0);
+    let s_exact = s_tracked.report().peak_reserved_bytes;
+    assert_eq!(s_exact, s_rendered.len() as u64);
     assert!(render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::with_cap(s_exact)).is_ok());
-    let s_err = render_series_in(&series, NA_REPR, None, None, true, &MemoryBudget::with_cap(s_exact - 1))
+    let s_tight = MemoryBudget::with_cap(s_exact - 1);
+    let s_err = render_series_in(&series, NA_REPR, None, None, true, &s_tight)
         .expect_err("series budget below exact rendered bytes must fail");
+    assert_eq!(s_tight.report().reserved_bytes, 0);
     Python::attach(|py| {
         assert!(s_err.is_instance_of::<PyMemoryError>(py), "expected MemoryError, got {s_err}");
     });

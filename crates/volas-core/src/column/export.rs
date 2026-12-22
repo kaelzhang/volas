@@ -47,7 +47,10 @@ impl F64Export for CollectF64 {
     fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
         let budget = MemoryBudget::tracked();
         let mut res = budget.try_reserve(0, "float64 values")?;
-        let out = stats::collect_rows(values, &mut res)?;
+        let mut out = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, "column values")?;
+        for value in values {
+            out.push(value);
+        }
         drop(res);
         Ok(out)
     }

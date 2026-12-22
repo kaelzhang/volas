@@ -12,7 +12,7 @@ fn fold_cells(dtype: DType, op: CombineOp, cells: &[(&Column, usize)]) -> Result
     let budget = MemoryBudget::tracked();
     let mut fold = ColumnFold::<String>::new_funded(dtype, op, ReductionOptions::default(), &budget)?;
     for &(src, row) in cells {
-        let slice = src.slice_in_ar7_budget(row, row + 1, &budget)?;
+        let slice = src.slice_in_budget(row, row + 1, &budget)?;
         let converted = if src.dtype() == dtype {
             slice
         } else {

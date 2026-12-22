@@ -36,16 +36,6 @@ pub(crate) struct AnchorView<'a> {
 }
 
 impl<'a> AnchorView<'a> {
-    #[allow(dead_code)]
-    pub(crate) fn empty() -> Self {
-        Self { points: &[] }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn as_slice(&self) -> &'a [CheckpointRef] {
-        self.points
-    }
-
     /// Nearest anchor with `point.at <= at`.
     pub(crate) fn nearest(&self, at: usize) -> Option<CheckpointRef> {
         let idx = self.points.partition_point(|p| p.at <= at);
@@ -60,23 +50,8 @@ impl Anchors {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.points.is_empty()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn len(&self) -> usize {
-        self.points.len()
-    }
-
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CheckpointRef> {
         self.points.iter()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn nearest(&self, at: usize) -> Option<CheckpointRef> {
-        self.view().nearest(at)
     }
 
     pub(crate) fn fork_in(&self, res: &mut MemoryReservation) -> Result<Self> {

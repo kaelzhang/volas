@@ -319,11 +319,6 @@ impl ArrowColumnImport {
             .map_err(|err| map_standalone_cap(true, err))
     }
 
-    /// Create a staged column import bound to a [`MemoryBudget`].
-    pub fn new_in(options: BudgetImportOptions, budget: &MemoryBudget) -> Self {
-        Self::new_funded(options, budget)
-    }
-
     pub fn push(&mut self, input: ArrowInput) -> Result<()> {
         if let Some(first) = self.inputs.first() {
             if first.imported().data_type() != input.imported().data_type() {
@@ -358,7 +353,7 @@ impl ArrowColumnImport {
         Ok(())
     }
 
-    pub fn push_standalone(&mut self, input: ArrowInput, _budget: &MemoryBudget) -> Result<()> {
+    pub fn push_standalone(&mut self, input: ArrowInput) -> Result<()> {
         self.push(input)
             .map_err(|err| map_standalone_cap(true, err))
     }

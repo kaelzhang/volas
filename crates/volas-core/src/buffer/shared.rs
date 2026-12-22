@@ -42,7 +42,7 @@ use std::sync::atomic::AtomicUsize;
 pub(super) struct Allocation<T: Copy> {
     ptr: NonNull<T>,
     cap: usize,
-    pub(super) ar7_hold: crate::budget::MemoryHold,
+    pub(super) hold: crate::budget::MemoryHold,
     /// Where the unwritten end starts: no view or export holds more rows.
     tail: AtomicUsize,
     /// The largest length a clone or an export was created with.
@@ -62,7 +62,7 @@ impl<T: Copy> Allocation<T> {
             // SAFETY: a `Vec`'s pointer is never null.
             ptr: unsafe { NonNull::new_unchecked(values.as_mut_ptr()) },
             cap: values.capacity(),
-            ar7_hold: crate::budget::MemoryHold::empty(),
+            hold: crate::budget::MemoryHold::empty(),
             tail: AtomicUsize::new(values.len()),
             published: AtomicUsize::new(0),
         }
@@ -105,19 +105,7 @@ impl<T: Copy> Drop for Allocation<T> {
 /// Shared handle to a volas-owned `Allocation<T>` backed by [`StateShare`].
 pub(super) struct SharedAllocation<T: Copy>(Option<StateShare<Allocation<T>>>);
 
-impl<T: Element> Buffer<T> {
-    /// Exact byte cost of the shared owner control block wrapping a `Buffer<T>`'s vector.
-    pub(crate) const VEC_OWNER_BYTES: usize = SharedAllocation::<T>::VEC_OWNER_BYTES;
-
-    /// Exact byte cost of the foreign owner control block wrapping a borrowed `Buffer<T>`.
-    #[doc(hidden)]
-    pub const FOREIGN_OWNER_BYTES: usize =
-        StateShare::<super::ForeignAllocation>::allocation_bytes() as usize;
-}
-
 impl<T: Copy> SharedAllocation<T> {
-    pub(super) const VEC_OWNER_BYTES: usize = StateShare::<Allocation<T>>::allocation_bytes() as usize;
-
     #[inline]
     pub(super) fn empty() -> Self {
         Self(None)
@@ -163,19 +151,6 @@ impl<T: Copy> SharedAllocation<T> {
                 Self(Some(arc.clone()))
             }
             None => Self(None),
-        }
-    }
-
-    pub(super) fn keepalive(&self, len: usize) -> Arc<dyn Any + Send + Sync>
-    where
-        T: Send + Sync + 'static,
-    {
-        match &self.0 {
-            Some(arc) => {
-                arc.publish(len);
-                Arc::new(arc.clone()) as Arc<dyn Any + Send + Sync>
-            }
-            None => Arc::new(()),
         }
     }
 
@@ -567,9 +542,8 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Append `len` copies of `value`, as [`extend_from_slice`](Self::extend_from_slice).
-    #[doc(hidden)]
     #[inline]
-    pub fn extend_repeated(&mut self, value: T, len: usize) {
+    pub(crate) fn extend_repeated(&mut self, value: T, len: usize) {
         self.set_nan_state(UNKNOWN);
         self.set_input_state(UNKNOWN);
         self.push_repeated(value, len);

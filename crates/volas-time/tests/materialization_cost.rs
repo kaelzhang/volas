@@ -32,7 +32,7 @@ fn first_append_after_materialization_retains_live_capacity() {
             (0..n).map(|i| i as i64 * 60_000_000_000).collect(), Tz::Utc,
         )).unwrap())).unwrap();
         let budget = MemoryBudget::tracked();
-        let bar = DataFrame::new(vec!["v".into()], vec![fine.columns()[0].slice_in_ar7_budget(0, 1, &budget).unwrap()],
+        let bar = DataFrame::new(vec!["v".into()], vec![fine.columns()[0].slice_in_budget(0, 1, &budget).unwrap()],
             Some(Index::new(None, volas_core::IndexKind::Datetime(vec![n as i64 * 60_000_000_000].into(), Tz::Utc)).unwrap())).unwrap();
         let mut out = cumulate(&fine, TimeFrame::Min1, &AggSpec::ohlcv()).unwrap();
         let (_, calls, bytes) = measure(|| out.append_in_window_funded(&bar, 0, 0, &budget).unwrap());

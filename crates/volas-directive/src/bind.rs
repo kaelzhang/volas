@@ -295,22 +295,6 @@ fn stateful_nodes<'a>(node: &'a BoundNode, recursive_chain: bool, out: &mut Vec<
     }
 }
 
-fn integer_chain_result(node: &BoundNode) -> bool {
-    use crate::types::UnaryOp;
-    let Node::Unary { op: UnaryOp::Neg, operand } = node else {
-        return false;
-    };
-    let mut operand = operand.as_ref();
-    while let Node::Unary { op: UnaryOp::Neg, operand: inner } = operand {
-        operand = inner;
-    }
-    match operand {
-        Node::Unary { op: UnaryOp::Not, .. } => true,
-        Node::Binary { op, .. } => !op.is_arithmetic(),
-        _ => false,
-    }
-}
-
 pub(crate) fn substitute_slots(node: &BoundNode, done: &[&BoundNode]) -> BoundNode {
     if let Some(k) = done.iter().position(|d| std::ptr::eq(*d, node)) {
         let command = match node {
@@ -386,7 +370,6 @@ pub(crate) fn continuation_for(node: &BoundNode) -> crate::types::Continuation {
             nodes: prepared,
             top: Box::new(top),
             span: crate::lookback::warm_span(crate::lookback::lookback_node(node)),
-            integer_result: integer_chain_result(node),
             frame_span,
             input_span,
         });

@@ -95,11 +95,8 @@ fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
         .unwrap();
     assert_eq!(empty.height(), 0);
     assert!(forming.is_none());
-    let closed_only = Cumulator {
-        closed: Some(fine.clone()),
-        ..Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv())
-    };
-    assert!(closed_only.into_frame(&mut budget).unwrap().equals(&fine));
+    let rebuilt = Cumulator::from_frame(&fine, TimeFrame::Min1, AggSpec::ohlcv()).unwrap();
+    assert!(rebuilt.into_frame(&mut budget).unwrap().equals(&fine));
 }
 
 #[test]

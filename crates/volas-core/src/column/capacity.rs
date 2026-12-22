@@ -325,8 +325,7 @@ impl Column {
     /// first leaves behind. Masked and text storage always prepare, because their
     /// masks and payloads depend on the incoming cells.
     #[inline]
-    #[doc(hidden)]
-    pub fn growth_is_prepared(&self, added: usize, replaces: bool) -> bool {
+    pub(crate) fn growth_is_prepared(&self, added: usize, replaces: bool) -> bool {
         if !self.validity.is_unmasked_storage() {
             return false;
         }
@@ -454,11 +453,11 @@ impl Column {
             buffer => buffer.try_reserve_from_funded(written_from(len, replaces), added, res)?,
             Str(buffer) => {
                 let net = str_net_growth(buffer, bytes, replaces);
-                buffer.prepare_growth_ar7(added, net, replaces, res)?;
+                buffer.prepare_growth(added, net, replaces, res)?;
             }
         );
         self.validity
-            .prepare_growth_ar7(len, added, has_missing, replacement, res)
+            .prepare_growth(len, added, has_missing, replacement, res)
     }
 
     pub(crate) fn mark_growth_prepared(&mut self) {
@@ -492,7 +491,7 @@ mod tests {
         let budget = crate::MemoryBudget::tracked();
         let mut res = budget.try_reserve(0, "validity growth").unwrap();
         assert!(matches!(
-            validity.prepare_growth_ar7(usize::MAX, 1, true, None, &mut res),
+            validity.prepare_growth(usize::MAX, 1, true, None, &mut res),
             Err(VolasError::Overflow(_))
         ));
         drop(res);

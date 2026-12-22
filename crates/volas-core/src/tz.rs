@@ -132,8 +132,7 @@ impl Tz {
         }
     }
 
-    #[doc(hidden)]
-    pub fn fixed_offset_secs(&self) -> Option<i32> {
+    pub(crate) fn fixed_offset_secs(&self) -> Option<i32> {
         match self {
             Tz::Naive | Tz::Utc => Some(0),
             Tz::Offset(s) => Some(*s),
@@ -151,8 +150,7 @@ impl Tz {
         self.wall(ns)
     }
 
-    #[doc(hidden)]
-    pub fn civil_parts(&self, ns: i64) -> (i64, i64, i64, i64, i64, i64) {
+    pub(crate) fn civil_parts(&self, ns: i64) -> (i64, i64, i64, i64, i64, i64) {
         let c = self.civil(ns);
         (c.year(), c.month(), c.day(), c.hour(), c.minute(), c.second())
     }
@@ -211,8 +209,7 @@ impl Tz {
 
     /// Localize an array using interval cursors, keeping fractions and NaT,
     /// funding the output vector on `res`.
-    #[doc(hidden)]
-    pub fn localize_values_funded(
+    pub(crate) fn localize_values_funded(
         &self,
         values: &[i64],
         from: &Tz,
@@ -263,13 +260,13 @@ impl Tz {
         self.localize(target)
     }
 
-    #[doc(hidden)]
-    pub fn localize_fields(&self, fields: [i64; 6], nanosecond: u32) -> Result<i64> {
+    #[cfg(test)]
+    pub(crate) fn localize_fields(&self, fields: [i64; 6], nanosecond: u32) -> Result<i64> {
         self.localize(civil_fields(fields, nanosecond)?)
     }
 
-    #[doc(hidden)]
-    pub fn zone_name_at(&self, ns: i64) -> String {
+    #[cfg(test)]
+    pub(crate) fn zone_name_at(&self, ns: i64) -> String {
         let mut out = String::new();
         self.write_zone_name(ns, &mut out);
         out
@@ -296,8 +293,8 @@ impl Tz {
         }
     }
 
-    #[doc(hidden)]
-    pub fn wall_to_utc_ns(&self, y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
+    #[cfg(test)]
+    pub(crate) fn wall_to_utc_ns(&self, y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
         self.localize(Civil::new(y as i64, mo as i64, d as i64, h as i64, mi as i64, s as i64, 0)?).ok()
     }
 

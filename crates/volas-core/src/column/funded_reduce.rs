@@ -5,7 +5,7 @@ use volas_numeric::{exact::SliceSum, moments, product::ScaledProduct};
 
 use crate::budget::{
     capacity_overflow, try_alloc_exact_vec, try_extend_exact_vec, try_push_exact_vec,
-    FundedStrBuilder, FundedValidityBuilder, MemoryBudget as Ar7Budget, MemoryReservation,
+    FundedStrBuilder, FundedValidityBuilder, MemoryBudget, MemoryReservation,
 };
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
@@ -30,7 +30,7 @@ impl Column {
         &self,
         reduction: Reduction,
         options: ReductionOptions,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Scalar> {
         self.require_numeric()?;
         if matches!(reduction, Reduction::Corr | Reduction::Cov { .. }) {
@@ -159,7 +159,7 @@ impl Column {
         other: &Column,
         operation: Reduction,
         options: ReductionOptions,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Scalar> {
         self.require_numeric()?;
         other.require_numeric()?;
@@ -261,7 +261,7 @@ impl Column {
         &self,
         max: bool,
         options: ReductionOptions,
-        _budget: &Ar7Budget,
+        _budget: &MemoryBudget,
     ) -> Result<Option<usize>> {
         self.arg_extreme_with_options(max, options)
     }
@@ -271,7 +271,7 @@ impl Column {
         &self,
         reduction: Reduction,
         options: ReductionOptions,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         const ROLE: &str = "cumulative reduction values";
         let rows = self.len();
@@ -449,7 +449,7 @@ impl Column {
         op: CombineOp,
         kept: &[usize],
         options: ReductionOptions,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let dtype = self.dtype();
         if !op.supports(dtype) {
@@ -465,9 +465,9 @@ impl Column {
 }
 
 impl FoldPlan<'_, '_> {
-    /// Execute this grouped fold funded on an AR7 [`Ar7Budget`].
+    /// Execute this grouped fold funded on [`MemoryBudget`].
     #[doc(hidden)]
-    pub fn execute_funded(&self, budget: &Ar7Budget) -> Result<Column> {
+    pub fn execute_funded(&self, budget: &MemoryBudget) -> Result<Column> {
         let mut res = budget.try_reserve(0, "fold output")?;
         self.execute_funded_in(&mut res, budget)
     }
@@ -478,7 +478,7 @@ impl FoldPlan<'_, '_> {
     pub fn execute_funded_in(
         &self,
         res: &mut MemoryReservation,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let dtype = self.source.dtype();
         let out_dtype = self.op.result_dtype(dtype);
@@ -510,7 +510,7 @@ impl FoldPlan<'_, '_> {
         out_dtype: DType,
         len: usize,
         res: &mut MemoryReservation,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let mut sum = SliceSum::default();
         let mut groups = self.groups.selections();
@@ -683,7 +683,7 @@ fn reduce_rows_funded<'a>(
     rows: &[usize],
     options: ReductionOptions,
     sum: &mut SliceSum,
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
 ) -> Result<FoldValue<'a>> {
     if op == CombineOp::Count {
         let count = rows.iter().filter(|&&r| source.is_valid_in_bounds(r)).count();

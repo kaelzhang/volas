@@ -249,7 +249,7 @@ fn invalid_positions_and_ranges_return_errors_without_panicking() {
         let sb = sbuf.clone();
         cases.push(("StrBuffer::slice", Box::new(move || sb.slice(start, end).is_err())));
         let c = col.clone();
-        cases.push(("Column::slice_in_ar7_budget", Box::new(move || c.slice_in_ar7_budget(start, end, &MemoryBudget::tracked()).is_err())));
+        cases.push(("Column::slice_in_budget", Box::new(move || c.slice_in_budget(start, end, &MemoryBudget::tracked()).is_err())));
         let c = col.clone();
         cases.push(("Column::check_f64_export", Box::new(move || c.check_f64_export(start..end, None).is_err())));
         let sc = scol.clone();

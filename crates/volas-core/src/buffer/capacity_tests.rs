@@ -32,8 +32,10 @@ fn admitted_capacity_is_kept_while_shorter_views_live_and_lost_to_a_longer_one()
 
 #[test]
 fn borrowed_capacity_is_prepared_before_it_becomes_unique() {
-    let values = Arc::new(vec![1i64, 2, 3]);
-    let mut buffer = Buffer::from_shared_range(values.clone(), 1..3).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let slab = Buffer::try_slab_with_reservation(vec![1i64, 2, 3], budget.try_reserve(0, "test slab").unwrap()).unwrap();
+    let values = slab(0..3, false, None).unwrap();
+    let mut buffer = slab(1..3, false, None).unwrap();
     assert!(!buffer.has_tail(0));
     buffer.try_reserve(1).unwrap();
     assert!(buffer.has_tail(1));
@@ -48,7 +50,9 @@ fn shared_and_borrowed_growth_keeps_amortized_spare() {
     full.resize(128, 7i64);
     let shared = Buffer::from_vec(full);
     let snapshot = shared.clone();
-    let borrowed = Buffer::from_shared_range(Arc::new(vec![7i64; 128]), 0..128).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let slab = Buffer::try_slab_with_reservation(vec![7i64; 128], budget.try_reserve(0, "test slab").unwrap()).unwrap();
+    let borrowed = slab(0..128, false, None).unwrap();
     for mut buffer in [shared, borrowed] {
         buffer.try_reserve(1).unwrap();
         buffer.extend_from_slice(&[8]);
@@ -87,7 +91,7 @@ fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
     assert!(!buffer.can_compact_in_place(2, 4, 3));
 
     // A held keepalive blocks in-place compaction just like a clone.
-    let exported = buffer.keepalive();
+    let exported = buffer.try_keepalive().unwrap();
     assert!(!buffer.is_sole_owner());
     assert!(!buffer.can_compact_in_place(2, 4, 2));
     drop(exported);

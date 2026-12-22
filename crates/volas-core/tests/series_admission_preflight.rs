@@ -91,9 +91,15 @@ fn unary_preflight_prices_round_shift_diff_and_rank_peaks() {
 fn datetime_cast_to_i64_checks_width_before_sharing_foreign_storage() {
     let backing = Arc::new(vec![1_000_000_000_i64; 1024]);
     let ptr = NonNull::new(backing.as_ptr() as *mut i64).expect("non-null vec");
-    let guard: Arc<dyn std::any::Any + Send + Sync> = backing.clone();
-    // SAFETY: `backing` stays immutable and alive inside `guard`.
-    let buf = unsafe { Buffer::from_foreign(ptr, backing.len(), guard) };
+    let keepalive = volas_core::budget::KeepAlive::try_new(
+        backing.clone(),
+        volas_core::MemoryHold::empty(),
+        volas_core::budget::LeaseBag::empty(),
+        "test foreign",
+    )
+    .unwrap();
+    // SAFETY: `backing` stays immutable and alive inside `keepalive`.
+    let buf = unsafe { Buffer::try_from_foreign_excluded(ptr, backing.len(), keepalive).unwrap() };
     let dt = Column::from_datetime_buffer(buf, Validity::dense()).expect("datetime col");
 
     // V-20 / M10 / M14: borrowed Datetime -> I64 shares the foreign buffer with zero

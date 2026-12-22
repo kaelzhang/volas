@@ -130,7 +130,7 @@ pub(crate) fn require_list_owned<'py>(
     if let Some(declared) = crate::sequence::declared_len(&value)? {
         let bytes = (declared as u128).saturating_mul(item_bytes as u128);
         let host = MemoryBudget::tracked();
-        if let Err(err) = crate::frame_budget::reserve_in_budget(&host, declared, bytes, role) {
+        if let Err(err) = host.try_reserve(bytes, role).map_err(pyerr) {
             if declared > 0 {
                 if let Ok(first) = value.get_item(0) {
                     if !first_item_ok(&first) {
@@ -458,12 +458,9 @@ impl PySeries {
             .saturating_add(pickle_index_bytes(self.inner.index(), self.inner.len(), layout))
             .saturating_add(heap.series(&self.inner));
         let host = MemoryBudget::tracked();
-        let _transport = crate::frame_budget::reserve_in_budget(
-            &host,
-            self.inner.len(),
-            bytes,
-            "pickle state bytes",
-        )?;
+        let _transport = host
+            .try_reserve(bytes, "pickle state bytes")
+            .map_err(pyerr)?;
         let state = state_of(py, "Series")?;
         state.set_item("name", self.inner.name())?;
         state.set_item("column", column_state(py, self.inner.data())?)?;
@@ -494,12 +491,12 @@ impl PyRow {
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
         let host = MemoryBudget::tracked();
-        let _transport = crate::frame_budget::reserve_in_budget(
-            &host,
-            self.inner.height(),
-            pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
-            "pickle state bytes",
-        )?;
+        let _transport = host
+            .try_reserve(
+                pickle_frame_bytes(&self.inner, heap.layout()).saturating_add(heap.row(&self.inner)),
+                "pickle state bytes",
+            )
+            .map_err(pyerr)?;
         let state = state_of(py, "Row")?;
         frame_state(&state, &self.inner)?;
         reduced(state)
@@ -515,12 +512,9 @@ impl PyTimestamp {
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
         let heap = PickleHeap::new(py)?;
         let host = MemoryBudget::tracked();
-        let _transport = crate::frame_budget::reserve_in_budget(
-            &host,
-            1,
-            heap.timestamp(self.ns, &self.tz),
-            "pickle state bytes",
-        )?;
+        let _transport = host
+            .try_reserve(heap.timestamp(self.ns, &self.tz), "pickle state bytes")
+            .map_err(pyerr)?;
         let state = state_of(py, "Timestamp")?;
         state.set_item("ns", self.ns)?;
         state.set_item("tz", tz_state(&self.tz))?;

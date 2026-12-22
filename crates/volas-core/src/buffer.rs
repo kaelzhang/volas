@@ -27,12 +27,10 @@
 //! owned buffer, which may then remember. What volas lends out zero-copy (DLPack,
 //! Arrow) is read-only to the consumer, so owned bytes cannot change behind it.
 
-use std::any::Any;
 use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 #[path = "buffer/shared.rs"]
 mod shared;
@@ -60,17 +58,15 @@ enum Owner<T: Copy> {
 struct SlabAllocation<T> {
     // Drop values before releasing their ledger debit.
     values: Vec<T>,
-    ar7_hold: crate::budget::MemoryHold,
+    hold: crate::budget::MemoryHold,
 }
 
 struct ForeignAllocation {
-    // Field order is load-bearing (AR7 §5.2): foreign guards/keepalives drop
-    // strictly BEFORE `ar7_class` refunds any ledger debit.
+    // Field order is load-bearing (AR7 §5.2): foreign keepalives drop
+    // strictly BEFORE `charge_class` refunds any ledger debit.
     #[allow(dead_code)]
-    guard: Arc<dyn Any + Send + Sync>,
-    #[allow(dead_code)]
-    ar7_keepalive: crate::budget::KeepAlive,
-    ar7_class: crate::budget::OwnerChargeClass,
+    keepalive: crate::budget::KeepAlive,
+    charge_class: crate::budget::OwnerChargeClass,
     bytes: u128,
 }
 
@@ -167,10 +163,10 @@ pub struct Buffer<T: Element> {
     facts: T::Nan,
 }
 
-// SAFETY: a foreign view is only constructed (via `from_foreign`) with a `Send + Sync`
-// guard that owns the pointed-to memory, and a shared allocation is `Send + Sync`
-// (see `buffer/shared.rs`); the elements are `T`, so the buffer is `Send`/`Sync`
-// exactly when `T` is (the NaN fact is `Send + Sync` by its bound).
+// SAFETY: a foreign view is only constructed (via `try_from_foreign_*`) with a
+// `Send + Sync` keepalive that owns the pointed-to memory, and a shared allocation
+// is `Send + Sync` (see `buffer/shared.rs`); the elements are `T`, so the buffer is
+// `Send`/`Sync` exactly when `T` is (the NaN fact is `Send + Sync` by its bound).
 unsafe impl<T: Element + Send + Sync> Send for Buffer<T> {}
 unsafe impl<T: Element + Send + Sync> Sync for Buffer<T> {}
 
@@ -215,32 +211,6 @@ impl<T: Element> Buffer<T> {
         )
     }
 
-    /// A zero-copy borrow of foreign memory.
-    ///
-    /// # Safety
-    /// `ptr` must point to `len` initialised, contiguous `T` that stay valid and
-    /// immutable for as long as `guard` is alive; `guard` must own that allocation.
-    /// The region must be a valid Rust slice, including the `isize::MAX` byte bound.
-    #[doc(hidden)]
-    #[inline]
-    pub unsafe fn from_foreign(
-        ptr: NonNull<T>,
-        len: usize,
-        guard: Arc<dyn Any + Send + Sync>,
-    ) -> Self {
-        Buffer::with(
-            ptr,
-            len,
-            Owner::Foreign(StateShare::new_infallible(ForeignAllocation {
-                guard,
-                ar7_keepalive: crate::budget::KeepAlive::empty(),
-                ar7_class: crate::budget::OwnerChargeClass::ExcludedProducer,
-                bytes: len as u128 * size_of::<T>() as u128,
-            })),
-            UNKNOWN,
-        )
-    }
-
     /// Number of elements in this buffer.
     #[inline]
     pub fn len(&self) -> usize {
@@ -256,8 +226,8 @@ impl<T: Element> Buffer<T> {
     /// Borrow the contiguous elements as a slice.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: `from_foreign` or checked `from_shared_range` gives a guard that
-        // keeps these `len` initialized, immutable values alive; a shared allocation
+        // SAFETY: `try_from_foreign_*` or `try_slab_with_reservation` gives an owner
+        // that keeps these `len` initialized, immutable values alive; a shared allocation
         // keeps the rows of every view initialized and unwritten while another view
         // can read them (`buffer/shared.rs`), and this view's own writes need `&mut`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
@@ -330,100 +300,6 @@ impl<T: Element> Buffer<T> {
         InputFact::from_state(state)
             .and_then(InputFact::subrange)
             .map_or(UNKNOWN, |fact| fact as u8)
-    }
-}
-
-impl<T: Element + Send + Sync + 'static> Buffer<T> {
-    /// A checked zero-copy range of an immutable Rust-owned allocation. The guard
-    /// owns the Vec; any external `Arc::make_mut` copies while this view exists.
-    /// These immutable ranges remember their own NaN fact and materialize only their
-    /// selected range on a write. Empty ranges are valid; invalid ranges are rejected.
-    #[doc(hidden)]
-    pub fn from_shared_range(owner: Arc<Vec<T>>, range: std::ops::Range<usize>) -> Option<Self> {
-        let values = owner.get(range)?;
-        // A slice reference always has a non-null aligned pointer, including when empty.
-        let ptr = NonNull::new(values.as_ptr() as *mut T).expect("slice pointer");
-        let len = values.len();
-        let bytes = owner.capacity() as u128 * size_of::<T>() as u128;
-        Some(Buffer::with(
-            ptr,
-            len,
-            Owner::Foreign(StateShare::new_infallible(ForeignAllocation {
-                guard: owner,
-                ar7_keepalive: crate::budget::KeepAlive::empty(),
-                ar7_class: crate::budget::OwnerChargeClass::UntrackedChargeable {
-                    chargeable_bytes: bytes.min(u64::MAX as u128) as u64,
-                },
-                bytes,
-            })),
-            IMMUTABLE_UNKNOWN,
-        ))
-    }
-
-    /// Carry only absence facts into a copied subrange. A present bad value may be
-    /// outside the selected rows, so presence facts remain unknown.
-    #[doc(hidden)]
-    pub fn from_shared_known_range(
-        owner: Arc<Vec<T>>,
-        range: std::ops::Range<usize>,
-        nan_free: bool,
-        input: Option<InputFact>,
-    ) -> Option<Self> {
-        let absence = input.and_then(InputFact::subrange);
-        #[cfg(debug_assertions)]
-        if nan_free || absence.is_some() {
-            if let Some(vals) = (&*owner as &dyn Any).downcast_ref::<Vec<f64>>() {
-                if let Some(slice) = vals.get(range.clone()) {
-                    debug_assert!(
-                        !scan_nan(slice),
-                        "from_shared_known_range claimed nan_free on NaN slice"
-                    );
-                    if let Some(fact) = absence {
-                        debug_assert!(
-                            slice.iter().all(|v| v.is_finite()),
-                            "from_shared_known_range claimed {fact:?} on non-finite slice"
-                        );
-                    }
-                }
-            } else if let Some(vals) = (&*owner as &dyn Any).downcast_ref::<Vec<f32>>() {
-                if let Some(slice) = vals.get(range.clone()) {
-                    debug_assert!(
-                        !slice.iter().any(|v| v.is_nan()),
-                        "from_shared_known_range claimed nan_free on NaN slice"
-                    );
-                    if let Some(fact) = absence {
-                        debug_assert!(
-                            slice.iter().all(|v| v.is_finite()),
-                            "from_shared_known_range claimed {fact:?} on non-finite slice"
-                        );
-                    }
-                }
-            }
-        }
-        let buffer = Self::from_shared_range(owner, range)?;
-        if nan_free || absence.is_some() {
-            buffer.set_nan_state(NO_NAN);
-        }
-        if let Some(fact) = absence {
-            buffer.set_input_state(fact as u8);
-        }
-        Some(buffer)
-    }
-
-    /// An owner handle that keeps this buffer's allocation alive — the keep-alive a
-    /// zero-copy foreign export (Arrow / DLPack) hands the consumer alongside the raw
-    /// [`as_ptr`](Self::as_ptr) pointer, so the bytes outlive this `Buffer`. Cloning is
-    /// `O(1)` (an `Arc` bump) and exposes no volas-internal type to the export crate.
-    /// The export reads the rows this view holds, so they are published: a later
-    /// write into them copies first, and appends still land past them in place.
-    #[doc(hidden)]
-    #[inline]
-    pub fn keepalive(&self) -> Arc<dyn Any + Send + Sync> {
-        match &self.owner {
-            Owner::Shared(alloc) => alloc.keepalive(self.len),
-            Owner::Foreign(guard) => Arc::new(guard.clone()) as Arc<dyn Any + Send + Sync>,
-            Owner::Slab(slab) => Arc::new(slab.clone()) as Arc<dyn Any + Send + Sync>,
-        }
     }
 }
 

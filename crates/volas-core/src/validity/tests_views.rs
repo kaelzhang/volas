@@ -14,7 +14,10 @@ fn flags(validity: &Validity, len: usize) -> Vec<bool> {
 
 /// Append one row of presence `valid` the way a column transaction does.
 fn append(live: &mut Validity, len: usize, valid: bool) {
-    live.prepare_growth(len, 1, !valid).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "validity words").unwrap();
+    live.prepare_growth(len, 1, !valid, None, &mut res).unwrap();
+    drop(res);
     live.append_from(len, &Validity::from_valid_iter(1, [valid]).unwrap(), 0..1);
 }
 
@@ -30,7 +33,7 @@ fn contiguous_words_freeze_zero_padded_bits_for_a_keepalive() {
         assert_eq!(words.as_slice(), expected);
         let ptr = words.as_ptr();
         let count = words.len();
-        let owner = words.keepalive();
+        let owner = words.try_keepalive().unwrap();
         append(&mut mask, len, true);
         mask.set(2, len + 1, false).unwrap();
         assert!(mask.contiguous_words().is_none());
@@ -121,7 +124,10 @@ fn mask_snapshots_stay_fixed_under_a_concurrent_writer() {
     const ROWS: usize = 20_000;
     let expect = |validity: &Validity, len: usize| (0..len).all(|i| validity.is_valid(i) == present(i));
     let mut live = Validity::from_valid_iter(1, [present(0)]).unwrap();
-    live.prepare_growth(1, ROWS, true).unwrap();
+    let budget = crate::MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "validity words").unwrap();
+    live.prepare_growth(1, ROWS, true, None, &mut res).unwrap();
+    drop(res);
     live.finish_growth();
     let readers: Vec<_> = (0..4).map(|_| {
         let (send, receive) = std::sync::mpsc::channel::<(usize, Validity)>();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::column_kernel::batch::{evaluate, evaluate_admitted, evaluate_with_support_admitted};
+use crate::column_kernel::batch::{evaluate, evaluate_with_support};
 
 fn finite_composition(
     composition: Option<raw::FiniteComposition>, inputs: &[&Column], origin: usize,
@@ -43,7 +43,7 @@ pub fn aroon_down(
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(period)?;
-    crate::column_kernel::batch::evaluate_admitted([high, low], period, origin, options, budget, |[high, low], workspace| {
+    evaluate([high, low], period, origin, options, budget, |[high, low], workspace| {
         raw::aroon_down_in(high, low, period, workspace)
     })
 }
@@ -52,7 +52,7 @@ pub fn aroon_up(
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(period)?;
-    crate::column_kernel::batch::evaluate_admitted([high, low], period, origin, options, budget, |[high, low], workspace| {
+    evaluate([high, low], period, origin, options, budget, |[high, low], workspace| {
         raw::aroon_up_in(high, low, period, workspace)
     })
 }
@@ -109,7 +109,7 @@ pub fn brar_ar(
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(n)?;
-    crate::column_kernel::batch::evaluate_admitted([open, high, low], warmup(n), origin, options, budget, |[open, high, low], workspace| {
+    evaluate([open, high, low], warmup(n), origin, options, budget, |[open, high, low], workspace| {
         raw::brar_ar_in(open, high, low, n, workspace)
     })
 }
@@ -120,7 +120,7 @@ pub fn brar_br(
     validate_period(n)?;
     let support = [(0, n - 1)];
     let close_support = [(1, n)];
-    crate::column_kernel::batch::evaluate_with_support_admitted(
+    evaluate_with_support(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
             raw::brar_br_in(high, low, close, n, workspace)
@@ -179,7 +179,7 @@ pub fn coppock(
         (roc_long, roc_long.saturating_add(warmup(w))),
         (roc_short, roc_short.saturating_add(warmup(w))),
     ];
-    crate::column_kernel::batch::evaluate_with_support_admitted([close], lookback, [lags.as_slice()], origin, options, budget,
+    evaluate_with_support([close], lookback, [lags.as_slice()], origin, options, budget,
         |[close], workspace| {
             raw::coppock_pass(close, w, roc_long, roc_short, workspace)
         })
@@ -249,7 +249,7 @@ pub fn iii(
     high: &Column, low: &Column, close: &Column, volume: &Column, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    crate::column_kernel::batch::evaluate_admitted([high, low, close, volume], 0, origin, options, budget, |[high, low, close, volume], workspace| {
+    evaluate([high, low, close, volume], 0, origin, options, budget, |[high, low, close, volume], workspace| {
         raw::iii_in(high, low, close, volume, workspace)
     })
 }
@@ -265,7 +265,7 @@ pub fn imi(
 pub fn kst(
     close: &Column, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    evaluate_admitted([close], 44, origin, options, budget, |[close], workspace| {
+    evaluate([close], 44, origin, options, budget, |[close], workspace| {
         raw::kst_pass(close, workspace)
     })
 }
@@ -349,14 +349,14 @@ pub fn mike(
     match line {
         MikeLine::StrongR | MikeLine::StrongS => {
             crate::validate_f64_inputs_in_range(&[close], 0..close.len(), origin)?;
-            evaluate_admitted([high, low], warmup(n), origin, options, budget, |[high, low], workspace| {
+            evaluate([high, low], warmup(n), origin, options, budget, |[high, low], workspace| {
                 raw::mike_in(high, low, high, n, line, false, workspace)
             })
         }
         _ => {
             let high_lags = if matches!(line, MikeLine::WeakR) { &current } else { &span };
             let low_lags = if matches!(line, MikeLine::WeakS) { &current } else { &span };
-            evaluate_with_support_admitted([high, low, close], warmup(n), [high_lags, low_lags, &current], origin, options,
+            evaluate_with_support([high, low, close], warmup(n), [high_lags, low_lags, &current], origin, options,
                 budget, |[high, low, close], workspace| {
                     raw::mike_in(high, low, close, n, line, false, workspace)
                 })
@@ -451,7 +451,7 @@ pub fn swma(
     close: &Column, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    evaluate_admitted([close], 3, origin, options, budget, |[close], workspace| {
+    evaluate([close], 3, origin, options, budget, |[close], workspace| {
         raw::swma_in(close, false, workspace)
     })
 }
@@ -514,7 +514,7 @@ pub fn vortex(
     let high_support = [(0, if plus { n - 1 } else { n })];
     let low_support = [(0, if plus { n } else { n - 1 })];
     let close_support = [(1, n)];
-    crate::column_kernel::batch::evaluate_with_support_admitted(
+    evaluate_with_support(
         [high, low, close], n,
         [high_support.as_slice(), low_support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {

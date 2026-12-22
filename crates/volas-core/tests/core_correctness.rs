@@ -212,16 +212,16 @@ fn validity_slice_and_and_validate_bounds_and_lengths() {
     let budget = MemoryBudget::tracked();
     let v = Validity::from_valid_iter(3, [true, false, true]).unwrap();
     let v_col = Column::i64_with(vec![1, 2, 3], v.clone()).unwrap();
-    assert!(matches!(v_col.slice_in_ar7_budget(2, 1, &budget), Err(VolasError::Index(_))));
-    assert!(matches!(v_col.slice_in_ar7_budget(0, 4, &budget), Err(VolasError::Index(_))));
+    assert!(matches!(v_col.slice_in_budget(2, 1, &budget), Err(VolasError::Index(_))));
+    assert!(matches!(v_col.slice_in_budget(0, 4, &budget), Err(VolasError::Index(_))));
 
     let p = Validity::from_valid_iter(3, [false, true, true]).unwrap();
     let p_col = Column::i64_with(vec![1, 2, 3], p.clone()).unwrap();
-    assert!(matches!(p_col.slice_in_ar7_budget(2, 1, &budget), Err(VolasError::Index(_))));
-    assert!(matches!(p_col.slice_in_ar7_budget(0, 4, &budget), Err(VolasError::Index(_))));
+    assert!(matches!(p_col.slice_in_budget(2, 1, &budget), Err(VolasError::Index(_))));
+    assert!(matches!(p_col.slice_in_budget(0, 4, &budget), Err(VolasError::Index(_))));
 
     let d_col = Column::i64(vec![1, 2, 3]);
-    assert!(matches!(d_col.slice_in_ar7_budget(2, 1, &budget), Err(VolasError::Index(_))));
+    assert!(matches!(d_col.slice_in_budget(2, 1, &budget), Err(VolasError::Index(_))));
 
     let a = Validity::from_valid_iter(2, [true, false]).unwrap();
     let b = Validity::from_valid_iter(5, [false, true, true, true, true]).unwrap();

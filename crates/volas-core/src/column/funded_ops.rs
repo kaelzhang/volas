@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use volas_numeric::decimal;
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_vec, FundedStrBuilder, MemoryBudget as Ar7Budget,
+    capacity_overflow, try_alloc_exact_vec, FundedStrBuilder, MemoryBudget,
     MemoryReservation,
 };
 use crate::buffer::{Buffer, Element};
@@ -49,7 +49,7 @@ fn map_present_funded<T: Numeric + Element>(
 
 impl Column {
     #[doc(hidden)]
-    pub fn unary_funded(&self, op: UnaryOp, budget: &Ar7Budget) -> Result<Column> {
+    pub fn unary_funded(&self, op: UnaryOp, budget: &MemoryBudget) -> Result<Column> {
         let valid = &self.validity;
         match op {
             UnaryOp::Abs => {
@@ -232,7 +232,7 @@ impl Column {
         }
     }
 
-    fn fill_dir_funded(&self, forward: bool, budget: &Ar7Budget) -> Result<Column> {
+    fn fill_dir_funded(&self, forward: bool, budget: &MemoryBudget) -> Result<Column> {
         if !self.has_missing() {
             let mut out = self.clone();
             out.admit_on(budget, "column values")?;
@@ -260,7 +260,7 @@ impl Column {
         method: RankMethod,
         ascending: bool,
         pct: bool,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let n = self.len();
         let idx_bytes = (n as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
@@ -332,7 +332,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn shift_funded(&self, periods: i64, budget: &Ar7Budget) -> Result<Column> {
+    pub fn shift_funded(&self, periods: i64, budget: &MemoryBudget) -> Result<Column> {
         let n = isize::try_from(periods).unwrap_or(if periods > 0 { isize::MAX } else { isize::MIN });
         let len = self.len();
         let has_missing = len != 0 && (self.has_missing() || n != 0);
@@ -413,7 +413,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn diff_funded(&self, periods: i64, budget: &Ar7Budget) -> Result<Column> {
+    pub fn diff_funded(&self, periods: i64, budget: &MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
         let n = isize::try_from(periods).unwrap_or(if periods > 0 { isize::MAX } else { isize::MIN });
         let rows = self.len();
@@ -496,7 +496,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn mask_na_funded(&self, mask: &Column, budget: &Ar7Budget) -> Result<Column> {
+    pub fn mask_na_funded(&self, mask: &Column, budget: &MemoryBudget) -> Result<Column> {
         if mask.len() != self.len() {
             return Err(VolasError::Shape(format!(
                 "condition has {} entries but the operands have {}",
@@ -556,7 +556,7 @@ impl Column {
         &self,
         lower: Option<ClipBound>,
         upper: Option<ClipBound>,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let dtype = self.dtype();
         let lower_clean = lower.filter(|b| !b.is_nan());
@@ -640,7 +640,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn isnan_funded(&self, budget: &Ar7Budget) -> Result<Column> {
+    pub fn isnan_funded(&self, budget: &MemoryBudget) -> Result<Column> {
         let mut res = budget.try_reserve(0, "column values")?;
         let mut out = try_alloc_exact_vec::<bool>(self.len(), &mut res, "column values")?;
         for row in 0..self.len() {
@@ -653,7 +653,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn isfinite_funded(&self, budget: &Ar7Budget) -> Result<Column> {
+    pub fn isfinite_funded(&self, budget: &MemoryBudget) -> Result<Column> {
         let mut res = budget.try_reserve(0, "column values")?;
         let mut out = try_alloc_exact_vec::<bool>(self.len(), &mut res, "column values")?;
         for row in 0..self.len() {

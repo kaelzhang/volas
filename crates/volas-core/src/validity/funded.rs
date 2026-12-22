@@ -239,8 +239,7 @@ impl Validity {
 
     /// Slice `[start, end)` of `self`, allocating packed words on `res` only
     /// when the sliced range contains mixed valid/missing cells.
-    #[doc(hidden)]
-    pub fn try_slice_funded(
+    pub(crate) fn try_slice_funded(
         &self,
         start: usize,
         end: usize,
@@ -268,8 +267,7 @@ impl Validity {
     }
 
     /// Gather `positions` from `self` on `res`.
-    #[doc(hidden)]
-    pub fn try_gather_funded(
+    pub(crate) fn try_gather_funded(
         &self,
         positions: &[usize],
         res: &mut MemoryReservation,
@@ -300,8 +298,7 @@ impl Validity {
     }
 
     /// Attach serving leases belonging to packed validity storage's backing owner.
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
@@ -329,8 +326,7 @@ impl Validity {
     }
 
     /// Replace serving leases on `ledger_id` for packed validity storage's backing owner.
-    #[doc(hidden)]
-    pub fn replace_leases_for_ledger(
+    pub(crate) fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,
@@ -368,9 +364,8 @@ impl Validity {
 
     /// Returns `true` if packed validity storage is already admitted onto `serving`
     /// without performing any heap allocations.
-    #[doc(hidden)]
     #[inline]
-    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+    pub(crate) fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
         match &self.0 {
             ValidityStorage::Packed(bitmap) => bitmap.full.is_admitted_on(serving),
             ValidityStorage::Dense | ValidityStorage::Prefix(_) => true,
@@ -427,8 +422,8 @@ impl Validity {
     }
 
     /// Prepare in-place geometric validity capacity for row appends/replacements
-    /// funded on `res` (AR7 counterpart of `prepare_growth_in`).
-    pub(crate) fn prepare_growth_ar7(
+    /// funded on `res`.
+    pub(crate) fn prepare_growth(
         &mut self,
         len: usize,
         added: usize,

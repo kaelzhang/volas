@@ -19,7 +19,6 @@ use crate::numeric::{
     binary_supertype, cmp_i64_f64, exact_into, fits, i64_to_f64_exact, in_f64_domain,
     outside_f64_domain, overflow, ExactConverted, ExactTarget, ExactValue, Numeric,
 };
-use crate::stats;
 use crate::strbuf::StrBuffer;
 use crate::validity::Validity;
 use crate::MemoryBudget;
@@ -420,6 +419,7 @@ impl Column {
         self.export_f64(0..self.len(), None, export::CollectF64)?
     }
 
+    #[cfg(test)]
     fn project_f64_vec(&self) -> Result<Vec<f64>> {
         match &self.data {
             ColumnValues::F64(v) if !self.validity.has_nulls() => {
@@ -440,13 +440,13 @@ impl Column {
     /// `|x| > 2^53` raises ([`outside_f64_domain`]) — its float64
     /// image is not the value, so the result would not be a function of the input.
     /// int32 / bool / float inputs always fit; missing cells read as `NaN`.
-    #[doc(hidden)]
-    pub fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
+    #[cfg(test)]
+    pub(crate) fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
         self.check_f64_domain(op)?;
         self.project_f64_vec()
     }
 
-    /// The check of [`to_f64_domain`](Self::to_f64_domain) alone, for a reader that
+    /// The check of `to_f64_domain` alone, for a reader that
     /// converts later (or never, for an `F64` column it borrows).
     #[doc(hidden)]
     pub fn check_f64_domain(&self, op: &str) -> Result<()> {
@@ -499,8 +499,6 @@ impl Column {
 
 mod kernels;
 use kernels::{append_validity, present};
-#[cfg(test)]
-use kernels::binary_kernel;
 pub use kernels::{compare_numeric, kleene};
 
 #[cfg(test)]

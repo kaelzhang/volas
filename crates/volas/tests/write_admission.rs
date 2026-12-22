@@ -1,31 +1,48 @@
 use volas::time::{AggSpec, Cumulator, FoldOutcome, FormingBar};
-use volas::{Column, CombineOp, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz};
+use volas::{
+    Column, CombineOp, DataFrame, Index, IndexKind, LiveFrame, MemoryBudget, RowGroups, Series, Tz,
+};
+
+fn i64_labels(index: &Index) -> Vec<i64> {
+    match index.kind() {
+        IndexKind::Range { start, len } => (0..*len).map(|i| start + i as i64).collect(),
+        IndexKind::IntRange(labels) => labels.iter().collect(),
+        IndexKind::Int64(v) | IndexKind::Datetime(v, _) => v.as_slice().to_vec(),
+        IndexKind::Str(_) => panic!("expected integer or datetime index"),
+    }
+}
 
 #[test]
 fn rejected_append_cannot_publish_an_extended_index() {
-    let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
+    let target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
     let rows = DataFrame::new(vec!["x".into()], vec![Column::str(vec!["bad".into()])], None).unwrap();
-    assert!(target.append_in_window_funded(&rows, 0, 0, &MemoryBudget::tracked()).is_err());
-    assert_eq!(target.index().len(), target.height());
-    assert_eq!(target.column("x").unwrap().as_i64(), Some(&[1][..]));
+    let mut live = LiveFrame::new(target).unwrap();
+    let mut budget = MemoryBudget::tracked();
+    assert!(live.append_rows(&rows, &mut budget).is_err());
+    assert_eq!(live.frame().index().len(), live.frame().height());
+    assert_eq!(live.frame().column("x").unwrap().as_i64(), Some(&[1][..]));
 }
 
 #[test]
 fn column_scatter_rejects_all_invalid_positions_before_writing() {
-    let mut col = Column::i64(vec![1, 2]);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| col.scatter_funded(&[0, 2], &Column::i64(vec![9]), &MemoryBudget::tracked())));
+    let mut series = Series::from_column(None, Column::i64(vec![1, 2])).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        series.scatter(&[0, 2], &Column::i64(vec![9]))
+    }));
     assert!(result.is_ok(), "scatter must return an error rather than panic");
     assert!(result.unwrap().is_err());
-    assert_eq!(col.as_i64(), Some(&[1, 2][..]));
+    assert_eq!(series.data().as_i64(), Some(&[1, 2][..]));
 }
 
 #[test]
 fn column_scatter_rejects_short_sources_before_writing() {
-    let mut col = Column::i64(vec![1, 2, 3]);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| col.scatter_funded(&[0, 1, 2], &Column::i64(vec![9, 8]), &MemoryBudget::tracked())));
+    let mut series = Series::from_column(None, Column::i64(vec![1, 2, 3])).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        series.scatter(&[0, 1, 2], &Column::i64(vec![9, 8]))
+    }));
     assert!(result.is_ok(), "scatter must check source length before writing");
     assert!(result.unwrap().is_err());
-    assert_eq!(col.as_i64(), Some(&[1, 2, 3][..]));
+    assert_eq!(series.data().as_i64(), Some(&[1, 2, 3][..]));
 }
 
 #[test]
@@ -42,15 +59,14 @@ fn open_period_rejects_unadmitted_schema_atomically() {
 }
 
 fn invalid_column_write(action: usize) {
-    let mut col = Column::i64(vec![1, 2]);
-    let src = Column::i64(vec![9]);
+    let mut series = Series::from_column(None, Column::i64(vec![1, 2])).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
-        0 => col.set_last_from_funded(&src, 1, &MemoryBudget::tracked()),
-        _ => col.write_rows_funded(&[3], &src, &MemoryBudget::tracked()),
+        0 => series.scatter(&[1], &Column::str(vec!["bad".into()])),
+        _ => series.scatter(&[3], &Column::i64(vec![9])),
     }));
     assert!(result.is_ok(), "action {action} panicked");
     assert!(result.unwrap().is_err());
-    assert_eq!(col.as_i64(), Some(&[1, 2][..]));
+    assert_eq!(series.data().as_i64(), Some(&[1, 2][..]));
 }
 
 #[test] fn last_write_rejects_invalid_source() { invalid_column_write(0); }
@@ -127,14 +143,14 @@ fn aggregate_push_rejects_an_older_bar() {
 
 #[test]
 fn replacing_then_appending_materializes_a_range_only_once() {
-    let mut target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2, 3])], None).unwrap();
+    let target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2, 3])], None).unwrap();
     let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![9, 8, 7])],
         Some(Index::new(None, IndexKind::Int64(vec![2, 3, 4].into())).unwrap())).unwrap();
-    let budget = MemoryBudget::tracked();
-    target.append_in_window_funded(&rows, 0, 0, &budget).unwrap();
-    let mut res = budget.try_reserve(0, "test").unwrap();
-    assert_eq!(target.index().to_i64_labels_funded(&mut res).unwrap().as_slice(), &[0, 1, 2, 3, 4]);
-    assert_eq!(target.columns()[0].as_i64(), Some(&[1, 2, 9, 8, 7][..]));
+    let mut live = LiveFrame::new(target).unwrap();
+    let mut budget = MemoryBudget::tracked();
+    live.append_rows(&rows, &mut budget).unwrap();
+    assert_eq!(i64_labels(live.frame().index()), vec![0, 1, 2, 3, 4]);
+    assert_eq!(live.frame().columns()[0].as_i64(), Some(&[1, 2, 9, 8, 7][..]));
 }
 
 #[test]
@@ -160,8 +176,10 @@ fn aggregate_admissions_preserve_schema_grid_and_latest_bar() {
     assert_eq!(row.columns()[0].as_i64(), Some(&[4][..]));
     let bar = make(60_000_000_001, vec![5]);
     let rolled = forming.rollover(&bar, 0, &mut budget).unwrap();
-    let mut res = budget.try_reserve(0, "test").unwrap();
-    assert_eq!(rolled.index().to_i64_labels_funded(&mut res).unwrap().as_slice(), &[60_000_000_000]);
+    let IndexKind::Datetime(ts, _) = rolled.index().kind() else {
+        panic!("expected Datetime index");
+    };
+    assert_eq!(ts.as_slice(), &[60_000_000_000]);
     let FoldOutcome::Updated { row, replaced_last_fine: true } = forming.fold_bar(&bar, 0, &mut budget).unwrap() else {
         panic!("expected resend update on new period");
     };
@@ -171,12 +189,13 @@ fn aggregate_admissions_preserve_schema_grid_and_latest_bar() {
 #[test]
 fn checked_reduction_validates_the_whole_selection_before_publication() {
     let op = CombineOp::Sum;
-    let options = ReductionOptions::default();
     let source = Column::i64(vec![2, 3]);
-    let budget = MemoryBudget::tracked();
-    assert!(source.reduce_selection_funded(op, &[0, 2], options, &budget).is_err());
+    assert!(RowGroups::new(&[vec![0, 2]], source.len()).is_err());
     let overflow = Column::i64(vec![i64::MAX, 1]);
-    assert!(overflow.reduce_selection_funded(op, &[0, 1], options, &budget).is_err());
-    let reduced = source.reduce_selection_funded(op, &[0, 1], options, &budget).unwrap();
+    let pair = [vec![0, 1]];
+    let overflow_groups = RowGroups::new(&pair, overflow.len()).unwrap();
+    assert!(overflow_groups.reduce(&overflow, op).is_err());
+    let groups = RowGroups::new(&pair, source.len()).unwrap();
+    let reduced = groups.reduce(&source, op).unwrap();
     assert_eq!(reduced.as_i64(), Some(&[5][..]));
 }

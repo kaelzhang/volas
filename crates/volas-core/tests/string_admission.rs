@@ -548,8 +548,8 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     assert_eq!(s.shift(-1).unwrap().storage_bytes(), 4 * 8 + 4 + 8);
     assert_eq!(s.shift(0).unwrap().storage_bytes(), 4 * 8 + 9 + 8);
     assert_eq!(s.shift(5).unwrap().storage_bytes(), 4 * 8); // Validity::Prefix(3) uses 0 bitmap bytes
-    assert_eq!(s.slice_in_ar7_budget(0, 3, &MemoryBudget::tracked()).unwrap().storage_bytes(), s.slice_bytes(0, 3));
-    assert_eq!(s.slice_in_ar7_budget(1, 3, &MemoryBudget::tracked()).unwrap().storage_bytes(), 3 * 8 + 4); // Validity::Prefix(1) uses 0 bitmap bytes
+    assert_eq!(s.slice_in_budget(0, 3, &MemoryBudget::tracked()).unwrap().storage_bytes(), s.slice_bytes(0, 3));
+    assert_eq!(s.slice_in_budget(1, 3, &MemoryBudget::tracked()).unwrap().storage_bytes(), 3 * 8 + 4); // Validity::Prefix(1) uses 0 bitmap bytes
     assert_eq!(s.fill_dir(true).unwrap().storage_bytes(), 4 * 8 + 14);
     assert_eq!(s.fill_dir(false).unwrap().storage_bytes(), 4 * 8 + 13);
     assert_eq!(s.cummax().unwrap().storage_bytes(), 4 * 8 + 9 + 8);

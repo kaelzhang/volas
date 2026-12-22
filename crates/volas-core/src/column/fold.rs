@@ -224,8 +224,7 @@ impl FoldValue<'_> {
     }
 }
 
-#[doc(hidden)]
-pub fn numeric_value<T>(dtype: DType, value: FoldCellValue<T>) -> Scalar {
+pub(crate) fn numeric_value<T>(dtype: DType, value: FoldCellValue<T>) -> Scalar {
     match value {
         FoldCellValue::Missing => Scalar::NA(dtype),
         FoldCellValue::Number(value) => value,
@@ -233,8 +232,7 @@ pub fn numeric_value<T>(dtype: DType, value: FoldCellValue<T>) -> Scalar {
     }
 }
 
-#[doc(hidden)]
-pub fn numeric_result<T>(dtype: DType, value: Scalar) -> Result<FoldCellValue<T>> {
+pub(crate) fn numeric_result<T>(dtype: DType, value: Scalar) -> Result<FoldCellValue<T>> {
     Ok(match value {
         Scalar::NA(_) => FoldCellValue::Missing,
         Scalar::I64(value) if dtype == DType::I32 => {

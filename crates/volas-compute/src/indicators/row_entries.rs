@@ -199,7 +199,7 @@ pub fn ichimoku(
                 _ => senkou_b,
             };
             let lookback = warmup(period).saturating_add(kijun);
-            batch::evaluate_with_support_admitted([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], res| {
+            batch::evaluate_with_support([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], res| {
                 // These two lines do not use the close.
                 raw::ichimoku_in(high, low, high, tenkan, kijun, senkou_b, line, false, res)
             })

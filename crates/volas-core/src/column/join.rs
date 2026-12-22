@@ -193,8 +193,8 @@ impl Column {
     }
 
     /// Validate a history join without copying or converting either side.
-    #[doc(hidden)]
-    pub fn check_join_lossless(&self, tail: &Column) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn check_join_lossless(&self, tail: &Column) -> Result<()> {
         if self.join_dtype(tail)? != DType::F64 {
             return Ok(());
         }
@@ -225,6 +225,7 @@ impl Column {
         Ok(binary_supertype(a, b))
     }
 
+    #[cfg(test)]
     fn join_dtype(&self, tail: &Column) -> Result<DType> {
         Self::history_join_dtype(self.dtype(), tail.dtype())
     }

@@ -17,7 +17,7 @@ fn datetime_column_basics() {
     assert_eq!(c.as_datetime().unwrap(), &[10, 20, 30]);
     assert_eq!(c.get_f64(1), 20.0);
     assert_eq!(c.to_f64_vec().unwrap(), vec![10.0, 20.0, 30.0]);
-    assert_eq!(c.slice_in_ar7_budget(1, 3, &crate::MemoryBudget::tracked()).unwrap(), Column::datetime(vec![20, 30]).unwrap());
+    assert_eq!(c.slice_in_budget(1, 3, &crate::MemoryBudget::tracked()).unwrap(), Column::datetime(vec![20, 30]).unwrap());
     assert_eq!(c.take(&[2, 0]).unwrap(), Column::datetime(vec![30, 10]).unwrap());
 }
 
@@ -211,7 +211,7 @@ fn per_variant_get_slice_take() {
     // slice / take across Bool / I64 / Str
     let budget = crate::MemoryBudget::tracked();
     assert_eq!(
-        Column::bool(vec![true, false, true]).slice_in_ar7_budget(1, 3, &budget).unwrap(),
+        Column::bool(vec![true, false, true]).slice_in_budget(1, 3, &budget).unwrap(),
         Column::bool(vec![false, true])
     );
     assert_eq!(
@@ -223,7 +223,7 @@ fn per_variant_get_slice_take() {
         Column::str(vec!["b".into(), "c".into()])
     );
     assert_eq!(
-        Column::str(vec!["a".into(), "b".into()]).slice_in_ar7_budget(0, 1, &budget).unwrap(),
+        Column::str(vec!["a".into(), "b".into()]).slice_in_budget(0, 1, &budget).unwrap(),
         Column::str(vec!["a".into()])
     );
 
@@ -558,7 +558,7 @@ fn f32_i32_columns() {
     assert_eq!(f.to_f64_vec().unwrap(), vec![1.5, 2.5, 3.5]);
     assert_eq!(i.get_f64(0), 3.0);
     let budget = crate::MemoryBudget::tracked();
-    assert_eq!(f.slice_in_ar7_budget(0, 2, &budget).unwrap(), Column::f32(vec![1.5, 2.5]));
+    assert_eq!(f.slice_in_budget(0, 2, &budget).unwrap(), Column::f32(vec![1.5, 2.5]));
     assert_eq!(i.take(&[2, 0]).unwrap(), Column::i32(vec![4, 3]));
     assert_eq!(i.to_string_vec(), vec!["3", "1", "4"]);
     assert!(Column::f32(vec![f32::NAN]).equals(&Column::f32(vec![f32::NAN]))); // NaN == NaN
@@ -642,7 +642,7 @@ fn f32_i32_columns() {
     // remaining f32/i32 arms (both directions of slice/take, the other reductions,
     // sub/mul kernels through the trait, bool->i32, append/append_na)
     assert_eq!(f.get_f64(0), 1.5);
-    assert_eq!(i.slice_in_ar7_budget(1, 3, &budget).unwrap(), Column::i32(vec![1, 4]));
+    assert_eq!(i.slice_in_budget(1, 3, &budget).unwrap(), Column::i32(vec![1, 4]));
     assert_eq!(f.take(&[2, 0]).unwrap(), Column::f32(vec![3.5, 1.5]));
     assert_eq!(f.to_string_vec(), vec!["1.5", "2.5", "3.5"]);
     assert_eq!(f.reduce_funded(crate::Reduction::Prod, Default::default(), &budget).unwrap(), F32(13.125));

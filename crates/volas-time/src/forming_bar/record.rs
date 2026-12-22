@@ -128,14 +128,6 @@ impl FormingBar {
         };
         Self::from_state(tf, spec, state, budget).map_err(Into::into)
     }
-
-    pub fn restore(
-        display: &DataFrame,
-        bytes: &[u8],
-        budget: &mut MemoryBudget,
-    ) -> std::result::Result<Self, TimeError> {
-        Self::restore_funded(display, bytes, budget)
-    }
 }
 
 fn write_text(out: &mut Vec<u8>, res: &mut MemoryReservation, text: &str) -> Result<()> {

@@ -137,9 +137,9 @@ pub fn read_csv(
     };
     // The path stays live with the reader. Each argument sequence is refused
     // before by its own items, as every argument sequence is.
-    let path_guard = crate::frame_budget::reserve_in_budget(
-        &budget, 1, path.capacity() as u128, "CSV path",
-    )?;
+    let path_guard = budget
+        .try_reserve(path.capacity() as u128, "CSV path")
+        .map_err(pyerr)?;
     let path = FundedPath { path, _guard: path_guard };
 
     // Validate static options before reading the file from disk.
@@ -220,9 +220,9 @@ fn parse_index_col_option(obj: &Bound<'_, PyAny>, budget: &mut MemoryBudget) -> 
     if obj.is_instance_of::<PyString>() {
         let mut names = crate::sequence::string_items_in_budget(obj, budget, 0, "CSV index label", |s| s)?;
         let name = names.pop().expect("one CSV index name");
-        let guard = crate::frame_budget::reserve_in_budget(
-            budget, 1, name.capacity() as u128, "CSV index label",
-        )?;
+        let guard = budget
+            .try_reserve(name.capacity() as u128, "CSV index label")
+            .map_err(pyerr)?;
         return Ok(IndexColArg::Name(name, guard));
     }
     if let Some(i) = crate::convert::position_key(obj)? {

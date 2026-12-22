@@ -456,7 +456,7 @@ impl BoolMask {
         const ROLE: &str = "boolean selection";
         if !writing {
             if let Self::Column { data, scratch } = self {
-                let _scratch = crate::frame_budget::reserve_in_budget(budget, data.len(), *scratch, ROLE)?;
+                let _scratch = budget.try_reserve(*scratch, ROLE).map_err(pyerr)?;
                 let mut res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
                 let raw = data.true_positions_funded(&mut res).map_err(pyerr)?;
                 return HeldVec::try_from_reservation(raw, res).map_err(pyerr);
@@ -464,7 +464,7 @@ impl BoolMask {
         }
         let bits = self.write_values()?;
         let scratch = self.scratch_bytes();
-        let _scratch = crate::frame_budget::reserve_in_budget(budget, bits.len(), scratch, ROLE)?;
+        let _scratch = budget.try_reserve(scratch, ROLE).map_err(pyerr)?;
         let hits = bits.iter().filter(|&&bit| bit).count();
         let mut res = budget.try_reserve(0, ROLE).map_err(pyerr)?;
         let mut positions = try_alloc_exact_vec::<usize>(hits, &mut res, ROLE).map_err(pyerr)?;
@@ -512,12 +512,9 @@ pub(crate) fn bool_mask_key<'a>(
         }
         use numpy::PyUntypedArrayMethods;
         let len = key.cast::<numpy::PyArray1<bool>>()?.len();
-        let _guard = crate::frame_budget::reserve_in_budget(
-            budget,
-            len,
-            len as u128 * size_of::<bool>() as u128,
-            "NumPy values",
-        )?;
+        let _guard = budget
+            .try_reserve(len as u128 * size_of::<bool>() as u128, "NumPy values")
+            .map_err(pyerr)?;
         return Ok(crate::numpy_input::numpy_bools(key)?.map(BoolMask::Plain));
     }
     let values = crate::sequence::probe(crate::sequence::sequence_with_in(

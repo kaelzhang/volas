@@ -160,15 +160,18 @@ mod tests {
         drop(res);
         let bytes = (size_of::<(usize, std::ops::Range<usize>)>() + size_of::<f64>()) as u128;
         assert!(matches!(
-            points.try_capture_if(1, 1, |words| {
-                words.extend_from_slice(&[1.0, 2.0])?;
-                Ok(true)
-            }),
+            points.try_capture_if(1, 2, |_| Ok(true)),
+            Err(volas_core::VolasError::Value(_))
+        ));
+        assert!(matches!(
+            points.try_capture_if(1, 1, |_| Ok(true)),
             Err(volas_core::VolasError::Value(_))
         ));
         assert!(points.is_empty());
+        assert_eq!(points.len(), 0);
         assert_eq!(points.allocated_bytes(), bytes);
         points.try_capture(2, 1, |words| words[0] = -0.0).unwrap();
+        assert_eq!(points.len(), 1);
         let [(end, words)] = points.iter().collect::<Vec<_>>().try_into().unwrap();
         assert_eq!(end, 2);
         assert_eq!(words[0].to_bits(), (-0.0f64).to_bits());
@@ -179,64 +182,41 @@ mod tests {
 mod checkpoint_publication_tests {
     use super::*;
 
-    struct KernelCursor<'a> {
-        points: &'a KernelPoints,
-        at: usize,
-    }
-
-    impl<'a> KernelCursor<'a> {
-        fn seek(&mut self, end: usize) -> Option<&'a [f64]> {
-            while self.points.rows.get(self.at).is_some_and(|(row, _)| *row < end) {
-                self.at += 1;
-            }
-            let (row, range) = self.points.rows.get(self.at)?;
-            (*row == end).then(|| &self.points.words[range.clone()])
-        }
-    }
-
-    impl KernelPoints {
-        fn words_len(&self) -> usize {
-            self.words.len()
-        }
-
-        fn cursor(&self) -> KernelCursor<'_> {
-            KernelCursor { points: self, at: 0 }
-        }
-
-        fn restore_offset(&mut self, start: usize) {
-            for (end, _) in &mut self.rows {
-                *end += start;
-            }
-        }
-    }
-
     #[test]
     fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
         let budget = volas_core::budget::MemoryBudget::tracked();
         let mut res = budget.try_reserve(0, "indicator codec test").unwrap();
         let mut points = KernelPoints::try_with_in(3, 8, &mut res).unwrap();
         drop(res);
+        let expected_bytes =
+            (3 * size_of::<(usize, std::ops::Range<usize>)>() + 8 * size_of::<f64>()) as u128;
         assert!(points.is_empty());
+        assert_eq!(points.len(), 0);
+        assert_eq!(points.allocated_bytes(), expected_bytes);
         points.try_capture(512, 2, |out| out.copy_from_slice(&[1.0, f64::NAN])).unwrap();
-        points.try_capture_if(1024, 1, |out| { out.push(99.0)?; Ok(false) }).unwrap();
+        points
+            .try_capture_if(1024, 1, |writer| {
+                writer.fixed_slice()[0] = 99.0;
+                Ok(false)
+            })
+            .unwrap();
         points.try_capture(1536, 3, |out| out.copy_from_slice(&[2.0, 3.0, 4.0])).unwrap();
         assert_eq!(points.len(), 2);
         assert!(!points.is_empty());
-        assert_eq!(points.words_len(), 5);
+        assert_eq!(points.iter().map(|(_, words)| words.len()).sum::<usize>(), 5);
         assert_eq!(points.iter().map(|(end, _)| end).collect::<Vec<_>>(), vec![512, 1536]);
+        assert_eq!(points.at(0), None);
+        assert_eq!(points.at(512).unwrap()[0], 1.0);
         assert!(points.at(512).unwrap()[1].is_nan());
         assert_eq!(points.at(1024), None);
         assert_eq!(points.at(1536), Some(&[2.0, 3.0, 4.0][..]));
-        let mut cursor = points.cursor();
-        assert_eq!(cursor.seek(0), None);
-        assert!(cursor.seek(512).unwrap()[1].is_nan());
-        assert!(cursor.seek(512).unwrap()[1].is_nan());
-        assert_eq!(cursor.seek(1024), None);
-        assert_eq!(cursor.seek(1536), Some(&[2.0, 3.0, 4.0][..]));
-        assert_eq!(cursor.seek(1537), None);
-        assert_eq!(cursor.seek(2000), None);
-        points.restore_offset(17);
-        assert_eq!(points.at(1553), Some(&[2.0, 3.0, 4.0][..]));
+        assert_eq!(points.at(2000), None);
+        assert!(matches!(
+            points.try_capture(1536, 1, |out| out[0] = 5.0),
+            Err(volas_core::VolasError::Value(_))
+        ));
+        assert_eq!(points.len(), 2);
+        assert_eq!(points.allocated_bytes(), expected_bytes);
     }
 
     #[test]

@@ -190,21 +190,6 @@ impl Checkpoint {
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn with_phase(&self, phase: CheckpointPhase) -> Self {
-        if self.binding.phase == phase {
-            return self.clone();
-        }
-        let mut binding = (*self.binding).clone();
-        binding.phase = phase;
-        Self {
-            at: self.at,
-            binding: Arc::new(binding),
-            state: self.state.clone(),
-            raw: self.raw.clone(),
-        }
-    }
-
     pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         if let Some(state) = &self.state {
             state.collect_owners(out)?;

@@ -560,20 +560,6 @@ fn append_record(
 }
 
 #[cfg(test)]
-pub(crate) fn build_na_set(opts: &ReadCsvOptions) -> NaVocabulary {
-    let budget = MemoryBudget::tracked();
-    let mut res = budget.try_reserve(0, "CSV test NA").unwrap();
-    na_tokens(opts, &mut res, &budget).unwrap()
-}
-
-#[cfg(test)]
-pub(crate) fn infer_column(cells: StrBuffer, na: &NaVocabulary) -> Result<Column> {
-    let budget = MemoryBudget::tracked();
-    let mut res = budget.try_reserve(0, "CSV test infer").unwrap();
-    infer_column_in(cells, na, FloatNaNMode::Preserve, &mut res)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -602,12 +588,44 @@ mod tests {
         }
     }
 
-    fn default_na() -> NaVocabulary {
-        build_na_set(&ReadCsvOptions::default())
+    fn infer_with(cells: &[&str], opts: &ReadCsvOptions) -> Column {
+        let mut csv = String::from("v\n");
+        for &cell in cells {
+            if cell.is_empty()
+                || cell.contains(',')
+                || cell.contains('"')
+                || cell.contains('\n')
+                || cell.contains('\r')
+            {
+                csv.push('"');
+                for ch in cell.chars() {
+                    if ch == '"' {
+                        csv.push_str("\"\"");
+                    } else {
+                        csv.push(ch);
+                    }
+                }
+                csv.push('"');
+            } else {
+                csv.push_str(cell);
+            }
+            csv.push('\n');
+        }
+        let df = read_csv_reader_in(
+            csv.as_bytes(),
+            opts,
+            CsvReadSelection {
+                dates: &[],
+                index: None,
+            },
+            &mut MemoryBudget::tracked(),
+        )
+        .unwrap();
+        df.column("v").unwrap().clone()
     }
 
     fn infer(cells: &[&str]) -> Column {
-        infer_column(cells.iter().copied().collect(), &default_na()).unwrap()
+        infer_with(cells, &ReadCsvOptions::default())
     }
 
     #[test]
@@ -705,12 +723,14 @@ mod tests {
         assert!(
             col.is_valid(0) && !col.is_valid(1) && col.as_bool().unwrap() == [true, false, false]
         );
-        let na = build_na_set(&ReadCsvOptions {
-            keep_default_na: false,
-            na_values: vec!["True".to_string()],
-            ..Default::default()
-        });
-        let col = infer_column(["True", "False"].into_iter().collect(), &na).unwrap();
+        let col = infer_with(
+            &["True", "False"],
+            &ReadCsvOptions {
+                keep_default_na: false,
+                na_values: vec!["True".to_string()],
+                ..Default::default()
+            },
+        );
         assert!(!col.is_valid(0) && !col.as_bool().unwrap()[1]);
     }
 
@@ -738,14 +758,36 @@ mod tests {
             1.5,
             18446744073709551616.0
         ])));
-        let na = build_na_set(&ReadCsvOptions {
-            keep_default_na: false,
-            ..Default::default()
-        });
-        let with_nan = infer_column(["1", "nan"].into_iter().collect(), &na).unwrap();
+        let with_nan = infer_with(
+            &["1", "nan"],
+            &ReadCsvOptions {
+                keep_default_na: false,
+                ..Default::default()
+            },
+        );
         assert!(with_nan.equals_exact(&Column::f64(vec![1.0, f64::NAN])));
-        assert_eq!(crate::inference::parse_float("-"), None);
-        assert_eq!(crate::inference::parse_float("1e3"), Some(1000.0));
+        let dash = read_csv_reader_in(
+            &b"v\n-\n"[..],
+            &ReadCsvOptions::default(),
+            CsvReadSelection {
+                dates: &[],
+                index: None,
+            },
+            &mut MemoryBudget::tracked(),
+        )
+        .unwrap();
+        assert_eq!(dash.column("v").unwrap(), &Column::str(vec!["-".into()]));
+        let sci = read_csv_reader_in(
+            &b"v\n1e3\n"[..],
+            &ReadCsvOptions::default(),
+            CsvReadSelection {
+                dates: &[],
+                index: None,
+            },
+            &mut MemoryBudget::tracked(),
+        )
+        .unwrap();
+        assert_eq!(sci.column("v").unwrap(), &Column::f64(vec![1000.0]));
     }
 
     #[test]
@@ -758,21 +800,19 @@ mod tests {
 
     #[test]
     fn empty_column_is_str() {
-        assert_eq!(
-            infer_column(StrBuffer::from_vec(Vec::new()), &default_na()).unwrap(),
-            Column::str(Vec::new())
-        );
+        assert_eq!(infer(&[]), Column::str(Vec::new()));
     }
 
     #[test]
     fn na_disabled_keeps_tokens_as_str() {
-        let na = build_na_set(&ReadCsvOptions {
-            keep_default_na: false,
-            ..Default::default()
-        });
-        match infer_column(["1", "NA"].into_iter().collect(), &na)
-            .unwrap()
-            .view()
+        match infer_with(
+            &["1", "NA"],
+            &ReadCsvOptions {
+                keep_default_na: false,
+                ..Default::default()
+            },
+        )
+        .view()
         {
             ColumnView::Str(v, _) => {
                 assert_eq!(v.to_vec(), vec!["1".to_string(), "NA".to_string()])
@@ -783,13 +823,14 @@ mod tests {
 
     #[test]
     fn custom_na_value_upcasts() {
-        let na = build_na_set(&ReadCsvOptions {
-            na_values: vec!["MISSING".into()],
-            ..Default::default()
-        });
-        match infer_column(["1", "MISSING"].into_iter().collect(), &na)
-            .unwrap()
-            .view()
+        match infer_with(
+            &["1", "MISSING"],
+            &ReadCsvOptions {
+                na_values: vec!["MISSING".into()],
+                ..Default::default()
+            },
+        )
+        .view()
         {
             ColumnView::I64(v, val) => {
                 assert_eq!(v[0], 1);

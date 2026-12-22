@@ -456,7 +456,7 @@ fn python_ingress_and_html_hold_reservations_under_cap() {
         let cap = html_bytes + 512;
         let budget = MemoryBudget::with_cap_and_quantum(cap, 1);
         // Pre-reserve enough bytes so html_bytes < cap, yet reserved + html_bytes > cap.
-        let held = crate::frame_budget::reserve_in_budget(&budget, 1, 768, "existing").unwrap();
+        let held = budget.try_reserve(768, "existing").unwrap();
         assert!((html_bytes as u128) < budget.report().limit_bytes);
         assert!(budget.report().reserved_bytes as u128 + html_bytes as u128 > budget.report().limit_bytes);
         let err = crate::format::render_frame_html(&df, &budget).unwrap_err();

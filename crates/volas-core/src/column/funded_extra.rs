@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::hash::Hash;
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_vec, try_push_exact_vec, MemoryBudget as Ar7Budget,
+    capacity_overflow, try_alloc_exact_vec, try_push_exact_vec, MemoryBudget,
     MemoryReservation, ReservationHashMap, ReservationHashSet,
 };
 use crate::buffer::{Buffer, Element};
@@ -25,7 +25,7 @@ impl Column {
     fn map_datetime_fixed_funded<T: Default + Element>(
         &self,
         role: &'static str,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
         f: impl Fn(i64) -> Result<T>,
         build: impl FnOnce(Buffer<T>, Validity) -> Result<Column>,
     ) -> Result<Column> {
@@ -58,7 +58,7 @@ impl Column {
         &self,
         field: DatetimeField,
         tz: &Tz,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let eval = |ns: i64| -> i64 {
             match field {
@@ -95,7 +95,7 @@ impl Column {
         &self,
         pred: DatetimePredicate,
         tz: &Tz,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let eval: fn(&Civil) -> bool = match pred {
             DatetimePredicate::IsMonthStart => Civil::is_month_start,
@@ -119,7 +119,7 @@ impl Column {
         &self,
         name: DatetimeName,
         tz: &Tz,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let ns = self.datetime_ns()?;
         let n = ns.len();
@@ -179,7 +179,7 @@ impl Column {
         rounding: Rounding,
         step_ns: i64,
         tz: &Tz,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         self.datetime_ns()?;
         if step_ns <= 0 {
@@ -200,7 +200,7 @@ impl Column {
         &self,
         fmt: &str,
         tz: &Tz,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<Column> {
         let ns = self.datetime_ns()?;
         let n = ns.len();
@@ -302,7 +302,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn dt_isocalendar_funded(&self, tz: &Tz, budget: &Ar7Budget) -> Result<[Column; 3]> {
+    pub fn dt_isocalendar_funded(&self, tz: &Tz, budget: &MemoryBudget) -> Result<[Column; 3]> {
         let ns = self.datetime_ns()?;
         let n = ns.len();
         let source_validity = &self.validity;
@@ -368,11 +368,11 @@ impl Column {
     // ── Order & uniqueness ───────────────────────────────────────────────────
 
     #[doc(hidden)]
-    pub fn nunique_funded(&self, dropna: bool, budget: &Ar7Budget) -> Result<usize> {
+    pub fn nunique_funded(&self, dropna: bool, budget: &MemoryBudget) -> Result<usize> {
         fn count_distinct<K: Eq + Hash>(
             len: usize,
             dropna: bool,
-            budget: &Ar7Budget,
+            budget: &MemoryBudget,
             key_at: impl Fn(usize) -> Option<K>,
         ) -> Result<usize> {
             let mut seen = ReservationHashSet::<K>::try_with_capacity(
@@ -414,7 +414,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn unique_indices_funded(&self, budget: &Ar7Budget) -> Result<Vec<usize>> {
+    pub fn unique_indices_funded(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
         let mut res = budget.try_reserve(0, "unique value positions")?;
         let records = group_records_funded(self, &mut res, budget)?;
         let mut out =
@@ -438,7 +438,7 @@ impl Column {
         dropna: bool,
         sort: bool,
         ascending: bool,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
     ) -> Result<(Column, Column)> {
         let mut res = budget.try_reserve(0, "value_counts")?;
         let mut records = group_records_funded(self, &mut res, budget)?;
@@ -501,7 +501,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn mode_funded(&self, dropna: bool, budget: &Ar7Budget) -> Result<Column> {
+    pub fn mode_funded(&self, dropna: bool, budget: &MemoryBudget) -> Result<Column> {
         let mut res = budget.try_reserve(0, "mode")?;
         let mut records = group_records_funded(self, &mut res, budget)?;
         if dropna {
@@ -542,7 +542,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn duplicated_funded(&self, keep: DuplicateKeep, budget: &Ar7Budget) -> Result<Column> {
+    pub fn duplicated_funded(&self, keep: DuplicateKeep, budget: &MemoryBudget) -> Result<Column> {
         let n = self.len();
         if n == 0 {
             return Ok(Column::bool(Vec::new()));
@@ -579,14 +579,14 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn is_unique_funded(&self, budget: &Ar7Budget) -> Result<bool> {
+    pub fn is_unique_funded(&self, budget: &MemoryBudget) -> Result<bool> {
         let n = self.len();
         if n <= 1 {
             return Ok(true);
         }
         fn check<K: Eq + Hash + Copy>(
             n: usize,
-            budget: &Ar7Budget,
+            budget: &MemoryBudget,
             key_at: impl Fn(usize) -> K,
         ) -> Result<bool> {
             let mut seen =
@@ -619,7 +619,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn argsort_funded(&self, options: SortOptions, budget: &Ar7Budget) -> Result<Vec<usize>> {
+    pub fn argsort_funded(&self, options: SortOptions, budget: &MemoryBudget) -> Result<Vec<usize>> {
         let n = self.len();
         let mut res = budget.try_reserve(0, "sort positions")?;
         let mut idx = try_alloc_exact_vec::<usize>(n, &mut res, "sort positions")?;
@@ -657,12 +657,12 @@ impl Column {
 fn group_records_funded(
     col: &Column,
     res: &mut MemoryReservation,
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
 ) -> Result<Vec<(usize, usize, bool)>> {
     fn group_by_funded<K: Eq + Hash>(
         len: usize,
         res: &mut MemoryReservation,
-        budget: &Ar7Budget,
+        budget: &MemoryBudget,
         key: impl Fn(usize) -> Option<K>,
     ) -> Result<Vec<(usize, usize, bool)>> {
         let mut order = Vec::<(usize, usize, bool)>::new();
@@ -725,7 +725,7 @@ fn mark_duplicates_funded<K: Eq + Hash + Copy>(
     n: usize,
     keep: DuplicateKeep,
     out: &mut [bool],
-    budget: &Ar7Budget,
+    budget: &MemoryBudget,
     key_at: impl Fn(usize) -> K,
 ) -> Result<()> {
     match keep {

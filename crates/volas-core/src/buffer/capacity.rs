@@ -39,25 +39,6 @@ impl BufferGrowth {
         };
         Ok((capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128))
     }
-
-    fn bytes<T: Element>(self) -> crate::Result<u128> {
-        let capacity = match self {
-            Self::Reset => 0,
-            Self::Grow(capacity) | Self::Copy(capacity) => capacity,
-        };
-        let payload = match std::alloc::Layout::array::<T>(capacity) {
-            Ok(layout) => layout.size() as u128,
-            Err(_) if capacity <= crate::bounds::MAX_ROWS + 1 => {
-                (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128)
-            }
-            Err(_) => return Err(crate::budget::capacity_overflow("column growth")),
-        };
-        if capacity == 0 {
-            Ok(0)
-        } else {
-            Ok(payload.saturating_add(Buffer::<T>::VEC_OWNER_BYTES as u128))
-        }
-    }
 }
 
 impl<T: Element + Clone> Buffer<T> {
@@ -188,19 +169,7 @@ impl<T: Element + Clone> Buffer<T> {
         self.set_input_state(input);
     }
 
-    /// Bytes [`try_reserve_from`](Self::try_reserve_from) will require for its new
-    /// backing capacity (`0` when this view already owns the tail and range).
-    pub(crate) fn growth_bytes(&self, from: usize, additional: usize) -> crate::Result<u128> {
-        Ok(self.growth_replacement_bytes(from, additional, false)?.unwrap_or(0))
-    }
-
-    /// Bytes a reservation would require after cloning this view. The clone
-    /// publishes every visible row, even if this view is currently the sole owner.
-    pub(crate) fn growth_bytes_after_clone(&self, from: usize, additional: usize) -> crate::Result<u128> {
-        Ok(self.growth_replacement_bytes(from, additional, true)?.unwrap_or(0))
-    }
-
-    /// Payload-only growth bytes after cloning (omits AR6 header bookkeeping for AR7 M20).
+    /// Payload-only growth bytes after cloning (omits header bookkeeping under M20).
     pub(crate) fn growth_payload_bytes_after_clone(
         &self,
         from: usize,
@@ -215,26 +184,6 @@ impl<T: Element + Clone> Buffer<T> {
             BufferGrowth::Reset => Ok(0),
             growth => growth.payload_bytes::<T>(),
         }
-    }
-
-    /// New backing capacity, including a copy that releases the old allocation
-    /// without allocating replacement storage.
-    pub(crate) fn growth_replacement_bytes(
-        &self, from: usize, additional: usize, cloned: bool,
-    ) -> crate::Result<Option<u128>> {
-        let reserved = if cloned {
-            from >= self.len && self.is_exclusive_from(from) && self.has_tail(additional)
-        } else {
-            self.is_reserved_from(from, additional)
-        };
-        if reserved {
-            return Ok(None);
-        }
-        let growth = self.plan_growth_for_owner(additional, !cloned && self.is_sole_owner())?;
-        Ok(match growth {
-            BufferGrowth::Reset => None,
-            growth => Some(growth.bytes::<T>()?),
-        })
     }
 
     fn plan_growth(&self, additional: usize) -> crate::Result<BufferGrowth> {
@@ -258,7 +207,7 @@ impl<T: Element + Clone> Buffer<T> {
                 BufferGrowth::Reset
             } else {
                 let capacity = grow(capacity, needed);
-                if self.owner.allocation().is_some_and(|owner| !owner.ar7_hold.is_empty()) {
+                if self.owner.allocation().is_some_and(|owner| !owner.hold.is_empty()) {
                     BufferGrowth::Copy(capacity)
                 } else {
                     BufferGrowth::Grow(capacity)

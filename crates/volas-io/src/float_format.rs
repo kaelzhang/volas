@@ -18,69 +18,21 @@ pub struct FloatFormat {
     kind: char,
 }
 
-pub(crate) trait FmtCtx {
-    type Buf;
-    fn clear(buf: &mut Self::Buf);
-    fn as_str(buf: &Self::Buf) -> &str;
-    fn push_str(&mut self, buf: &mut Self::Buf, s: &str) -> Result<()>;
-}
-
-pub(crate) struct FundedCtx<'a> {
+pub(crate) struct FundedFmt<'a> {
+    pub(crate) out: &'a mut String,
     pub(crate) res: &'a mut MemoryReservation,
     pub(crate) role: &'static str,
-}
-
-impl FmtCtx for FundedCtx<'_> {
-    type Buf = String;
-
-    #[inline]
-    fn clear(buf: &mut String) {
-        buf.clear();
-    }
-
-    #[inline]
-    fn as_str(buf: &String) -> &str {
-        buf.as_str()
-    }
-
-    #[inline]
-    fn push_str(&mut self, buf: &mut String, s: &str) -> Result<()> {
-        try_push_str_bounded(buf, s, self.res, self.role)
-    }
-}
-
-pub(crate) struct CtxFmt<'a, C: FmtCtx> {
-    pub(crate) out: &'a mut C::Buf,
-    pub(crate) ctx: &'a mut C,
     pub(crate) err: Option<VolasError>,
 }
 
-impl<C: FmtCtx> fmt::Write for CtxFmt<'_, C> {
+impl fmt::Write for FundedFmt<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if let Err(err) = self.ctx.push_str(self.out, s) {
+        if let Err(err) = try_push_str_bounded(self.out, s, self.res, self.role) {
             self.err = Some(err);
             return Err(fmt::Error);
         }
         Ok(())
     }
-}
-
-fn fmt_into_ctx<C: FmtCtx>(
-    out: &mut C::Buf,
-    ctx: &mut C,
-    args: fmt::Arguments<'_>,
-) -> Result<()> {
-    let mut writer = CtxFmt {
-        out,
-        ctx,
-        err: None,
-    };
-    if writer.write_fmt(args).is_err() {
-        return Err(writer
-            .err
-            .unwrap_or_else(|| VolasError::Value("CSV formatting failed".into())));
-    }
-    Ok(())
 }
 
 pub(crate) fn fmt_into_funded(
@@ -89,8 +41,18 @@ pub(crate) fn fmt_into_funded(
     role: &'static str,
     args: fmt::Arguments<'_>,
 ) -> Result<()> {
-    let mut ctx = FundedCtx { res, role };
-    fmt_into_ctx(out, &mut ctx, args)
+    let mut writer = FundedFmt {
+        out,
+        res,
+        role,
+        err: None,
+    };
+    if writer.write_fmt(args).is_err() {
+        return Err(writer
+            .err
+            .unwrap_or_else(|| VolasError::Value("CSV formatting failed".into())));
+    }
+    Ok(())
 }
 
 impl FloatFormat {
@@ -162,13 +124,7 @@ impl FloatFormat {
     ) -> Result<()> {
         let [_, rounded_cap] = self.scratch_caps();
         let mut rounded = try_alloc_exact_string(rounded_cap, res, "CSV float format")?;
-        let result = {
-            let mut ctx = FundedCtx {
-                res,
-                role: "CSV float format",
-            };
-            self.write_formatted(value, out, &mut rounded, &mut ctx)
-        };
+        let result = self.write_formatted(value, out, &mut rounded, res, "CSV float format");
         let freed = rounded.capacity() as u64;
         drop(rounded);
         res.shrink(freed);
@@ -184,45 +140,48 @@ impl FloatFormat {
         }
     }
 
-    pub(crate) fn write_formatted<C: FmtCtx>(
+    pub(crate) fn write_formatted(
         self,
         x: f64,
-        field: &mut C::Buf,
-        rounded: &mut C::Buf,
-        ctx: &mut C,
+        field: &mut String,
+        rounded: &mut String,
+        res: &mut MemoryReservation,
+        role: &'static str,
     ) -> Result<()> {
         if !x.is_finite() {
-            return fmt_into_ctx(field, ctx, format_args!("{x}"));
+            return fmt_into_funded(field, res, role, format_args!("{x}"));
         }
         let p = self.precision.unwrap_or(6);
         if self.kind == 'f' {
-            return fmt_into_ctx(field, ctx, format_args!("{x:.p$}"));
+            return fmt_into_funded(field, res, role, format_args!("{x:.p$}"));
         }
         let digits = if self.kind == 'g' {
             p.saturating_sub(1)
         } else {
             p
         };
-        C::clear(rounded);
-        fmt_into_ctx(rounded, ctx, format_args!("{x:.digits$e}"))?;
-        let (mantissa, exponent) = C::as_str(rounded)
+        rounded.clear();
+        fmt_into_funded(rounded, res, role, format_args!("{x:.digits$e}"))?;
+        let (mantissa, exponent) = rounded
+            .as_str()
             .split_once('e')
             .expect("scientific form");
         let exponent: i32 = exponent.parse().expect("decimal exponent");
         if self.kind == 'e' {
-            fmt_into_ctx(field, ctx, format_args!("{mantissa}e{exponent:+03}"))
+            fmt_into_funded(field, res, role, format_args!("{mantissa}e{exponent:+03}"))
         } else if exponent < -4 || exponent >= p.max(1) as i32 {
-            fmt_into_ctx(
+            fmt_into_funded(
                 field,
-                ctx,
+                res,
+                role,
                 format_args!("{}e{exponent:+03}", trim_fraction(mantissa)),
             )
         } else {
             let decimals = (p.max(1) as i64 - 1 - i64::from(exponent)).max(0) as usize;
-            C::clear(rounded);
-            fmt_into_ctx(rounded, ctx, format_args!("{x:.decimals$}"))?;
-            let trimmed = trim_fraction(C::as_str(rounded));
-            ctx.push_str(field, trimmed)
+            rounded.clear();
+            fmt_into_funded(rounded, res, role, format_args!("{x:.decimals$}"))?;
+            let trimmed = trim_fraction(rounded.as_str());
+            try_push_str_bounded(field, trimmed, res, role)
         }
     }
 }

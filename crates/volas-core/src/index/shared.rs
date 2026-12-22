@@ -37,8 +37,7 @@ impl SharedIndex {
 
     /// Replace the inner [`Index`] in place when exclusive, or fallibly allocate
     /// a fresh shared cell when other views hold a clone.
-    #[doc(hidden)]
-    pub fn replace_funded(&mut self, new_index: Index) -> Result<()> {
+    pub(crate) fn replace_funded(&mut self, new_index: Index) -> Result<()> {
         if let Some(index) = self.cell.get_mut() {
             *index = new_index;
             self.leases = LeaseBag::empty();
@@ -56,8 +55,7 @@ impl SharedIndex {
 
     /// Attach cross-ledger serving leases belonging to this shared index's
     /// backing owners (label buffers, held name, named TZ rules).
-    #[doc(hidden)]
-    pub fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
+    pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {
         if leases.is_empty() {
             return Ok(());
         }
@@ -67,9 +65,8 @@ impl SharedIndex {
 
     /// Returns `true` if every chargeable backing owner of this shared index is
     /// already admitted onto `serving` without performing any heap allocations.
-    #[doc(hidden)]
     #[inline]
-    pub fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
+    pub(crate) fn is_admitted_on(&self, serving: &MemoryBudget) -> bool {
         self.cell.is_admitted_on_with_bag(serving, &self.leases)
     }
 
@@ -86,8 +83,7 @@ impl SharedIndex {
     }
 
     /// Replace serving leases on `ledger_id` for this shared index's backing owners.
-    #[doc(hidden)]
-    pub fn replace_leases_for_ledger(
+    pub(crate) fn replace_leases_for_ledger(
         &mut self,
         ledger_id: usize,
         replacement: LeaseBag,

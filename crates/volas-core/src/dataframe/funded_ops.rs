@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::budget::{
     capacity_overflow, carve_vec_hold, try_alloc_exact_string, try_alloc_exact_vec,
-    try_push_exact_vec, FundedStrBuilder, FundedValidityBuilder, MemoryBudget as Ar7Budget,
+    try_push_exact_vec, FundedStrBuilder, FundedValidityBuilder, MemoryBudget,
     MemoryReservation, ReservationHashMap,
 };
 use crate::buffer::Buffer;
@@ -33,7 +33,7 @@ use super::reduce::DESCRIBE_LABELS;
 use super::{admit_layout, CellWrite, DataFrame};
 
 fn str_index_funded<'a>(
-    names: impl ExactSizeIterator<Item = &'a str> + Clone, budget: &Ar7Budget,
+    names: impl ExactSizeIterator<Item = &'a str> + Clone, budget: &MemoryBudget,
 ) -> Result<Index> {
     let payload: u128 = names.clone().map(|s| s.len() as u128).sum();
     let data_len = usize::try_from(payload).map_err(|_| capacity_overflow("index string bytes"))?;
@@ -65,7 +65,7 @@ fn scalar_as_f64(value: Scalar) -> Result<f64> {
     })
 }
 
-pub(crate) fn column_from_scalars_funded(parts: &[(DType, Scalar)], budget: &Ar7Budget) -> Result<Column> {
+pub(crate) fn column_from_scalars_funded(parts: &[(DType, Scalar)], budget: &MemoryBudget) -> Result<Column> {
     if let Some((dtype, _)) = parts.iter().find(|(d, v)| {
         matches!(d, DType::Utf8 | DType::Datetime) || matches!(v.dtype(), DType::Utf8 | DType::Datetime)
     }) {
@@ -80,7 +80,7 @@ pub(crate) fn column_from_scalars_funded(parts: &[(DType, Scalar)], budget: &Ar7
 }
 
 fn column_from_scalars_with_target_funded(
-    target: DType, parts: &[(DType, Scalar)], budget: &Ar7Budget,
+    target: DType, parts: &[(DType, Scalar)], budget: &MemoryBudget,
 ) -> Result<Column> {
     let n = parts.len();
     let mut res = budget.try_reserve(0, "scalar reduction column")?;
@@ -169,8 +169,8 @@ impl DataFrame {
     /// Apply `apply` to every column on `budget`, returning a same-schema `DataFrame`.
     #[doc(hidden)]
     pub fn map_columns_funded<E>(
-        &self, budget: &Ar7Budget,
-        mut apply: impl FnMut(usize, &Column, &Ar7Budget) -> std::result::Result<Column, E>,
+        &self, budget: &MemoryBudget,
+        mut apply: impl FnMut(usize, &Column, &MemoryBudget) -> std::result::Result<Column, E>,
     ) -> Result<std::result::Result<DataFrame, E>> {
         let mut res = budget.try_reserve(0, "frame columns")?;
         let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "frame columns")?;
@@ -186,7 +186,7 @@ impl DataFrame {
 
     /// Project columns `names` over rows `[start, end)` funded on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn project_funded(&self, names: &[String], start: usize, end: usize, budget: &Ar7Budget) -> Result<Self> {
+    pub fn project_funded(&self, names: &[String], start: usize, end: usize, budget: &MemoryBudget) -> Result<Self> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
         let whole = start == 0 && end == self.height;
@@ -237,7 +237,7 @@ impl DataFrame {
 
     /// Rename columns according to `mapping` funded on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn rename_funded(&self, mapping: &HashMap<String, String>, budget: &Ar7Budget) -> Result<DataFrame> {
+    pub fn rename_funded(&self, mapping: &HashMap<String, String>, budget: &MemoryBudget) -> Result<DataFrame> {
         let renamed = self.names.iter().map(|n| mapping.get(n).unwrap_or(n).as_str());
         validate_schema_names_funded(renamed.clone(), |_| Ok(()), budget)?;
         let mut res = budget.try_reserve(0, "renamed frame columns")?;
@@ -248,7 +248,7 @@ impl DataFrame {
 
     /// Replace an existing column or insert a new column funded on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn set_column_funded(&mut self, name: &str, mut col: Column, budget: &Ar7Budget) -> Result<()> {
+    pub fn set_column_funded(&mut self, name: &str, mut col: Column, budget: &MemoryBudget) -> Result<()> {
         admit_layout(name, &col)?;
         let height = if self.columns.is_empty() && self.height == 0 { col.len() } else { self.height };
         if col.len() != height {
@@ -277,7 +277,7 @@ impl DataFrame {
 
     /// Move column `name` into the row index funded on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn set_index_funded(&self, name: &str, budget: &Ar7Budget) -> Result<Self> {
+    pub fn set_index_funded(&self, name: &str, budget: &MemoryBudget) -> Result<Self> {
         let pos = self.require_column_pos(name)?;
         let labels = &self.columns[pos];
         labels.dtype().check_label()?;
@@ -302,7 +302,7 @@ impl DataFrame {
 
     /// Reset the index to positional `0..height`, optionally prepending old labels as `label`.
     #[doc(hidden)]
-    pub fn reset_index_funded(&self, label: Option<&str>, budget: &Ar7Budget) -> Result<Self> {
+    pub fn reset_index_funded(&self, label: Option<&str>, budget: &MemoryBudget) -> Result<Self> {
         if let Some(label) = label {
             if self.has_column(label) {
                 return Err(VolasError::Value(format!("reset_index: column name {label:?} already exists (would duplicate)")));
@@ -334,7 +334,7 @@ impl DataFrame {
 
     /// Summarize each numeric column with `DESCRIBE_LABELS` funded on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn describe_funded(&self, options: ReductionOptions, budget: &Ar7Budget) -> Result<DataFrame> {
+    pub fn describe_funded(&self, options: ReductionOptions, budget: &MemoryBudget) -> Result<DataFrame> {
         let numeric_count = self.columns.iter().filter(|c| c.require_numeric().is_ok()).count();
         let mut res = budget.try_reserve(0, "describe columns")?;
         let mut names = try_alloc_exact_vec::<String>(numeric_count, &mut res, "frame column names")?;
@@ -368,7 +368,7 @@ impl DataFrame {
     }
 
     fn reduce_numeric_series_funded(
-        &self, role: &'static str, budget: &Ar7Budget, mut eval: impl FnMut(&Column) -> Result<(DType, Scalar)>,
+        &self, role: &'static str, budget: &MemoryBudget, mut eval: impl FnMut(&Column) -> Result<(DType, Scalar)>,
     ) -> Result<Series> {
         let count = self.columns.iter().filter(|c| c.require_numeric().is_ok()).count();
         let mut scratch = budget.try_reserve(0, role)?;
@@ -387,7 +387,7 @@ impl DataFrame {
     /// Reduce each numeric column to one scalar, returning a `Series` indexed by column names.
     #[doc(hidden)]
     pub fn reduce_columns_funded(
-        &self, operation: Reduction, options: ReductionOptions, budget: &Ar7Budget,
+        &self, operation: Reduction, options: ReductionOptions, budget: &MemoryBudget,
     ) -> Result<Series> {
         self.reduce_numeric_series_funded("column reductions", budget, |col| {
             let v = col.reduce_funded(operation, options, budget)?;
@@ -398,7 +398,7 @@ impl DataFrame {
     /// Reduce each numeric column with three-valued Kleene `Any` / `All` funded on `budget`.
     #[doc(hidden)]
     pub fn reduce_bool_columns_funded(
-        &self, operation: BoolReduction, skipna: bool, budget: &Ar7Budget,
+        &self, operation: BoolReduction, skipna: bool, budget: &MemoryBudget,
     ) -> Result<Series> {
         self.reduce_numeric_series_funded("bool column reductions", budget, |col| {
             Ok((DType::Bool, col.reduce_bool(operation, skipna)))
@@ -408,7 +408,7 @@ impl DataFrame {
     /// Reduce every cell of every numeric column into one scalar funded on `budget`.
     #[doc(hidden)]
     pub fn reduce_all_funded(
-        &self, operation: Reduction, options: ReductionOptions, budget: &Ar7Budget,
+        &self, operation: Reduction, options: ReductionOptions, budget: &MemoryBudget,
     ) -> Result<Scalar> {
         if matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
             return Err(VolasError::Shape("paired reduction requires two operands".into()));
@@ -491,7 +491,7 @@ impl DataFrame {
 
     /// Return a `Series` indexed by column names holding each column's extreme row label.
     #[doc(hidden)]
-    pub fn idx_extreme_funded(&self, want_max: bool, options: ReductionOptions, budget: &Ar7Budget) -> Result<Series> {
+    pub fn idx_extreme_funded(&self, want_max: bool, options: ReductionOptions, budget: &MemoryBudget) -> Result<Series> {
         let width = self.width();
         let mut scratch = budget.try_reserve(0, "extreme row positions")?;
         let mut positions = try_alloc_exact_vec::<Option<usize>>(width, &mut scratch, "extreme row positions")?;
@@ -526,7 +526,7 @@ impl DataFrame {
 
     /// Compute a square pairwise `Corr` / `Cov` matrix across all numeric columns on `budget`.
     #[doc(hidden)]
-    pub fn pairwise_funded(&self, operation: Reduction, options: ReductionOptions, budget: &Ar7Budget) -> Result<DataFrame> {
+    pub fn pairwise_funded(&self, operation: Reduction, options: ReductionOptions, budget: &MemoryBudget) -> Result<DataFrame> {
         if !matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
             return Err(VolasError::Shape("incorrect number of reduction operands".into()));
         }
@@ -567,7 +567,7 @@ impl DataFrame {
 
     /// Per-column count of distinct present values (excluding NA), sharing work across aliases.
     #[doc(hidden)]
-    pub fn nunique_funded(&self, budget: &Ar7Budget) -> Result<Series> {
+    pub fn nunique_funded(&self, budget: &MemoryBudget) -> Result<Series> {
         let mut out_res = budget.try_reserve(0, "nunique counts")?;
         let mut counts = try_alloc_exact_vec::<i64>(self.width(), &mut out_res, "nunique counts")?;
         let index;
@@ -594,7 +594,7 @@ impl DataFrame {
 
     /// Compute the mode of each column as a one-row (or zero-row) `DataFrame` on `budget`.
     #[doc(hidden)]
-    pub fn mode_funded(&self, dropna: bool, budget: &Ar7Budget) -> Result<DataFrame> {
+    pub fn mode_funded(&self, dropna: bool, budget: &MemoryBudget) -> Result<DataFrame> {
         let mut any_present = false;
         let mut winners_res = budget.try_reserve(0, "dataframe mode")?;
         let mut winners = try_alloc_exact_vec::<Option<Column>>(self.width(), &mut winners_res, "dataframe mode")?;
@@ -643,7 +643,7 @@ impl DataFrame {
     /// Return a new `DataFrame` with duplicate rows removed across `subset` on `budget`.
     #[doc(hidden)]
     pub fn drop_duplicates_funded(
-        &self, subset: Option<&[&str]>, keep: DuplicateKeep, budget: &Ar7Budget,
+        &self, subset: Option<&[&str]>, keep: DuplicateKeep, budget: &MemoryBudget,
     ) -> Result<DataFrame> {
         if let Some(names) = subset { for &name in names { self.require_column_pos(name)?; } }
         let n = self.height;
@@ -670,7 +670,7 @@ impl DataFrame {
 
     /// Element-wise membership test against `candidates` across every column on `budget`.
     #[doc(hidden)]
-    pub fn isin_many_funded(&self, candidates: &[MembershipInput<'_>], budget: &Ar7Budget) -> Result<Self> {
+    pub fn isin_many_funded(&self, candidates: &[MembershipInput<'_>], budget: &MemoryBudget) -> Result<Self> {
         let mut res = budget.try_reserve(0, "membership result columns")?;
         let mut columns = try_alloc_exact_vec::<Column>(self.width(), &mut res, "membership result columns")?;
         for col in &self.columns {
@@ -704,7 +704,7 @@ impl DataFrame {
 
     /// Linearly interpolate every numeric column on an AR7 `budget`.
     #[doc(hidden)]
-    pub fn interpolate_funded(&self, budget: &Ar7Budget) -> Result<DataFrame> {
+    pub fn interpolate_funded(&self, budget: &MemoryBudget) -> Result<DataFrame> {
         for col in &self.columns { col.require_numeric()?; }
         let floor = col_vec_bytes(self.width())
             .saturating_add((self.width() as u128).saturating_mul((self.height as u128).saturating_mul(8)));
@@ -720,7 +720,7 @@ impl DataFrame {
 
     /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip tz when `None`) on `budget`.
     #[doc(hidden)]
-    pub fn tz_localize_funded(&self, tz: Option<crate::tz::Tz>, budget: &Ar7Budget) -> Result<DataFrame> {
+    pub fn tz_localize_funded(&self, tz: Option<crate::tz::Tz>, budget: &MemoryBudget) -> Result<DataFrame> {
         let index = SharedIndex::try_new_funded(self.index.tz_localize_funded(tz, budget)?)?;
         let mut res = budget.try_reserve(0, "frame columns")?;
         let (columns, cols_hold) = clone_columns_funded(&self.columns, &mut res, "frame columns")?;
@@ -730,7 +730,7 @@ impl DataFrame {
     /// Stage a batch of checked cell writes funded on `budget`.
     #[doc(hidden)]
     pub fn stage_cell_writes_funded<'a>(
-        &'a mut self, writes: &[CellWrite], budget: &Ar7Budget,
+        &'a mut self, writes: &[CellWrite], budget: &MemoryBudget,
     ) -> Result<StagedCellWritesFunded<'a>> {
         let mut non_empty = 0usize;
         for write in writes.iter().filter(|w| !w.rows.is_empty()) {

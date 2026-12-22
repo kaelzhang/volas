@@ -6,8 +6,7 @@ use crate::column::Scalar;
 use super::DataFrame;
 
 /// Row labels emitted by [`DataFrame::describe_funded`].
-#[doc(hidden)]
-pub const DESCRIBE_LABELS: [&str; 8] = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"];
+pub(crate) const DESCRIBE_LABELS: [&str; 8] = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"];
 
 impl DataFrame {
     /// Reduce every cell of every numeric (including `bool`) column with

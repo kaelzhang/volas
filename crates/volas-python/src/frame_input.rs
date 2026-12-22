@@ -701,26 +701,18 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 if *list_slot {
                     let _ = admit_cells(Some(budget.rows), LIST_SLOT, "NumPy values", &host)?;
                 }
-                crate::frame_budget::reserve_in_budget(
-                    &host,
-                    budget.rows,
-                    budget.peak,
-                    "NumPy values",
-                )
-                .map(drop)
+                host.try_reserve(budget.peak, "NumPy values")
+                    .map_err(pyerr)
+                    .map(drop)
             }
             Self::ArrayLike { contract, .. } => {
                 let budget = contract.budget();
                 if budget.peak >= (budget.rows as u128).saturating_mul(8) {
                     let _ = admit_cells(Some(budget.rows), 8, "NumPy values", &host)?;
                 }
-                crate::frame_budget::reserve_in_budget(
-                    &host,
-                    budget.rows,
-                    budget.peak,
-                    "NumPy values",
-                )
-                .map(drop)
+                host.try_reserve(budget.peak, "NumPy values")
+                    .map_err(pyerr)
+                    .map(drop)
             }
             Self::Borrowed(_)
             | Self::RemaskSeries(_)
@@ -728,7 +720,8 @@ impl ColumnPlan for PyColumnPlan<'_> {
             | Self::Arrow { .. }
             | Self::ChunkedArrow { .. } => {
                 let b = self.budget();
-                crate::frame_budget::reserve_in_budget(&host, b.rows, b.peak, "column values")
+                host.try_reserve(b.peak, "column values")
+                    .map_err(pyerr)
                     .map(drop)
             }
         }
@@ -797,7 +790,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
             Self::Arrow {
                 py, input, options, ..
             } => {
-                let mut import = volas_arrow::ArrowColumnImport::new_in(options, budget);
+                let mut import = volas_arrow::ArrowColumnImport::new_funded(options, budget);
                 import.push(input).map_err(pyerr)?;
                 let column = py.detach(|| import.finish_funded(budget)).map_err(pyerr)?;
                 Ok(column)
