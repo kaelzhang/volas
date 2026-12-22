@@ -193,49 +193,62 @@ fn imi_slide<const BOUNDED: bool>(
     };
     let values = crate::buf::alloc_filled(res, n, f64::NAN, "imi")?;
     let values_bytes = crate::buf::exact_array_bytes::<f64>(values.capacity());
-    let spill = crate::buf::dynamic_spill(res, "intraday momentum recovery")?;
-    let budget = &spill;
-    let (mut up_sum, mut down_sum) = (Csum::default(), Csum::default());
-    for i in 0..lookback {
-        let (u, d) = updown(i);
-        up_sum.add(u);
-        down_sum.add(d);
-    }
+    let spill = match crate::buf::dynamic_spill(res, "intraday momentum recovery") {
+        Ok(spill) => spill,
+        Err(err) => {
+            crate::buf::drop_vec(values, res);
+            return Err(err);
+        }
+    };
     let mut out = crate::buf::OutBuf::from_initialized(values, lookback);
-    let mut wide = None;
-    for today in lookback..n {
-        let (u, d) = updown(today);
-        up_sum.add(u);
-        down_sum.add(d);
-        if !(up_sum.is_exact() && down_sum.is_exact()) {
-            drop(wide);
-            drop(spill);
+    let step = (|| -> volas_core::Result<bool> {
+        let budget = &spill;
+        let (mut up_sum, mut down_sum) = (Csum::default(), Csum::default());
+        for i in 0..lookback {
+            let (u, d) = updown(i);
+            up_sum.add(u);
+            down_sum.add(d);
+        }
+        let mut wide = None;
+        for today in lookback..n {
+            let (u, d) = updown(today);
+            up_sum.add(u);
+            down_sum.add(d);
+            if !(up_sum.is_exact() && down_sum.is_exact()) {
+                return Ok(false);
+            }
+            let (up, down) = (up_sum.value(), down_sum.value());
+            let value = if BOUNDED {
+                imi_value(up, down)
+            } else {
+                imi_read(open, close, period, today, [up, down], &mut wide, budget)
+                    .map_err(|_| res.spill_refusal_error("intraday momentum recovery"))?
+            };
+            // SAFETY: `today < n`, the buffer's length.
+            unsafe { out.set(today, value) };
+            let (lu, ld) = updown(today - lookback);
+            up_sum.sub(lu);
+            down_sum.sub(ld);
+        }
+        Ok(up_sum.value().is_finite() && down_sum.value().is_finite())
+    })();
+    drop(spill);
+    match step {
+        Ok(true) => {
+            // SAFETY: every slot in `lookback..n` was written in the loop above.
+            Ok(unsafe { out.finish() })
+        }
+        Ok(false) => {
             drop(out);
             res.shrink(values_bytes);
-            return imi_nonfinite(open, close, period, origin, res);
+            imi_nonfinite(open, close, period, origin, res)
         }
-        let (up, down) = (up_sum.value(), down_sum.value());
-        let value = if BOUNDED {
-            imi_value(up, down)
-        } else {
-            imi_read(open, close, period, today, [up, down], &mut wide, budget)
-                .map_err(|_| res.spill_refusal_error("intraday momentum recovery"))?
-        };
-        // SAFETY: `today < n`, the buffer's length.
-        unsafe { out.set(today, value) };
-        let (lu, ld) = updown(today - lookback);
-        up_sum.sub(lu);
-        down_sum.sub(ld);
+        Err(err) => {
+            drop(out);
+            res.shrink(values_bytes);
+            Err(err)
+        }
     }
-    if up_sum.value().is_finite() && down_sum.value().is_finite() {
-        // SAFETY: every slot in `lookback..n` was written in the loop above.
-        return Ok(unsafe { out.finish() });
-    }
-    drop(wide);
-    drop(spill);
-    drop(out);
-    res.shrink(values_bytes);
-    imi_nonfinite(open, close, period, origin, res)
 }
 
 #[cold]
@@ -249,51 +262,65 @@ fn imi_nonfinite(
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
     let mut values = crate::buf::alloc_filled(res, n, f64::NAN, "imi")?;
-    let spill = crate::buf::dynamic_spill(res, "intraday momentum recovery")?;
-    let budget = &spill;
-    let memory = || res.spill_refusal_error("intraday momentum recovery");
-    let mut slide = Slide::at(origin);
-    let mut wide = None;
-    let term = |i| all_finite(imi_term(open[i], close[i]));
-    let mut slide_recovery = None;
-    let failure = std::cell::Cell::new(false);
-    for (i, slot) in values.iter_mut().enumerate().take(n) {
-        let value = match slide.row_with_recovery(Order::AddReadDrop, period, i, term, |_| {
-            crate::guard::try_recover_slide_sums(&mut slide_recovery, period, i, budget, term)
-                .unwrap_or_else(|_| {
-                    failure.set(true);
-                    [Csum::default(); 2]
-                })
-        }) {
-            Window::Partial => {
-                if failure.get() {
-                    return Err(memory());
+    let spill = match crate::buf::dynamic_spill(res, "intraday momentum recovery") {
+        Ok(spill) => spill,
+        Err(err) => {
+            crate::buf::drop_vec(values, res);
+            return Err(err);
+        }
+    };
+    let step = (|| -> volas_core::Result<()> {
+        let budget = &spill;
+        let memory = || res.spill_refusal_error("intraday momentum recovery");
+        let mut slide = Slide::at(origin);
+        let mut wide = None;
+        let term = |i| all_finite(imi_term(open[i], close[i]));
+        let mut slide_recovery = None;
+        let failure = std::cell::Cell::new(false);
+        for (i, slot) in values.iter_mut().enumerate().take(n) {
+            let value = match slide.row_with_recovery(Order::AddReadDrop, period, i, term, |_| {
+                crate::guard::try_recover_slide_sums(&mut slide_recovery, period, i, budget, term)
+                    .unwrap_or_else(|_| {
+                        failure.set(true);
+                        [Csum::default(); 2]
+                    })
+            }) {
+                Window::Partial => {
+                    if failure.get() {
+                        return Err(memory());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Window::Sums(sums) => {
-                if failure.get() {
-                    return Err(memory());
+                Window::Sums(sums) => {
+                    if failure.get() {
+                        return Err(memory());
+                    }
+                    imi_read(
+                        open,
+                        close,
+                        period,
+                        i,
+                        sums.map(|s| s.value()),
+                        &mut wide,
+                        budget,
+                    )
+                    .map_err(|_| memory())?
                 }
-                imi_read(
-                    open,
-                    close,
-                    period,
-                    i,
-                    sums.map(|s| s.value()),
-                    &mut wide,
-                    budget,
-                )
-                .map_err(|_| memory())?
-            }
-            Window::Bad => {
-                if failure.get() {
-                    return Err(memory());
+                Window::Bad => {
+                    if failure.get() {
+                        return Err(memory());
+                    }
+                    imi_wide(open, close, period, i, &mut wide, budget).map_err(|_| memory())?
                 }
-                imi_wide(open, close, period, i, &mut wide, budget).map_err(|_| memory())?
-            }
-        };
-        *slot = value;
+            };
+            *slot = value;
+        }
+        Ok(())
+    })();
+    drop(spill);
+    if let Err(err) = step {
+        crate::buf::drop_vec(values, res);
+        return Err(err);
     }
     Ok(values)
 }

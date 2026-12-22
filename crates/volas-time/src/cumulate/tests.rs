@@ -1,6 +1,6 @@
 use super::*;
 use volas_core::budget::MemoryBudget;
-use volas_core::{datetime, Column, Index, SliceMode};
+use volas_core::{datetime, Column, Index, IndexKind, SliceMode};
 
 #[test]
 fn closing_and_both_open_checkpoints_share_one_budget() {

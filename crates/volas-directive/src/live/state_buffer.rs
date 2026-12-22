@@ -24,8 +24,8 @@ pub(crate) struct ChainState {
     pub(crate) next_row: usize,
     // Field order is load-bearing: `stages` drops strictly before `_hold` (AR7 §5.2).
     pub(crate) stages: Vec<ChainStageState>,
-    pub(crate) _hold: MemoryHold,
-    pub(crate) owner_id: OwnerId,
+    _hold: MemoryHold,
+    owner_id: OwnerId,
 }
 
 impl ChainState {
@@ -34,14 +34,20 @@ impl ChainState {
         next_row: usize,
         stages: Vec<ChainStageState>,
         res: &mut MemoryReservation,
+        role: &'static str,
     ) -> Result<Self> {
         let bytes = vec_capacity_bytes(&stages);
-        let hold = match res.carve_retained(bytes, "chain state stages") {
-            Ok(carved) => carved.into_hold()?,
-            Err(err) => {
-                // Ensure `stages` frees before returning so no unowned backing outlives its credit.
-                drop(stages);
-                return Err(err);
+        let hold = if bytes == 0 {
+            MemoryHold::empty()
+        } else {
+            match res.carve_retained(bytes, role) {
+                Ok(carved) => carved.into_hold()?,
+                Err(err) => {
+                    // Ensure `stages` frees before returning so no unowned backing outlives its credit.
+                    drop(stages);
+                    res.shrink(bytes);
+                    return Err(err);
+                }
             }
         };
         Ok(Self {
@@ -148,7 +154,8 @@ impl CarriedState {
                         }
                     }
                 }
-                ChainState::try_new(chain.next_row, stages, res).map(Self::Chain)
+                ChainState::try_new(chain.next_row, stages, res, "chain state stages")
+                    .map(Self::Chain)
             }
         }
     }
@@ -305,7 +312,7 @@ impl CarriedState {
                     res.shrink(stages_bytes);
                     return Err(err);
                 }
-                Self::Chain(ChainState::try_new(next_row, stages, res)?)
+                Self::Chain(ChainState::try_new(next_row, stages, res, "chain state stages")?)
             }
             _ => {
                 return Err(VolasError::Value(
@@ -369,4 +376,47 @@ fn read_slice<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8]> {
     let (head, rest) = cursor.split_at(len);
     *cursor = rest;
     Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use volas_core::budget::MemoryBudget;
+
+    use super::{vec_capacity_bytes, ChainStageState, ChainState};
+
+    #[test]
+    fn chain_state_try_new_zero_capacity_uses_empty_hold() {
+        let budget = MemoryBudget::tracked_with_quantum(1);
+        let mut res = budget.try_reserve(0, "zero chain stages").unwrap();
+        let state = ChainState::try_new(7, Vec::new(), &mut res, "chain test").unwrap();
+        assert_eq!(state.next_row, 7);
+        assert!(state.stages.is_empty());
+        assert_eq!(budget.report().reserved_bytes, 0);
+        let mut owners = Vec::new();
+        state.collect_owners(&mut owners).unwrap();
+        assert!(owners.is_empty());
+    }
+
+    #[test]
+    fn chain_state_try_new_carve_failure_drops_stages_and_shrinks_reservation() {
+        let budget = MemoryBudget::tracked_with_quantum(1);
+        let stages = Vec::<ChainStageState>::with_capacity(2);
+        let bytes = vec_capacity_bytes(&stages);
+        assert!(bytes > 1);
+        let mut res = budget
+            .try_reserve(u128::from(bytes - 1), "underfunded chain stages")
+            .unwrap();
+        assert_eq!(budget.report().reserved_bytes, bytes - 1);
+
+        let err = ChainState::try_new(3, stages, &mut res, "chain test").err();
+        assert!(
+            err.is_some(),
+            "carve_retained must fail when reservation is smaller than capacity",
+        );
+        assert_eq!(
+            budget.report().reserved_bytes,
+            0,
+            "failed ChainState::try_new must shrink remaining reservation credit back to ledger",
+        );
+    }
 }

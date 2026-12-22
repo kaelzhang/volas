@@ -30,14 +30,22 @@ pub fn emv_pass_with(
     }
     let mut terms = try_alloc_exact_vec::<f64>(high.len(), res, "emv terms")?;
     let finite = emv_terms_with_recovery(high, low, volume, &mut terms);
-    let mut out = kernels::sma_internal_pass(
-        &terms,
-        n,
-        res,
-    )?;
+    let mut out = match kernels::sma_internal_pass(&terms, n, res) {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(terms, res);
+            return Err(err);
+        }
+    };
     crate::buf::drop_vec(terms, res);
     if !finite && n != 0 {
-        let spill = crate::buf::dynamic_spill(res, "emv quotient recovery")?;
+        let spill = match crate::buf::dynamic_spill(res, "emv quotient recovery") {
+            Ok(spill) => spill,
+            Err(err) => {
+                crate::buf::drop_vec(out, res);
+                return Err(err);
+            }
+        };
         let err = std::cell::RefCell::new(None);
         volas_numeric::algebra::settle(&mut out, n - 1, |row| {
             if err.borrow().is_some() {
@@ -51,7 +59,9 @@ pub fn emv_pass_with(
                 }
             }
         });
+        drop(spill);
         if let Some(error) = err.into_inner() {
+            crate::buf::drop_vec(out, res);
             return Err(error);
         }
     }

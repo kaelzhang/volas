@@ -202,9 +202,10 @@ impl<T> HeldVec<T> {
         if new_cap <= self.data.capacity() || std::mem::size_of::<T>() == 0 {
             return Ok(());
         }
-        let mut replacement = try_alloc_exact_vec::<T>(new_cap, res, role)?;
-        replacement.append(&mut self.data);
-        let next = Self::try_from_vec_carved(replacement, res, role)?;
+        // Complete allocation + MemoryHold carve BEFORE moving elements out of `self.data`,
+        // so any failure leaves `self` completely intact (AR-01).
+        let mut next = Self::try_alloc(new_cap, res, role)?;
+        next.data.append(&mut self.data);
         let old = std::mem::replace(self, next);
         drop(old);
         Ok(())
@@ -798,6 +799,30 @@ mod tests {
         let v = unsafe { out.finish() };
         assert!(v[0].is_nan() && v[1].is_nan());
         assert_eq!(&v[2..], &[20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn held_vec_try_grow_preserves_elements_on_budget_failure() {
+        let ample = MemoryBudget::with_cap_and_quantum(4096, 1);
+        let mut ample_res = ample.try_reserve(0, "held_vec test").unwrap();
+        let mut vec = HeldVec::<u64>::try_alloc(2, &mut ample_res, "held_vec test").unwrap();
+        vec.try_push(11, &mut ample_res, "held_vec test").unwrap();
+        vec.try_push(22, &mut ample_res, "held_vec test").unwrap();
+
+        let tight = MemoryBudget::with_cap_and_quantum(16, 1);
+        let mut tight_res = tight.try_reserve(0, "held_vec test").unwrap();
+        assert!(vec.try_grow(8, &mut tight_res, "held_vec test").is_err());
+        assert_eq!(vec.as_slice(), &[11, 22]);
+        assert_eq!(vec.capacity(), 2);
+        assert_eq!(tight_res.logical_bytes(), 0);
+        assert_eq!(tight.report().reserved_bytes, 0);
+
+        vec.try_grow(8, &mut ample_res, "held_vec test").unwrap();
+        assert_eq!(vec.as_slice(), &[11, 22]);
+        assert_eq!(vec.capacity(), 8);
+        drop(vec);
+        drop(ample_res);
+        assert_eq!(ample.report().reserved_bytes, 0);
     }
 
     #[test]

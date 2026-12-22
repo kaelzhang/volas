@@ -28,6 +28,7 @@ mod tests;
 mod tests_validation;
 
 pub use transition::{FormingEdit, FormingTransition};
+pub(crate) use transition::build_next_leases;
 
 pub(crate) use aggregate::{RunningAggregate, RunningAggregatePlan};
 use validate::{check_labels, validate_empty_raw_seed_input, validate_open_bars_input};

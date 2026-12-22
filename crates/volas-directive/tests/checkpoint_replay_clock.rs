@@ -78,18 +78,24 @@ fn unit_period_averages_have_the_same_bounded_history_with_joint_missing_inputs(
 #[test]
 fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
     let name = "median:4";
-    let data = |close: &[Option<f64>], marker: &[f64]| {
+    let data = |start: i64, close: &[Option<f64>], marker: &[f64]| {
         let valid = Validity::from_valid_iter(close.len(), close.iter().map(Option::is_some)).unwrap();
         let close = Column::f64_with(close.iter().map(|v| v.unwrap_or_default()).collect(), valid).unwrap();
-        DataFrame::new(vec!["close".into(), "marker".into()], vec![close, Column::f64(marker.to_vec())], None).unwrap()
+        let index = volas_core::Index::new(
+            None,
+            volas_core::IndexKind::Range { start, len: close.len() },
+        )
+        .unwrap();
+        DataFrame::new(vec!["close".into(), "marker".into()], vec![close, Column::f64(marker.to_vec())], Some(index)).unwrap()
     };
     let mut baseline = None;
     for gap in [16, 128, 512] {
         let mut budget = MemoryBudget::with_cap_and_quantum(4 << 20, 1);
-        let seed = data(&[Some(3.0), Some(1.0), Some(9.0), Some(5.0), None], &[0.0; 5]);
+        let seed = data(0, &[Some(3.0), Some(1.0), Some(9.0), Some(5.0), None], &[0.0; 5]);
         let mut frame = LiveFrame::bounded(seed, 1, &[name], Default::default(), &mut budget).unwrap();
-        for _ in 0..gap {
-            frame.append_folded(&data(&[None, None], &[1.0, 0.0]), true, &mut budget).unwrap();
+        for step in 0..gap {
+            let tail = 4 + step as i64;
+            frame.append_folded(&data(tail, &[None, None], &[1.0, 0.0]), true, &mut budget).unwrap();
             frame.refresh_cached(Some(name), &mut budget).unwrap();
         }
         let committed = budget.report().reserved_bytes;
@@ -116,7 +122,7 @@ fn omitted_rows_do_not_pin_every_source_generation_between_observations() {
         );
         drop(snapshot);
         frame = restored;
-        frame.append_rows(&data(&[Some(11.0)], &[0.0]), &mut budget).unwrap();
+        frame.append_rows(&data(5 + gap as i64, &[Some(11.0)], &[0.0]), &mut budget).unwrap();
         frame.refresh_cached(Some(name), &mut budget).unwrap();
         let medians = frame.frame().column(name).unwrap();
         assert_eq!(medians.get_f64(medians.len() - 1), 7.0);

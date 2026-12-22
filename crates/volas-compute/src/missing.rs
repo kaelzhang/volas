@@ -208,6 +208,31 @@ pub(crate) fn is_dense_within_band(input: &Column) -> bool {
         && input.input_fact_with_floor() == volas_core::missing::InputFact::WithinBand
 }
 
+/// Whether the leading `seed_len` elements of `data` stay inside `Stage`'s
+/// ordinary seed range (`|sum| <= 1e100`, no subnormal decay) where plain
+/// batch SMA seeding cannot lose `StageSeed::residual`.
+pub(crate) fn dense_seed_ordinary(data: &[f64], seed_len: usize) -> bool {
+    const ORDINARY_LIMIT: f64 = 1e100;
+    let mut abs_sum = 0.0;
+    for &x in &data[..seed_len.min(data.len())] {
+        let ax = x.abs();
+        if ax > ORDINARY_LIMIT || volas_numeric::ieee::near_decay(x) {
+            return false;
+        }
+        abs_sum += ax;
+        if !abs_sum.is_finite() || abs_sum > ORDINARY_LIMIT {
+            return false;
+        }
+    }
+    true
+}
+
+/// Column wrapper for [`dense_seed_ordinary`]; F32/I64 columns cannot exceed `1e100`
+/// or approach `2^-900` subnormal decay.
+pub(crate) fn column_seed_ordinary(input: &Column, seed_len: usize) -> bool {
+    input.as_f64().is_none_or(|data| dense_seed_ordinary(data, seed_len))
+}
+
 pub(crate) fn dense_f64(input: &Column) -> Option<&[f64]> {
     is_dense_float(input).then(|| input.as_f64()).flatten()
 }

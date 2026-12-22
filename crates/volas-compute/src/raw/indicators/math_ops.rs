@@ -32,34 +32,46 @@ pub(crate) fn sum_internal(
     }
     let first = start + period - 1;
     let mut out = crate::buf::OutBuf::from_reserved(reserved, n, first);
-    let mut total = Csum::default();
-    let mut finite = true;
-    let spill = std::cell::OnceCell::new();
-    for &x in &data[start..first] {
-        total.add(x);
-    }
-    for i in first..n {
-        total.add(data[i]);
-        if !total.is_exact() {
-            finite &= total.value().is_finite();
-            if finite {
-                let budget = crate::buf::lazy_spill(&spill, res, "indicator sum recovery")?;
-                total = Csum::try_of(data[i + 1 - period..=i].iter().copied(), budget)
-                    .map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
-                finite &= total.is_exact();
-            }
+    let step = (|| -> VolasResult<bool> {
+        let mut total = Csum::default();
+        let mut finite = true;
+        let spill = std::cell::OnceCell::new();
+        for &x in &data[start..first] {
+            total.add(x);
         }
-        // SAFETY: `i < n`, the buffer's length.
-        unsafe { out.set(i, total.value()) };
-        total.sub(data[i + 1 - period]);
+        for i in first..n {
+            total.add(data[i]);
+            if !total.is_exact() {
+                finite &= total.value().is_finite();
+                if finite {
+                    let budget = crate::buf::lazy_spill(&spill, res, "indicator sum recovery")?;
+                    total = Csum::try_of(data[i + 1 - period..=i].iter().copied(), budget)
+                        .map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
+                    finite &= total.is_exact();
+                }
+            }
+            // SAFETY: `i < n`, the buffer's length.
+            unsafe { out.set(i, total.value()) };
+            total.sub(data[i + 1 - period]);
+        }
+        Ok(finite && total.value().is_finite())
+    })();
+    match step {
+        Ok(true) => {
+            // SAFETY: every slot in `first..n` was written above.
+            Ok(unsafe { out.finish() })
+        }
+        Ok(false) => {
+            drop(out);
+            res.shrink(reserved_bytes);
+            crate::raw::kernels::try_window_sum_careful::<false>(data, period, res)
+        }
+        Err(err) => {
+            drop(out);
+            res.shrink(reserved_bytes);
+            Err(err)
+        }
     }
-    if finite && total.value().is_finite() {
-        // SAFETY: every slot in `first..n` was written above.
-        return Ok(unsafe { out.finish() });
-    }
-    drop(out);
-    res.shrink(reserved_bytes);
-    crate::raw::kernels::try_window_sum_careful::<false>(data, period, res)
 }
 
 /// A failed proof of finiteness can also mean finite-input overflow.

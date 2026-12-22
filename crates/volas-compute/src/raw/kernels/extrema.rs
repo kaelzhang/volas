@@ -135,11 +135,24 @@ pub(crate) fn rolling_max_min_in(
         return Ok((Vec::new(), Vec::new()));
     }
     let mut hh = crate::buf::alloc_filled(res, n, f64::NAN, "rolling max")?;
-    let mut ll = crate::buf::alloc_filled(res, n, f64::NAN, "rolling min")?;
+    let mut ll = match crate::buf::alloc_filled(res, n, f64::NAN, "rolling min") {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(hh, res);
+            return Err(err);
+        }
+    };
     if period == 0 || period > n {
         return Ok((hh, ll));
     }
-    let mut suffix = try_alloc_exact_vec::<(f64, f64)>(period, res, "van herk suffix")?;
+    let mut suffix = match try_alloc_exact_vec::<(f64, f64)>(period, res, "van herk suffix") {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(ll, res);
+            crate::buf::drop_vec(hh, res);
+            return Err(err);
+        }
+    };
     suffix.resize(period, (f64::NEG_INFINITY, f64::INFINITY));
     rolling_max_min_into(high, low, period, &mut hh, &mut ll, &mut suffix);
     crate::buf::drop_vec(suffix, res);

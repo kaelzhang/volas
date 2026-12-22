@@ -182,7 +182,7 @@ impl Direction {
             core: parsed.core,
             lag: Some(lag),
             period: parsed.capacity,
-            scan_lag_bound: 0,
+            scan_lag_bound: parsed.capacity,
             next: 0,
         })
     }
@@ -207,10 +207,11 @@ impl Direction {
             if lag.len() < self.period {
                 if lag.len() == lag.capacity() {
                     let needed = lag.len() + 1;
+                    let bound = if self.scan_lag_bound == 0 { self.period } else { self.scan_lag_bound };
                     let capacity = lag
                         .capacity()
                         .saturating_mul(2)
-                        .min(self.scan_lag_bound)
+                        .min(bound)
                         .max(needed);
                     lag.try_grow(capacity, res, "ADXR lag")?;
                 }

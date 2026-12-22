@@ -602,7 +602,7 @@ fn same_period_replaces_floor(
     Ok(total)
 }
 
-fn build_next_leases(
+pub(crate) fn build_next_leases(
     existing: &LeaseBag,
     owners: &[OwnerDescriptor],
     budget: &MemoryBudget,

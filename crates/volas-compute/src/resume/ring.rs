@@ -683,8 +683,11 @@ impl Window {
                     next.resize(words, 0.0);
                     if spec.kind.has_extrema_pair() {
                         let half = current.len() / 2;
-                        next[..half].copy_from_slice(&current[..half]);
-                        next[words / 2..words / 2 + half].copy_from_slice(&current[half..]);
+                        let indexed = spec.kind.indexed_extrema();
+                        extrema::unwrap_queue(&mut next[..words / 2], &current[..half], self.extent, indexed);
+                        extrema::unwrap_queue(&mut next[words / 2..], &current[half..], self.extent, indexed);
+                    } else if spec.kind.has_extrema_queue() {
+                        extrema::unwrap_queue(&mut next, current, self.extent, false);
                     } else {
                         next[..current.len()].copy_from_slice(current);
                     }
@@ -694,21 +697,11 @@ impl Window {
             Auxiliary::ScalarCapture { queues: [high, low], .. } => {
                 let queue_words = spec.queue_words();
                 std::alloc::Layout::array::<f64>(queue_words).map_err(|_| capacity_error())?;
-                let next_high = HeldVec::try_alloc(queue_words, res, "window auxiliary")?;
-                let next_low = HeldVec::try_alloc(queue_words, res, "window auxiliary")?;
-                let (mut next_high, h_hold) = next_high.into_parts();
-                let (mut next_low, l_hold) = next_low.into_parts();
-                let high_bytes = next_high.capacity() as u128 * size_of::<f64>() as u128;
-                let low_bytes = next_low.capacity() as u128 * size_of::<f64>() as u128;
-                growth.bytes += high_bytes + low_bytes;
-                for (dst, src) in [(&mut next_high, high), (&mut next_low, low)] {
-                    let head = decode_unsigned(src[0]).unwrap_or(0);
-                    let len = decode_unsigned(src[1]).unwrap_or(0);
-                    dst.extend([0.0, len as f64]);
-                    for offset in 0..len {
-                        dst.push(src[2 + (head + offset) % self.extent]);
-                    }
-                }
+                let (mut next_high, h_hold) = HeldVec::try_alloc(queue_words, res, "window auxiliary")?.into_parts();
+                let (mut next_low, l_hold) = HeldVec::try_alloc(queue_words, res, "window auxiliary")?.into_parts();
+                growth.bytes += (next_high.capacity() + next_low.capacity()) as u128 * size_of::<f64>() as u128;
+                extrema::unwrap_scalar_queue(&mut next_high, high, self.extent);
+                extrema::unwrap_scalar_queue(&mut next_low, low, self.extent);
                 growth.auxiliary = Some(Auxiliary::ScalarCapture {
                     queues: [next_high, next_low],
                     _holds: [h_hold, l_hold],
@@ -721,14 +714,7 @@ impl Window {
 
     pub(super) fn install_extent(&mut self, growth: Option<WindowGrowth>) {
         let Some(growth) = growth else { return; };
-        let WindowGrowth {
-            extent,
-            positions,
-            values,
-            auxiliary,
-            bytes: _,
-            _resident_hold,
-        } = growth;
+        let WindowGrowth { extent, positions, values, auxiliary, bytes: _, _resident_hold } = growth;
         let mut replaced = false;
         if let Some((positions, hold, owner_id)) = positions {
             // Drop old positions storage strictly before refunding its old MemoryHold (AR7 §5.2).
@@ -947,15 +933,25 @@ impl Window {
                 other => other?,
             }
         } else {
-            let auxiliary = growth.as_mut().and_then(|growth| growth.auxiliary.as_mut().map(Auxiliary::fixed_mut))
-                .unwrap_or_else(|| self.auxiliary.fixed_mut());
+            let mut staged_powers = [0.0; checkpoint::POWER_WORDS_CAP];
+            let use_staged = growth.as_ref().is_none_or(|g| g.auxiliary.is_none())
+                && matches!(spec.kind, WindowKind::Reduction(Reduction::Skew | Reduction::Kurt));
+            let auxiliary: &mut [f64] = if use_staged {
+                let dst = &mut staged_powers[..self.auxiliary.fixed().len()];
+                dst.copy_from_slice(self.auxiliary.fixed());
+                dst
+            } else {
+                growth.as_mut().and_then(|growth| growth.auxiliary.as_mut().map(Auxiliary::fixed_mut))
+                    .unwrap_or_else(|| self.auxiliary.fixed_mut())
+                    .as_mut_slice()
+            };
             storage.advance_auxiliary(auxiliary, self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
             let run = |budget: &volas_numeric::SpillBudget, res: &mut MemoryReservation| {
                 storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, budget, res, |i| {
                     if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
                 })
             };
-            match run(spill.as_ref().unwrap_or(&inline_spill), res) {
+            let out = match run(spill.as_ref().unwrap_or(&inline_spill), res) {
                 Err(volas_core::VolasError::Memory(_))
                     if spill.is_none() && inline_spill.report().refusal_count > 0 =>
                 {
@@ -964,7 +960,12 @@ impl Window {
                 }
                 other => other?,
             }
-            .map(|output| output.value)
+            .map(|output| output.value);
+            if use_staged {
+                let len = self.auxiliary.fixed().len();
+                self.auxiliary.fixed_mut().copy_from_slice(&staged_powers[..len]);
+            }
+            out
         };
         self.install_extent(growth);
         self.commit(update);

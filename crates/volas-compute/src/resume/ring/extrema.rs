@@ -118,6 +118,34 @@ pub(super) fn words(period: usize, indexed: bool) -> usize {
     period.saturating_mul(entry_width(indexed)).saturating_add(2)
 }
 
+/// Linearize a circular extrema queue stored with modulus `old_extent` into
+/// `dst` (already zeroed for a larger modulus) starting at `head = 0`.
+pub(super) fn unwrap_queue(dst: &mut [f64], src: &[f64], old_extent: usize, indexed: bool) {
+    let width = entry_width(indexed);
+    let head = decode_unsigned(src[0]).unwrap_or(0);
+    let len = decode_unsigned(src[1]).unwrap_or(0);
+    dst[0] = 0.0;
+    dst[1] = len as f64;
+    if old_extent == 0 {
+        return;
+    }
+    for offset in 0..len {
+        let src_at = 2 + width * ((head + offset) % old_extent);
+        let dst_at = 2 + width * offset;
+        dst[dst_at..dst_at + width].copy_from_slice(&src[src_at..src_at + width]);
+    }
+}
+
+/// Linearize an indexed scalar capture queue into an empty `Vec` starting at `head = 0`.
+pub(super) fn unwrap_scalar_queue(dst: &mut Vec<f64>, src: &[f64], old_extent: usize) {
+    let head = decode_unsigned(src[0]).unwrap_or(0);
+    let len = decode_unsigned(src[1]).unwrap_or(0);
+    dst.extend([0.0, len as f64]);
+    for offset in 0..len {
+        dst.push(src[2 + (head + offset) % old_extent]);
+    }
+}
+
 fn entry_width(indexed: bool) -> usize { if indexed { 1 } else { 2 } }
 
 fn index(width: usize, period: usize, head: usize, offset: usize) -> usize {

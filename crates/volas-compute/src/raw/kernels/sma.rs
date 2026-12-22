@@ -15,33 +15,42 @@ pub(crate) fn sma_in_band(
         return crate::buf::alloc_filled(res, n, f64::NAN, "sma");
     }
     let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "sma")?;
-    let dst = out.as_mut_slice();
-    let first = period - 1;
-    let pf = period as f64;
-    let mut sum = Csum::default();
-    let mut clean = true;
-    let spill = std::cell::OnceCell::new();
-    for i in 0..n {
-        sum.add(data[i]);
-        if i > first { sum.sub(data[i - period]); }
-        if !sum.is_exact() && i + 1 >= period {
-            clean = clean && sum.value().is_finite();
-            if clean {
-                let budget = crate::buf::lazy_spill(&spill, res, "SMA recovery")?;
-                sum = Csum::try_of(data[i + 1 - period..=i].iter().copied(), budget)
-                    .map_err(|_| res.spill_refusal_error("SMA recovery"))?;
-                clean = sum.is_exact();
+    let step = (|| -> VolasResult<bool> {
+        let dst = out.as_mut_slice();
+        let first = period - 1;
+        let pf = period as f64;
+        let mut sum = Csum::default();
+        let mut clean = true;
+        let spill = std::cell::OnceCell::new();
+        for i in 0..n {
+            sum.add(data[i]);
+            if i > first { sum.sub(data[i - period]); }
+            if !sum.is_exact() && i + 1 >= period {
+                clean = clean && sum.value().is_finite();
+                if clean {
+                    let budget = crate::buf::lazy_spill(&spill, res, "SMA recovery")?;
+                    sum = Csum::try_of(data[i + 1 - period..=i].iter().copied(), budget)
+                        .map_err(|_| res.spill_refusal_error("SMA recovery"))?;
+                    clean = sum.is_exact();
+                }
+            }
+            if i >= first {
+                dst[i] = volas_numeric::ieee::mean_of_ordinary_words(sum.words(), pf);
             }
         }
-        if i >= first {
-            dst[i] = volas_numeric::ieee::mean_of_ordinary_words(sum.words(), pf);
+        Ok(clean)
+    })();
+    match step {
+        Ok(true) => Ok(out),
+        Ok(false) => {
+            crate::buf::drop_vec(out, res);
+            try_window_sum_careful::<true>(data, period, res)
+        }
+        Err(err) => {
+            crate::buf::drop_vec(out, res);
+            Err(err)
         }
     }
-    if clean {
-        return Ok(out);
-    }
-    crate::buf::drop_vec(out, res);
-    try_window_sum_careful::<true>(data, period, res)
 }
 
 /// SMA batch pass admitted under `res`.
@@ -91,13 +100,13 @@ fn sma_values[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND](da
     if period == 0 || period > n {
         return crate::buf::alloc_filled(res, n, f64::NAN, "sma");
     }
-    let failed_bytes = {
-        let src = data;
-        let start = if IN_BAND { 0 } else { src.iter().position(|x| !x.is_nan()).unwrap_or(n) };
-        let first = start + period - 1;
-        let values = try_alloc_exact_vec::<f64>(n, res, "sma")?;
-        let values_bytes = crate::buf::exact_array_bytes::<f64>(values.capacity());
-        let mut out = crate::buf::OutBuf::from_reserved(values, n, first);
+    let src = data;
+    let start = if IN_BAND { 0 } else { src.iter().position(|x| !x.is_nan()).unwrap_or(n) };
+    let first = start + period - 1;
+    let values = try_alloc_exact_vec::<f64>(n, res, "sma")?;
+    let values_bytes = crate::buf::exact_array_bytes::<f64>(values.capacity());
+    let mut out = crate::buf::OutBuf::from_reserved(values, n, first);
+    let step = (|| -> VolasResult<bool> {
         let pf = period as f64;
         let mut sum = Csum::default();
         let mut clean = true;
@@ -124,16 +133,26 @@ fn sma_values[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND](da
                 unsafe { out.set(i, mean) };
             }
         }
-        if clean {
-            // SAFETY: warm-up initialized the prefix and the loop wrote each
-            // subsequent slot.
-            if let Some(values) = unsafe { finish_sma::<INTERNAL>(out, src, first, bounded || IN_BAND) } {
-                return Ok(values);
-            }
+        Ok(clean)
+    })();
+    let clean = match step {
+        Ok(clean) => clean,
+        Err(err) => {
+            drop(out);
+            res.shrink(values_bytes);
+            return Err(err);
         }
-        values_bytes
     };
-    res.shrink(failed_bytes);
+    if clean {
+        // SAFETY: warm-up initialized the prefix and the loop wrote each
+        // subsequent slot.
+        if let Some(values) = unsafe { finish_sma::<INTERNAL>(out, src, first, bounded || IN_BAND) } {
+            return Ok(values);
+        }
+    } else {
+        drop(out);
+    }
+    res.shrink(values_bytes);
     try_window_sum_careful::<true>(data, period, res)
 }
 }
@@ -228,16 +247,43 @@ fn sma_pair_checked<T>(
 ) -> VolasResult<Vec<T>> {
     let len = terms.len();
     let mut left_in = try_alloc_exact_vec::<f64>(len, res, "sma pair left")?;
-    let mut right_in = try_alloc_exact_vec::<f64>(len, res, "sma pair right")?;
+    let mut right_in = match try_alloc_exact_vec::<f64>(len, res, "sma pair right") {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(left_in, res);
+            return Err(err);
+        }
+    };
     for &[x, y] in terms {
         left_in.push(x);
         right_in.push(y);
     }
-    let left = sma_internal_pass(&left_in, period, res)?;
+    let left = match sma_internal_pass(&left_in, period, res) {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(right_in, res);
+            crate::buf::drop_vec(left_in, res);
+            return Err(err);
+        }
+    };
     crate::buf::drop_vec(left_in, res);
-    let right = sma_internal_pass(&right_in, period, res)?;
+    let right = match sma_internal_pass(&right_in, period, res) {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(left, res);
+            crate::buf::drop_vec(right_in, res);
+            return Err(err);
+        }
+    };
     crate::buf::drop_vec(right_in, res);
-    let mut out = try_alloc_exact_vec::<T>(len, res, "sma pair output")?;
+    let mut out = match try_alloc_exact_vec::<T>(len, res, "sma pair output") {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(right, res);
+            crate::buf::drop_vec(left, res);
+            return Err(err);
+        }
+    };
     let scratch_bytes = crate::buf::exact_array_bytes::<f64>(left.capacity())
         .saturating_add(crate::buf::exact_array_bytes::<f64>(right.capacity()));
     out.extend(left.into_iter().zip(right).map(|(a, b)| project([a, b])));
@@ -260,85 +306,23 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     if period == 0 || period > n {
         return Ok(out);
     }
-    let mut sum = Csum::default();
-    let mut bad = super::NonFiniteCounts::default();
-    let scratch = std::cell::OnceCell::new();
-    let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
-    let row = |j: usize| data[j];
-    for i in 0..n {
-        let x = data[i];
-        if x.is_finite() {
-            if amort.is_none() {
-                sum.add(x);
-            }
-        } else {
-            bad.add(x);
-        }
-        if MEAN && i >= period {
-            let old = data[i - period];
-            if old.is_finite() {
+    let step = (|| -> VolasResult<()> {
+        let mut sum = Csum::default();
+        let mut bad = super::NonFiniteCounts::default();
+        let scratch = std::cell::OnceCell::new();
+        let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
+        let row = |j: usize| data[j];
+        for i in 0..n {
+            let x = data[i];
+            if x.is_finite() {
                 if amort.is_none() {
-                    sum.sub(old);
+                    sum.add(x);
                 }
             } else {
-                bad.remove(old);
+                bad.add(x);
             }
-        }
-        if i + 1 >= period {
-            if let Some(a) = &mut amort {
-                a.try_step(i, period, n, &row).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
-            } else if !sum.is_exact() {
-                let budget = crate::buf::lazy_spill(&scratch, res, "indicator sum recovery")?;
-                sum = Csum::try_of(
-                    data[i + 1 - period..=i]
-                        .iter()
-                        .copied()
-                        .filter(|&v| v.is_finite()),
-                    budget,
-                )
-                .map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
-                if !sum.is_exact() {
-                    let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
-                    a.try_step(i, period, n, &row).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
-                    amort = Some(a);
-                }
-            }
-            out[i] = if !bad.has_any() {
-                if MEAN {
-                    if let Some(a) = &amort {
-                        let c = a.try_csum_state().map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
-                        let m = c.mean(pf);
-                        if c.is_exact() && m.is_finite() {
-                            m
-                        } else {
-                            a.try_mean_value(pf).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?
-                        }
-                    } else {
-                        let m = sum.mean(pf);
-                        if m.is_finite() {
-                            m
-                        } else {
-                            let budget = crate::buf::lazy_spill(&scratch, res, "indicator sum recovery")?;
-                            let mut a =
-                                volas_numeric::window::SlidingSumState::with_budget(budget);
-                            a.try_step(i, period, n, &row).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
-                            let val = a.try_mean_value(pf).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
-                            amort = Some(a);
-                            val
-                        }
-                    }
-                } else {
-                    match &amort {
-                        Some(a) => a.try_sum_value().map_err(|_| res.spill_refusal_error("indicator sum recovery"))?,
-                        None => sum.value(),
-                    }
-                }
-            } else {
-                let s = bad.sum_value();
-                if MEAN { s / pf } else { s }
-            };
-            if !MEAN {
-                let old = data[i + 1 - period];
+            if MEAN && i >= period {
+                let old = data[i - period];
                 if old.is_finite() {
                     if amort.is_none() {
                         sum.sub(old);
@@ -347,7 +331,76 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
                     bad.remove(old);
                 }
             }
+            if i + 1 >= period {
+                if let Some(a) = &mut amort {
+                    a.try_step(i, period, n, &row).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
+                } else if !sum.is_exact() {
+                    let budget = crate::buf::lazy_spill(&scratch, res, "indicator sum recovery")?;
+                    sum = Csum::try_of(
+                        data[i + 1 - period..=i]
+                            .iter()
+                            .copied()
+                            .filter(|&v| v.is_finite()),
+                        budget,
+                    )
+                    .map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
+                    if !sum.is_exact() {
+                        let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
+                        a.try_step(i, period, n, &row).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
+                        amort = Some(a);
+                    }
+                }
+                out[i] = if !bad.has_any() {
+                    if MEAN {
+                        if let Some(a) = &amort {
+                            let c = a.try_csum_state().map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
+                            let m = c.mean(pf);
+                            if c.is_exact() && m.is_finite() {
+                                m
+                            } else {
+                                a.try_mean_value(pf).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?
+                            }
+                        } else {
+                            let m = sum.mean(pf);
+                            if m.is_finite() {
+                                m
+                            } else {
+                                let budget = crate::buf::lazy_spill(&scratch, res, "indicator sum recovery")?;
+                                let mut a =
+                                    volas_numeric::window::SlidingSumState::with_budget(budget);
+                                a.try_step(i, period, n, &row).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
+                                let val = a.try_mean_value(pf).map_err(|_| res.spill_refusal_error("indicator sum recovery"))?;
+                                amort = Some(a);
+                                val
+                            }
+                        }
+                    } else {
+                        match &amort {
+                            Some(a) => a.try_sum_value().map_err(|_| res.spill_refusal_error("indicator sum recovery"))?,
+                            None => sum.value(),
+                        }
+                    }
+                } else {
+                    let s = bad.sum_value();
+                    if MEAN { s / pf } else { s }
+                };
+                if !MEAN {
+                    let old = data[i + 1 - period];
+                    if old.is_finite() {
+                        if amort.is_none() {
+                            sum.sub(old);
+                        }
+                    } else {
+                        bad.remove(old);
+                    }
+                }
+            }
         }
+        Ok(())
+    })();
+    if let Err(err) = step {
+        crate::buf::drop_vec(out, res);
+        return Err(err);
     }
     Ok(out)
 }

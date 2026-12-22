@@ -6,7 +6,7 @@ use crate::{Clock, IndicatorOptions};
 
 use crate::buf::{contiguous_input, dense_batch_output, f64_column_from_vec};
 use crate::coords::{ObsCount, RowSpan, WindowSpan};
-use crate::missing::{is_dense_within_band, KernelClock, KernelRow};
+use crate::missing::{column_seed_ordinary, is_dense_within_band, KernelClock, KernelRow};
 use crate::window::{WindowMetric, WindowRequest};
 
 use super::{output, run_budgeted};
@@ -241,7 +241,11 @@ pub(crate) fn ppo_dense_column(
 ) -> Result<Option<Column>> {
     // Scaled KAMA extends the dense PPO pass to finite prices outside the plain band.
     let ([_, slow], _) = ppo.stages();
-    if !slow.kind().is_kama() && !is_dense_within_band(data) {
+    if !slow.kind().is_kama()
+        && (!is_dense_within_band(data)
+            || ((slow.kind().is_ema() || slow.kind().is_cascade())
+                && !column_seed_ordinary(data, ppo.lookback().saturating_add(1))))
+    {
         return Ok(None);
     }
     let fact = data.input_fact();

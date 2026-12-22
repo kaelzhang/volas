@@ -732,32 +732,6 @@ pub(crate) fn lead_frame_in(live: &LiveFrame, budget: &MemoryBudget) -> Result<D
     lead_frame_prefix_in(live, live.height(), budget)
 }
 
-fn check_float_precision_compat(
-    held: &Column,
-    held_start: usize,
-    held_end: usize,
-    col: &Column,
-    start: usize,
-    end: usize,
-) -> Result<()> {
-    if held.dtype().is_float() {
-        if let Some(value) = col.inexact_i64_for_float(start, end) {
-            return Err(volas_core::numeric::err_precision_loss(
-                &value,
-                volas_core::numeric::ExactTarget::F64,
-            ));
-        }
-    } else if col.dtype().is_float() {
-        if let Some(value) = held.inexact_i64_for_float(held_start, held_end) {
-            return Err(volas_core::numeric::err_precision_loss(
-                &value,
-                volas_core::numeric::ExactTarget::F64,
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn check_retained_values(
     lead: Option<&Lead>,
     computed: &super::ComputedMap,
@@ -768,27 +742,16 @@ pub(super) fn check_retained_values(
 ) -> Result<()> {
     if let Some(lead) = lead {
         if let Some(lead_col) = lead.column(name) {
-            let has_warmed_lead = computed.iter().any(|(_, m)| {
-                m.first_present.is_some()
-                    && if m.reach.history == History::Recursive {
-                        m.checkpoint.is_some() && m.reach.resume > 0
-                    } else {
-                        m.reach.lead() > 0
-                    }
-            });
-            if has_warmed_lead {
-                let mut compat = HistoryCompat::of_range(lead_col, lead.from(), lead.to());
-                compat.admit_range(col, start, end)?;
-            } else {
-                check_float_precision_compat(lead_col, lead.from(), lead.to(), col, start, end)?;
-            }
+            let mut compat = HistoryCompat::of_range(lead_col, lead.from(), lead.to());
+            compat.admit_range(col, start, end)?;
         }
     }
     for (_, meta) in computed.iter() {
         if let Some(cp) = &meta.checkpoint {
             for (raw_name, raw_col) in cp.raw.iter() {
                 if raw_name == name {
-                    check_float_precision_compat(raw_col, 0, raw_col.len(), col, start, end)?;
+                    let mut compat = HistoryCompat::of_range(raw_col, 0, raw_col.len());
+                    compat.admit_range(col, start, end)?;
                 }
             }
         }

@@ -281,7 +281,7 @@ impl LiveFrame {
         budget: &MemoryBudget,
     ) -> Result<()> {
         self.validate_append_rows(rows)?;
-        self.append_physical_inner(rows, false, budget)
+        self.append_physical_inner(rows, None, budget)
     }
 
     /// Append already-folded `rows` (optionally replacing the trailing row).
@@ -292,13 +292,13 @@ impl LiveFrame {
         budget: &MemoryBudget,
     ) -> Result<()> {
         self.validate_append_rows(rows)?;
-        self.append_physical_inner(rows, replace_last, budget)
+        self.append_physical_inner(rows, Some(replace_last), budget)
     }
 
     fn append_physical_inner(
         &mut self,
         rows: &DataFrame,
-        force_replace_last: bool,
+        expected_replace_last: Option<bool>,
         budget: &MemoryBudget,
     ) -> Result<()> {
         let ledger_id = budget.ledger_id();
@@ -318,10 +318,18 @@ impl LiveFrame {
             .index()
             .admit_input(admitted_rows.index())?
             .row_plan(from, shown)?;
+        if let Some(replace_last) = expected_replace_last {
+            if rows.height() > 0 && plan.replaces() != replace_last {
+                return Err(VolasError::Index(
+                    "folded append does not match the forming row label and replacement mode"
+                        .into(),
+                ));
+            }
+        }
         let prev_height = self.frame.height();
         let compact = plan.compact_from();
         let added = plan.appended();
-        let replaces = plan.replaces() || force_replace_last;
+        let replaces = plan.replaces();
         let last_changed = replaces
             && prev_height > 0
             && self.incoming_last_row_changes(&admitted_rows, usize::from(leads));

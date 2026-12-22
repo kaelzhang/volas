@@ -8,6 +8,7 @@ use super::{COUNTS, SUMMARY, SUMS, JointCellFact, Csum, FixedVariance, ExactMath
 // Each link word holds four bytes of the Numeric payload exactly.
 pub(super) const VARIANCE_WORDS: usize = FixedVariance::ENCODED_LEN.div_ceil(4);
 const POWER_PAYLOAD_CAPACITY: usize = 4096;
+pub(super) const POWER_WORDS_CAP: usize = POWER_PAYLOAD_CAPACITY.div_ceil(4);
 
 fn write_payload_bytes(bytes: &[u8], words: &mut [f64]) {
     debug_assert_eq!(words.len(), bytes.len().div_ceil(4));

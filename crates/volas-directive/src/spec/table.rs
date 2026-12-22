@@ -478,29 +478,25 @@ macro_rules! command_outputs {
             .lookback(|a| m1(n(a, 0))) }
         // Rolling statistics promoted to directives (single kernel source with the
         // rolling API; observation clock by default, positional when window_basis="rows").
-        ("median" | "rank" | "sem", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
+        ("median" | "rank" | "sem", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))) }
         // quantile: window, then the quantile level in [0, 1].
-        ("quantile", &[None]) => { CommandSpec::line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
+        ("quantile", &[None]) => { CommandSpec::line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).lookback(|a| m1(n(a, 0))) }
         // skew / kurt are undefined below 3 / 4 samples (no all-NA columns).
         ("skew", &[None]) => { CommandSpec::line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(3) }] },
             &["close"],
         )
-        .rows()
-        .resume_rows(0)
         .lookback(|a| m1(n(a, 0))) }
         ("kurt", &[None]) => { CommandSpec::line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(4) }] },
             &["close"],
         )
-        .rows()
-        .resume_rows(0)
         .lookback(|a| m1(n(a, 0))) }
         // TradingView oscillators / dispersion. cog / rci / dev / mode follow the
         // windowed-stat family (period required, >= 2). iii is pointwise (no arg).
         ("cog", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))) }
-        ("rci", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
-        ("dev" | "mode", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))) }
+        ("rci", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))) }
+        ("dev" | "mode", &[None]) => { CommandSpec::line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))) }
         ("iii", &[None]) => { CommandSpec::line(&[], &["high", "low", "close", "volume"]) }
         // kcw = 2·mult·ATR/EMA, mirroring the keltner band parameters: the EMA warms up at
         // ema_period−1, the ATR at atr_period; it continues their pair of states.

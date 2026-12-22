@@ -10,7 +10,7 @@ use crate::raw::smoothing::Stage;
 
 use crate::buf::{contiguous_input, dense_batch_output};
 use super::{output, run};
-use crate::missing::{is_dense_float, is_dense_within_band};
+use crate::missing::{column_seed_ordinary, is_dense_float, is_dense_within_band};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Average {
@@ -24,15 +24,15 @@ pub(crate) fn smooth<const N: usize>(
     crate::params::validate_period(length)?;
     crate::params::validate_period(N)?;
     let len = data.len();
+    let lookback = match average {
+        Average::Initialized(_) => 0,
+        _ => N.saturating_mul(length - 1),
+    };
     let fast_path = match average {
         Average::Initialized(_) => is_dense_float(data),
-        _ => is_dense_within_band(data),
+        _ => is_dense_within_band(data) && column_seed_ordinary(data, lookback.saturating_add(1)),
     };
     if fast_path {
-        let lookback = match average {
-            Average::Initialized(_) => 0,
-            _ => N.saturating_mul(length - 1),
-        };
         return dense_batch_output(len, lookback, budget, |res| {
             let values = contiguous_input(data, res)?;
             let raw = match average {

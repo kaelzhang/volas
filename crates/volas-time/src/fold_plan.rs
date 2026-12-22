@@ -29,15 +29,18 @@ pub(crate) struct FrameParts {
 
 impl FrameParts {
     pub(crate) fn into_frame(self, index: Index, budget: &MemoryBudget) -> Result<DataFrame> {
+        // Complete fallible allocations BEFORE destructuring `self` so any early `?`
+        // drops `FrameParts` fields in declaration order (`names`, `columns`, `cols_hold`,
+        // `_name_res`) rather than reverse local order (AR7 §5.2).
+        let height = index.len();
+        let shared = SharedIndex::try_new_funded(index)?;
+        let mut schema_res = budget.try_reserve(0, ROLE)?;
         let Self {
             names,
             columns,
             cols_hold,
             _name_res,
         } = self;
-        let height = index.len();
-        let shared = SharedIndex::try_new_funded(index)?;
-        let mut schema_res = budget.try_reserve(0, ROLE)?;
         let frame = DataFrame::try_from_funded_parts(
             names,
             columns,
@@ -191,24 +194,121 @@ pub(crate) fn slice_rows_admitted_funded(
     frame.same_schema_funded(columns, cols_hold, shared_index, budget)
 }
 
+/// Estimate byte footprint of materializing `N` concatenated row slices with `total_rows` timestamps.
+pub(crate) fn join_frame_segments_bytes<const N: usize>(
+    segments: &[(&DataFrame, Range<usize>, &[i64]); N],
+    total_rows: usize,
+) -> Result<u128> {
+    let template = segments[0].0;
+    let width = template.width();
+    let mut total = checked_array_bytes::<i64>(total_rows, ROLE)?;
+    total = checked_add_bytes(total, checked_array_bytes::<Column>(width, ROLE)?, ROLE)?;
+    total = checked_add_bytes(total, checked_array_bytes::<String>(width, ROLE)?, ROLE)?;
+    for col_idx in 0..width {
+        let dtype = template.columns()[col_idx].dtype();
+        let col_segs = std::array::from_fn::<_, N, _>(|s| {
+            let &(df, ref range, _) = &segments[s];
+            ColumnSegment::Slice(&df.columns()[col_idx], range.clone())
+        });
+        total = checked_add_bytes(total, Column::join_segments_bytes(&col_segs, dtype)?, ROLE)?;
+    }
+    Ok(total)
+}
+
+/// Materialize `N` concatenated row slices into a single funded `DataFrame` with
+/// exact-capacity value and label buffers, consuming an optional frame-level `preflight`
+/// monotonically and upholding AR7 §5.2 drop-before-refund ordering on every error path.
+pub(crate) fn join_frame_segments_funded<const N: usize>(
+    segments: &[(&DataFrame, Range<usize>, &[i64]); N],
+    total_rows: usize,
+    name: Option<&str>,
+    tz: &Tz,
+    preflight: Option<&mut MemoryReservation>,
+    budget: &MemoryBudget,
+) -> Result<DataFrame> {
+    let mut owned_preflight = if preflight.is_none() {
+        Some(budget.try_reserve(join_frame_segments_bytes(segments, total_rows)?, ROLE)?)
+    } else {
+        None
+    };
+    let mut pf = preflight.or(owned_preflight.as_mut());
+
+    let template = segments[0].0;
+    let width = template.width();
+    let ts_est = checked_array_bytes::<i64>(total_rows, ROLE)?;
+    let col_vec_est = checked_array_bytes::<Column>(width, ROLE)?;
+    let name_vec_est = checked_array_bytes::<String>(width, ROLE)?;
+    if let Some(p) = pf.as_mut() {
+        p.shrink(ts_est.min(u64::MAX as u128) as u64);
+    }
+    let mut res = budget.try_reserve(0, ROLE)?;
+    let mut ts = try_alloc_exact_vec::<i64>(total_rows, &mut res, ROLE)?;
+    for (_, _, stamps) in segments {
+        ts.extend_from_slice(stamps);
+    }
+    let ts_bytes = (ts.capacity() as u128)
+        .saturating_mul(size_of::<i64>() as u128)
+        .min(u64::MAX as u128) as u64;
+    let ts_res = res.carve_retained(ts_bytes, ROLE)?;
+    let ts_buf = Buffer::try_from_vec_with_reservation(ts, ts_res)?;
+    let held_name = held_name_funded(name, &mut res, ROLE)?;
+    let index =
+        Index::new_funded(None, IndexKind::Datetime(ts_buf, tz.clone()), budget)?.with_held_name(held_name)?;
+    if let Some(p) = pf.as_mut() {
+        p.shrink(col_vec_est.min(u64::MAX as u128) as u64);
+    }
+    // Declared BEFORE `columns` so unwind drops `columns` strictly before `cols_hold` refunds (AR7 §5.2).
+    let cols_hold: MemoryHold;
+    let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, ROLE)?;
+    for col_idx in 0..width {
+        let dtype = template.columns()[col_idx].dtype();
+        let col_segs = std::array::from_fn::<_, N, _>(|s| {
+            let &(df, ref range, _) = &segments[s];
+            ColumnSegment::Slice(&df.columns()[col_idx], range.clone())
+        });
+        let col_est = Column::join_segments_bytes(&col_segs, dtype)?;
+        if let Some(p) = pf.as_mut() {
+            p.shrink(col_est.min(u64::MAX as u128) as u64);
+        }
+        let join_args = std::array::from_fn::<_, N, _>(|s| {
+            let &(df, ref range, _) = &segments[s];
+            (&df.columns()[col_idx], range.start, range.end)
+        });
+        let joined = Column::join_segments_funded(&join_args, 0, &mut res)?;
+        columns.push(joined);
+    }
+    let col_bytes = (columns.capacity() as u128)
+        .saturating_mul(size_of::<Column>() as u128)
+        .min(u64::MAX as u128) as u64;
+    cols_hold = res.carve_retained(col_bytes, ROLE)?.into_hold()?;
+    drop(res);
+    if let Some(p) = pf {
+        p.shrink(name_vec_est.min(u64::MAX as u128) as u64);
+    }
+    let mut name_res = budget.try_reserve(0, ROLE)?;
+    let mut names = try_alloc_exact_vec::<String>(width, &mut name_res, ROLE)?;
+    for col_name in template.names() {
+        let mut s = try_alloc_exact_string(col_name.len(), &mut name_res, ROLE)?;
+        s.push_str(col_name);
+        names.push(s);
+    }
+    drop(owned_preflight);
+    let parts = FrameParts {
+        names,
+        columns,
+        cols_hold,
+        _name_res: name_res,
+    };
+    parts.into_frame(index, budget)
+}
+
 /// Estimate byte footprint of materializing an owned row slice of `source` with `timestamps`.
 pub(crate) fn own_slice_bytes(
     source: &DataFrame,
     range: Range<usize>,
     timestamps: &[i64],
 ) -> Result<u128> {
-    let width = source.width();
-    let mut total = checked_array_bytes::<i64>(timestamps.len(), ROLE)?;
-    total = checked_add_bytes(total, checked_array_bytes::<Column>(width, ROLE)?, ROLE)?;
-    total = checked_add_bytes(total, checked_array_bytes::<String>(width, ROLE)?, ROLE)?;
-    for col in source.columns() {
-        total = checked_add_bytes(
-            total,
-            Column::join_segments_bytes(&[ColumnSegment::Slice(col, range.clone())], col.dtype())?,
-            ROLE,
-        )?;
-    }
-    Ok(total)
+    join_frame_segments_bytes(&[(source, range, timestamps)], timestamps.len())
 }
 
 /// Materialize an owned row slice of `source` with datetime `timestamps` funded on `budget`.
@@ -234,67 +334,14 @@ pub(crate) fn own_slice_funded(
     preflight: Option<&mut MemoryReservation>,
     budget: &MemoryBudget,
 ) -> Result<DataFrame> {
-    let mut owned_preflight = if preflight.is_none() {
-        Some(budget.try_reserve(own_slice_bytes(source, range.clone(), timestamps)?, ROLE)?)
-    } else {
-        None
-    };
-    let mut pf = preflight.or(owned_preflight.as_mut());
-
-    let width = source.width();
-    let ts_est = checked_array_bytes::<i64>(timestamps.len(), ROLE)?;
-    let col_vec_est = checked_array_bytes::<Column>(width, ROLE)?;
-    let name_vec_est = checked_array_bytes::<String>(width, ROLE)?;
-    if let Some(p) = pf.as_mut() {
-        p.shrink(ts_est.min(u64::MAX as u128) as u64);
-    }
-    let mut res = budget.try_reserve(0, ROLE)?;
-    let mut ts = try_alloc_exact_vec::<i64>(timestamps.len(), &mut res, ROLE)?;
-    ts.extend_from_slice(timestamps);
-    let ts_bytes = (ts.capacity() as u128)
-        .saturating_mul(size_of::<i64>() as u128)
-        .min(u64::MAX as u128) as u64;
-    let ts_res = res.carve_retained(ts_bytes, ROLE)?;
-    let ts_buf = Buffer::try_from_vec_with_reservation(ts, ts_res)?;
-    let held_name = held_name_funded(name, &mut res, ROLE)?;
-    let index =
-        Index::new_funded(None, IndexKind::Datetime(ts_buf, tz.clone()), budget)?.with_held_name(held_name)?;
-    if let Some(p) = pf.as_mut() {
-        p.shrink(col_vec_est.min(u64::MAX as u128) as u64);
-    }
-    let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, ROLE)?;
-    for col in source.columns() {
-        let col_est =
-            Column::join_segments_bytes(&[ColumnSegment::Slice(col, range.clone())], col.dtype())?;
-        if let Some(p) = pf.as_mut() {
-            p.shrink(col_est.min(u64::MAX as u128) as u64);
-        }
-        let joined = Column::join_segments_funded(&[(col, range.start, range.end)], 0, &mut res)?;
-        columns.push(joined);
-    }
-    let col_bytes = (columns.capacity() as u128)
-        .saturating_mul(size_of::<Column>() as u128)
-        .min(u64::MAX as u128) as u64;
-    let cols_hold = res.carve_retained(col_bytes, ROLE)?.into_hold()?;
-    drop(res);
-    if let Some(p) = pf {
-        p.shrink(name_vec_est.min(u64::MAX as u128) as u64);
-    }
-    let mut name_res = budget.try_reserve(0, ROLE)?;
-    let mut names = try_alloc_exact_vec::<String>(width, &mut name_res, ROLE)?;
-    for col_name in source.names() {
-        let mut s = try_alloc_exact_string(col_name.len(), &mut name_res, ROLE)?;
-        s.push_str(col_name);
-        names.push(s);
-    }
-    drop(owned_preflight);
-    let parts = FrameParts {
-        names,
-        columns,
-        cols_hold,
-        _name_res: name_res,
-    };
-    parts.into_frame(index, budget)
+    join_frame_segments_funded(
+        &[(source, range, timestamps)],
+        timestamps.len(),
+        name,
+        tz,
+        preflight,
+        budget,
+    )
 }
 
 pub(crate) type CheckI64<'a> = dyn FnMut(&str, i64) -> Result<()> + 'a;

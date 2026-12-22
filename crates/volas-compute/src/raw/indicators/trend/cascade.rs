@@ -167,110 +167,131 @@ pub(crate) fn trima_pass_admitted(
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if start > 0 {
         let sub = trima_pass_admitted(&data[start..], period, res)?;
-        let mut out = try_alloc_exact_vec::<f64>(n, res, "trima")?;
+        let mut out = match try_alloc_exact_vec::<f64>(n, res, "trima") {
+            Ok(v) => v,
+            Err(err) => {
+                crate::buf::drop_vec(sub, res);
+                return Err(err);
+            }
+        };
         out.resize(start, f64::NAN);
         out.extend_from_slice(sub.as_slice());
         crate::buf::drop_vec(sub, res);
         return Ok(out);
     }
     let mut out = crate::buf::alloc_filled(res, n, f64::NAN, "trima")?;
-    let dst = out.as_mut_slice();
     let (a, b) = trima_windows(period);
-    let af = a as f64;
-    let bf = b as f64;
-    let mut sum1 = Csum::default();
-    let mut sum2 = Csum::default();
-    let mut numerator = Csum::default();
-    let mut reproject = false;
-    let mut clean = true;
-    let mut ring_buf = try_alloc_exact_vec::<f64>(b, res, "trima ring")?;
+    let mut ring_buf = match try_alloc_exact_vec::<f64>(b, res, "trima ring") {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(out, res);
+            return Err(err);
+        }
+    };
     ring_buf.resize(b, 0.0);
-    let spill = std::cell::OnceCell::new();
-    let ring = ring_buf.as_mut_slice();
-    let mut slot = 0usize;
-    let mut inner_cnt = 0usize;
-    let mut ahead = Csum::default();
-    let delayed = |j: usize| if j + 1 >= b { data[j + 1 - b] } else { f64::NAN };
-    for i in 0..n {
-        if i >= period {
-            numerator.sub_sum(&ahead);
-        }
-        for (j, enter) in [(i, true), (i.wrapping_sub(a), false)] {
-            if !enter && i < a {
-                continue;
+    let step = (|| -> VolasResult<(bool, bool, bool)> {
+        let dst = out.as_mut_slice();
+        let af = a as f64;
+        let bf = b as f64;
+        let mut sum1 = Csum::default();
+        let mut sum2 = Csum::default();
+        let mut numerator = Csum::default();
+        let mut reproject = false;
+        let mut clean = true;
+        let spill = std::cell::OnceCell::new();
+        let ring = ring_buf.as_mut_slice();
+        let mut slot = 0usize;
+        let mut inner_cnt = 0usize;
+        let mut ahead = Csum::default();
+        let delayed = |j: usize| if j + 1 >= b { data[j + 1 - b] } else { f64::NAN };
+        for i in 0..n {
+            if i >= period {
+                numerator.sub_sum(&ahead);
             }
-            let x = delayed(j);
-            match (crate::missing::is_nan(x), enter) {
-                (false, true) => ahead.add(x),
-                (false, false) => ahead.sub(x),
-                _ => {}
+            for (j, enter) in [(i, true), (i.wrapping_sub(a), false)] {
+                if !enter && i < a {
+                    continue;
+                }
+                let x = delayed(j);
+                match (crate::missing::is_nan(x), enter) {
+                    (false, true) => ahead.add(x),
+                    (false, false) => ahead.sub(x),
+                    _ => {}
+                }
             }
-        }
-        if clean && i + 1 >= a && !ahead.is_exact() {
-            let budget = crate::buf::lazy_spill(&spill, res, "TRIMA recovery")?;
-            ahead = Csum::try_of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)), budget)
-                .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
-            clean &= ahead.is_exact();
-        }
-        sum1.add(data[i]);
-        if i >= a {
-            sum1.sub(data[i - a]);
-        }
-        if !sum1.is_exact() && i + 1 >= a {
-            clean &= sum1.value().is_finite();
-            if clean {
+            if clean && i + 1 >= a && !ahead.is_exact() {
                 let budget = crate::buf::lazy_spill(&spill, res, "TRIMA recovery")?;
-                sum1 = Csum::try_of(data[i + 1 - a..=i].iter().copied(), budget)
+                ahead = Csum::try_of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)), budget)
                     .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
-                clean &= sum1.is_exact();
+                clean &= ahead.is_exact();
             }
-        }
-        if !clean {
-            break;
-        }
-        if i + 1 >= a {
-            numerator.add_sum(&sum1);
-            let inner = sum1.mean(af);
-            sum2.add(inner);
-            if inner_cnt >= b {
-                sum2.sub(ring[slot]); // the inner mean leaving the outer window
+            sum1.add(data[i]);
+            if i >= a {
+                sum1.sub(data[i - a]);
             }
-            ring[slot] = inner;
-            slot += 1;
-            if slot == b {
-                slot = 0;
-            }
-            inner_cnt += 1;
-            if !sum2.is_exact() && i + 1 >= b {
-                clean &= sum2.value().is_finite();
+            if !sum1.is_exact() && i + 1 >= a {
+                clean &= sum1.value().is_finite();
                 if clean {
-                    // the window's inner means, oldest first (fewer than `b` at the start)
-                    let m = inner_cnt.min(b);
                     let budget = crate::buf::lazy_spill(&spill, res, "TRIMA recovery")?;
-                    sum2 = Csum::try_of((0..m).map(|k| ring[(slot + b - m + k) % b]), budget)
+                    sum1 = Csum::try_of(data[i + 1 - a..=i].iter().copied(), budget)
                         .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
-                    clean &= sum2.is_exact();
+                    clean &= sum1.is_exact();
                 }
             }
             if !clean {
                 break;
             }
-            if inner_cnt >= b {
-                let rounded = sum2.mean(bf);
-                dst[i] = rounded;
-                if rounded.abs() <= f64::MIN_POSITIVE {
-                    if numerator.is_exact() {
-                        dst[i] = TrimaNumerator::correct_narrow(numerator, rounded, a, b);
-                    } else {
-                        reproject = true;
+            if i + 1 >= a {
+                numerator.add_sum(&sum1);
+                let inner = sum1.mean(af);
+                sum2.add(inner);
+                if inner_cnt >= b {
+                    sum2.sub(ring[slot]); // the inner mean leaving the outer window
+                }
+                ring[slot] = inner;
+                slot += 1;
+                if slot == b {
+                    slot = 0;
+                }
+                inner_cnt += 1;
+                if !sum2.is_exact() && i + 1 >= b {
+                    clean &= sum2.value().is_finite();
+                    if clean {
+                        // the window's inner means, oldest first (fewer than `b` at the start)
+                        let m = inner_cnt.min(b);
+                        let budget = crate::buf::lazy_spill(&spill, res, "TRIMA recovery")?;
+                        sum2 = Csum::try_of((0..m).map(|k| ring[(slot + b - m + k) % b]), budget)
+                            .map_err(|_| res.spill_refusal_error("TRIMA recovery"))?;
+                        clean &= sum2.is_exact();
+                    }
+                }
+                if !clean {
+                    break;
+                }
+                if inner_cnt >= b {
+                    let rounded = sum2.mean(bf);
+                    dst[i] = rounded;
+                    if rounded.abs() <= f64::MIN_POSITIVE {
+                        if numerator.is_exact() {
+                            dst[i] = TrimaNumerator::correct_narrow(numerator, rounded, a, b);
+                        } else {
+                            reproject = true;
+                        }
                     }
                 }
             }
         }
-    }
-    drop(spill);
+        Ok((clean, sum1.value().is_finite(), reproject))
+    })();
     crate::buf::drop_vec(ring_buf, res);
-    if clean && sum1.value().is_finite() && crate::guard::finite_means(out.as_slice(), period - 1) {
+    let (clean, sum1_finite, reproject) = match step {
+        Ok(state) => state,
+        Err(err) => {
+            crate::buf::drop_vec(out, res);
+            return Err(err);
+        }
+    };
+    if clean && sum1_finite && crate::guard::finite_means(out.as_slice(), period - 1) {
         if reproject {
             TrimaNumerator::new().project_rows(data, period, 0..n, out.as_mut_slice());
         }
@@ -288,7 +309,13 @@ fn trima_composed(
 ) -> VolasResult<Vec<f64>> {
     let (a, b) = trima_windows(period);
     let inner = kernels::sma_pass(data, a, res)?;
-    let mut out = kernels::sma_internal_pass(&inner, b, res)?;
+    let mut out = match kernels::sma_internal_pass(&inner, b, res) {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(inner, res);
+            return Err(err);
+        }
+    };
     crate::buf::drop_vec(inner, res);
     TrimaNumerator::new().project_rows(data, period, 0..data.len(), &mut out);
     Ok(out)
@@ -531,7 +558,13 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool>(
     else {
         return Ok(out);
     };
-    let spill = crate::buf::dynamic_spill(res, "t3 recovery")?;
+    let spill = match crate::buf::dynamic_spill(res, "t3 recovery") {
+        Ok(spill) => spill,
+        Err(err) => {
+            crate::buf::drop_vec(out, res);
+            return Err(err);
+        }
+    };
     out[lookback] = t3.combine_in(&e, &spill);
     for i in (lookback + 1)..n {
         out[i] = if TESTED {

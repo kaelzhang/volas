@@ -264,6 +264,14 @@ impl LiveFrame {
         };
 
         let expected_computed = validate_frame_binding(&data, frame_binding_bytes, budget)?;
+        super::namespace::validate_column_names(data.names().iter().map(|name| {
+            let role = if expected_computed.contains(name.as_str()) {
+                super::namespace::ColumnRole::Computed
+            } else {
+                super::namespace::ColumnRole::Data
+            };
+            (name.as_str(), role)
+        }))?;
         let coords = decode_coordinates(coords_bytes, budget)?;
         let height = data.height();
         let retained_start = coords

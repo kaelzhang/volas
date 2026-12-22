@@ -103,10 +103,10 @@ pub(super) struct DenseEma<'a> {
     _holds: [MemoryHold; 3],
 }
 
-fn positive_plain(value: f64) -> bool {
-    // Headroom for the complete SMA seed and for ordinary EMA arithmetic.
+fn positive_plain(value: f64, upper: f64) -> bool {
+    // Headroom for the complete SMA seed (partial sums <= 1e100 so `Stage::dense_ema`
+    // never drops a `StageSeed::residual`) and for ordinary EMA arithmetic.
     let lower = f64::from_bits((1023 - 800) << 52);
-    let upper = f64::from_bits((1023 + 900) << 52);
     (lower..=upper).contains(&value)
 }
 
@@ -133,7 +133,8 @@ impl<'a> DenseEma<'a> {
         let absolute = origin + rows.start;
         let prices = &prices[rows.clone()];
         let selectors = &selectors[rows];
-        if prices.iter().any(|&price| !positive_plain(price))
+        let max_plain = 1e100 / (max as f64 + 1.0);
+        if prices.iter().any(|&price| !positive_plain(price, max_plain))
             || selectors.iter().any(|selector| selector.is_nan())
         {
             return Ok(None);

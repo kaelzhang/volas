@@ -14,8 +14,21 @@ pub(crate) fn chop_in(
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let complete = fact.is_some_and(|fact| fact != InputFact::NonFinite);
     let tr = super::super::tr_in(high, low, close, complete, res, 0)?;
-    let mut ratios = super::super::sum_internal(tr.as_slice(), n, res, 0)?;
-    let (hh, ll) = kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, res, 0)?;
+    let mut ratios = match super::super::sum_internal(tr.as_slice(), n, res, 0) {
+        Ok(v) => v,
+        Err(err) => {
+            crate::buf::drop_vec(tr, res);
+            return Err(err);
+        }
+    };
+    let (hh, ll) = match kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, res, 0) {
+        Ok(pair) => pair,
+        Err(err) => {
+            crate::buf::drop_vec(ratios, res);
+            crate::buf::drop_vec(tr, res);
+            return Err(err);
+        }
+    };
     let denom = (n as f64).log10();
     let first = n.min(ratios.len());
     let ready = &mut ratios[first..];
@@ -32,7 +45,13 @@ pub(crate) fn chop_in(
         *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
     }
     if volas_core::missing::any_nonfinite(ready) {
-        chop_finish_wide([high, low, close], tr.as_slice(), [&hh, &ll], n, denom, ready, res)?;
+        if let Err(err) = chop_finish_wide([high, low, close], tr.as_slice(), [&hh, &ll], n, denom, ready, res) {
+            crate::buf::drop_vec(ll, res);
+            crate::buf::drop_vec(hh, res);
+            crate::buf::drop_vec(ratios, res);
+            crate::buf::drop_vec(tr, res);
+            return Err(err);
+        }
     } else {
         for ratio in ready {
             *ratio = 100.0 * ratio.log10() / denom;

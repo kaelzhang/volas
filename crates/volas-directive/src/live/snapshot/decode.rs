@@ -273,6 +273,12 @@ pub(super) fn decode_lead_columns(
     Ok(Some(lead))
 }
 
+fn binding_key_directive(key: &str) -> Option<&str> {
+    let (len, rest) = key.split_once(':')?;
+    let len = len.parse::<usize>().ok()?;
+    rest.get(..len)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_computed_entries(
     data: &DataFrame,
@@ -334,7 +340,12 @@ pub(super) fn decode_computed_entries(
             return Err(history_err(name));
         }
 
-        let parsed = crate::parse(name).map_err(|_| binding_err(name))?;
+        if super::super::namespace::data_identity(name) != name {
+            return Err(binding_err(name));
+        }
+        let directive_text =
+            binding_key_directive(&binding_key).ok_or_else(|| binding_err(name))?;
+        let parsed = crate::parse(directive_text).map_err(|_| binding_err(name))?;
         let directive = crate::bind::bind_frame_resolved(&parsed, &|candidate| {
             data_names
                 .get(candidate)
@@ -348,7 +359,17 @@ pub(super) fn decode_computed_entries(
                 .map(str::to_owned)
         })
         .map_err(|_| binding_err(name))?;
-        if crate::stringify(&directive) != name {
+        if crate::stringify(&directive) != directive_text {
+            return Err(binding_err(name));
+        }
+        let current_key = crate::exec_resume::history::checkpoint_key(&directive, |col| {
+            data_names
+                .contains(col)
+                .then(|| data.column(col).ok().map(Column::dtype))
+                .flatten()
+        })
+        .map_err(|_| binding_err(name))?;
+        if !crate::exec_resume::history::same_binding_lineage(&current_key, &binding_key) {
             return Err(binding_err(name));
         }
         if let Some(expected_dtype) = crate::element::node_output_dtype(directive.node(), data) {

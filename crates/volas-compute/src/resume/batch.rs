@@ -361,8 +361,13 @@ impl IndicatorCodec {
         let out_len = row_end - row_start;
         let local_start = row_start - origin;
         let local_end = row_end - origin;
+        let history_start = request.initial.map_or(row_start, |initial| initial.cursor.history_start);
+        if history_start < origin || history_start > row_start {
+            return Err(invalid_state());
+        }
+        let slice_start = history_start - origin;
         let make_state = |end_row: usize| {
-            let mut cursor = IndicatorCursor::new(row_start);
+            let mut cursor = IndicatorCursor::new(history_start);
             cursor.next_row = end_row;
             self.assemble(cursor, Body::TtmSqueeze)
         };
@@ -378,24 +383,25 @@ impl IndicatorCodec {
         }
         let [high, low, close] = [request.input.columns[0], request.input.columns[1], request.input.columns[2]];
         let full_len = high.len();
-        let (h_col, l_col, c_col) = if local_end == full_len {
+        let (h_col, l_col, c_col) = if slice_start == 0 && local_end == full_len {
             (high.clone(), low.clone(), close.clone())
         } else {
             (
-                high.slice_funded(0, local_end, 0, res)?,
-                low.slice_funded(0, local_end, 0, res)?,
-                close.slice_funded(0, local_end, 0, res)?,
+                high.slice_funded(slice_start, local_end, 0, res)?,
+                low.slice_funded(slice_start, local_end, 0, res)?,
+                close.slice_funded(slice_start, local_end, 0, res)?,
             )
         };
         let full_out = self.eval_ttm_squeeze_column(
-            &h_col, &l_col, &c_col, origin, period, bb_mult, kc_mult, on, res,
+            &h_col, &l_col, &c_col, history_start, period, bb_mult, kc_mult, on, res,
         )?;
+        let out_offset = local_start - slice_start;
         let mut f64_values = try_alloc_exact_vec::<f64>(out_len, res, role)?;
         let mut validity = LazyValidity::new(out_len);
         let fill_result = (|| -> Result<()> {
-            for local_row in local_start..local_end {
-                let valid = full_out.is_valid(local_row);
-                f64_values.push(if valid { full_out.get_f64(local_row) } else { 0.0 });
+            for rel_row in out_offset..out_offset + out_len {
+                let valid = full_out.is_valid(rel_row);
+                f64_values.push(if valid { full_out.get_f64(rel_row) } else { 0.0 });
                 validity.push(valid, res)?;
             }
             for mark in request.marks {
@@ -581,7 +587,7 @@ impl IndicatorCodec {
     fn contiguous_column(
         &self, inputs: &[&Column], origin: usize, budget: &MemoryBudget,
     ) -> Result<Option<Column>> {
-        use crate::missing::{is_dense_float, is_dense_within_band};
+        use crate::missing::{column_seed_ordinary, is_dense_float, is_dense_within_band};
         use crate::raw::indicators as raw;
         let source = inputs[0];
         let len = source.len();
@@ -592,7 +598,10 @@ impl IndicatorCodec {
                 dense_sum(source.as_f64().expect("dense F64 input"), *period, budget)
             }
             IndicatorKernel::MovingAverage(stage) => {
-                if !dense_ma_admitted(stage.kind(), source) {
+                if !dense_ma_admitted(stage.kind(), source)
+                    || ((stage.kind().is_ema() || stage.kind().is_cascade())
+                        && !column_seed_ordinary(source, stage.lookback().saturating_add(1)))
+                {
                     return Ok(None);
                 }
                 let (period, _) = stage.parameters();
@@ -609,7 +618,11 @@ impl IndicatorCodec {
                 }).map(Some)
             }
             IndicatorKernel::Macd { fast, slow, signal, histogram }
-                if is_dense_within_band(source) =>
+                if is_dense_within_band(source)
+                    && column_seed_ordinary(
+                        source,
+                        (slow - 1).saturating_add(signal.map_or(0, |period| period - 1)).saturating_add(1),
+                    ) =>
             {
                 let lookback = (slow - 1).saturating_add(signal.map_or(0, |period| period - 1));
                 dense_batch_output(len, lookback, budget, |res| {
@@ -700,6 +713,13 @@ impl IndicatorCodec {
                 if signal.is_some() {
                     return Ok(None);
                 }
+                let lookback = fast.lookback().max(slow.lookback());
+                let ema_seeded = |stage: MaStage| stage.kind().is_ema() || stage.kind().is_cascade();
+                if (ema_seeded(*fast) || ema_seeded(*slow))
+                    && !column_seed_ordinary(source, lookback.saturating_add(1))
+                {
+                    return Ok(None);
+                }
                 let (fp, _) = fast.parameters();
                 let (sp, _) = slow.parameters();
                 if fast.kind().is_ema() && slow.kind().is_ema() && fp <= sp && origin == 0 {
@@ -710,7 +730,6 @@ impl IndicatorCodec {
                         out
                     }).map(Some);
                 }
-                let lookback = fast.lookback().max(slow.lookback());
                 dense_batch_output(len, lookback, budget, |res| {
                     let data = contiguous_input(source, res)?;
                     let out = Self::contiguous_difference(&data, *fast, *slow, res);
@@ -730,6 +749,11 @@ impl IndicatorCodec {
                 });
                 let specs = self.kernel.stage_specs().expect("MAVP stages");
                 let lookback = stages.clone().next_back().expect("nonempty MAVP bank").lookback();
+                if (matype.is_ema() || matype.is_cascade())
+                    && !column_seed_ordinary(source, lookback.saturating_add(1))
+                {
+                    return Ok(None);
+                }
                 dense_batch_output(len, lookback, budget, |res| {
                     let [data, selectors] = stage_contiguous_inputs([source, inputs[1]], res)?;
                     let result = (|| -> Result<Vec<f64>> {
@@ -759,7 +783,9 @@ impl IndicatorCodec {
                     result
                 }).map(Some)
             }
-            IndicatorKernel::Tillson { period, vfactor } if is_dense_within_band(source) => {
+            IndicatorKernel::Tillson { period, vfactor }
+                if is_dense_within_band(source)
+                    && column_seed_ordinary(source, (period - 1).saturating_mul(6).saturating_add(1)) => {
                 dense_batch_output(len, (period - 1).saturating_mul(6), budget, |res| {
                     let data = contiguous_input(source, res)?;
                     let out = raw::t3_admitted_pass(&data, *period, *vfactor, source.input_fact().is_bounded(), res);
@@ -876,6 +902,7 @@ fn dense_sum(data: &[f64], period: usize, budget: &MemoryBudget) -> Result<Optio
 
 fn dense_seed_admitted(data: &[f64], period: usize) -> bool {
     if period == 1 || period > data.len() { return true; }
+    if !crate::missing::dense_seed_ordinary(data, period) { return false; }
     let sum = data[..period].iter().sum::<f64>();
     let seed = sum / period as f64;
     seed.is_finite() && seed != 0.0 && !volas_numeric::ieee::near_decay(seed)

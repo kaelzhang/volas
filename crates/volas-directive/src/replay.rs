@@ -97,6 +97,9 @@ impl ReplayHistory<'_> {
         };
 
         if !states::can_carry(self.node, rows.options()) {
+            if crate::lookback::history(self.node).recursive() {
+                return Ok(None);
+            }
             let prior = self
                 .kept
                 .map(|cp| &**cp)

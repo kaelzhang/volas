@@ -1,26 +1,21 @@
 //! Cumulation: group fine bars into coarser periods and aggregate.
 
 use std::borrow::Cow;
-use std::mem::size_of;
 
 use volas_core::budget::{
-    capacity_overflow, try_alloc_exact_string, try_alloc_exact_vec, try_push_exact_vec,
-    LeaseBag, MemoryBudget, MemoryReservation,
+    capacity_overflow, try_push_exact_vec, LeaseBag, MemoryBudget, MemoryReservation,
 };
-use volas_core::column::ColumnSegment;
-use volas_core::index::SharedIndex;
-use volas_core::{
-    Buffer, Column, DataFrame, Index, IndexKind, InstantNs, Result, RowGroups, Tz, VolasError,
-};
+use volas_core::{DataFrame, InstantNs, Result, RowGroups, Tz, VolasError};
 
 use crate::agg::AggSpec;
 use crate::error::TimeError;
 use crate::fold_plan::{
-    checked_add_bytes, checked_array_bytes, defer_overflow, held_name_funded, own_slice_bytes,
+    checked_add_bytes, defer_overflow, join_frame_segments_funded, own_slice_bytes,
     own_slice_funded, row_positions, FrameFold, GridLabels, OpenSpare, RowPositions, ROLE,
 };
 use crate::forming_bar::{
-    FormingBar, FormingEdit, FormingState, RunningAggregate, RunningAggregatePlan,
+    build_next_leases, FormingBar, FormingEdit, FormingState, RunningAggregate,
+    RunningAggregatePlan,
 };
 use crate::time_frame::{period_key, TimeFrame};
 
@@ -140,9 +135,7 @@ impl Cumulator {
             let mut owners = Vec::new();
             forming.spec().collect_owners(&mut owners)?;
             state.collect_owners(&mut owners)?;
-            let staged = LeaseBag::admit_owners(owners, budget, "forming bar")?;
-            let mut next_leases = forming.leases.clone();
-            next_leases.replace_for_ledger(budget.ledger_id(), staged)?;
+            let next_leases = build_next_leases(&forming.leases, &owners, budget)?;
             let transition = forming.transition_with_leases(Some(state), None, false, next_leases);
             land_closed(&mut self.closed, closing, budget)?;
             if let Some(closed) = &mut self.closed {
@@ -305,27 +298,6 @@ fn cumulation_index(frame: &DataFrame) -> Result<(&[i64], &Tz)> {
     )
 }
 
-fn concat_snapshot_bytes(closed: &DataFrame, open: &DataFrame, total_rows: usize) -> Result<u128> {
-    let width = closed.width();
-    let mut total = checked_array_bytes::<i64>(total_rows, ROLE)?;
-    total = checked_add_bytes(total, checked_array_bytes::<Column>(width, ROLE)?, ROLE)?;
-    total = checked_add_bytes(total, checked_array_bytes::<String>(width, ROLE)?, ROLE)?;
-    for (c_col, o_col) in closed.columns().iter().zip(open.columns()) {
-        total = checked_add_bytes(
-            total,
-            Column::join_segments_bytes(
-                &[
-                    ColumnSegment::Slice(c_col, 0..c_col.len()),
-                    ColumnSegment::Slice(o_col, 0..o_col.len()),
-                ],
-                c_col.dtype(),
-            )?,
-            ROLE,
-        )?;
-    }
-    Ok(total)
-}
-
 /// Materialize closed rows and the open row into a single snapshot with
 /// exact-capacity value and label buffers.
 fn concat_snapshot(
@@ -339,73 +311,17 @@ fn concat_snapshot(
         .ok_or_else(|| capacity_overflow("cumulated frame height"))?;
     let (closed_ts, tz) = cumulation_index(closed)?;
     let (open_ts, _) = cumulation_index(open)?;
-    let est = concat_snapshot_bytes(closed, open, total_rows)?;
-    let mut preflight = budget.try_reserve(est, ROLE)?;
-
-    let width = closed.width();
-    let ts_est = checked_array_bytes::<i64>(total_rows, ROLE)?;
-    let col_vec_est = checked_array_bytes::<Column>(width, ROLE)?;
-    let name_vec_est = checked_array_bytes::<String>(width, ROLE)?;
-    preflight.shrink(ts_est.min(u64::MAX as u128) as u64);
-    let mut res = budget.try_reserve(0, ROLE)?;
-    let mut ts = try_alloc_exact_vec::<i64>(total_rows, &mut res, ROLE)?;
-    ts.extend_from_slice(closed_ts);
-    ts.extend_from_slice(open_ts);
-    let ts_bytes = (ts.capacity() as u128)
-        .saturating_mul(size_of::<i64>() as u128)
-        .min(u64::MAX as u128) as u64;
-    let ts_res = res.carve_retained(ts_bytes, ROLE)?;
-    let ts_buf = Buffer::try_from_vec_with_reservation(ts, ts_res)?;
-    let held_name = held_name_funded(closed.index().name(), &mut res, ROLE)?;
-    let index = Index::new_funded(None, IndexKind::Datetime(ts_buf, tz.clone()), budget)?
-        .with_held_name(held_name)?;
-    preflight.shrink(col_vec_est.min(u64::MAX as u128) as u64);
-    let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, ROLE)?;
-    for (c_col, o_col) in closed.columns().iter().zip(open.columns()) {
-        let col_est = Column::join_segments_bytes(
-            &[
-                ColumnSegment::Slice(c_col, 0..c_col.len()),
-                ColumnSegment::Slice(o_col, 0..o_col.len()),
-            ],
-            c_col.dtype(),
-        )?;
-        preflight.shrink(col_est.min(u64::MAX as u128) as u64);
-        let joined = Column::join_segments_funded(
-            &[(c_col, 0, c_col.len()), (o_col, 0, o_col.len())],
-            0,
-            &mut res,
-        )?;
-        columns.push(joined);
-    }
-    let col_bytes = (columns.capacity() as u128)
-        .saturating_mul(size_of::<Column>() as u128)
-        .min(u64::MAX as u128) as u64;
-    let cols_hold = res.carve_retained(col_bytes, ROLE)?.into_hold()?;
-    drop(res);
-
-    preflight.shrink(name_vec_est.min(u64::MAX as u128) as u64);
-    let mut name_res = budget.try_reserve(0, ROLE)?;
-    let mut names = try_alloc_exact_vec::<String>(width, &mut name_res, ROLE)?;
-    for name in closed.names() {
-        let mut s = try_alloc_exact_string(name.len(), &mut name_res, ROLE)?;
-        s.push_str(name);
-        names.push(s);
-    }
-    drop(preflight);
-    let shared = SharedIndex::try_new_funded(index)?;
-    let mut schema_res = budget.try_reserve(0, ROLE)?;
-    let frame = DataFrame::try_from_funded_parts(
-        names,
-        columns,
-        cols_hold,
-        shared,
-        Some(total_rows),
-        &mut schema_res,
+    join_frame_segments_funded(
+        &[
+            (closed, 0..closed.height(), closed_ts),
+            (open, 0..open.height(), open_ts),
+        ],
+        total_rows,
+        closed.index().name(),
+        tz,
+        None,
         budget,
-    )?;
-    drop(schema_res);
-    drop(name_res);
-    Ok(frame)
+    )
 }
 
 /// One-shot resample of `df` (must have a `DatetimeIndex`) into `tf` periods.

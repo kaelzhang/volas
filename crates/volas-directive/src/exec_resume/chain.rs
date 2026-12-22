@@ -5,8 +5,7 @@ use std::ops::Range;
 
 use volas_compute::resume::{HistoryNeed, IndicatorStep};
 use volas_core::budget::{
-    carve_vec_hold, exact_array_bytes, try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget,
-    MemoryHold, MemoryReservation, OwnerId,
+    carve_vec_hold, try_alloc_exact_string, try_alloc_exact_vec, MemoryBudget,
 };
 use volas_core::index::SharedIndex;
 use volas_core::{Column, Result, VolasError};
@@ -24,31 +23,149 @@ fn chain_plan(node: &Ast) -> &ChainPlan {
     plan
 }
 
-fn make_chain_state(
-    next_row: usize,
-    stages: Vec<ChainStageState>,
-    res: &mut MemoryReservation,
-    role: &'static str,
-) -> Result<ChainState> {
-    let bytes = exact_array_bytes::<ChainStageState>(stages.capacity());
-    let hold = if bytes == 0 {
-        MemoryHold::empty()
-    } else {
-        match res.carve_retained(bytes, role) {
-            Ok(carved) => carved.into_hold()?,
-            Err(err) => {
-                drop(stages);
-                res.shrink(bytes);
-                return Err(err);
+fn node_omits_non_finite(node: &crate::types::BoundNode) -> bool {
+    use crate::types::Node;
+    match node {
+        Node::Command(cmd) if cmd.args.slot.is_none() => {
+            matches!(
+                super::recurrence::kernel(&super::bound(cmd)),
+                Ok(Some(volas_compute::resume::IndicatorKernel::TtmSqueeze { .. }))
+            ) || cmd.series.iter().any(node_omits_non_finite)
+        }
+        Node::Unary { operand, .. } => node_omits_non_finite(operand),
+        Node::Binary { left, right, .. } => {
+            node_omits_non_finite(left) || node_omits_non_finite(right)
+        }
+        _ => false,
+    }
+}
+
+fn collect_top_inputs<'a>(
+    node: &'a crate::types::BoundNode,
+    data_names: &mut Vec<&'a str>,
+    slot_indices: &mut Vec<usize>,
+) {
+    use crate::types::Node;
+    match node {
+        Node::Data(name) | Node::Name(name) => {
+            if !data_names.contains(&name.as_str()) {
+                data_names.push(name.as_str());
             }
         }
-    };
-    Ok(ChainState {
-        next_row,
-        stages,
-        _hold: hold,
-        owner_id: OwnerId::next(),
-    })
+        Node::Command(cmd) => {
+            if let Some(slot) = cmd.args.slot {
+                if !slot_indices.contains(&slot) {
+                    slot_indices.push(slot);
+                }
+                return;
+            }
+            for (i, &default) in cmd.args.spec.series.iter().enumerate() {
+                match crate::exec::operand(&cmd.series, i) {
+                    Some(operand) => collect_top_inputs(operand, data_names, slot_indices),
+                    None if !default.is_empty() => {
+                        if !data_names.contains(&default) {
+                            data_names.push(default);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        Node::Unary { operand, .. } => collect_top_inputs(operand, data_names, slot_indices),
+        Node::Binary { left, right, .. } => {
+            collect_top_inputs(left, data_names, slot_indices);
+            collect_top_inputs(right, data_names, slot_indices);
+        }
+        Node::Scalar(_) => {}
+    }
+}
+
+fn col_row_participates(col: &Column, idx: usize, omit_nan: bool, omit_non_finite: bool) -> bool {
+    if !col.is_valid(idx) {
+        return false;
+    }
+    if (omit_nan || omit_non_finite) && col.dtype().is_float() {
+        let v = col.get_f64(idx);
+        if omit_non_finite {
+            return v.is_finite();
+        }
+        return !v.is_nan();
+    }
+    true
+}
+
+/// Compute the earliest absolute row needed strictly before `end_abs` to satisfy
+/// `node`'s observation-clock window lookbacks across `frame` and `slot_columns`
+/// (each slot column ending exclusively at `slot_end`).
+fn top_observation_start_abs(
+    node: &crate::types::BoundNode,
+    frame: Frame<'_>,
+    slot_columns: &[Column],
+    slot_end: usize,
+    end_abs: usize,
+) -> usize {
+    use crate::types::Node;
+    let lb = crate::lookback::lookback_node(node);
+    if lb == 0 {
+        return end_abs;
+    }
+    match node {
+        Node::Unary { operand, .. } => {
+            top_observation_start_abs(operand, frame, slot_columns, slot_end, end_abs)
+        }
+        Node::Binary { left, op, right } if op.lookback() == 0 => {
+            top_observation_start_abs(left, frame, slot_columns, slot_end, end_abs)
+                .min(top_observation_start_abs(right, frame, slot_columns, slot_end, end_abs))
+        }
+        _ => {
+            let mut data_names = Vec::new();
+            let mut slot_indices = Vec::new();
+            collect_top_inputs(node, &mut data_names, &mut slot_indices);
+            let slot_min = slot_indices
+                .iter()
+                .filter_map(|&k| slot_columns.get(k).map(|c| slot_end.saturating_sub(c.len())))
+                .max();
+            let min_abs = match (!data_names.is_empty(), slot_min) {
+                (true, Some(s)) => frame.origin().max(s),
+                (true, None) => frame.origin(),
+                (false, Some(s)) => s,
+                (false, None) => return end_abs.saturating_sub(lb).max(frame.origin()),
+            };
+            if min_abs >= end_abs {
+                return end_abs;
+            }
+            let mut data_cols = Vec::with_capacity(data_names.len());
+            for name in &data_names {
+                let Ok(col) = frame.data().column(name) else {
+                    return min_abs;
+                };
+                data_cols.push(col);
+            }
+            let omit_nan = frame.options().nan_policy == volas_core::NanPolicy::Omit;
+            let omit_non_finite = omit_nan && node_omits_non_finite(node);
+            let mut found = 0usize;
+            for abs_row in (min_abs..end_abs).rev() {
+                let data_ok = data_cols.iter().all(|col| {
+                    col_row_participates(col, abs_row - frame.origin(), omit_nan, omit_non_finite)
+                });
+                if !data_ok {
+                    continue;
+                }
+                let slots_ok = slot_indices.iter().all(|&k| {
+                    let col = &slot_columns[k];
+                    let start = slot_end.saturating_sub(col.len());
+                    col_row_participates(col, abs_row - start, omit_nan, omit_non_finite)
+                });
+                if slots_ok {
+                    found += 1;
+                    if found == lb {
+                        return abs_row;
+                    }
+                }
+            }
+            min_abs
+        }
+    }
 }
 
 fn join_segments_budget(
@@ -210,7 +327,15 @@ pub(super) fn capture_chain(
 
     // Evaluate `plan.top` over `rows` (with lookback context if available).
     let top_lookback = crate::lookback::lookback_node(&plan.top);
-    let eval_start = rows.start.saturating_sub(top_lookback).max(stage_origin);
+    let eval_start = if top_lookback == 0 {
+        rows.start
+    } else if frame.options().window_clock == volas_compute::Clock::Observations {
+        top_observation_start_abs(&plan.top, frame, &slot_columns, rows.end, rows.start)
+            .max(frame.origin())
+            .min(rows.start)
+    } else {
+        rows.start.saturating_sub(top_lookback).max(stage_origin)
+    };
     let eval_len = rows.end - eval_start;
     let rel_start = eval_start - frame.origin();
     let rel_end = rows.end - frame.origin();
@@ -227,10 +352,19 @@ pub(super) fn capture_chain(
             volas_core::SliceMode::ReadOnly,
             budget,
         )?;
-        let slot_offset = eval_start - slot_origin;
         let trimmed_slots: Vec<Column> = slot_columns
             .iter()
-            .map(|c| c.slice_in_budget(slot_offset, slot_offset + eval_len, budget))
+            .map(|c| {
+                if eval_start > slot_origin {
+                    let slot_offset = eval_start - slot_origin;
+                    c.slice_in_budget(slot_offset, slot_offset + eval_len, budget)
+                } else if eval_start == slot_origin {
+                    Ok(c.clone())
+                } else {
+                    let pad = slot_origin - eval_start;
+                    c.prepend_missing_funded(pad, budget)
+                }
+            })
             .collect::<Result<_>>()?;
         slot_columns = trimmed_slots;
         Frame::with_slots(&sliced_data, &slot_columns)
@@ -245,12 +379,12 @@ pub(super) fn capture_chain(
         let skip = rows.start - eval_start;
         crate::exec::slice_operand(&raw_values, skip, skip + rows.len(), budget)?
     };
-    let end_state = make_chain_state(rows.end, end_stages, &mut end_res, "chain capture")?;
+    let end_state = ChainState::try_new(rows.end, end_stages, &mut end_res, "chain capture")?;
     let mut out_marks = Vec::with_capacity(mark_stages.len());
     for (mark_end, stages) in mark_stages {
         out_marks.push((
             mark_end,
-            make_chain_state(mark_end, stages, &mut mark_res, "chain capture")?,
+            ChainState::try_new(mark_end, stages, &mut mark_res, "chain capture")?,
         ));
     }
     Ok((values, end_state, out_marks))
@@ -360,12 +494,19 @@ pub(super) fn step_chain(
         .checked_sub(frame.origin())
         .ok_or_else(|| VolasError::Index("chain step row precedes frame origin".into()))?;
     let top_lookback = crate::lookback::lookback_node(&plan.top);
-    let min_slot_len = slot_columns.iter().map(Column::len).min().unwrap_or(0);
-    let available_rows = (rel_row + 1).max(min_slot_len);
-    let window_len = top_lookback
-        .saturating_add(1)
-        .min(plan.span.max(1))
-        .min(available_rows);
+    let max_slot_len = slot_columns.iter().map(Column::len).max().unwrap_or(0);
+    let available_rows = (rel_row + 1).max(max_slot_len);
+    let window_len = if top_lookback == 0 {
+        1
+    } else if frame.options().window_clock == volas_compute::Clock::Observations {
+        let eval_start = top_observation_start_abs(&plan.top, frame, &slot_columns, row + 1, row);
+        (row + 1).saturating_sub(eval_start).max(1).min(available_rows)
+    } else {
+        top_lookback
+            .saturating_add(1)
+            .min(plan.span.max(1))
+            .min(available_rows)
+    };
     let data_take = window_len.min(rel_row + 1);
     let data_pad = window_len - data_take;
     let win_start = rel_row + 1 - data_take;
@@ -438,7 +579,7 @@ pub(super) fn step_chain(
     let top_col = crate::exec::evaluate_node(eval_frame, &plan.top, budget)?;
     let result_scalar = top_col.numeric_scalar_at(top_col.len() - 1)?;
 
-    *state = make_chain_state(row + 1, next_stages, &mut next_res, "chain step")?;
+    *state = ChainState::try_new(row + 1, next_stages, &mut next_res, "chain step")?;
     Ok(IndicatorStep::Value(result_scalar))
 }
 
