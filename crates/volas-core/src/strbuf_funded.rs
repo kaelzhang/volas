@@ -48,12 +48,22 @@ impl<'r> FundedStrBuilder<'r> {
     /// Push one UTF-8 cell, growing exact capacities on `res` before reallocating.
     #[inline]
     pub fn try_push(&mut self, cell: &str) -> Result<()> {
+        let prev_data_len = self.data.len();
         if !cell.is_empty() {
             try_extend_exact_vec(&mut self.data, cell.as_bytes(), self.res, "string bytes")?;
         }
-        let end = i64::try_from(self.data.len())
-            .map_err(|_| capacity_overflow("string offsets"))?;
-        try_push_exact_vec(&mut self.offsets, end, self.res, "string offsets")
+        let end = match i64::try_from(self.data.len()) {
+            Ok(end) => end,
+            Err(_) => {
+                self.data.truncate(prev_data_len);
+                return Err(capacity_overflow("string offsets"));
+            }
+        };
+        if let Err(err) = try_push_exact_vec(&mut self.offsets, end, self.res, "string offsets") {
+            self.data.truncate(prev_data_len);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Push `count` empty string cells (used for NA/padding).
@@ -244,9 +254,21 @@ impl StrBuffer {
         replaces: bool,
         res: &mut MemoryReservation,
     ) -> Result<()> {
+        self.prepare_growth_with_role(rows, bytes, replaces, res, "column growth")
+    }
+
+    pub(crate) fn prepare_growth_with_role(
+        &mut self,
+        rows: usize,
+        bytes: usize,
+        replaces: bool,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<()> {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
-        self.offsets.try_reserve_from_funded(last + 1, rows, res)?;
+        self.offsets
+            .try_reserve_from_funded_with_role(last + 1, rows, res, role)?;
         if self.releases_empty_payload(rows, bytes, replaces) {
             self.data = Buffer::empty();
             return Ok(());
@@ -255,7 +277,8 @@ impl StrBuffer {
             .offsets
             .get(last)
             .map_or(self.data.len(), |&offset| offset as usize);
-        self.data.try_reserve_from_funded(start, bytes, res)
+        self.data
+            .try_reserve_from_funded_with_role(start, bytes, res, role)
     }
 
     /// Collect AR7 owner descriptors for `offsets` and `data`.

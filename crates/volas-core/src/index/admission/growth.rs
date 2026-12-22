@@ -454,21 +454,27 @@ impl Index {
             (IndexKind::Datetime(values, _), Labels::Datetime(_)) => {
                 let len = values.len();
                 values
-                    .try_reserve_from_funded(len, added, res)
+                    .try_reserve_from_funded_with_role(len, added, res, "datetime index labels")
                     .map_err(|err| index_reservation_error(err, added, "datetime index labels"))?;
                 Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Int64(values), Labels::Int64(_) | Labels::Range { .. }) => {
                 let len = values.len();
                 values
-                    .try_reserve_from_funded(len, added, res)
+                    .try_reserve_from_funded_with_role(len, added, res, "integer index labels")
                     .map_err(|err| index_reservation_error(err, added, "integer index labels"))?;
                 Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Str(values), Labels::Str(rows)) => {
                 if added != 0 {
                     values
-                        .prepare_growth(added, rows.byte_len(), false, res)
+                        .prepare_growth_with_role(
+                            added,
+                            rows.byte_len(),
+                            false,
+                            res,
+                            "string index labels",
+                        )
                         .map_err(|err| index_reservation_error(err, added, "string index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)

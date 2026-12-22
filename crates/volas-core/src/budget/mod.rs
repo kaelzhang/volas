@@ -2,6 +2,7 @@
 //! cross-ledger serving leases, exact-capacity containers, and spill bridges (AR7).
 
 mod containers;
+mod held_vec;
 mod keepalive;
 mod lease;
 mod ledger;
@@ -24,6 +25,8 @@ pub use containers::{
     try_grow_exact_string, try_grow_exact_vec, try_push_exact_vec, try_push_str_exact,
     vec_cap_bytes, ReservationHashAllocator, ReservationHashMap, ReservationHashSet,
 };
+#[doc(hidden)]
+pub use held_vec::{HeldVec, HeldVecIntoIter};
 #[doc(hidden)]
 pub use keepalive::KeepAlive;
 #[doc(hidden)]

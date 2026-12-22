@@ -270,6 +270,7 @@ mod admit;
 mod admit_prepare;
 mod cells;
 pub use cells::{CellWrite, StagedCellWrites};
+#[cfg(test)]
 mod compact;
 mod derive;
 mod funded;

@@ -1,6 +1,5 @@
 //! Budget rollback tests for row slicing and compaction.
 
-#[cfg(test)]
 mod tests_budget_rollback {
     use super::super::{Column, DataFrame, SliceMode};
     use crate::budget::fail_next_alloc_vec;

@@ -99,6 +99,11 @@ impl DataFrame {
     }
 
     fn reindexed(&self, index: Index) -> Result<DataFrame> {
-        DataFrame::new(self.names().to_vec(), self.columns.clone(), Some(index))
+        let budget = MemoryBudget::tracked();
+        let shared_index = crate::index::SharedIndex::try_new_funded(index)?;
+        let mut res = budget.try_reserve(0, "frame columns")?;
+        let (columns, cols_hold) =
+            super::funded::clone_columns_funded(&self.columns, &mut res, "frame columns")?;
+        self.same_schema_funded(columns, cols_hold, shared_index, &budget)
     }
 }

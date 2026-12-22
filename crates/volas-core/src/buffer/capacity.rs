@@ -27,17 +27,16 @@ pub(crate) fn try_alloc_host_vec<T>(capacity: usize, role: &str) -> crate::Resul
 #[derive(Clone, Copy)]
 enum BufferGrowth {
     Reset,
-    Grow(usize),
-    Copy(usize),
+    Allocate(usize),
 }
 
 impl BufferGrowth {
-    fn payload_bytes<T: Element>(self) -> crate::Result<u128> {
+    fn payload_bytes<T: Element>(self) -> u128 {
         let capacity = match self {
             Self::Reset => 0,
-            Self::Grow(capacity) | Self::Copy(capacity) => capacity,
+            Self::Allocate(capacity) => capacity,
         };
-        Ok((capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128))
+        (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128)
     }
 }
 
@@ -66,7 +65,7 @@ impl<T: Element + Clone> Buffer<T> {
                 self.with_sole_vec(|_| ()).expect("reset requires the sole buffer owner");
                 return Ok(());
             }
-            BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
+            BufferGrowth::Allocate(capacity) => capacity,
         };
         let output = build(capacity, self.as_slice())?;
         output.facts.update(u64::MAX, self.facts.load());
@@ -107,11 +106,20 @@ impl<T: Element + Clone> Buffer<T> {
         additional: usize,
         res: &mut crate::budget::MemoryReservation,
     ) -> crate::Result<()> {
+        self.try_reserve_from_funded_with_role(from, additional, res, "column growth")
+    }
+
+    pub(crate) fn try_reserve_from_funded_with_role(
+        &mut self,
+        from: usize,
+        additional: usize,
+        res: &mut crate::budget::MemoryReservation,
+        role: &'static str,
+    ) -> crate::Result<()> {
         self.reserve_from_with(from, additional, |capacity, src| {
-            let mut values =
-                crate::budget::try_alloc_exact_vec::<T>(capacity, res, "column growth")?;
+            let mut values = crate::budget::try_alloc_exact_vec::<T>(capacity, res, role)?;
             values.extend_from_slice(src);
-            Buffer::try_carve_from_vec(values, res, "column growth")
+            Buffer::try_carve_from_vec(values, res, role)
         })
     }
 
@@ -174,11 +182,7 @@ impl<T: Element + Clone> Buffer<T> {
         if reserved {
             return Ok(0);
         }
-        let growth = self.plan_growth_for_owner(additional, false)?;
-        match growth {
-            BufferGrowth::Reset => Ok(0),
-            growth => growth.payload_bytes::<T>(),
-        }
+        Ok(self.plan_growth_for_owner(additional, false)?.payload_bytes::<T>())
     }
 
     fn plan_growth(&self, additional: usize) -> crate::Result<BufferGrowth> {
@@ -201,15 +205,10 @@ impl<T: Element + Clone> Buffer<T> {
             if capacity >= needed {
                 BufferGrowth::Reset
             } else {
-                let capacity = grow(capacity, needed);
-                if self.owner.allocation().is_some_and(|owner| !owner.hold.is_empty()) {
-                    BufferGrowth::Copy(capacity)
-                } else {
-                    BufferGrowth::Grow(capacity)
-                }
+                BufferGrowth::Allocate(grow(capacity, needed))
             }
         } else {
-            BufferGrowth::Copy(if additional == 0 { needed } else { grow(self.len, needed) })
+            BufferGrowth::Allocate(if additional == 0 { needed } else { grow(self.len, needed) })
         })
     }
 

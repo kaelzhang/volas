@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::hash::Hash;
 
 use crate::budget::{
-    capacity_overflow, try_alloc_exact_vec, try_push_exact_vec, MemoryBudget,
+    capacity_overflow, try_alloc_exact_vec, try_push_exact_vec, HeldVec, MemoryBudget,
     MemoryReservation, ReservationHashMap, ReservationHashSet,
 };
 use crate::buffer::{Buffer, Element};
@@ -414,7 +414,7 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn unique_indices_funded(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
+    pub fn unique_indices_into_held(&self, budget: &MemoryBudget) -> Result<HeldVec<usize>> {
         let mut res = budget.try_reserve(0, "unique value positions")?;
         let records = group_records_funded(self, &mut res, budget)?;
         let mut out =
@@ -429,7 +429,12 @@ impl Column {
             out.push(first);
         }
         drop_and_shrink_vec(records, &mut res);
-        Ok(out)
+        HeldVec::try_from_vec_carved(out, &mut res, "unique value positions")
+    }
+
+    #[doc(hidden)]
+    pub fn unique_indices_funded(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
+        Ok(self.unique_indices_into_held(budget)?.into_parts().0)
     }
 
     #[doc(hidden)]
@@ -619,7 +624,11 @@ impl Column {
     }
 
     #[doc(hidden)]
-    pub fn argsort_funded(&self, options: SortOptions, budget: &MemoryBudget) -> Result<Vec<usize>> {
+    pub fn argsort_into_held(
+        &self,
+        options: SortOptions,
+        budget: &MemoryBudget,
+    ) -> Result<HeldVec<usize>> {
         let n = self.len();
         let mut res = budget.try_reserve(0, "sort positions")?;
         let mut idx = try_alloc_exact_vec::<usize>(n, &mut res, "sort positions")?;
@@ -650,7 +659,12 @@ impl Column {
                 })
                 .then_with(|| a.cmp(&b))
         });
-        Ok(idx)
+        HeldVec::try_from_vec_carved(idx, &mut res, "sort positions")
+    }
+
+    #[doc(hidden)]
+    pub fn argsort_funded(&self, options: SortOptions, budget: &MemoryBudget) -> Result<Vec<usize>> {
+        Ok(self.argsort_into_held(options, budget)?.into_parts().0)
     }
 }
 

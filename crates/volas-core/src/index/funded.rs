@@ -260,15 +260,17 @@ impl Index {
     }
 
     /// Materialize this index's labels as a [`Column`] (for `reset_index`), funded on `budget`.
-    #[cfg(test)]
-    pub(crate) fn to_column_funded(&self, budget: &MemoryBudget) -> Result<Column> {
+    #[doc(hidden)]
+    pub fn to_column_funded(&self, budget: &MemoryBudget) -> Result<Column> {
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let mut res = budget.try_reserve(0, "integer index labels")?;
                 let values = self.to_i64_labels_funded(&mut res)?;
-                let bytes = (values.capacity() as u128).saturating_mul(8).min(u64::MAX as u128) as u64;
-                let carved = res.carve_retained(bytes, "integer index labels")?;
-                Column::from_dense_i64_buffer(Buffer::try_from_vec_with_reservation(values, carved)?)
+                Column::from_dense_i64_buffer(Buffer::try_carve_from_vec(
+                    values,
+                    &mut res,
+                    "integer index labels",
+                )?)
             }
             IndexKind::Int64(v) => {
                 let mut col = Column::from_dense_i64_buffer(v.clone());

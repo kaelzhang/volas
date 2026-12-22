@@ -7,13 +7,11 @@ pub use growth::{AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
 
 fn index_reservation_error(error: VolasError, rows: usize, role: &str) -> VolasError {
     match error {
-        VolasError::Memory(mut failure)
-            if failure.message.contains("memory budget") || failure.message.contains("physical memory") =>
+        VolasError::Memory(failure)
+            if failure.origin == crate::MemoryRefusalOrigin::Allocator =>
         {
-            failure.message = failure.message.replace("column growth", role);
-            VolasError::Memory(failure)
+            crate::budget::reservation_error(rows, role)
         }
-        VolasError::Memory(_) => crate::budget::reservation_error(rows, role),
         other => other,
     }
 }
@@ -114,6 +112,22 @@ mod tests {
         for error in [
             crate::budget::capacity_overflow("label layout"),
             VolasError::Value("invalid range".into()),
+            VolasError::quantized_memory_failure(
+                "cannot reserve datetime index labels: budget cap",
+                crate::MemoryRefusalOrigin::ExplicitCap,
+                64,
+                64,
+                0,
+                32,
+            ),
+            VolasError::quantized_memory_failure(
+                "cannot reserve datetime index labels: host cap",
+                crate::MemoryRefusalOrigin::HostCap,
+                64,
+                64,
+                0,
+                32,
+            ),
         ] {
             assert_eq!(index_reservation_error(error.clone(), 2, "datetime index labels"), error);
         }
