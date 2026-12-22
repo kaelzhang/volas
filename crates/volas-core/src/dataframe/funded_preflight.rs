@@ -7,6 +7,7 @@ use crate::budget::{
     ReservationHashSet,
 };
 use crate::buffer::Buffer;
+use crate::column::capacity::IdentityCache;
 use crate::column::{CastTarget, Column, ColumnIdentity};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
@@ -16,58 +17,6 @@ use crate::SeededHashMap;
 
 use super::funded::held_string_funded;
 use super::{DataFrame, SliceMode};
-
-/// 4-slot stack FIFO cache keyed by `K` so wide frames with repeated shared
-/// columns price/scan each distinct backing column once in O(unique columns).
-pub(super) struct Cache4<K: Copy + PartialEq, V: Copy> {
-    slots: [Option<(K, V)>; 4],
-    next: usize,
-}
-
-impl<K: Copy + PartialEq, V: Copy> Cache4<K, V> {
-    #[inline]
-    pub(super) const fn new() -> Self {
-        Self {
-            slots: [None; 4],
-            next: 0,
-        }
-    }
-
-    #[inline]
-    pub(super) fn get(&self, key: K) -> Option<V> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|&&(k, _)| k == key)
-            .map(|&(_, v)| v)
-    }
-
-    #[inline]
-    pub(super) fn get_or_insert(&mut self, key: K, compute: impl FnOnce() -> V) -> V {
-        if let Some(v) = self.get(key) {
-            return v;
-        }
-        let value = compute();
-        self.slots[self.next] = Some((key, value));
-        self.next = (self.next + 1) & 3;
-        value
-    }
-
-    #[inline]
-    pub(super) fn get_or_try_insert(
-        &mut self,
-        key: K,
-        compute: impl FnOnce() -> Result<V>,
-    ) -> Result<V> {
-        if let Some(v) = self.get(key) {
-            return Ok(v);
-        }
-        let value = compute()?;
-        self.slots[self.next] = Some((key, value));
-        self.next = (self.next + 1) & 3;
-        Ok(value)
-    }
-}
 
 #[inline]
 pub(super) fn col_vec_bytes(width: usize) -> u128 {
@@ -137,44 +86,60 @@ pub(super) fn compute_schema_bytes(
         .min(u64::MAX as u128) as u64
 }
 
-pub(super) fn validate_schema_names_funded<'a>(
-    names: impl Iterator<Item = &'a str>,
-    mut check: impl FnMut(&str) -> Result<()>,
+fn check_unique_funded<T: Copy + Eq + std::hash::Hash>(
+    items: impl IntoIterator<Item = T>,
+    default: T,
+    spill_cap: usize,
+    role: &'static str,
     budget: &MemoryBudget,
+    mut check: impl FnMut(T) -> Result<()>,
+    duplicate_err: impl FnOnce(T) -> VolasError,
 ) -> Result<()> {
-    let mut inline = [""; 16];
+    let mut inline = [default; 16];
     let mut inline_len = 0usize;
-    let mut seen: Option<ReservationHashSet<&'a str>> = None;
-    for name in names {
-        check(name)?;
+    let mut seen: Option<ReservationHashSet<T>> = None;
+    for item in items {
+        check(item)?;
         let inserted = if let Some(set) = seen.as_mut() {
-            set.try_insert(name)?
+            set.try_insert(item)?
         } else if inline_len < inline.len() {
-            if inline[..inline_len].contains(&name) {
+            if inline[..inline_len].contains(&item) {
                 false
             } else {
-                inline[inline_len] = name;
+                inline[inline_len] = item;
                 inline_len += 1;
                 true
             }
         } else {
-            let mut set = ReservationHashSet::<&str>::try_with_capacity(
-                inline.len() + 1,
-                budget,
-                "frame schema names",
-            )?;
+            let mut set = ReservationHashSet::<T>::try_with_capacity(spill_cap, budget, role)?;
             for &prev in &inline {
                 set.try_insert(prev)?;
             }
-            let ok = set.try_insert(name)?;
+            let ok = set.try_insert(item)?;
             seen = Some(set);
             ok
         };
         if !inserted {
-            return Err(VolasError::Value(format!("duplicate column name \"{name}\"")));
+            return Err(duplicate_err(item));
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_schema_names_funded<'a>(
+    names: impl Iterator<Item = &'a str>,
+    check: impl FnMut(&str) -> Result<()>,
+    budget: &MemoryBudget,
+) -> Result<()> {
+    check_unique_funded(
+        names,
+        "",
+        17,
+        "frame schema names",
+        budget,
+        check,
+        |name| VolasError::Value(format!("duplicate column name \"{name}\"")),
+    )
 }
 
 /// Exact O(1) aggregate data-buffer floor across `cols` for slicing `[start, end)` with `spare`.
@@ -221,8 +186,8 @@ fn gather_columns_meta_floor(cols: &[Column], count: usize) -> Result<(u128, boo
 fn gather_columns_str_payload(
     cols: &[Column],
     positions: &[usize],
-) -> Result<(u128, Cache4<ColumnIdentity, usize>)> {
-    let mut cache = Cache4::<ColumnIdentity, usize>::new();
+) -> Result<(u128, IdentityCache<ColumnIdentity, usize>)> {
+    let mut cache = IdentityCache::<ColumnIdentity, usize>::new();
     let mut total = 0u128;
     for col in cols {
         if col.dtype() == DType::Utf8 {
@@ -239,11 +204,11 @@ fn gather_columns_str_payload(
 pub(super) fn check_append_columns(target: &DataFrame, rows: &DataFrame) -> Result<(bool, bool)> {
     let leads = target.leads_with(rows);
     let (mut extra, mut convert) = (None, false);
-    for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
+    for (k, (name, col)) in rows.names().iter().zip(&rows.columns).enumerate() {
         let dst = if leads {
             Some(k)
         } else {
-            target.name_to_idx.get().get(name).copied()
+            target.column_pos(name)
         };
         let Some(dst) = dst else {
             extra.get_or_insert(name);
@@ -266,37 +231,15 @@ fn validate_cast_positions_funded(
     targets: &[(usize, CastTarget<'_>)],
     budget: &MemoryBudget,
 ) -> Result<()> {
-    let mut inline = [0usize; 16];
-    let mut seen: Option<ReservationHashSet<usize>> = None;
-    for (i, &(pos, _)) in targets.iter().enumerate() {
-        crate::bounds::check_pos(pos, width, "column position")?;
-        let inserted = if let Some(set) = seen.as_mut() {
-            set.try_insert(pos)?
-        } else if i < inline.len() {
-            if inline[..i].contains(&pos) {
-                false
-            } else {
-                inline[i] = pos;
-                true
-            }
-        } else {
-            let mut set = ReservationHashSet::<usize>::try_with_capacity(
-                targets.len(),
-                budget,
-                "cast positions",
-            )?;
-            for &prev in &inline {
-                set.try_insert(prev)?;
-            }
-            let ok = set.try_insert(pos)?;
-            seen = Some(set);
-            ok
-        };
-        if !inserted {
-            return Err(VolasError::Value(format!("duplicate column position {pos}")));
-        }
-    }
-    Ok(())
+    check_unique_funded(
+        targets.iter().map(|&(pos, _)| pos),
+        0usize,
+        targets.len(),
+        "cast positions",
+        budget,
+        |pos| crate::bounds::check_pos(pos, width, "column position"),
+        |pos| VolasError::Value(format!("duplicate column position {pos}")),
+    )
 }
 
 impl DataFrame {
@@ -325,8 +268,8 @@ impl DataFrame {
     pub fn validate_empty_append_schema(&self, incoming: &DataFrame) -> Result<()> {
         let (leads, convert) = check_append_columns(self, incoming)?;
         if convert {
-            for (k, (name, col)) in incoming.names.iter().zip(&incoming.columns).enumerate() {
-                let dst = if leads { k } else { self.name_to_idx[name] };
+            for (k, (name, col)) in incoming.names().iter().zip(&incoming.columns).enumerate() {
+                let dst = if leads { k } else { self.schema.name_to_idx[name] };
                 let target_dtype = self.columns[dst].dtype();
                 if col.dtype() != target_dtype && !target_dtype.accepts_write_from(col.dtype()) {
                     return Err(VolasError::DType(format!(
@@ -487,7 +430,7 @@ impl DataFrame {
         let (cols_str_payload, str_cache) = if has_str_col {
             gather_columns_str_payload(&self.columns, rows)?
         } else {
-            (0, Cache4::new())
+            (0, IdentityCache::new())
         };
         let str_total = (idx_str_payload as u128).saturating_add(cols_str_payload);
         if str_total > 0 {
@@ -562,7 +505,7 @@ impl DataFrame {
             let (cols_str_payload, str_cache) = if has_str_col {
                 gather_columns_str_payload(&self.columns, &positions)?
             } else {
-                (0, Cache4::new())
+                (0, IdentityCache::new())
             };
             if cols_str_payload > 0 {
                 res.try_grow(cols_str_payload, "selected frame columns")?;
@@ -656,7 +599,7 @@ impl DataFrame {
         // Stage 1: O(1) metadata-only aggregate floor (refuses before any row scan or allocation).
         let mut res = budget.try_reserve(meta_floor, role)?;
         // Stage 2: exact formatted UTF-8 payload across -> Utf8 targets with pointer-dedup cache.
-        let mut utf8_cache = Cache4::<ColumnIdentity, usize>::new();
+        let mut utf8_cache = IdentityCache::<ColumnIdentity, usize>::new();
         if has_utf8 {
             let mut utf8_payload_total = 0u128;
             for &(pos, target) in targets {

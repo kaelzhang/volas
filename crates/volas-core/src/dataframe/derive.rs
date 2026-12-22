@@ -42,14 +42,14 @@ impl DataFrame {
     /// Remove the named columns, ignoring absent names.
     #[doc(hidden)]
     pub fn drop_columns(&self, names: &[String]) -> Result<DataFrame> {
-        let mut dropped = vec![false; self.names.len()];
+        let mut dropped = vec![false; self.names().len()];
         for name in names {
             if let Some(pos) = self.column_pos(name) {
                 dropped[pos] = true;
             }
         }
         let keep: Vec<String> = self
-            .names
+            .names()
             .iter()
             .enumerate()
             .filter(|&(i, _)| !dropped[i])
@@ -99,6 +99,6 @@ impl DataFrame {
     }
 
     fn reindexed(&self, index: Index) -> Result<DataFrame> {
-        DataFrame::new((*self.names).clone(), self.columns.clone(), Some(index))
+        DataFrame::new(self.names().to_vec(), self.columns.clone(), Some(index))
     }
 }

@@ -7,7 +7,7 @@ use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::refcount::{try_box, RefHandle, StateShare, UninitRefSlot};
+use super::refcount::{try_box, RefHandle, StateShare};
 use crate::{Result, VolasError};
 
 use super::ledger::{LedgerInner, MemoryBudget, MemoryHold, MemoryReservation};
@@ -632,25 +632,6 @@ fn merge_sorted_slices(
     Ok(next)
 }
 
-/// Pre-allocated, uninitialized [`TrackedHandle`] slot that can be initialized
-/// infallibly via [`Self::init`].
-pub(crate) struct TrackedSlot<T>(UninitRefSlot<T, (MemoryHold, u64)>);
-
-impl<T> TrackedSlot<T> {
-    #[inline]
-    pub(crate) fn init(
-        self,
-        value: T,
-        res: MemoryReservation,
-        chargeable_bytes: u64,
-    ) -> TrackedHandle<T> {
-        let hold = res.into_hold_infallible();
-        TrackedHandle {
-            inner: self.0.init(value, (hold, chargeable_bytes)),
-        }
-    }
-}
-
 /// Fallibly allocated, reference-counted owner wrapper for crate-owned shared
 /// state (`volas-time` / `volas-directive`), keeping `value` dropped strictly
 /// before `MemoryHold` refunds and supporting cross-ledger serving admission.
@@ -659,9 +640,6 @@ pub struct TrackedHandle<T> {
 }
 
 impl<T> TrackedHandle<T> {
-    pub(crate) fn try_alloc_slot(role: &'static str) -> Result<TrackedSlot<T>> {
-        Ok(TrackedSlot(UninitRefSlot::try_alloc(role)?))
-    }
     /// Atomically publish `value` with `res` (dropping `value` BEFORE `res` on OOM).
     pub fn try_new(
         value: T,
@@ -670,10 +648,8 @@ impl<T> TrackedHandle<T> {
         role: &'static str,
     ) -> Result<Self> {
         let hold = res.into_hold_infallible();
-        match RefHandle::try_new(value, (hold, chargeable_bytes), role) {
-            Ok(inner) => Ok(Self { inner }),
-            Err(err) => Err(err),
-        }
+        let inner = RefHandle::try_new(value, (hold, chargeable_bytes), role)?;
+        Ok(Self { inner })
     }
 
     /// Publish an untracked-but-chargeable `value` whose `chargeable_bytes` will be

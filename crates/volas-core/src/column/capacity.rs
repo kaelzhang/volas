@@ -40,27 +40,51 @@ pub(super) fn written_from(len: usize, replaces: bool) -> usize {
 pub struct ColumnIdentity(u8, usize, usize, Option<(usize, u64)>, usize);
 
 /// Tiny 4-slot FIFO stack cache keyed by `K` so repeated `Arc`-shared columns
-/// are priced once in O(unique columns).
-pub(super) struct IdentityCache<K: Copy + PartialEq, V: Copy> {
+/// are priced/scanned once in O(unique columns).
+pub(crate) struct IdentityCache<K: Copy + PartialEq, V: Copy> {
     slots: [Option<(K, V)>; 4],
     next: usize,
 }
 
 impl<K: Copy + PartialEq, V: Copy> IdentityCache<K, V> {
     #[inline]
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { slots: [None; 4], next: 0 }
     }
 
     #[inline]
-    pub(super) fn get_or_insert(&mut self, key: K, compute: impl FnOnce() -> V) -> V {
-        if let Some((_, cached)) = self.slots.iter().flatten().find(|&&(k, _)| k == key) {
-            return *cached;
+    pub(crate) fn get(&self, key: K) -> Option<V> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, v)| v)
+    }
+
+    #[inline]
+    pub(crate) fn get_or_insert(&mut self, key: K, compute: impl FnOnce() -> V) -> V {
+        if let Some(cached) = self.get(key) {
+            return cached;
         }
         let value = compute();
         self.slots[self.next] = Some((key, value));
         self.next = (self.next + 1) & 3;
         value
+    }
+
+    #[inline]
+    pub(crate) fn get_or_try_insert(
+        &mut self,
+        key: K,
+        compute: impl FnOnce() -> Result<V>,
+    ) -> Result<V> {
+        if let Some(cached) = self.get(key) {
+            return Ok(cached);
+        }
+        let value = compute()?;
+        self.slots[self.next] = Some((key, value));
+        self.next = (self.next + 1) & 3;
+        Ok(value)
     }
 }
 

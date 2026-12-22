@@ -424,7 +424,7 @@ impl Column {
     /// Returns [`VolasError::PrecisionLoss`] if a valid integer or datetime value cannot be
     /// represented exactly in `f64`, or [`VolasError::Memory`] if allocation fails.
     pub fn to_f64_vec(&self) -> Result<Vec<f64>> {
-        self.export_f64(0..self.len(), None, export::CollectF64)?
+        self.export_f64(0..self.len(), None)
     }
 
     #[cfg(test)]
@@ -438,7 +438,7 @@ impl Column {
                 drop(res);
                 Ok(out)
             }
-            _ => self.project_f64(0..self.len(), export::CollectF64),
+            _ => self.project_f64(0..self.len()),
         }
     }
 

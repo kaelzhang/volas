@@ -1,7 +1,6 @@
 //! Unified strong-only reference-counted heap storage with fallible allocation.
 
 use std::alloc::{alloc, dealloc, Layout};
-use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
@@ -42,61 +41,6 @@ pub(super) struct RefBlock<T, C> {
     owner_id: OwnerId,
     value: T,
     meta: C,
-}
-
-/// Pre-allocated, uninitialized [`RefBlock`] slot that can be initialized
-/// infallibly via [`Self::init`]. Dropping before `init` frees the physical
-/// block before dropping `meta`.
-pub(crate) struct RefSlot<T, C> {
-    ptr: NonNull<RefBlock<T, C>>,
-    meta: ManuallyDrop<C>,
-}
-
-// SAFETY: `RefSlot` exclusively owns the uninitialized allocation and `meta`.
-unsafe impl<T: Send, C: Send> Send for RefSlot<T, C> {}
-
-impl<T, C> RefSlot<T, C> {
-    pub(crate) fn try_alloc(meta: C, role: &'static str) -> Result<Self> {
-        let layout = Layout::new::<RefBlock<T, C>>();
-        debug_assert!(layout.size() > 0, "RefBlock always contains AtomicUsize");
-        // SAFETY: `layout` has non-zero size (`AtomicUsize`).
-        let raw = unsafe { alloc(layout) }.cast::<RefBlock<T, C>>();
-        let ptr = NonNull::new(raw).ok_or_else(|| reservation_error(1, role))?;
-        Ok(Self {
-            ptr,
-            meta: ManuallyDrop::new(meta),
-        })
-    }
-
-    pub(crate) fn init(mut self, value: T) -> RefHandle<T, C> {
-        let ptr = self.ptr;
-        // SAFETY: `self` is forgotten immediately after taking `meta`, so `Drop`
-        // will not double-drop `meta` or free `ptr`.
-        let meta = unsafe { ManuallyDrop::take(&mut self.meta) };
-        std::mem::forget(self);
-        // SAFETY: `ptr` was allocated with `Layout::new::<RefBlock<T, C>>()`
-        // and is uniquely owned.
-        unsafe {
-            ptr.as_ptr().write(RefBlock {
-                refs: AtomicUsize::new(1),
-                owner_id: OwnerId::next(),
-                value,
-                meta,
-            });
-        }
-        RefHandle(ptr)
-    }
-}
-
-impl<T, C> Drop for RefSlot<T, C> {
-    fn drop(&mut self) {
-        let layout = Layout::new::<RefBlock<T, C>>();
-        // Free physical storage before dropping `meta` (which refunds the debit).
-        // SAFETY: `self.ptr` was allocated with `layout` and never initialized.
-        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
-        // SAFETY: `meta` has not been taken because `init` forgets `self`.
-        unsafe { ManuallyDrop::drop(&mut self.meta) };
-    }
 }
 
 /// Pre-allocated, uninitialized [`RefBlock`] slot whose `value` and `meta` are
@@ -145,8 +89,7 @@ impl<T, C> Drop for UninitRefSlot<T, C> {
 
 /// Sole `unsafe` strong-only reference-counted handle backing [`StateShare`]
 /// (`C = ()`) and `TrackedHandle` (`C = (MemoryHold, u64)`).
-#[doc(hidden)]
-pub struct RefHandle<T, C>(NonNull<RefBlock<T, C>>);
+pub(crate) struct RefHandle<T, C>(NonNull<RefBlock<T, C>>);
 
 // SAFETY: shared access requires `T: Sync` and `C: Sync`; the last release may
 // drop both `value` and `meta` from any owning thread, requiring `Send`.
@@ -159,18 +102,17 @@ impl<T, C> RefHandle<T, C> {
         std::mem::size_of::<RefBlock<T, C>>() as u128
     }
 
-    #[doc(hidden)]
-    pub fn try_new(value: T, meta: C, role: &'static str) -> Result<Self> {
-        let boxed = try_box(
-            RefBlock {
-                refs: AtomicUsize::new(1),
-                owner_id: OwnerId::next(),
-                value,
-                meta,
-            },
-            role,
-        )?;
-        Ok(Self(NonNull::from(Box::leak(boxed))))
+    pub(crate) fn try_new(value: T, meta: C, role: &'static str) -> Result<Self> {
+        let slot = match UninitRefSlot::try_alloc(role) {
+            Ok(slot) => slot,
+            Err(err) => {
+                // AR7 §5.2: drop `value` strictly before `meta` (which may hold a `MemoryHold`).
+                drop(value);
+                drop(meta);
+                return Err(err);
+            }
+        };
+        Ok(slot.init(value, meta))
     }
 
     pub(crate) fn new_infallible(value: T, meta: C) -> Self {
@@ -190,26 +132,22 @@ impl<T, C> RefHandle<T, C> {
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn get(&self) -> &T {
+    pub(crate) fn get(&self) -> &T {
         &self.block().value
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn meta(&self) -> &C {
+    pub(crate) fn meta(&self) -> &C {
         &self.block().meta
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn strong_count(&self) -> usize {
+    pub(crate) fn strong_count(&self) -> usize {
         self.block().refs.load(Ordering::Acquire)
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn get_mut(&mut self) -> Option<&mut T> {
+    pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
         if self.block().refs.load(Ordering::Acquire) == 1 {
             // SAFETY: sole strong reference and exclusive borrow of `self`.
             Some(unsafe { &mut self.0.as_mut().value })
@@ -231,20 +169,17 @@ impl<T, C> RefHandle<T, C> {
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn identity(&self) -> usize {
+    pub(crate) fn identity(&self) -> usize {
         self.0.as_ptr().addr()
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn owner_id(&self) -> OwnerId {
+    pub(crate) fn owner_id(&self) -> OwnerId {
         self.block().owner_id
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }

@@ -1,8 +1,8 @@
 use std::ops::Deref;
 
 use super::Index;
-use crate::budget::{LeaseBag, MemoryBudget, OwnerDescriptor, RefSlot, StateShare};
-use crate::{Result, VolasError};
+use crate::budget::{LeaseBag, MemoryBudget, OwnerDescriptor, StateShare};
+use crate::Result;
 
 /// A shared index backed by [`StateShare`] with fallible allocation.
 #[derive(Clone)]
@@ -27,12 +27,7 @@ impl SharedIndex {
     /// bookkeeping charge under M20; name is carried by `IndexName::Held`).
     #[doc(hidden)]
     pub fn try_new_funded(index: Index) -> Result<Self> {
-        let slot = RefSlot::try_alloc((), "frame shared index")
-            .map_err(|_| VolasError::allocator_failure(1, "frame shared index"))?;
-        Ok(Self {
-            cell: StateShare::from_ref_handle(slot.init(index)),
-            leases: LeaseBag::empty(),
-        })
+        Self::try_new(index)
     }
 
     /// Replace the inner [`Index`] in place when exclusive, or fallibly allocate
@@ -99,9 +94,7 @@ impl SharedIndex {
             } else {
                 let mut cloned = self.cell.get().clone();
                 cloned.replace_leases_for_ledger(ledger_id, &filtered)?;
-                let slot = RefSlot::try_alloc((), "frame shared index")
-                    .map_err(|_| VolasError::allocator_failure(1, "frame shared index"))?;
-                self.cell = StateShare::from_ref_handle(slot.init(cloned));
+                self.cell = StateShare::try_new(cloned, "frame shared index")?;
             }
         }
         self.leases.replace_for_ledger(ledger_id, filtered)

@@ -584,13 +584,6 @@ impl ExplicitFailure {
 
 type ParseAlt<'a, 't> = (&'a str, &'t [Token<'t>], Fields);
 
-trait ParseScratch<'a, 't> {
-    fn has_state(&self) -> bool;
-    fn mark_explored(&mut self, key: (usize, usize, Fields)) -> Result<bool>;
-    fn push_alts(&mut self, fields: &Fields, tokens: &'t [Token<'t>], items: impl Iterator<Item = (&'a str, i64)>) -> Result<()>;
-    fn pop_alt(&mut self) -> Option<ParseAlt<'a, 't>>;
-}
-
 struct FundedScratch<'a, 't, 'r> {
     alts: Vec<ParseAlt<'a, 't>>,
     explored: Option<crate::budget::ReservationHashSet<(usize, usize, Fields)>>,
@@ -605,7 +598,7 @@ impl Drop for FundedScratch<'_, '_, '_> {
     }
 }
 
-impl<'a, 't> ParseScratch<'a, 't> for FundedScratch<'a, 't, '_> {
+impl<'a, 't> FundedScratch<'a, 't, '_> {
     fn has_state(&self) -> bool { !self.alts.is_empty() || self.explored.is_some() }
     fn mark_explored(&mut self, key: (usize, usize, Fields)) -> Result<bool> {
         if self.explored.is_none() {
@@ -627,12 +620,13 @@ impl<'a, 't> ParseScratch<'a, 't> for FundedScratch<'a, 't, '_> {
     fn pop_alt(&mut self) -> Option<ParseAlt<'a, 't>> { self.alts.pop() }
 }
 
-fn read_tokens_with<'a, 't>(
+fn read_tokens_funded<'a, 't>(
     mut text: &'a str,
     mut tokens: &'t [Token<'t>],
     tz: &Tz,
-    scratch: &mut impl ParseScratch<'a, 't>,
+    res: &mut crate::budget::MemoryReservation,
 ) -> Result<std::result::Result<i64, ExplicitFailure>> {
+    let mut scratch = FundedScratch { alts: Vec::new(), explored: None, res };
     let mut fields = Fields::default();
     let mut deferred_err = None;
     loop {
@@ -697,10 +691,6 @@ fn read_tokens_with<'a, 't>(
         };
         (text, tokens, fields) = alt;
     }
-}
-
-fn read_tokens_funded<'t>(input: &str, tokens: &'t [Token<'t>], tz: &Tz, res: &mut crate::budget::MemoryReservation) -> Result<std::result::Result<i64, ExplicitFailure>> {
-    read_tokens_with(input, tokens, tz, &mut FundedScratch { alts: Vec::new(), explored: None, res })
 }
 
 const INLINE_TOKENS: usize = 8;

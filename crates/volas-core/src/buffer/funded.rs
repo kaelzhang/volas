@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 
 use crate::budget::{
     capacity_overflow, try_alloc_exact_vec, KeepAlive, LeaseBag, MemoryBudget, MemoryHold,
-    MemoryReservation, OwnerChargeClass, OwnerDescriptor, RefSlot, StateShare,
+    MemoryReservation, OwnerChargeClass, OwnerDescriptor, StateShare, UninitRefSlot,
 };
 use crate::missing::InputFact;
 use crate::{Result, VolasError};
@@ -32,7 +32,7 @@ impl<T: Element> Buffer<T> {
             drop(res);
             return Ok(Self::empty());
         }
-        let slot = match RefSlot::try_alloc((), "buffer owner") {
+        let slot = match UninitRefSlot::try_alloc("buffer owner") {
             Ok(slot) => slot,
             Err(_) => {
                 // AR7 §5.1: destroy backing memory strictly BEFORE refunding `res`.
@@ -45,7 +45,7 @@ impl<T: Element> Buffer<T> {
         let mut alloc = Allocation::new(values);
         alloc.hold = res.into_hold_infallible();
         let ptr = alloc.ptr();
-        let shared = SharedAllocation::from_ref_handle(slot.init(alloc));
+        let shared = SharedAllocation::from_ref_handle(slot.init(alloc, ()));
         Ok(Self::with(ptr, len, Owner::Shared(shared), UNKNOWN))
     }
 
@@ -56,6 +56,38 @@ impl<T: Element> Buffer<T> {
         res: MemoryReservation,
     ) -> Result<Self> {
         let out = Self::try_from_vec_with_reservation(values, res)?;
+        out.set_nan_state(NO_NAN);
+        Ok(out)
+    }
+
+    /// Carve `values`'s allocated capacity from `res` and publish a [`Buffer<T>`],
+    /// dropping `values` and shrinking `res` if carving fails (AR7 §5.2).
+    pub(crate) fn try_carve_from_vec(
+        values: Vec<T>,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Self> {
+        let bytes = (values.capacity() as u128)
+            .saturating_mul(std::mem::size_of::<T>() as u128)
+            .min(u64::MAX as u128) as u64;
+        let carved = match res.carve_retained(bytes, role) {
+            Ok(carved) => carved,
+            Err(err) => {
+                drop(values);
+                res.shrink(bytes);
+                return Err(err);
+            }
+        };
+        Self::try_from_vec_with_reservation(values, carved)
+    }
+
+    /// Carve `values`'s allocated capacity from `res` and publish a known NaN-free [`Buffer<T>`].
+    pub(crate) fn try_carve_from_vec_no_nan(
+        values: Vec<T>,
+        res: &mut MemoryReservation,
+        role: &'static str,
+    ) -> Result<Self> {
+        let out = Self::try_carve_from_vec(values, res, role)?;
         out.set_nan_state(NO_NAN);
         Ok(out)
     }
@@ -73,9 +105,7 @@ impl<T: Element> Buffer<T> {
         }
         let mut vec = try_alloc_exact_vec::<T>(slice.len(), res, role)?;
         vec.extend_from_slice(slice);
-        let bytes = (vec.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128);
-        let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, role)?;
-        Self::try_from_vec_with_reservation(vec, carved)
+        Self::try_carve_from_vec(vec, res, role)
     }
 
     /// Copy `self[start..start + len]` into a fresh owned `Buffer<T>` with
@@ -97,9 +127,7 @@ impl<T: Element> Buffer<T> {
         let src = &self.as_slice()[start..start + len];
         let mut vec = try_alloc_exact_vec::<T>(cap, res, role)?;
         vec.extend_from_slice(src);
-        let bytes = (vec.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128);
-        let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, role)?;
-        let out = Self::try_from_vec_with_reservation(vec, carved)?;
+        let out = Self::try_carve_from_vec(vec, res, role)?;
         if self.nan_state() == NO_NAN {
             out.set_nan_state(NO_NAN);
         }
@@ -119,7 +147,7 @@ impl<T: Element> Buffer<T> {
         len: usize,
         keepalive: KeepAlive,
     ) -> Result<Self> {
-        let slot = match RefSlot::try_alloc((), "borrowed buffer owner") {
+        let slot = match UninitRefSlot::try_alloc("borrowed buffer owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(keepalive);
@@ -127,11 +155,14 @@ impl<T: Element> Buffer<T> {
             }
         };
         let bytes = (len as u128).saturating_mul(std::mem::size_of::<T>() as u128);
-        let foreign = StateShare::from_ref_handle(slot.init(ForeignAllocation {
-            keepalive,
-            charge_class: OwnerChargeClass::ExcludedProducer,
-            bytes,
-        }));
+        let foreign = StateShare::from_ref_handle(slot.init(
+            ForeignAllocation {
+                keepalive,
+                charge_class: OwnerChargeClass::ExcludedProducer,
+                bytes,
+            },
+            (),
+        ));
         Ok(Self::with(ptr, len, Owner::Foreign(foreign), UNKNOWN))
     }
 
@@ -152,7 +183,7 @@ impl<T: Element> Buffer<T> {
         res: MemoryReservation,
         chargeable_bytes: u64,
     ) -> Result<Self> {
-        let slot = match RefSlot::try_alloc((), "borrowed buffer owner") {
+        let slot = match UninitRefSlot::try_alloc("borrowed buffer owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(keepalive);
@@ -161,14 +192,17 @@ impl<T: Element> Buffer<T> {
             }
         };
         let hold = res.into_hold_infallible();
-        let foreign = StateShare::from_ref_handle(slot.init(ForeignAllocation {
-            keepalive,
-            charge_class: OwnerChargeClass::Tracked {
-                hold,
-                chargeable_bytes,
+        let foreign = StateShare::from_ref_handle(slot.init(
+            ForeignAllocation {
+                keepalive,
+                charge_class: OwnerChargeClass::Tracked {
+                    hold,
+                    chargeable_bytes,
+                },
+                bytes: u128::from(chargeable_bytes),
             },
-            bytes: u128::from(chargeable_bytes),
-        }));
+            (),
+        ));
         Ok(Self::with(ptr, len, Owner::Foreign(foreign), UNKNOWN))
     }
 
@@ -415,7 +449,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         res: MemoryReservation,
     ) -> Result<impl Fn(std::ops::Range<usize>, bool, Option<InputFact>) -> Option<Self> + use<T>>
     {
-        let slot = match RefSlot::try_alloc((), "float slab owner") {
+        let slot = match UninitRefSlot::try_alloc("float slab owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(values);
@@ -424,10 +458,10 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
             }
         };
         let hold = res.into_hold_infallible();
-        let slab = StateShare::from_ref_handle(slot.init(SlabAllocation {
-            values,
-            hold,
-        }));
+        let slab = StateShare::from_ref_handle(slot.init(
+            SlabAllocation { values, hold },
+            (),
+        ));
         Ok(
             move |range: std::ops::Range<usize>, nan_free: bool, input: Option<InputFact>| {
                 let values = slab.values.as_slice().get(range)?;

@@ -1,11 +1,10 @@
 //! DataFrame: ordered, named columns sharing a single row index.
 
-use crate::budget::{MemoryBudget, StateShare};
+use crate::budget::{MemoryBudget, TrackedHandle};
 use crate::column::Column;
 use crate::error::{Result, VolasError};
 use crate::index::{Index, SharedIndex};
 use crate::series::Series;
-use crate::SeededHashMap;
 
 /// Memory layout mode for [`DataFrame::slice_rows_funded`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,20 +23,17 @@ pub use crate::column::DuplicateKeep;
 /// have equal length (`height`).
 #[derive(Debug)]
 pub struct DataFrame {
-    // A frame clone or same-schema derivation shares the names and lookup.
-    // A schema change stages new owners before publishing them.
-    names: StateShare<Vec<String>>,
+    // A frame clone or same-schema derivation shares the schema (column names,
+    // seeded lookup map, and AR7 hold) in a single reference-counted heap block.
+    // A schema change stages a new owner before publishing it.
+    schema: TrackedHandle<schema::FrameSchema>,
     columns: Vec<Column>,
-    // Column names come from user input, so this map uses the randomly seeded
-    // hasher while staying fast on short keys.
-    name_to_idx: StateShare<SeededHashMap<String, usize>>,
     index: SharedIndex,
     height: usize,
-    // Declared AFTER `columns`, `names`, and `name_to_idx` so physical storage
-    // frees strictly before AR7 holds and serving leases refund.
+    // Declared AFTER `schema` and `columns` so physical storage frees strictly
+    // before AR7 holds and serving leases refund.
     columns_owner_id: crate::budget::OwnerId,
     columns_hold: crate::budget::MemoryHold,
-    schema_hold: Option<crate::budget::TrackedHandle<()>>,
     leases: crate::budget::LeaseBag,
 }
 
@@ -109,18 +105,18 @@ impl DataFrame {
     #[cfg(debug_assertions)]
     pub(crate) fn debug_check(&self) {
         assert_eq!(
-            self.names.len(),
+            self.schema.names.len(),
             self.columns.len(),
             "names and columns differ in count"
         );
         assert_eq!(
-            self.name_to_idx.len(),
-            self.names.len(),
+            self.schema.name_to_idx.len(),
+            self.schema.names.len(),
             "the name map has stale entries"
         );
-        for (i, (name, col)) in self.names.iter().zip(&self.columns).enumerate() {
+        for (i, (name, col)) in self.schema.names.iter().zip(&self.columns).enumerate() {
             assert_eq!(
-                self.name_to_idx.get().get(name),
+                self.schema.name_to_idx.get(name),
                 Some(&i),
                 "name map entry of {name:?}"
             );
@@ -150,18 +146,18 @@ impl DataFrame {
 
     /// Column names in order.
     pub fn names(&self) -> &[String] {
-        &self.names
+        &self.schema.names
     }
 
     /// Replace column `pos` in place after checking layout and height.
     #[doc(hidden)]
     pub fn replace_column_at(&mut self, pos: usize, col: Column) -> Result<()> {
         crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
-        admit_layout(&self.names[pos], &col)?;
+        admit_layout(&self.schema.names[pos], &col)?;
         if col.len() != self.height {
             return Err(VolasError::Shape(format!(
                 "column \"{}\" has length {} but frame height is {}",
-                self.names[pos],
+                self.schema.names[pos],
                 col.len(),
                 self.height
             )));
@@ -185,7 +181,7 @@ impl DataFrame {
     /// Position of a column by name.
     #[doc(hidden)]
     pub fn column_pos(&self, name: &str) -> Option<usize> {
-        self.name_to_idx.get().get(name).copied()
+        self.schema.name_to_idx.get(name).copied()
     }
 
     /// Position of a column by name, or [`VolasError::ColumnNotFound`].
@@ -197,7 +193,7 @@ impl DataFrame {
 
     /// Whether a column exists.
     pub fn has_column(&self, name: &str) -> bool {
-        self.name_to_idx.contains_key(name)
+        self.schema.name_to_idx.contains_key(name)
     }
 
     /// Borrow a column by name.
@@ -229,7 +225,7 @@ impl DataFrame {
     #[inline]
     pub fn series_at(&self, position: usize) -> Series {
         Series::from_frame_parts(
-            Some(self.names[position].clone()),
+            Some(self.schema.names[position].clone()),
             self.columns[position].clone(),
             self.index.clone(),
         )

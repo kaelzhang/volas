@@ -88,12 +88,12 @@ impl DataFrame {
                     dst.append_from::<START>(src);
                 }
             }
-            for pos in w..self.names.len() {
+            for pos in w..self.names().len() {
                 self.pad_rows(pos, oh);
             }
         } else {
-            for pos in 0..self.names.len() {
-                let n = &self.names[pos];
+            for pos in 0..self.schema.names.len() {
+                let n = &self.schema.names[pos];
                 match rows.column_pos(n) {
                     Some(j) => {
                         if START == 0 {
@@ -113,7 +113,7 @@ impl DataFrame {
 
     /// Whether `rows` carries this frame's leading columns, in order.
     pub(super) fn leads_with(&self, rows: &DataFrame) -> bool {
-        rows.width() <= self.width() && self.names[..rows.width()] == rows.names[..]
+        rows.width() <= self.width() && self.names()[..rows.width()] == rows.names()[..]
     }
 
     /// Grow the column at `pos` by `n` missing rows.
@@ -140,7 +140,7 @@ impl DataFrame {
         let last = self.height - 1;
         for pos in 0..self.columns.len() {
             let dst = &mut self.columns[pos];
-            match source(pos, &self.names[pos]) {
+            match source(pos, &self.schema.names[pos]) {
                 Some((column, row)) => dst.set_last_from_admitted(last, column, row),
                 None => dst.set_last_na_admitted(last),
             }

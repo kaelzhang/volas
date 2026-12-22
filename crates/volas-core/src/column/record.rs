@@ -34,8 +34,20 @@ impl<'a> RecordReader<'a> {
         usize::try_from(u64::from_le_bytes(self.word()?)).map_err(|_| invalid_record("length out of range"))
     }
 
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        self.tail
+    }
+
     pub(crate) fn text(&mut self) -> Result<&'a str> {
         std::str::from_utf8(self.fragment()?).map_err(|_| invalid_record("invalid UTF-8"))
+    }
+
+    pub(crate) fn optional_text(&mut self) -> Result<Option<&'a str>> {
+        match self.byte()? {
+            0 => Ok(None),
+            1 => self.text().map(Some),
+            _ => Err(invalid_record("invalid optional text tag")),
+        }
     }
 
     pub(crate) fn fragment(&mut self) -> Result<&'a [u8]> {

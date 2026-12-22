@@ -52,11 +52,12 @@ impl<T: Element + Clone> Buffer<T> {
         self.try_reserve_from(self.len(), additional)
     }
 
-    /// [`try_reserve`](Self::try_reserve), and prepare rows `[from, len)` for an
-    /// in-place write as well: when another view can read them this view moves onto
-    /// its copy here, so the write after an admitted reservation never allocates.
-    #[inline]
-    pub(crate) fn try_reserve_from(&mut self, from: usize, additional: usize) -> crate::Result<()> {
+    fn reserve_from_with(
+        &mut self,
+        from: usize,
+        additional: usize,
+        build: impl FnOnce(usize, &[T]) -> crate::Result<Buffer<T>>,
+    ) -> crate::Result<()> {
         if self.is_reserved_from(from, additional) {
             return Ok(());
         }
@@ -67,14 +68,28 @@ impl<T: Element + Clone> Buffer<T> {
             }
             BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
         };
-        let mut values = try_alloc_host_vec::<T>(capacity, "column growth")?;
-        values.extend_from_slice(self.as_slice());
-        let output = Buffer::from_vec(values);
+        let output = build(capacity, self.as_slice())?;
         output.facts.update(u64::MAX, self.facts.load());
-        if output.nan_state() == IMMUTABLE_UNKNOWN { output.set_nan_state(UNKNOWN); }
-        if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN { output.set_input_state(UNKNOWN); }
+        if output.nan_state() == IMMUTABLE_UNKNOWN {
+            output.set_nan_state(UNKNOWN);
+        }
+        if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN {
+            output.set_input_state(UNKNOWN);
+        }
         *self = output;
         Ok(())
+    }
+
+    /// [`try_reserve`](Self::try_reserve), and prepare rows `[from, len)` for an
+    /// in-place write as well: when another view can read them this view moves onto
+    /// its copy here, so the write after an admitted reservation never allocates.
+    #[inline]
+    pub(crate) fn try_reserve_from(&mut self, from: usize, additional: usize) -> crate::Result<()> {
+        self.reserve_from_with(from, additional, |capacity, src| {
+            let mut values = try_alloc_host_vec::<T>(capacity, "column growth")?;
+            values.extend_from_slice(src);
+            Ok(Buffer::from_vec(values))
+        })
     }
 
     /// Whether [`try_reserve_from`](Self::try_reserve_from) has nothing to do: this
@@ -92,32 +107,12 @@ impl<T: Element + Clone> Buffer<T> {
         additional: usize,
         res: &mut crate::budget::MemoryReservation,
     ) -> crate::Result<()> {
-        if self.is_reserved_from(from, additional) {
-            return Ok(());
-        }
-        let capacity = match self.plan_growth(additional)? {
-            BufferGrowth::Reset => {
-                self.with_sole_vec(|_| ()).expect("reset requires the sole buffer owner");
-                return Ok(());
-            }
-            BufferGrowth::Grow(capacity) | BufferGrowth::Copy(capacity) => capacity,
-        };
-        let mut values = crate::budget::try_alloc_exact_vec::<T>(capacity, res, "column growth")?;
-        values.extend_from_slice(self.as_slice());
-        let bytes = (values.capacity() as u128)
-            .saturating_mul(std::mem::size_of::<T>() as u128)
-            .min(u64::MAX as u128) as u64;
-        let carved = res.carve_retained(bytes, "column growth")?;
-        let output = Buffer::try_from_vec_with_reservation(values, carved)?;
-        output.facts.update(u64::MAX, self.facts.load());
-        if output.nan_state() == IMMUTABLE_UNKNOWN {
-            output.set_nan_state(UNKNOWN);
-        }
-        if output.input_state() & !TESTED_FLOOR == IMMUTABLE_UNKNOWN {
-            output.set_input_state(UNKNOWN);
-        }
-        *self = output;
-        Ok(())
+        self.reserve_from_with(from, additional, |capacity, src| {
+            let mut values =
+                crate::budget::try_alloc_exact_vec::<T>(capacity, res, "column growth")?;
+            values.extend_from_slice(src);
+            Buffer::try_carve_from_vec(values, res, "column growth")
+        })
     }
 
     /// The rows `[start, end)` as a fresh owned buffer. A slice of a buffer known to

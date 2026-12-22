@@ -148,7 +148,7 @@ pub(super) use participation::{
 pub(crate) use participation::FoldAccumulator;
 pub use participation::NumericFold;
 
-pub(super) fn check_operation(operation: Reduction) -> Result<()> {
+pub(crate) fn check_operation(operation: Reduction) -> Result<()> {
     if let Reduction::Quantile { q, .. } = operation {
         volas_numeric::validate_quantile(q)
             .map_err(|_| VolasError::Value("q must be in [0, 1]".into()))?;
@@ -156,7 +156,7 @@ pub(super) fn check_operation(operation: Reduction) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn result_dtype(source: DType, operation: Reduction) -> DType {
+pub(crate) fn result_dtype(source: DType, operation: Reduction) -> DType {
     match operation {
         Reduction::Sum | Reduction::Prod if matches!(source, DType::I32 | DType::Bool) => {
             DType::I64
@@ -168,7 +168,7 @@ pub(super) fn result_dtype(source: DType, operation: Reduction) -> DType {
     }
 }
 
-pub(super) fn as_f64(value: Scalar) -> Result<f64> {
+pub(crate) fn as_f64(value: Scalar) -> Result<f64> {
     Ok(match value {
         Scalar::F64(x) => x,
         Scalar::F32(x) => f64::from(x),
@@ -283,7 +283,7 @@ fn finish_unpaired_reduction(
     result
 }
 
-fn promote(source: &mut Option<DType>, dtype: DType) {
+pub(crate) fn promote(source: &mut Option<DType>, dtype: DType) {
     *source = Some(match *source {
         Some(previous) if previous != dtype => crate::binary_supertype(previous, dtype),
         _ => dtype,

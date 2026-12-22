@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use crate::budget::{
     capacity_overflow, growth_capacity, try_alloc_exact_vec, KeepAlive, LeaseBag, MemoryBudget,
-    MemoryReservation, OwnerDescriptor, RefSlot, StateShare,
+    MemoryReservation, OwnerDescriptor, StateShare, UninitRefSlot,
 };
 use crate::buffer::Buffer;
 use crate::{Result, VolasError};
@@ -227,22 +227,25 @@ impl Validity {
         nulls: usize,
         prepared: bool,
     ) -> Result<Self> {
-        let slot = match RefSlot::try_alloc((), "validity owner") {
+        let slot = match UninitRefSlot::try_alloc("validity owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(full);
                 return Err(VolasError::allocator_failure(1, "validity owner"));
             }
         };
-        let bitmap = StateShare::from_ref_handle(slot.init(Bitmap {
-            full,
-            last: 0,
-            len,
-            nulls,
-            fact_version: OnceLock::new(),
-            prepared,
-            keep_capacity: false,
-        }));
+        let bitmap = StateShare::from_ref_handle(slot.init(
+            Bitmap {
+                full,
+                last: 0,
+                len,
+                nulls,
+                fact_version: OnceLock::new(),
+                prepared,
+                keep_capacity: false,
+            },
+            (),
+        ));
         Ok(Self(ValidityStorage::Packed(bitmap)))
     }
 
@@ -339,9 +342,9 @@ impl Validity {
             } else {
                 let mut cloned = (**bitmap).clone();
                 cloned.full.attach_leases(leases)?;
-                let slot = RefSlot::try_alloc((), "validity owner")
+                let slot = UninitRefSlot::try_alloc("validity owner")
                     .map_err(|_| VolasError::allocator_failure(1, "validity owner"))?;
-                *bitmap = StateShare::from_ref_handle(slot.init(cloned));
+                *bitmap = StateShare::from_ref_handle(slot.init(cloned, ()));
             }
         }
         Ok(())
@@ -376,9 +379,9 @@ impl Validity {
                 cloned
                     .full
                     .replace_leases_for_ledger(ledger_id, replacement)?;
-                let slot = RefSlot::try_alloc((), "validity owner")
+                let slot = UninitRefSlot::try_alloc("validity owner")
                     .map_err(|_| VolasError::allocator_failure(1, "validity owner"))?;
-                *bitmap = StateShare::from_ref_handle(slot.init(cloned));
+                *bitmap = StateShare::from_ref_handle(slot.init(cloned, ()));
             }
         }
         Ok(())
@@ -464,9 +467,9 @@ impl Validity {
                 arc.get_mut().expect("sole validity owner")
             } else {
                 let cloned = (**arc).clone();
-                let slot = RefSlot::try_alloc((), "validity owner")
+                let slot = UninitRefSlot::try_alloc("validity owner")
                     .map_err(|_| VolasError::allocator_failure(1, "validity owner"))?;
-                *arc = StateShare::from_ref_handle(slot.init(cloned));
+                *arc = StateShare::from_ref_handle(slot.init(cloned, ()));
                 arc.get_mut().expect("fresh validity owner")
             };
             if let Some((from, add)) = bitmap.growth_range(total, replacement) {
@@ -486,27 +489,26 @@ impl Validity {
                     .fold(0u64, |w, (b, v)| w | (u64::from(v) << b));
                 words.push(word);
             }
-            let word_bytes = (words.capacity() as u128)
-                .saturating_mul(std::mem::size_of::<u64>() as u128)
-                .min(u64::MAX as u128) as u64;
-            let carved = res.carve_retained(word_bytes, "validity words")?;
-            let full = Buffer::try_from_vec_with_reservation(words, carved)?;
-            let slot = match RefSlot::try_alloc((), "validity owner") {
+            let full = Buffer::try_carve_from_vec(words, res, "validity words")?;
+            let slot = match UninitRefSlot::try_alloc("validity owner") {
                 Ok(slot) => slot,
                 Err(_) => {
                     drop(full);
                     return Err(VolasError::allocator_failure(1, "validity owner"));
                 }
             };
-            let mut bitmap = StateShare::from_ref_handle(slot.init(Bitmap {
-                full,
-                last: 0,
-                len,
-                nulls,
-                fact_version: OnceLock::new(),
-                prepared: true,
-                keep_capacity: false,
-            }));
+            let mut bitmap = StateShare::from_ref_handle(slot.init(
+                Bitmap {
+                    full,
+                    last: 0,
+                    len,
+                    nulls,
+                    fact_version: OnceLock::new(),
+                    prepared: true,
+                    keep_capacity: false,
+                },
+                (),
+            ));
             bitmap
                 .get_mut()
                 .expect("new bitmap")
@@ -566,28 +568,27 @@ impl Validity {
                     words.push(word);
                 }
             }
-            let word_bytes = (words.capacity() as u128)
-                .saturating_mul(std::mem::size_of::<u64>() as u128)
-                .min(u64::MAX as u128) as u64;
-            let carved = res.carve_retained(word_bytes, "validity words")?;
-            (Buffer::try_from_vec_with_reservation(words, carved)?, 0, nulls)
+            (Buffer::try_carve_from_vec(words, res, "validity words")?, 0, nulls)
         };
-        let slot = match RefSlot::try_alloc((), "validity owner") {
+        let slot = match UninitRefSlot::try_alloc("validity owner") {
             Ok(slot) => slot,
             Err(_) => {
                 drop(full);
                 return Err(VolasError::allocator_failure(1, "validity owner"));
             }
         };
-        let mut bitmap = StateShare::from_ref_handle(slot.init(Bitmap {
-            full,
-            last,
-            len,
-            nulls,
-            fact_version: OnceLock::new(),
-            prepared: false,
-            keep_capacity: true,
-        }));
+        let mut bitmap = StateShare::from_ref_handle(slot.init(
+            Bitmap {
+                full,
+                last,
+                len,
+                nulls,
+                fact_version: OnceLock::new(),
+                prepared: false,
+                keep_capacity: true,
+            },
+            (),
+        ));
         bitmap.get_mut().expect("new bitmap").split_tail();
         Ok(Self(ValidityStorage::Packed(bitmap)))
     }

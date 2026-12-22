@@ -133,9 +133,7 @@ fn take_i64_buffer(
         // SAFETY: `fill` initializes every element in `..len`.
         unsafe { out.set_len(len) };
     }
-    let bytes = (out.capacity() as u128).saturating_mul(8);
-    let carved = res.carve_retained(bytes.min(u64::MAX as u128) as u64, "index labels")?;
-    Buffer::try_from_vec_with_reservation(out, carved)
+    Buffer::try_carve_from_vec(out, res, "index labels")
 }
 
 impl Index {

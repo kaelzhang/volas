@@ -9,23 +9,23 @@ use crate::budget::{
     MemoryReservation, ReservationHashMap,
 };
 use crate::buffer::Buffer;
-use crate::column::reduce::{reduction_special, BoolReduction, Reduction, ReductionOptions};
+use crate::column::reduce::{
+    as_f64 as scalar_as_f64, check_operation, promote, reduction_special, result_dtype,
+    BoolReduction, Reduction, ReductionOptions,
+};
 use crate::column::{Column, ColumnIdentity, ColumnView, DuplicateKeep, MembershipInput, Scalar};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::index::{Index, IndexKind, SharedIndex};
 use crate::missing::{joint_cell_fact, CellFact, JointCellFact, NanPolicy};
 use crate::numeric::{
-    binary_supertype, cmp_i64_f64, exact_into, i64_to_f64_exact, in_f64_domain, outside_f64_domain,
-    ExactTarget, ExactValue,
+    binary_supertype, cmp_i64_f64, exact_into, i64_to_f64_exact, ExactTarget, ExactValue,
 };
 use crate::series::Series;
 use crate::strbuf::StrBuffer;
 use crate::validity::Validity;
 
-use super::funded::{
-    carve_buffer, clone_columns_funded, clone_names_funded, held_string_funded,
-};
+use super::funded::{clone_columns_funded, clone_names_funded, held_string_funded};
 use super::funded_preflight::{
     col_vec_bytes, schema_map_table_bytes, slice_columns_floor, validate_schema_names_funded,
 };
@@ -51,18 +51,6 @@ fn copy_membership_input<'a>(input: &MembershipInput<'a>) -> MembershipInput<'a>
         MembershipInput::Values(vals) => MembershipInput::Values(vals),
         MembershipInput::U64s { values, has_na } => MembershipInput::U64s { values, has_na },
     }
-}
-
-fn scalar_as_f64(value: Scalar) -> Result<f64> {
-    Ok(match value {
-        Scalar::F64(x) => x,
-        Scalar::F32(x) => f64::from(x),
-        Scalar::I32(x) => f64::from(x),
-        Scalar::Bool(x) => f64::from(u8::from(x)),
-        Scalar::I64(x) if in_f64_domain(x) => x as f64,
-        Scalar::I64(x) => return Err(outside_f64_domain(x, "reduction")),
-        Scalar::NA(_) => unreachable!("participating numeric value"),
-    })
 }
 
 pub(crate) fn column_from_scalars_funded(parts: &[(DType, Scalar)], budget: &MemoryBudget) -> Result<Column> {
@@ -101,7 +89,7 @@ fn column_from_scalars_with_target_funded(
         ($ty:ty, $ctor:ident, $convert:expr) => {{
             let mut vals = try_alloc_exact_vec::<$ty>(n, &mut res, "scalar reduction column")?;
             for &(_, s) in parts { vals.push($convert(s)?); }
-            Column::$ctor(carve_buffer(vals, &mut res, "scalar reduction column")?, validity)
+            Column::$ctor(Buffer::try_carve_from_vec(vals, &mut res, "scalar reduction column")?, validity)
         }};
     }
     match target {
@@ -214,7 +202,7 @@ impl DataFrame {
         };
         let (data_floor, index_floor) = if whole { (0, 0) } else {
             (
-                slice_columns_floor(names.iter().map(|n| &self.columns[self.name_to_idx[n]]), start, end, 0)?,
+                slice_columns_floor(names.iter().map(|n| &self.columns[self.schema.name_to_idx[n]]), start, end, 0)?,
                 self.index.slice_data_floor_bytes(start, end),
             )
         };
@@ -224,10 +212,10 @@ impl DataFrame {
         res.clear_logical_for_prepaid();
         let mut columns = try_alloc_exact_vec::<Column>(names.len(), &mut res, "projected frame columns")?;
         let index = if whole {
-            for name in names { columns.push(self.columns[self.name_to_idx[name]].clone()); }
+            for name in names { columns.push(self.columns[self.schema.name_to_idx[name]].clone()); }
             self.index.clone()
         } else {
-            for name in names { columns.push(self.columns[self.name_to_idx[name]].slice_funded(start, end, 0, &mut res)?); }
+            for name in names { columns.push(self.columns[self.schema.name_to_idx[name]].slice_funded(start, end, 0, &mut res)?); }
             SharedIndex::try_new_funded(self.index.slice_on_res(start, end, &mut res)?)?
         };
         let out_names = clone_names_funded(names.len(), names.iter().map(String::as_str), &mut res)?;
@@ -238,7 +226,7 @@ impl DataFrame {
     /// Rename columns according to `mapping` funded on an AR7 `budget`.
     #[doc(hidden)]
     pub fn rename_funded(&self, mapping: &HashMap<String, String>, budget: &MemoryBudget) -> Result<DataFrame> {
-        let renamed = self.names.iter().map(|n| mapping.get(n).unwrap_or(n).as_str());
+        let renamed = self.names().iter().map(|n| mapping.get(n).unwrap_or(n).as_str());
         validate_schema_names_funded(renamed.clone(), |_| Ok(()), budget)?;
         let mut res = budget.try_reserve(0, "renamed frame columns")?;
         let out_names = clone_names_funded(self.width(), renamed, &mut res)?;
@@ -266,7 +254,7 @@ impl DataFrame {
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "frame columns")?;
         for existing in &self.columns { columns.push(existing.clone()); }
         columns.push(col);
-        let out_names = clone_names_funded(width, self.names.iter().map(String::as_str).chain(std::iter::once(name)), &mut res)?;
+        let out_names = clone_names_funded(width, self.names().iter().map(String::as_str).chain(std::iter::once(name)), &mut res)?;
         let index = if height == self.height { self.index.clone() } else { SharedIndex::try_new_funded(Index::positional(height)?)? };
         let cols_hold = carve_vec_hold(&columns, &mut res, "frame columns")?;
         *self = Self::assemble_schema_funded(out_names, columns, cols_hold, index, height, Some(&mut res), budget)?;
@@ -292,7 +280,7 @@ impl DataFrame {
         let index = SharedIndex::try_new_funded(labels_idx.with_held_name(Some(held_name))?)?;
         let width = self.width() - 1;
         let out_names = clone_names_funded(
-            width, self.names.iter().enumerate().filter(|&(i, _)| i != pos).map(|(_, n)| n.as_str()), &mut res,
+            width, self.names().iter().enumerate().filter(|&(i, _)| i != pos).map(|(_, n)| n.as_str()), &mut res,
         )?;
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "set_index frame columns")?;
         for (i, col) in self.columns.iter().enumerate() { if i != pos { columns.push(col.clone()); } }
@@ -314,14 +302,14 @@ impl DataFrame {
             Some(match self.index.kind() {
                 IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                     let values = self.index.to_i64_labels_funded(&mut res)?;
-                    Column::from_dense_i64_buffer(carve_buffer(values, &mut res, "integer index labels")?)
+                    Column::from_dense_i64_buffer(Buffer::try_carve_from_vec(values, &mut res, "integer index labels")?)
                 }
                 IndexKind::Int64(v) => Column::from_dense_i64_buffer(v.clone()),
                 IndexKind::Datetime(v, _) => Column::from_dense_datetime_buffer(v.clone()),
                 IndexKind::Str(v) => Column::from_dense_str_buffer(v.clone()),
             })
         } else { None };
-        let out_names = clone_names_funded(width, label.into_iter().chain(self.names.iter().map(String::as_str)), &mut res)?;
+        let out_names = clone_names_funded(width, label.into_iter().chain(self.names().iter().map(String::as_str)), &mut res)?;
         let mut columns = try_alloc_exact_vec::<Column>(width, &mut res, "reset_index frame columns")?;
         if let Some(col) = label_col { columns.push(col); }
         for col in &self.columns { columns.push(col.clone()); }
@@ -340,7 +328,7 @@ impl DataFrame {
         let mut names = try_alloc_exact_vec::<String>(numeric_count, &mut res, "frame column names")?;
         let mut cols = try_alloc_exact_vec::<Column>(numeric_count, &mut res, "describe columns")?;
         let lin = volas_numeric::QuantileMethod::Linear;
-        for (name, col) in self.names.iter().zip(&self.columns).filter(|(_, c)| c.require_numeric().is_ok()) {
+        for (name, col) in self.names().iter().zip(&self.columns).filter(|(_, c)| c.require_numeric().is_ok()) {
             let mut owned = try_alloc_exact_string(name.len(), &mut res, "describe column name")?;
             owned.push_str(name);
             names.push(owned);
@@ -374,7 +362,7 @@ impl DataFrame {
         let mut scratch = budget.try_reserve(0, role)?;
         let mut names = try_alloc_exact_vec::<&str>(count, &mut scratch, role)?;
         let mut values = try_alloc_exact_vec::<(DType, Scalar)>(count, &mut scratch, role)?;
-        for (name, col) in self.names.iter().zip(&self.columns).filter(|(_, c)| c.require_numeric().is_ok()) {
+        for (name, col) in self.names().iter().zip(&self.columns).filter(|(_, c)| c.require_numeric().is_ok()) {
             values.push(eval(col)?);
             names.push(name.as_str());
         }
@@ -413,9 +401,7 @@ impl DataFrame {
         if matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
             return Err(VolasError::Shape("paired reduction requires two operands".into()));
         }
-        if let Reduction::Quantile { q, .. } = operation {
-            volas_numeric::validate_quantile(q).map_err(|_| VolasError::Value("q must be in [0, 1]".into()))?;
-        }
+        check_operation(operation)?;
         let numeric_cols = self.columns.iter().filter(|c| c.require_numeric().is_ok());
         let count = numeric_cols.clone().count().checked_mul(self.height)
             .ok_or_else(|| capacity_overflow("whole-frame reduction input"))?;
@@ -423,9 +409,6 @@ impl DataFrame {
         let mut values = try_alloc_exact_vec::<Scalar>(count, &mut scratch, "whole-frame reduction input")?;
         let (mut source, mut empty_source, mut has_i64) = (None, None, false);
         let (mut participating, mut has_na, mut has_nan) = (0usize, false, false);
-        let promote = |slot: &mut Option<DType>, d: DType| {
-            *slot = Some(slot.map_or(d, |p| if p != d { binary_supertype(p, d) } else { d }));
-        };
         for col in numeric_cols {
             for row in 0..col.len() {
                 let s = col.numeric_scalar_at(row)?;
@@ -453,13 +436,7 @@ impl DataFrame {
             }
         }
         let source = source.or(empty_source).unwrap_or(DType::F64);
-        let out_dtype = match operation {
-            Reduction::Sum | Reduction::Prod if matches!(source, DType::I32 | DType::Bool) => DType::I64,
-            Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max => source,
-            Reduction::Corr | Reduction::Cov { .. } => DType::F64,
-            _ if source == DType::F32 => DType::F32,
-            _ => DType::F64,
-        };
+        let out_dtype = result_dtype(source, operation);
         if let Some(special) = reduction_special(
             out_dtype,
             participating,
@@ -524,12 +501,12 @@ impl DataFrame {
             IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
                 let mut vals = try_alloc_exact_vec::<i64>(width, &mut out_res, "extreme integer labels")?;
                 for &p in &positions { vals.push(p.map_or(0, |row| self.index.label_at(row).as_i64().unwrap())); }
-                Column::from_i64_buffer(carve_buffer(vals, &mut out_res, "extreme integer labels")?, validity)?
+                Column::from_i64_buffer(Buffer::try_carve_from_vec(vals, &mut out_res, "extreme integer labels")?, validity)?
             }
             IndexKind::Datetime(values, _) => {
                 let mut instants = try_alloc_exact_vec::<i64>(width, &mut out_res, "extreme datetime labels")?;
                 for &p in &positions { instants.push(p.map_or(0, |row| values[row])); }
-                Column::from_datetime_buffer(carve_buffer(instants, &mut out_res, "extreme datetime labels")?, validity)?
+                Column::from_datetime_buffer(Buffer::try_carve_from_vec(instants, &mut out_res, "extreme datetime labels")?, validity)?
             }
             IndexKind::Str(values) => {
                 let payload: u128 = positions.iter().map(|p| p.map_or(0, |r| values.get(r).len() as u128)).sum();
@@ -540,7 +517,7 @@ impl DataFrame {
             }
         };
         drop(positions); drop(scratch); drop(out_res);
-        let index = str_index_funded(self.names.iter().map(String::as_str), budget)?;
+        let index = str_index_funded(self.names().iter().map(String::as_str), budget)?;
         Series::new(None, labels, SharedIndex::try_new_funded(index)?)
     }
 
@@ -555,7 +532,7 @@ impl DataFrame {
         let mut scratch = budget.try_reserve(0, "pairwise output")?;
         let mut names = try_alloc_exact_vec::<String>(width, &mut names_res, "frame column names")?;
         let mut sources = try_alloc_exact_vec::<&Column>(width, &mut scratch, "pairwise output")?;
-        for (name, col) in self.names.iter().zip(&self.columns).filter(|(_, c)| c.require_numeric().is_ok()) {
+        for (name, col) in self.names().iter().zip(&self.columns).filter(|(_, c)| c.require_numeric().is_ok()) {
             let mut owned = try_alloc_exact_string(name.len(), &mut names_res, "frame column names")?;
             owned.push_str(name);
             names.push(owned);
@@ -574,7 +551,7 @@ impl DataFrame {
                 }
             }
             let validity = val_builder.finish()?;
-            let buf = carve_buffer(values, &mut col_res, "pairwise output")?;
+            let buf = Buffer::try_carve_from_vec(values, &mut col_res, "pairwise output")?;
             drop(col_res);
             columns.push(Column::from_f64_buffer(buf, validity)?);
         }
@@ -605,7 +582,7 @@ impl DataFrame {
                 };
                 counts.push(count);
             }
-            index = str_index_funded(self.names.iter().map(String::as_str), budget)?;
+            index = str_index_funded(self.names().iter().map(String::as_str), budget)?;
             drop(cache);
         }
         let col = Column::from_i64_buffer(Buffer::try_from_vec_with_reservation(counts, out_res)?, Validity::dense())?;

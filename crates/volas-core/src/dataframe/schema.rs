@@ -1,37 +1,39 @@
-//! Shared empty schema storage and AR7 frame-level owner/lease hooks for `DataFrame`.
+//! Single-block shared schema storage and AR7 frame-level owner/lease hooks for `DataFrame`.
 
 use std::sync::OnceLock;
 
 use crate::budget::{LeaseBag, MemoryBudget, OwnerDescriptor, OwnerId, TrackedHandle};
 use crate::column::Column;
 use crate::error::{Result, VolasError};
+use crate::SeededHashMap;
 
 use super::funded_preflight::compute_schema_bytes;
-use super::{DataFrame, SeededHashMap, StateShare};
+use super::DataFrame;
 
-struct EmptySchema {
-    names: StateShare<Vec<String>>,
-    directory: StateShare<SeededHashMap<String, usize>>,
+/// Immutable shared schema payload held inside a single [`TrackedHandle`] block
+/// alongside its AR7 [`crate::budget::MemoryHold`], so cloning or deriving a
+/// same-schema [`DataFrame`] performs one atomic refcount bump and zero heap work.
+#[derive(Debug)]
+pub(super) struct FrameSchema {
+    pub(super) names: Vec<String>,
+    // Column names come from user input, so this map uses the randomly seeded
+    // hasher while staying fast on short keys.
+    pub(super) name_to_idx: SeededHashMap<String, usize>,
 }
 
-fn empty_schema() -> &'static EmptySchema {
-    static EMPTY: OnceLock<EmptySchema> = OnceLock::new();
-    EMPTY.get_or_init(|| EmptySchema {
-        names: StateShare::try_new(Vec::new(), "empty frame names")
-            .expect("empty frame names"),
-        directory: StateShare::try_new(SeededHashMap::default(), "empty frame directory")
-            .expect("empty frame directory"),
-    })
-}
-
-pub(super) type EmptySchemaParts = (
-    StateShare<Vec<String>>,
-    StateShare<SeededHashMap<String, usize>>,
-);
-
-pub(super) fn empty_schema_parts() -> EmptySchemaParts {
-    let empty = empty_schema();
-    (empty.names.clone(), empty.directory.clone())
+pub(super) fn empty_schema() -> TrackedHandle<FrameSchema> {
+    static EMPTY: OnceLock<TrackedHandle<FrameSchema>> = OnceLock::new();
+    EMPTY
+        .get_or_init(|| {
+            TrackedHandle::new_untracked_infallible(
+                FrameSchema {
+                    names: Vec::new(),
+                    name_to_idx: SeededHashMap::default(),
+                },
+                0,
+            )
+        })
+        .clone()
 }
 
 fn push_owner(out: &mut Vec<OwnerDescriptor>, desc: OwnerDescriptor) -> Result<()> {
@@ -45,7 +47,7 @@ impl DataFrame {
     /// Layout-free byte sum of `names` and `name_to_idx` storage capacity.
     #[doc(hidden)]
     pub fn schema_storage_bytes(&self) -> u64 {
-        compute_schema_bytes(self.names.get(), self.name_to_idx.get())
+        compute_schema_bytes(&self.schema.names, &self.schema.name_to_idx)
     }
 
     /// Visit ONLY this frame's own chargeable owner IDs (`columns` Vec and schema),
@@ -54,10 +56,8 @@ impl DataFrame {
         if self.columns.capacity() > 0 {
             f(self.columns_owner_id)?;
         }
-        if let Some(id) = self.schema_hold.as_ref().map(TrackedHandle::owner_id) {
-            f(id)?;
-        } else if self.schema_storage_bytes() > 0 {
-            f(self.names.owner_id())?;
+        if self.schema.chargeable_bytes() > 0 {
+            f(self.schema.owner_id())?;
         }
         Ok(())
     }
@@ -78,21 +78,8 @@ impl DataFrame {
                 ),
             )?;
         }
-        if let Some(handle) = &self.schema_hold {
-            push_owner(out, handle.descriptor())?;
-        } else {
-            let schema_bytes = self.schema_storage_bytes();
-            if schema_bytes > 0 {
-                push_owner(
-                    out,
-                    OwnerDescriptor {
-                        owner_id: self.names.owner_id(),
-                        ledger_id: None,
-                        chargeable_bytes: schema_bytes,
-                        excluded: false,
-                    },
-                )?;
-            }
+        if self.schema.chargeable_bytes() > 0 {
+            push_owner(out, self.schema.descriptor())?;
         }
         Ok(())
     }

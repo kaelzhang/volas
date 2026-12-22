@@ -19,16 +19,7 @@ pub(super) fn finish_vec_buffer<T: Element>(
     res: &mut MemoryReservation,
     role: &'static str,
 ) -> Result<Buffer<T>> {
-    let bytes = (vec.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128);
-    let carved = match res.carve_retained(bytes.min(u64::MAX as u128) as u64, role) {
-        Ok(c) => c,
-        Err(err) => {
-            drop(vec);
-            res.shrink(bytes.min(u64::MAX as u128) as u64);
-            return Err(err);
-        }
-    };
-    Buffer::try_from_vec_with_reservation(vec, carved)
+    Buffer::try_carve_from_vec(vec, res, role)
 }
 
 pub(super) fn finish_vec_buffer_no_nan<T: Element>(
@@ -36,16 +27,7 @@ pub(super) fn finish_vec_buffer_no_nan<T: Element>(
     res: &mut MemoryReservation,
     role: &'static str,
 ) -> Result<Buffer<T>> {
-    let bytes = (vec.capacity() as u128).saturating_mul(std::mem::size_of::<T>() as u128);
-    let carved = match res.carve_retained(bytes.min(u64::MAX as u128) as u64, role) {
-        Ok(c) => c,
-        Err(err) => {
-            drop(vec);
-            res.shrink(bytes.min(u64::MAX as u128) as u64);
-            return Err(err);
-        }
-    };
-    Buffer::try_from_vec_with_reservation_no_nan(vec, carved)
+    Buffer::try_carve_from_vec_no_nan(vec, res, role)
 }
 
 pub(super) fn finish_str_vecs(

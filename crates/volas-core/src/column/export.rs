@@ -24,75 +24,52 @@ pub trait ColumnExport {
     fn datetime(self, values: Buffer<i64>, validity: &Validity) -> Self::Output;
 }
 
-/// Consume a column's float64 projection directly from its native storage.
-pub(crate) trait F64Export: Sized {
-    /// The consumer's result.
-    type Output;
-    /// Consume the projected cells in row order.
-    fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output;
-    /// Consume an int64 projection, stopping at the first out-of-range value.
-    fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output>;
-    /// Consume float32 cells, with the same result as widening them first.
-    #[inline]
-    fn write_f32(self, values: &[f32]) -> Self::Output {
-        self.write(values.iter().map(|&x| f64::from(x)))
+fn collect_f64(values: impl ExactSizeIterator<Item = f64>) -> Result<Vec<f64>> {
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "float64 values")?;
+    let mut out = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, "column values")?;
+    for value in values {
+        out.push(value);
     }
+    drop(res);
+    Ok(out)
 }
 
-pub(super) struct CollectF64;
-
-impl F64Export for CollectF64 {
-    type Output = Result<Vec<f64>>;
-
-    fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
-        let budget = MemoryBudget::tracked();
-        let mut res = budget.try_reserve(0, "float64 values")?;
-        let mut out = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, "column values")?;
-        for value in values {
-            out.push(value);
-        }
-        drop(res);
-        Ok(out)
+fn try_collect_f64(values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Vec<f64>> {
+    let budget = MemoryBudget::tracked();
+    let mut res = budget.try_reserve(0, "float64 values")?;
+    let mut out = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, "float64 values")?;
+    for value in values {
+        out.push(value?);
     }
-
-    fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {
-        let budget = MemoryBudget::tracked();
-        let mut res = budget.try_reserve(0, "float64 values")?;
-        let mut out = crate::budget::try_alloc_exact_vec::<f64>(values.len(), &mut res, "float64 values")?;
-        for value in values {
-            out.push(value?);
-        }
-        drop(res);
-        Ok(Ok(out))
-    }
+    drop(res);
+    Ok(out)
 }
 
 #[inline]
-fn export_valid_f64<T: Copy, E: F64Export>(
+fn export_valid_f64<T: Copy>(
     values: &[T],
     validity: &Validity,
     range: Range<usize>,
     widen: impl Fn(T) -> f64,
-    export: E,
-) -> E::Output {
+) -> Result<Vec<f64>> {
     let start = range.start;
     let values = values[range].iter().copied();
     if validity.has_nulls() {
-        export_masked_f64(values, validity, start, widen, export)
+        export_masked_f64(values, validity, start, widen)
     } else {
-        export.write(values.map(widen))
+        collect_f64(values.map(widen))
     }
 }
 
 #[cold]
-fn export_masked_f64<T, E: F64Export>(
+fn export_masked_f64<T>(
     values: impl ExactSizeIterator<Item = T>,
     validity: &Validity,
     start: usize,
     widen: impl Fn(T) -> f64,
-    export: E,
-) -> E::Output {
-    export.write(values.enumerate().map(|(i, value)| {
+) -> Result<Vec<f64>> {
+    collect_f64(values.enumerate().map(|(i, value)| {
         if validity.is_valid(start + i) { widen(value) } else { f64::NAN }
     }))
 }
@@ -102,11 +79,11 @@ impl Column {
     /// nanosecond count that float64 cannot hold exactly raises [`VolasError::PrecisionLoss`].
     /// Bool becomes 0/1, and null / NaT or string values become NaN.
     #[inline]
-    pub(crate) fn export_f64<E: F64Export>(&self, range: Range<usize>, name: Option<&str>, export: E) -> Result<E::Output> {
+    pub(super) fn export_f64(&self, range: Range<usize>, name: Option<&str>) -> Result<Vec<f64>> {
         assert!(range.start <= range.end && range.end <= self.len(), "row range {range:?} out of bounds for a column of {} rows", self.len());
         match &self.data {
-            ColumnValues::I64(v) | ColumnValues::Datetime(v) => export_i64(v, &self.validity, range, name, export),
-            _ => Ok(self.project_f64(range, export)),
+            ColumnValues::I64(v) | ColumnValues::Datetime(v) => export_i64(v, &self.validity, range, name),
+            _ => self.project_f64(range),
         }
     }
 
@@ -126,46 +103,43 @@ impl Column {
     }
 
     #[inline]
-    pub(super) fn project_f64<E: F64Export>(&self, range: Range<usize>, export: E) -> E::Output {
+    pub(super) fn project_f64(&self, range: Range<usize>) -> Result<Vec<f64>> {
         let valid = &self.validity;
         match &self.data {
-            ColumnValues::F64(v) => export_valid_f64(v, valid, range, |x| x, export),
-            ColumnValues::F32(v) if !valid.has_nulls() => export.write_f32(&v.as_slice()[range]),
-            ColumnValues::F32(v) => export_valid_f64(v, valid, range, f64::from, export),
-            ColumnValues::Bool(v) => export_valid_f64(v, valid, range, |x| (x as u8) as f64, export),
-            ColumnValues::I64(v) => export_valid_f64(v, valid, range, |x| x as f64, export),
-            ColumnValues::I32(v) => export_valid_f64(v, valid, range, |x| x as f64, export),
-            ColumnValues::Datetime(v) => export_valid_f64(v, valid, range, |x| x as f64, export),
-            ColumnValues::Str(v) => export.write(std::iter::repeat_n(f64::NAN, in_bounds(range, v.len()))),
+            ColumnValues::F64(v) => export_valid_f64(v, valid, range, |x| x),
+            ColumnValues::F32(v) => export_valid_f64(v, valid, range, f64::from),
+            ColumnValues::Bool(v) => export_valid_f64(v, valid, range, |x| (x as u8) as f64),
+            ColumnValues::I64(v) => export_valid_f64(v, valid, range, |x| x as f64),
+            ColumnValues::I32(v) => export_valid_f64(v, valid, range, |x| x as f64),
+            ColumnValues::Datetime(v) => export_valid_f64(v, valid, range, |x| x as f64),
+            ColumnValues::Str(v) => collect_f64(std::iter::repeat_n(f64::NAN, in_bounds(range, v.len()))),
         }
     }
 }
 
 #[inline]
-fn export_i64<E: F64Export>(
+fn export_i64(
     values: &[i64],
     validity: &Validity,
     range: Range<usize>,
     name: Option<&str>,
-    export: E,
-) -> Result<E::Output> {
+) -> Result<Vec<f64>> {
     let start = range.start;
     let values = &values[range];
     if validity.has_nulls() {
-        return export_masked_i64(values, validity, start, name, export);
+        return export_masked_i64(values, validity, start, name);
     }
-    export.try_write(values.iter().map(|&x| export_i64_value(x, name)))
+    try_collect_f64(values.iter().map(|&x| export_i64_value(x, name)))
 }
 
 #[cold]
-fn export_masked_i64<E: F64Export>(
+fn export_masked_i64(
     values: &[i64],
     validity: &Validity,
     start: usize,
     name: Option<&str>,
-    export: E,
-) -> Result<E::Output> {
-    export.try_write(values.iter().enumerate().map(|(i, &x)| {
+) -> Result<Vec<f64>> {
+    try_collect_f64(values.iter().enumerate().map(|(i, &x)| {
         if validity.is_valid(start + i) { export_i64_value(x, name) } else { Ok(f64::NAN) }
     }))
 }
