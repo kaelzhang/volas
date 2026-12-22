@@ -1,61 +1,20 @@
 mod support;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::io::{self, Read};
 
 use support::{
     ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_cap_bounded,
     assert_ar7_reclaimed,
 };
+use volas_core::test_support::{measure_peak, CountingAllocator};
 use volas_core::{
     datetime::{epoch_text_to_ns, EpochUnit},
     DataFrame, Tz, VolasError,
 };
 use volas_io::{read_csv_reader_in, CsvReadSelection, DateParse, ReadCsvOptions};
 
-thread_local! {
-    static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-}
-
-struct MeasureLive;
-
 #[global_allocator]
-static ALLOCATOR: MeasureLive = MeasureLive;
-
-// Use the default moving reallocation, which measures both blocks during the copy.
-unsafe impl GlobalAlloc for MeasureLive {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: System receives the caller's layout unchanged.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            let _ = LIVE.try_with(|state| {
-                if let Some((current, peak)) = state.get() {
-                    let current = current + layout.size();
-                    state.set(Some((current, peak.max(current))));
-                }
-            });
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let _ = LIVE.try_with(|state| {
-            if let Some((current, peak)) = state.get() {
-                state.set(Some((current - layout.size(), peak)));
-            }
-        });
-        // SAFETY: this block was allocated by System with the same layout.
-        unsafe { System.dealloc(ptr, layout) };
-    }
-}
-
-fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    LIVE.with(|state| state.set(Some((0, 0))));
-    let value = f();
-    let (_, peak) = LIVE.with(|state| state.replace(None)).unwrap();
-    (value, peak)
-}
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
 fn epoch_parsing_is_exact_without_joining_digits() {
@@ -67,12 +26,12 @@ fn epoch_parsing_is_exact_without_joining_digits() {
     ] {
         for (sign, multiplier) in [("", 1), ("-", -1)] {
             let exact_text = format!("{sign}{exact}{}0", "0".repeat(128 * 1024));
-            let (value, peak) = measure(|| epoch_text_to_ns(&exact_text, unit));
+            let (value, peak) = measure_peak(|| epoch_text_to_ns(&exact_text, unit));
             assert_eq!(value.unwrap(), 2 * multiplier);
             assert_eq!(peak, 0, "exact epoch conversion allocated {peak} bytes");
 
             let lossy_text = format!("{sign}{sub_ns}{}1", "0".repeat(128 * 1024));
-            let (err, peak) = measure(|| epoch_text_to_ns(&lossy_text, unit));
+            let (err, peak) = measure_peak(|| epoch_text_to_ns(&lossy_text, unit));
             assert!(matches!(err, Err(VolasError::PrecisionLoss(_))), "{err:?}");
             assert!(peak < 2048, "epoch error allocated {peak} live bytes");
         }
@@ -106,7 +65,7 @@ fn epoch_parsing_is_exact_without_joining_digits() {
         "\u{1}🧪".repeat(64 * 1024),
         format!("9223372036854775808.{}", "0".repeat(128 * 1024)),
     ] {
-        let (error, peak) = measure(|| epoch_text_to_ns(&text, EpochUnit::Nanoseconds));
+        let (error, peak) = measure_peak(|| epoch_text_to_ns(&text, EpochUnit::Nanoseconds));
         assert!(error.is_err());
         assert!(peak < 2048, "epoch error allocated {peak} live bytes");
     }
@@ -147,7 +106,7 @@ fn assert_cap_tracks_peak(input: &str) {
         }
     }
     let mut budget = ar7_capped_budget_with_quantum(high, 64);
-    let (frame, peak) = measure(|| {
+    let (frame, peak) = measure_peak(|| {
         read_csv_reader_in(
             input.as_bytes(),
             &options,

@@ -1,7 +1,5 @@
 //! Standalone allocator-instrumented integration tests for window & indicator recovery peak memory.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use volas_compute::indicators::{self, IchimokuLine};
@@ -9,103 +7,27 @@ use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_core::budget::MemoryBudget;
 use volas_core::test_support::{
     ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, assert_ar7_reclaimed,
+    measure_peak, CountingAllocator,
 };
 use volas_core::{Column, VolasError};
 use volas_compute::IndicatorOptions;
 
-thread_local! {
-    static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-}
-
-struct PeakAllocator;
-
 #[global_allocator]
-static ALLOCATOR: PeakAllocator = PeakAllocator;
-
-// SAFETY: Every operation forwards the caller's layout and pointer to System.
-unsafe impl GlobalAlloc for PeakAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            let _ = USAGE.try_with(|usage| {
-                if let Some((live, peak)) = usage.get() {
-                    let live = live + layout.size();
-                    usage.set(Some((live, live.max(peak))));
-                }
-            });
-        }
-        ptr
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwards the caller's layout unchanged to System.
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            let _ = USAGE.try_with(|usage| {
-                if let Some((live, peak)) = usage.get() {
-                    let live = live + layout.size();
-                    usage.set(Some((live, live.max(peak))));
-                }
-            });
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let _ = USAGE.try_with(|usage| {
-            if let Some((live, peak)) = usage.get() {
-                usage.set(Some((live.saturating_sub(layout.size()), peak)));
-            }
-        });
-        // SAFETY: ptr was allocated by System with this layout.
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: ptr and layout came from System; new_size satisfies GlobalAlloc::realloc.
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            let _ = USAGE.try_with(|usage| {
-                if let Some((live, peak)) = usage.get() {
-                    let live = live.saturating_sub(layout.size()) + new_size;
-                    usage.set(Some((live, live.max(peak))));
-                }
-            });
-        }
-        new_ptr
-    }
-}
-
-struct PeakGuard {
-    armed: bool,
-}
-
-impl PeakGuard {
-    fn arm() -> Self {
-        assert!(USAGE.replace(Some((0, 0))).is_none(), "nested peak allocation measurement");
-        Self { armed: true }
-    }
-
-    fn finish(mut self) -> u128 {
-        self.armed = false;
-        let (_, peak) = USAGE.replace(None).unwrap();
-        peak as u128
-    }
-}
-
-impl Drop for PeakGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            USAGE.set(None);
-        }
-    }
-}
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
-    let guard = PeakGuard::arm();
-    let result = work();
-    let peak = guard.finish();
-    (result, peak)
+    struct Disarm(bool);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = measure_peak(|| ());
+            }
+        }
+    }
+    let mut guard = Disarm(true);
+    let (result, peak) = measure_peak(work);
+    guard.0 = false;
+    (result, peak as u128)
 }
 
 fn check_col_bits(actual: &Column, expected: &Column) {

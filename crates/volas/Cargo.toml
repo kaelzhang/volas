@@ -21,3 +21,6 @@ volas-io = { workspace = true }
 
 [dev-dependencies]
 volas-core = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,7 +1,3 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::ptr;
-
 mod support;
 
 use support::{
@@ -9,6 +5,7 @@ use support::{
 };
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowPlan, WindowRequest};
 use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{measure_peak, CountingAllocator};
 use volas_core::{Column, DataFrame, DType, NanPolicy, ReductionOptions, Validity, VolasError};
 use volas_compute::Clock;
 use volas_numeric::wide::{Wide, WideExpansion};
@@ -36,70 +33,11 @@ fn assert_ar7_cap_boundary<T>(op: impl Fn(&mut MemoryBudget) -> volas_core::Resu
     }
 }
 
-thread_local! {
-    static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-}
-
-struct MeasureLive;
-
 #[global_allocator]
-static ALLOCATOR: MeasureLive = MeasureLive;
-
-fn allocated(bytes: usize) {
-    let _ = LIVE.try_with(|state| {
-        if let Some((live, peak)) = state.get() {
-            let live = live + bytes;
-            state.set(Some((live, live.max(peak))));
-        }
-    });
-}
-
-fn freed(bytes: usize) {
-    let _ = LIVE.try_with(|state| {
-        if let Some((live, peak)) = state.get() {
-            state.set(Some((live - bytes, peak)));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for MeasureLive {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forward the allocator's layout to System.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            allocated(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        freed(layout.size());
-        // SAFETY: ptr was allocated by System with this layout.
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // Count concurrent old and new blocks for a moving reallocation.
-        let Ok(replacement) = Layout::from_size_align(size, layout.align()) else {
-            return ptr::null_mut();
-        };
-        // SAFETY: the new layout carries the original alignment.
-        let next = unsafe { self.alloc(replacement) };
-        if !next.is_null() {
-            // SAFETY: the blocks are disjoint and the copy fits both layouts.
-            unsafe {
-                ptr::copy_nonoverlapping(ptr, next, layout.size().min(size));
-                self.dealloc(ptr, layout);
-            }
-        }
-        next
-    }
-}
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
-    LIVE.with(|state| assert!(state.replace(Some((0, 0))).is_none()));
-    let value = work();
-    let (_, peak) = LIVE.with(|state| state.replace(None)).unwrap();
+    let (value, peak) = measure_peak(work);
     (value, peak as u128)
 }
 

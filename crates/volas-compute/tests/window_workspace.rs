@@ -1,94 +1,20 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::ptr;
-
 mod support;
 
 use support::{ar7_capped_budget_with_quantum, assert_ar7_cap_bounded};
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
 use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{
+    measure_peak, measure_retained, refuse_next_layout, CountingAllocator,
+};
 use volas_core::{Column, DType, DataFrame, NanPolicy, ReductionOptions, VolasError};
 use volas_numeric::wide::{Wide, WideExpansion};
 
-thread_local! {
-    static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-    static REFUSE_WIDE_SPILL: Cell<bool> = const { Cell::new(false) };
-}
-
-struct MeasureLive;
-
 #[global_allocator]
-static ALLOCATOR: MeasureLive = MeasureLive;
-
-fn allocated(bytes: usize) {
-    let _ = LIVE.try_with(|state| {
-        if let Some((live, peak)) = state.get() {
-            let live = live + bytes;
-            state.set(Some((live, live.max(peak))));
-        }
-    });
-}
-
-fn freed(bytes: usize) {
-    let _ = LIVE.try_with(|state| {
-        if let Some((live, peak)) = state.get() {
-            state.set(Some((live - bytes, peak)));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for MeasureLive {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let first_spill = 2 * WideExpansion::INLINE_WORDS * size_of::<Wide>();
-        if layout.size() == first_spill
-            && layout.align() == align_of::<Wide>()
-            && REFUSE_WIDE_SPILL
-                .try_with(|refuse| refuse.replace(false))
-                .unwrap_or(false)
-        {
-            return ptr::null_mut();
-        }
-        // SAFETY: forward the allocator's layout to System.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            allocated(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        freed(layout.size());
-        // SAFETY: ptr was allocated by System with this layout.
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // Count concurrent old and new blocks for a moving reallocation.
-        let Ok(replacement) = Layout::from_size_align(size, layout.align()) else {
-            return ptr::null_mut();
-        };
-        // SAFETY: the new layout carries the original alignment.
-        let next = unsafe { self.alloc(replacement) };
-        if !next.is_null() {
-            // SAFETY: the blocks are disjoint and the copy fits both layouts.
-            unsafe {
-                ptr::copy_nonoverlapping(ptr, next, layout.size().min(size));
-                self.dealloc(ptr, layout);
-            }
-        }
-        next
-    }
-}
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
-    LIVE.with(|state| assert!(state.replace(Some((0, 0))).is_none()));
-    let value = work();
-    let (_, peak) = LIVE.with(|state| state.replace(None)).unwrap();
+    let (value, peak) = measure_peak(work);
     (value, peak as u128)
-}
-
-fn allocation_sample() -> (usize, usize) {
-    LIVE.with(|state| state.get().unwrap())
 }
 
 fn window_options() -> ReductionOptions {
@@ -243,12 +169,11 @@ extern "C" fn check_spill_refusal_in_child() {
     let _resident = cap.try_reserve(8, "resident data").unwrap();
     let expected_resident = 8u64;
     assert_eq!(cap.report().reserved_bytes, expected_resident);
-    REFUSE_WIDE_SPILL.with(|refuse| refuse.set(true));
-    let failure = request.run_frame(&frame, &mut cap);
-    assert!(
-        !REFUSE_WIDE_SPILL.with(Cell::get),
-        "the allocator did not see the spill"
-    );
+    let first_spill = 2 * WideExpansion::INLINE_WORDS * size_of::<Wide>();
+    let (failure, refused) = refuse_next_layout(first_spill, align_of::<Wide>(), || {
+        request.run_frame(&frame, &mut cap)
+    });
+    assert!(refused, "the allocator did not see the spill");
     assert!(matches!(failure, Err(VolasError::Memory(message))
         if message.message.contains("window expansion scratch") && message.message.contains("exceed")));
     assert_eq!(cap.report().reserved_bytes, expected_resident);
@@ -264,29 +189,24 @@ fn full_span_growth_fits_its_admitted_layout() {
         .map(|e| 2.0_f64.powi(e))
         .chain([2.0_f64.powi(1000)])
         .collect::<Vec<_>>();
-    let ((quotient, native_live, promotion_peak, division_growth), _) = measure(|| {
-        let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
+    let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
+    let (mut exact, native_live) = measure_retained(|| {
         let mut exact = ExactExpansion::with_budget(&exact_budget);
         for &value in &spanning {
             exact.try_add(value).unwrap();
         }
-        let (native_live, _) = allocation_sample();
-        // Force native overflow while the old native capacity and the promoted
-        // expansion are live, then retain the original words through division.
+        exact
+    });
+    let native_live = usize::try_from(native_live).unwrap();
+    // Force native overflow while the old native capacity and the promoted
+    // expansion are live, then retain the original words through division.
+    let (_, promotion_growth) = measure_peak(|| {
         for value in [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX] {
             exact.try_add(value).unwrap();
         }
-        let (wide_live, promotion_peak) = allocation_sample();
-        LIVE.with(|state| state.set(Some((wide_live, wide_live))));
-        let quotient = exact.try_divided_by(Wide::of(7.0)).unwrap();
-        let (_, division_peak) = allocation_sample();
-        (
-            quotient,
-            native_live,
-            promotion_peak,
-            division_peak - wide_live,
-        )
     });
+    let promotion_peak = native_live + promotion_growth;
+    let (quotient, division_growth) = measure_peak(|| exact.try_divided_by(Wide::of(7.0)).unwrap());
     let oracle = volas_numeric::SpillBudget::new(1 << 20);
     let mut ordinary = WideExpansion::with_budget(&oracle);
     for &value in &spanning {

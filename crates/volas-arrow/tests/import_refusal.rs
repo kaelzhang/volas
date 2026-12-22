@@ -7,8 +7,6 @@ mod support;
 #[path = "support/ffi_helpers.rs"]
 mod ffi_helpers;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
 use std::sync::{
@@ -31,45 +29,11 @@ use support::{
     ar7_capped_budget, ar7_capped_budget_with_quantum, ar7_tracked_budget, assert_ar7_reclaimed,
 };
 use volas_arrow::{ArrowColumnImport, ArrowInput, BudgetImportOptions, ImportOptions};
+use volas_core::test_support::{refuse_next_layout, CountingAllocator};
 use volas_core::{FloatNaNMode, MemoryRefusalOrigin, VolasError};
 
-thread_local! {
-    static REFUSED: Cell<usize> = const { Cell::new(0) };
-}
-
-fn refuses(size: usize) -> bool {
-    REFUSED.try_with(|refused| refused.get() == size).unwrap_or(false)
-}
-
-struct Refusing;
-// SAFETY: forwards to the system allocator, refusing (null) only the armed size.
-unsafe impl GlobalAlloc for Refusing {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if refuses(layout.size()) {
-            return std::ptr::null_mut();
-        }
-        System.alloc(layout)
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if refuses(layout.size()) {
-            std::ptr::null_mut()
-        } else {
-            System.alloc_zeroed(layout)
-        }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if refuses(size) {
-            std::ptr::null_mut()
-        } else {
-            System.realloc(ptr, layout, size)
-        }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout)
-    }
-}
 #[global_allocator]
-static ALLOCATOR: Refusing = Refusing;
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// Cells per column: its 8-, 4- and 1-byte values and its mask are distinct sizes.
 const LEN: usize = 1_000_003;
@@ -79,18 +43,22 @@ fn present(i: usize) -> bool {
     i % 7 != 3
 }
 
-/// Import `column` while a request of `size` bytes is refused: the import's error.
-fn refused_import(column: ArrayRef, copy: bool, size: usize) -> String {
-    REFUSED.with(|refused| refused.set(size));
-    let imported = ffi_helpers::column_from_arrow_with(
-        &column,
-        ImportOptions {
-            nan_to_na: FloatNaNMode::Preserve,
-            copy,
-            max_bytes: None,
-        },
+/// Import `column` while a request of `(size, align)` is refused: the import's error.
+fn refused_import(column: ArrayRef, copy: bool, size: usize, align: usize) -> String {
+    let (imported, fired) = refuse_next_layout(size, align, || {
+        ffi_helpers::column_from_arrow_with(
+            &column,
+            ImportOptions {
+                nan_to_na: FloatNaNMode::Preserve,
+                copy,
+                max_bytes: None,
+            },
+        )
+    });
+    assert!(
+        fired,
+        "expected refusal for layout ({size}, {align}) to reach the allocator"
     );
-    REFUSED.with(|refused| refused.set(0));
     let err = imported.unwrap_err();
     assert!(
         matches!(err, VolasError::Memory(ref f) if f.origin == MemoryRefusalOrigin::Allocator),
@@ -125,11 +93,16 @@ fn refused_float_values() {
         Arc::new((0..LEN).map(|i| present(i).then_some(i as f32)).collect::<Float32Array>())
             as ArrayRef
     };
-    refused_import(f64s(), true, 8 * LEN);
-    refused_import(f32s(), true, 4 * LEN);
-    refused_import(f64s(), false, MASK);
-    refused_import(f32s(), false, MASK);
-    refused_import(dictionary(Arc::new(Float64Array::from(vec![1.0, 2.0]))), false, 8 * LEN);
+    refused_import(f64s(), true, 8 * LEN, align_of::<f64>());
+    refused_import(f32s(), true, 4 * LEN, align_of::<f32>());
+    refused_import(f64s(), false, MASK, align_of::<u64>());
+    refused_import(f32s(), false, MASK, align_of::<u64>());
+    refused_import(
+        dictionary(Arc::new(Float64Array::from(vec![1.0, 2.0]))),
+        false,
+        8 * LEN,
+        align_of::<f64>(),
+    );
 }
 
 #[test]
@@ -140,11 +113,16 @@ fn refused_native_integer_values_and_masks() {
     let int32 = || -> ArrayRef {
         Arc::new((0..LEN).map(|i| present(i).then_some(i as i32)).collect::<Int32Array>())
     };
-    refused_import(int64(), true, 8 * LEN);
-    refused_import(int64(), true, MASK);
-    refused_import(int32(), true, 4 * LEN);
-    refused_import(int32(), true, MASK);
-    refused_import(dictionary(Arc::new(Int64Array::from(vec![1, 2]))), false, 8 * LEN);
+    refused_import(int64(), true, 8 * LEN, align_of::<i64>());
+    refused_import(int64(), true, MASK, align_of::<u64>());
+    refused_import(int32(), true, 4 * LEN, align_of::<i32>());
+    refused_import(int32(), true, MASK, align_of::<u64>());
+    refused_import(
+        dictionary(Arc::new(Int64Array::from(vec![1, 2]))),
+        false,
+        8 * LEN,
+        align_of::<i64>(),
+    );
 }
 
 #[test]
@@ -153,11 +131,13 @@ fn refused_borrowed_integer_masks() {
         Arc::new((0..LEN).map(|i| present(i).then_some(i as i64)).collect::<Int64Array>()),
         false,
         MASK,
+        align_of::<u64>(),
     );
     refused_import(
         Arc::new((0..LEN).map(|i| present(i).then_some(i as i32)).collect::<Int32Array>()),
         false,
         MASK,
+        align_of::<u64>(),
     );
 }
 
@@ -169,10 +149,10 @@ fn refused_widened_integer_values_and_masks() {
     let uint64 = || -> ArrayRef {
         Arc::new((0..LEN).map(|i| present(i).then_some(i as u64)).collect::<UInt64Array>())
     };
-    refused_import(int16(), false, 8 * LEN);
-    refused_import(int16(), false, MASK);
-    refused_import(uint64(), false, 8 * LEN);
-    refused_import(uint64(), false, MASK);
+    refused_import(int16(), false, 8 * LEN, align_of::<i64>());
+    refused_import(int16(), false, MASK, align_of::<u64>());
+    refused_import(uint64(), false, 8 * LEN, align_of::<i64>());
+    refused_import(uint64(), false, MASK, align_of::<u64>());
 }
 
 #[test]
@@ -184,12 +164,13 @@ fn refused_bool_values_and_masks() {
                 .collect::<BooleanArray>(),
         )
     };
-    refused_import(bools(), false, LEN);
-    refused_import(bools(), false, MASK);
+    refused_import(bools(), false, LEN, align_of::<bool>());
+    refused_import(bools(), false, MASK, align_of::<u64>());
     refused_import(
         dictionary(Arc::new(BooleanArray::from(vec![true, false]))),
         false,
         LEN,
+        align_of::<bool>(),
     );
 }
 
@@ -198,7 +179,7 @@ fn refused_instants_and_decimals() {
     let micros = (0..LEN)
         .map(|i| present(i).then_some(i as i64))
         .collect::<TimestampMicrosecondArray>();
-    refused_import(Arc::new(micros), false, 8 * LEN);
+    refused_import(Arc::new(micros), false, 8 * LEN, align_of::<i64>());
     let decimals = (0..LEN)
         .map(|i| present(i).then_some(i as i128))
         .collect::<Decimal128Array>();
@@ -206,14 +187,25 @@ fn refused_instants_and_decimals() {
         Arc::new(decimals.with_precision_and_scale(20, 2).unwrap()),
         false,
         8 * LEN,
+        align_of::<f64>(),
     );
 }
 
 #[test]
 fn refused_string_masks() {
     let cells = || (0..LEN).map(|i| present(i).then_some("ab"));
-    refused_import(Arc::new(cells().collect::<StringArray>()), false, MASK);
-    refused_import(Arc::new(cells().collect::<StringViewArray>()), false, MASK);
+    refused_import(
+        Arc::new(cells().collect::<StringArray>()),
+        false,
+        MASK,
+        align_of::<u64>(),
+    );
+    refused_import(
+        Arc::new(cells().collect::<StringViewArray>()),
+        false,
+        MASK,
+        align_of::<u64>(),
+    );
 }
 
 // Two batches whose second unsigned column cannot fit signed storage.
@@ -462,17 +454,23 @@ fn standalone_host_cap_over_u64_caller_budget_and_oom_origins_match_ar7_contract
 
     // 3. Injected OS OOM under standalone explicit max_bytes STILL remains VolasError::Memory(Allocator).
     let arr: ArrayRef = Arc::new(Int64Array::from(vec![7i64; LEN]));
-    REFUSED.with(|refused| refused.set(8 * LEN));
-    let oom = ffi_helpers::column_from_arrow_with(
-        &arr,
-        ImportOptions {
-            copy: true,
-            max_bytes: Some(1 << 30),
-            nan_to_na: FloatNaNMode::Preserve,
-        },
-    )
-    .unwrap_err();
-    REFUSED.with(|refused| refused.set(0));
+    let (oom, fired) = refuse_next_layout(8 * LEN, align_of::<i64>(), || {
+        ffi_helpers::column_from_arrow_with(
+            &arr,
+            ImportOptions {
+                copy: true,
+                max_bytes: Some(1 << 30),
+                nan_to_na: FloatNaNMode::Preserve,
+            },
+        )
+    });
+    assert!(
+        fired,
+        "expected refusal for layout ({}, {}) to reach the allocator",
+        8 * LEN,
+        align_of::<i64>()
+    );
+    let oom = oom.unwrap_err();
     assert!(
         matches!(oom, VolasError::Memory(ref f) if f.origin == MemoryRefusalOrigin::Allocator),
         "standalone OS OOM must stay VolasError::Memory(Allocator), got {oom:?}"

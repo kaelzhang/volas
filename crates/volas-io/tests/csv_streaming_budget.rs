@@ -1,10 +1,8 @@
 mod support;
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use support::{
@@ -12,6 +10,9 @@ use support::{
     assert_ar7_cap_bounded, assert_ar7_reclaimed,
 };
 use volas_core::budget::{MemoryBudget, DEFAULT_QUANTUM_BYTES};
+use volas_core::test_support::{
+    measure_peak, refuse_next_layout, refuse_nth_allocation, CountingAllocator,
+};
 use volas_core::{
     datetime::EpochUnit, ColumnView, DType, DataFrame, IndexKind, Tz, VolasError,
 };
@@ -20,102 +21,8 @@ use volas_io::{
     CsvReadSelection, DateParse, ReadCsvOptions,
 };
 
-thread_local! {
-    static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-    static REFUSE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-    static REFUSE_NEXT: Cell<bool> = const { Cell::new(false) };
-}
-
-struct MeasureLive;
-
 #[global_allocator]
-static ALLOCATOR: MeasureLive = MeasureLive;
-
-fn allocated(size: usize) {
-    let _ = LIVE.try_with(|state| {
-        if let Some((current, peak)) = state.get() {
-            state.set(Some((current + size, peak.max(current + size))));
-        }
-    });
-}
-
-fn freed(size: usize) {
-    let _ = LIVE.try_with(|state| {
-        if let Some((current, peak)) = state.get() {
-            state.set(Some((current - size, peak)));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for MeasureLive {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let refused_next = REFUSE_NEXT
-            .try_with(|flag| flag.replace(false))
-            .unwrap_or(false);
-        if refused_next {
-            return ptr::null_mut();
-        }
-        let refused = REFUSE
-            .try_with(|fault| {
-                if fault.get() == Some((layout.size(), layout.align())) {
-                    fault.set(None);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if refused {
-            return ptr::null_mut();
-        }
-        // SAFETY: forward the allocator's layout to System.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            allocated(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forward the allocator's layout to System.
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            allocated(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        freed(layout.size());
-        // SAFETY: ptr was allocated by System with this layout.
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // A moving allocator keeps both blocks live while copying. Force that
-        // permitted behavior so the high-water mark is independent of the OS.
-        let Ok(new_layout) = Layout::from_size_align(size, layout.align()) else {
-            return ptr::null_mut();
-        };
-        // SAFETY: the replacement uses a valid layout with the original alignment.
-        let next = unsafe { self.alloc(new_layout) };
-        if !next.is_null() {
-            // SAFETY: both blocks hold the copied range and do not overlap.
-            unsafe {
-                ptr::copy_nonoverlapping(ptr, next, layout.size().min(size));
-                self.dealloc(ptr, layout);
-            }
-        }
-        next
-    }
-}
-
-fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    LIVE.with(|state| state.set(Some((0, 0))));
-    let frame = f();
-    let (_, peak) = LIVE.with(|state| state.replace(None)).unwrap();
-    (frame, peak)
-}
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 struct Chunks<'a> {
     bytes: &'a [u8],
@@ -209,7 +116,7 @@ fn csv_working_set_matches_the_measured_allocation_peak() {
             Err(volas_io::IoError::Core(VolasError::Memory(_)))
         ));
         let mut budget = ar7_capped_budget_with_quantum(upper, 64);
-        let (frame, measured) = measure(|| {
+        let (frame, measured) = measure_peak(|| {
             read_csv_reader_in(
                 input.as_bytes(),
                 &ReadCsvOptions::default(),
@@ -256,7 +163,7 @@ fn csv_working_set_matches_the_measured_allocation_peak() {
 
         // Default 64 KiB quantum must strictly cover the entire measured peak.
         let mut default_budget = ar7_capped_budget(upper + 8 * DEFAULT_QUANTUM_BYTES);
-        let (default_frame, default_measured) = measure(|| {
+        let (default_frame, default_measured) = measure_peak(|| {
             read_csv_reader_in(
                 input.as_bytes(),
                 &ReadCsvOptions::default(),
@@ -442,7 +349,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
 
     // A standalone uniqueness table fits under CAP. The decoder's label
     // buffer remains live while Core rehashes and makes the same cap insufficient.
-    let (_, unique_peak) = measure(|| {
+    let (_, unique_peak) = measure_peak(|| {
         volas_core::Index::new_funded(
             None,
             IndexKind::Int64(unordered.clone().into()),
@@ -474,7 +381,7 @@ fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_dete
     ));
     assert_eq!(tight_budget.report().reserved_bytes, 0);
 
-    let ((frame, roomy_budget), peak) = measure(|| read_index(&with_data, ROOMY));
+    let ((frame, roomy_budget), peak) = measure_peak(|| read_index(&with_data, ROOMY));
     let frame = frame.unwrap();
     assert!(
         peak as u64 > INDEX_CAP && peak as u64 <= ROOMY,
@@ -644,7 +551,7 @@ fn csv_missing_marker_storage_overlaps_record_buffers() {
     assert_eq!(refused_budget.report().reserved_bytes, 0);
     assert!(refused_budget.report().refusal_count >= 1);
 
-    let ((result, roomy_budget), peak) = measure(|| read(&opts, 2 * CAP));
+    let ((result, roomy_budget), peak) = measure_peak(|| read(&opts, 2 * CAP));
     assert!(
         peak >= TOKEN_BYTES + 8 * 1024,
         "measured peak was only {peak} bytes"
@@ -687,13 +594,9 @@ fn csv_path_prepares_fallible_storage_before_opening_or_truncating() {
         (&empty, (8192, align_of::<u8>()), "CSV writer buffer"),
     ] {
         for path in [&existing, &absent, &invalid] {
-            REFUSE.set(Some(layout));
-            let result = write_csv_path(frame, path, &opts);
-            assert_eq!(
-                REFUSE.replace(None),
-                None,
-                "expected the allocation to reach the allocator"
-            );
+            let (result, fired) =
+                refuse_next_layout(layout.0, layout.1, || write_csv_path(frame, path, &opts));
+            assert!(fired, "expected the allocation to reach the allocator");
             assert!(matches!(
                 result,
                 Err(volas_io::IoError::Core(VolasError::Memory(message))) if message.message.contains(role)
@@ -859,10 +762,11 @@ fn frame_to_csv_string_releases_budget_on_drop_and_float_try_format_handles_oom(
         res.shrink(cap);
 
         let mut oom_out = String::new();
-        REFUSE_NEXT.set(true);
-        let oom = fmt.try_format_funded(1.25, &mut oom_out, &mut res);
+        let (oom, fired) = refuse_nth_allocation(1, || {
+            fmt.try_format_funded(1.25, &mut oom_out, &mut res)
+        });
         assert!(
-            !REFUSE_NEXT.replace(false),
+            fired,
             "expected try_format_funded allocation to reach the allocator"
         );
         assert!(

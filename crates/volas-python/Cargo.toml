@@ -27,3 +27,6 @@ ndarray = "0.16"
 
 [dev-dependencies]
 volas-core = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

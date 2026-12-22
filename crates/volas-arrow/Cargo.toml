@@ -20,3 +20,6 @@ arrow-data = { version = "55", features = ["ffi"] }
 
 [dev-dependencies]
 volas-core = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

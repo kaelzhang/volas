@@ -6,74 +6,15 @@ use volas_compute::resume::{
     StepOutcome,
 };
 use volas_core::budget::{MemoryBudget, MemoryReservation};
-use volas_core::test_support::{ar7_capped_budget_with_quantum, assert_ar7_cap_bounded};
+use volas_core::test_support::{
+    ar7_capped_budget_with_quantum, assert_ar7_cap_bounded, measure_peak,
+    refuse_nth_allocation, CountingAllocator,
+};
 use volas_core::{Column, VolasError};
 use volas_compute::IndicatorOptions;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-#[derive(Clone, Copy)]
-struct AllocationTrace {
-    live: usize,
-    peak: usize,
-    calls: usize,
-    fail_at: Option<usize>,
-    refusals: usize,
-}
-
-thread_local! {
-    static TRACE: Cell<Option<AllocationTrace>> = const { Cell::new(None) };
-}
-
-struct TracedAllocation;
-
 #[global_allocator]
-static ALLOCATOR: TracedAllocation = TracedAllocation;
-
-unsafe impl GlobalAlloc for TracedAllocation {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let refused = TRACE.try_with(|trace| {
-            let Some(mut state) = trace.get() else { return false; };
-            state.calls += 1;
-            let refused = state.fail_at == Some(state.calls);
-            if refused { state.refusals += 1; }
-            trace.set(Some(state));
-            refused
-        }).unwrap_or(false);
-        if refused { return std::ptr::null_mut(); }
-        // SAFETY: preserve the allocator request and its layout.
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            let _ = TRACE.try_with(|trace| {
-                if let Some(mut state) = trace.get() {
-                    state.live += layout.size();
-                    state.peak = state.peak.max(state.live);
-                    trace.set(Some(state));
-                }
-            });
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        let _ = TRACE.try_with(|trace| {
-            if let Some(mut state) = trace.get() {
-                state.live = state.live.saturating_sub(layout.size());
-                trace.set(Some(state));
-            }
-        });
-        // SAFETY: pass the original allocation through unchanged.
-        unsafe { System.dealloc(pointer, layout); }
-    }
-}
-
-fn trace_allocations<T>(fail_at: Option<usize>, run: impl FnOnce() -> T) -> (T, AllocationTrace) {
-    TRACE.set(Some(AllocationTrace { live: 0, peak: 0, calls: 0, fail_at, refusals: 0 }));
-    let result = run();
-    let trace = TRACE.replace(None).unwrap();
-    (result, trace)
-}
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn with_res<R>(bytes: u128, f: impl FnOnce(&mut MemoryReservation) -> R) -> R {
     let budget = ar7_capped_budget_with_quantum(bytes as u64, 1);
@@ -474,22 +415,22 @@ fn regression_recovery_fits_the_admitted_column_peak_during_allocation() {
     let input = Column::f64((0..16).map(|i| if i % 2 == 0 { f64::MAX } else { -f64::MAX }).collect());
     let cap = 2 * 16 * size_of::<f64>();
     let mut budget = ar7_capped_budget_with_quantum(cap as u64, 1);
-    let (result, trace) = trace_allocations(None, || {
+    let (result, peak) = measure_peak(|| {
         linearreg_slope(&input, 4, 0, IndicatorOptions::default(), &mut budget)
     });
     let column = result.unwrap();
-    assert!(trace.peak <= cap + 640, "{} > {cap} + 640", trace.peak);
+    assert!(peak <= cap + 640, "{peak} > {cap} + 640");
     assert_ar7_cap_bounded(&budget);
     assert!(column.is_valid(3));
     // The centered dot product is -2·MAX and the squared abscissae sum to 5.
     assert_eq!(column.get_f64(3), -2.0 * (f64::MAX / 5.0));
 
     let mut budget = ar7_capped_budget_with_quantum(cap as u64, 1);
-    let (failure, trace) = trace_allocations(Some(1), || {
+    let (failure, refused) = refuse_nth_allocation(1, || {
         linearreg_slope(&input, 4, 0, IndicatorOptions::default(), &mut budget)
     });
     assert!(matches!(failure, Err(VolasError::Memory(_))));
-    assert_eq!(trace.refusals, 1);
+    assert!(refused);
     assert_eq!(budget.report().reserved_bytes, 0);
 }
 
@@ -502,9 +443,9 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     let input = Column::f64(prices);
     let cap = (32 + 2 * ppo.state_len()) * size_of::<f64>();
     let mut budget = ar7_capped_budget_with_quantum(cap as u64, 1);
-    let (result, trace) = trace_allocations(None, || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
+    let (result, peak) = measure_peak(|| codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
     let column = result.unwrap();
-    assert!(trace.peak <= cap + 512, "{} > {cap} + 512", trace.peak);
+    assert!(peak <= cap + 512, "{peak} > {cap} + 512");
     assert_ar7_cap_bounded(&budget);
     assert!(column.is_valid(15));
     // The monotone window has efficiency 1 and the initial slow state is 34.
@@ -513,9 +454,9 @@ fn wide_ppo_seeds_its_ordinary_prefix_within_the_admitted_peak() {
     assert!((column.get_f64(15) - expected).abs() < 1e-13);
 
     let mut budget = ar7_capped_budget_with_quantum(cap as u64, 1);
-    let (failure, trace) = trace_allocations(Some(2), || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
+    let (failure, refused) = refuse_nth_allocation(2, || codec.column(&[&input], volas_core::PhysicalRow(0), &mut budget));
     assert!(matches!(failure, Err(VolasError::Memory(_))));
-    assert_eq!(trace.refusals, 1);
+    assert!(refused);
     assert_eq!(budget.report().reserved_bytes, 0);
 }
 

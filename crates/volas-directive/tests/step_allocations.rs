@@ -1,40 +1,10 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
 use volas_core::budget::MemoryBudget;
+use volas_core::test_support::{measure, CountingAllocator};
 use volas_core::{Column, DataFrame};
 use volas_directive::{live::LiveFrame, parse};
 
-struct Counter;
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
-static GLOBAL: Counter = Counter;
-
-fn count() {
-    if ENABLED.load(Ordering::Relaxed) {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-// Forward every allocation unchanged to System; the counter itself never allocates.
-unsafe impl GlobalAlloc for Counter {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        System.alloc(layout)
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count();
-        System.alloc_zeroed(layout)
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        count();
-        System.realloc(ptr, layout, size)
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout)
-    }
-}
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
     let mut data: Vec<f64> = (0..height).map(|i| 100.0 + (i as f64 * 0.01).sin()).collect();
@@ -76,7 +46,7 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     let check_budget = MemoryBudget::tracked();
     let expected_last = expected.slice_in_budget(height - 1, height, &check_budget).unwrap();
-    ALLOCS.store(0, Ordering::Relaxed);
+    let mut total_allocs = 0usize;
     for _ in 0..1000 {
         let mut fresh = MemoryBudget::tracked();
         frame.append_rows(&incoming, same_budget.as_mut().unwrap_or(&mut fresh)).unwrap();
@@ -86,9 +56,8 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
             .as_mut()
             .or(fresh_step.as_mut())
             .expect("step budget");
-        ENABLED.store(true, Ordering::Relaxed);
-        let outcome = frame.refresh_cached(Some(d), step_budget).unwrap();
-        ENABLED.store(false, Ordering::Relaxed);
+        let (outcome, calls, _) = measure(|| frame.refresh_cached(Some(d), step_budget).unwrap());
+        total_allocs += calls;
         assert!(outcome.changed, "{d}");
         let value = frame
             .frame()
@@ -98,10 +67,10 @@ fn allocations(d: &str, height: usize, fresh_caller: bool) -> usize {
             .unwrap();
         assert!(value.equals(&expected_last), "{d}");
     }
-    ALLOCS.load(Ordering::Relaxed)
+    total_allocs
 }
 
-// One test owns the process-wide counter; test harness threads do no measured work.
+// Thread-local allocation counter; test harness threads do no measured work.
 #[test]
 fn refreshing_one_cached_row_allocates_nothing() {
     for fresh_caller in [false, true] {
