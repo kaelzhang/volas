@@ -390,12 +390,25 @@ impl LiveFrame {
             if let Some(forming) = &self.forming {
                 forming.collect_owners(&mut post_owners)?;
             }
+            let inv_row = (replaces && kept_height > 0).then_some(kept_height - 1);
+            let post_visible_start = self
+                .window
+                .as_ref()
+                .map(|w| (kept_height + added).saturating_sub(w.window()));
             for (_, meta) in self.computed.iter() {
-                meta.collect_owners(&mut post_owners)?;
+                meta.collect_surviving_owners(inv_row, self.origin, post_visible_start, &mut post_owners)?;
             }
-            for (_, forked, binding) in &prepared_spares {
-                forked.collect_owners(&mut post_owners)?;
-                binding.collect_owners(&mut post_owners)?;
+            for (name, forked, binding) in &prepared_spares {
+                let will_expire = post_visible_start.is_some_and(|vis| {
+                    self.computed.get(name.as_ref()).is_some_and(|meta| {
+                        !meta.reach.history.recursive()
+                            && meta.valid_rows < vis.saturating_sub(meta.reach.lookback)
+                    })
+                });
+                if !will_expire {
+                    forked.collect_owners(&mut post_owners)?;
+                    binding.collect_owners(&mut post_owners)?;
+                }
             }
             let post_leases = LeaseBag::admit_owners(
                 post_owners.iter().copied(),
@@ -759,7 +772,7 @@ impl LiveFrame {
         }
         for (col_name, meta) in self.computed.iter() {
             if !demoted.iter().any(|d| d == col_name.as_ref()) {
-                meta.collect_owners(&mut post_owners)?;
+                meta.collect_surviving_owners(min_row, self.origin, None, &mut post_owners)?;
             }
         }
         let post_leases = LeaseBag::admit_owners(

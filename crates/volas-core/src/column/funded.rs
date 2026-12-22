@@ -103,6 +103,11 @@ impl Column {
 
     #[doc(hidden)]
     pub fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.collect_data_owners(out)?;
+        self.validity.collect_owners(out)
+    }
+
+    pub(crate) fn collect_data_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
         match &self.data {
             ColumnValues::F64(b) => push_owner_desc(out, b.owner_descriptor())?,
             ColumnValues::F32(b) => push_owner_desc(out, b.owner_descriptor())?,
@@ -113,7 +118,18 @@ impl Column {
             ColumnValues::I32(b) => push_owner_desc(out, b.owner_descriptor())?,
             ColumnValues::Str(sb) => sb.collect_owners(out)?,
         }
-        self.validity.collect_owners(out)
+        Ok(())
+    }
+
+    pub(crate) fn validity_will_collapse_after_growth(
+        &self,
+        height: usize,
+        replaces: bool,
+        last_valid: bool,
+        appended_has_nulls: bool,
+    ) -> bool {
+        self.validity
+            .will_collapse_after_growth(height, replaces, last_valid, appended_has_nulls)
     }
 
     pub(crate) fn attach_leases(&mut self, leases: &LeaseBag) -> Result<()> {

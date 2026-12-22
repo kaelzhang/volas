@@ -744,15 +744,36 @@ impl PreparedRowAppendFunded<'_, '_> {
                 out.push(desc);
             }
         }
+        let replaces = self.plan.replaces();
+        let appended = self.plan.appended();
+        let rows_start = usize::from(replaces);
+        let rows_end = rows_start + appended;
+        let height = self.frame.height;
         for (j, col) in self.frame.columns.iter().enumerate() {
-            if let Some((_, staged)) = self
+            let target = self
                 .staged_columns
                 .as_ref()
                 .and_then(|cols| cols.iter().find(|(pos, _)| *pos == j))
+                .map_or(col, |(_, staged)| staged);
+            let src_col = DataFrame::source_of(&self.frame.names[j], j, self.rows, self.leads)
+                .map(|k| &self.rows.columns[k]);
+            let last_valid = !replaces || src_col.is_some_and(|s| s.is_valid(0));
+            let appended_has_nulls = appended > 0
+                && match src_col {
+                    None => true,
+                    Some(s) => (rows_start..rows_end).any(|r| !s.is_valid(r)),
+                };
+            if (replaces || appended > 0)
+                && target.validity_will_collapse_after_growth(
+                    height,
+                    replaces,
+                    last_valid,
+                    appended_has_nulls,
+                )
             {
-                staged.collect_owners(out)?;
+                target.collect_data_owners(out)?;
             } else {
-                col.collect_owners(out)?;
+                target.collect_owners(out)?;
             }
         }
         Ok(())

@@ -525,6 +525,34 @@ impl Validity {
         }
     }
 
+    /// Returns `true` if landing a row replacement/append will cause
+    /// [`finish_growth`](Self::finish_growth) to collapse a packed bitmap to
+    /// `ValidityStorage::Dense` and drop it.
+    pub(crate) fn will_collapse_after_growth(
+        &self,
+        height: usize,
+        replaces: bool,
+        last_valid: bool,
+        appended_has_nulls: bool,
+    ) -> bool {
+        if appended_has_nulls {
+            return false;
+        }
+        let Some(bm) = self.packed() else {
+            return false;
+        };
+        if bm.keep_capacity {
+            return false;
+        }
+        if !replaces {
+            return bm.nulls == 0;
+        }
+        if !last_valid {
+            return false;
+        }
+        bm.nulls == 0 || (bm.nulls == 1 && height > 0 && !self.is_valid_in_bounds(height - 1))
+    }
+
     /// Append prepared validity bits without a temporary per-row flags vector.
     pub(crate) fn append_from(&mut self, len: usize, source: &Self, rows: std::ops::Range<usize>) {
         if self.is_unmasked_storage() && !source.has_nulls() { return; }

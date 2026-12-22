@@ -353,3 +353,108 @@ fn r2_06_append_releases_reallocated_column_lease() {
     assert_eq!(serving.report().reserved_bytes, 0);
     assert_eq!(origin.report().reserved_bytes, 0);
 }
+
+#[test]
+fn r3_01_replace_sole_last_null_releases_collapsed_validity_bitmap_lease() {
+    use volas_core::{Buffer, Index, IndexKind, Validity};
+
+    const ROWS: usize = 131_072; // 16 KiB packed validity bitmap
+    let col = Column::from_f64_buffer(
+        Buffer::from_vec(vec![1.0; ROWS]),
+        Validity::from_valid_iter(ROWS, (0..ROWS).map(|i| i != ROWS - 1)).unwrap(),
+    )
+    .unwrap();
+    let idx = Index::new(None, IndexKind::Int64((0..ROWS as i64).collect::<Vec<_>>().into())).unwrap();
+    let df = DataFrame::new(vec!["x".into()], vec![col], Some(idx)).unwrap();
+    let mut origin = MemoryBudget::tracked_with_quantum(1);
+    let mut live = LiveFrame::new_in_budget(df, &mut origin).unwrap();
+    assert!(live.frame().column("x").unwrap().has_missing());
+
+    // Replace the sole null at the last row on a foreign serving ledger.
+    let rep_idx = Index::new(None, IndexKind::Int64(vec![(ROWS - 1) as i64].into())).unwrap();
+    let rep = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0])], Some(rep_idx)).unwrap();
+    let mut serving = MemoryBudget::tracked_with_quantum(1);
+    live.append_rows(&rep, &mut serving).unwrap();
+    assert!(!live.frame().column("x").unwrap().has_missing());
+
+    let post_bytes = unique_bytes(&live_owners(&live));
+    assert_eq!(
+        serving.report().reserved_bytes,
+        post_bytes,
+        "collapsed 16 KiB validity bitmap lease must not stay pinned on serving ledger"
+    );
+    drop(live);
+    assert_eq!(serving.report().reserved_bytes, 0);
+    assert_eq!(origin.report().reserved_bytes, 0);
+}
+
+#[test]
+fn r3_02_write_cells_and_replace_append_release_invalidated_computed_state_leases() {
+    use volas_core::{Index, IndexKind};
+
+    const ROWS: usize = 20_000;
+    let idx = Index::new(None, IndexKind::Int64((0..ROWS as i64).collect::<Vec<_>>().into())).unwrap();
+    let df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0; ROWS])], Some(idx)).unwrap();
+    let mut origin = MemoryBudget::tracked_with_quantum(1);
+    let mut live = LiveFrame::new_in_budget(df, &mut origin).unwrap();
+    let ast = bind_live_frame(&live, &parse("ma:16384@x").unwrap()).unwrap();
+    live.install_computed("ma:16384@x", ast, IndicatorOptions::default(), &mut origin)
+        .unwrap();
+    let pre_bytes = unique_bytes(&live_owners(&live));
+
+    // 1. write_cells invalidates cached ComputedMeta endpoints from row 0.
+    let mut serving_write = MemoryBudget::tracked_with_quantum(1);
+    let mut live_write = live.try_clone(&mut serving_write).unwrap();
+    assert!(serving_write.report().reserved_bytes >= pre_bytes);
+    let clone_overhead = serving_write.report().reserved_bytes - pre_bytes;
+    live_write
+        .write_cells(
+            &[CellWrite {
+                col: 0,
+                rows: vec![0],
+                values: Column::f64(vec![99.0]),
+            }],
+            &mut serving_write,
+        )
+        .unwrap();
+    let post_write_bytes = unique_bytes(&live_owners(&live_write));
+    assert!(post_write_bytes + 128 * 1024 < pre_bytes);
+    assert!(
+        serving_write.report().reserved_bytes <= post_write_bytes + clone_overhead,
+        "invalidated ComputedMeta state lease leaked after write_cells: reserved={}, post={post_write_bytes}, overhead={clone_overhead}",
+        serving_write.report().reserved_bytes
+    );
+    drop(live_write);
+    assert_eq!(serving_write.report().reserved_bytes, 0);
+
+    // 2. Non-compacting replacement append drops old `spare_state` (393 KiB) on step-back.
+    let add_idx = Index::new(None, IndexKind::Int64(vec![ROWS as i64].into())).unwrap();
+    let add_row = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], Some(add_idx)).unwrap();
+    live.append_rows(&add_row, &mut origin).unwrap();
+    live.refresh_cached(Some("ma:16384@x"), &mut origin).unwrap();
+    let add_idx2 = Index::new(None, IndexKind::Int64(vec![(ROWS + 1) as i64].into())).unwrap();
+    let add_row2 = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], Some(add_idx2)).unwrap();
+    live.append_rows(&add_row2, &mut origin).unwrap();
+    live.refresh_cached(Some("ma:16384@x"), &mut origin).unwrap();
+    let add_idx3 = Index::new(None, IndexKind::Int64(vec![(ROWS + 2) as i64].into())).unwrap();
+    let add_row3 = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], Some(add_idx3)).unwrap();
+    live.append_rows(&add_row3, &mut origin).unwrap();
+    live.refresh_cached(Some("ma:16384@x"), &mut origin).unwrap();
+    // Now `state`, `state_before_last`, and `spare_state` are all populated; overwrite
+    // the last row so old `spare_state` is dropped.
+    let pre_rep_bytes = unique_bytes(&live_owners(&live));
+    let rep_idx = Index::new(None, IndexKind::Int64(vec![(ROWS + 2) as i64].into())).unwrap();
+    let rep = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![42.0])], Some(rep_idx)).unwrap();
+    let mut serving_rep = MemoryBudget::tracked_with_quantum(1);
+    live.append_rows(&rep, &mut serving_rep).unwrap();
+    let post_rep_bytes = unique_bytes(&live_owners(&live));
+    assert!(post_rep_bytes + 128 * 1024 < pre_rep_bytes);
+    assert_eq!(
+        serving_rep.report().reserved_bytes,
+        post_rep_bytes,
+        "invalidated ComputedMeta state lease leaked after replacement append"
+    );
+    drop(live);
+    assert_eq!(serving_rep.report().reserved_bytes, 0);
+    assert_eq!(origin.report().reserved_bytes, 0);
+}

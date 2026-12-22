@@ -793,6 +793,14 @@ mod size_tests {
             "live external ledger lease was prematurely evicted"
         );
 
+        // Admit the surviving post-append columns (`close`, `volume`) on the live
+        // external ledger so its lease on surviving storage must persist across
+        // ephemeral column churn on `"extra"`.
+        {
+            let mut ext_budget = external_budget.clone();
+            live.append_rows(&make_rows(100.0), &mut ext_budget).unwrap();
+        }
+
         // Repeated column assignment with ephemeral budgets must stay bounded too.
         let len = live.frame().height();
         for step in 0..32 {

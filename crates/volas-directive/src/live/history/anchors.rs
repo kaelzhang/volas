@@ -73,6 +73,14 @@ impl Anchors {
     }
 
     pub(crate) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
+        self.collect_owners_before(usize::MAX, out)
+    }
+
+    pub(crate) fn collect_owners_before(
+        &self,
+        end: usize,
+        out: &mut Vec<OwnerDescriptor>,
+    ) -> Result<()> {
         let bytes = vec_bytes(&self.points);
         if bytes > 0 {
             push_owner(
@@ -81,6 +89,9 @@ impl Anchors {
             )?;
         }
         for point in &self.points {
+            if point.at >= end {
+                break;
+            }
             push_owner(out, point.descriptor())?;
             point.collect_owners(out)?;
         }

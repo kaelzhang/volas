@@ -226,37 +226,128 @@ impl ComputedMeta {
     }
 
     pub(super) fn collect_owners(&self, out: &mut Vec<OwnerDescriptor>) -> Result<()> {
-        if let Some(state) = &self.state {
-            state.collect_owners(out)?;
+        self.collect_surviving_owners(None, 0, None, out)
+    }
+
+    /// Collect owners that will remain alive after an optional `invalidate_from(row, origin)`
+    /// followed by optional `clear_expired_finite_endpoints` (with post-land `visible_start`).
+    pub(super) fn collect_surviving_owners(
+        &self,
+        invalidate_from: Option<usize>,
+        origin: usize,
+        post_visible_start: Option<usize>,
+        out: &mut Vec<OwnerDescriptor>,
+    ) -> Result<()> {
+        let mut valid_rows = self.valid_rows;
+        let mut keep_state = true;
+        let mut keep_before_last = true;
+        let mut keep_spare = true;
+        let mut keep_state_as_spare = false;
+        let mut keep_checkpoint = true;
+        let mut keep_pending = true;
+        let mut anchors_before: Option<usize> = None;
+
+        if let Some(first_stale_row) = invalidate_from {
+            if first_stale_row < self.valid_rows {
+                valid_rows = first_stale_row;
+                let abs = origin + first_stale_row;
+                if abs == 0 {
+                    keep_state = false;
+                    keep_before_last = false;
+                    keep_spare = false;
+                    keep_checkpoint = false;
+                    keep_pending = false;
+                    anchors_before = Some(0);
+                } else {
+                    if let (Some(_), Some(prev_binding)) =
+                        (&self.state_before_last, &self.state_before_last_binding)
+                    {
+                        if prev_binding.covered.end == abs {
+                            // `state` moves to `spare_state`, `state_before_last` moves to `state`,
+                            // and old `spare_state` is dropped.
+                            keep_spare = false;
+                            keep_state_as_spare = true;
+                        } else {
+                            keep_state = false;
+                            keep_before_last = false;
+                            keep_spare = false;
+                        }
+                    } else if self
+                        .state_binding
+                        .as_ref()
+                        .is_some_and(|b| b.covered.end > abs)
+                    {
+                        keep_state = false;
+                        keep_before_last = false;
+                        keep_spare = false;
+                    }
+                    if self.checkpoint.as_ref().is_some_and(|cp| cp.at >= abs) {
+                        keep_checkpoint = false;
+                    }
+                    if self.pending.as_ref().is_some_and(|cp| cp.at >= abs) {
+                        keep_pending = false;
+                    }
+                    anchors_before = Some(abs);
+                }
+            }
         }
-        if let Some(binding) = &self.state_binding {
-            binding.collect_owners(out)?;
+
+        if let Some(visible_start) = post_visible_start {
+            if !self.reach.history.recursive()
+                && valid_rows < visible_start.saturating_sub(self.reach.lookback)
+            {
+                keep_state = false;
+                keep_before_last = false;
+                keep_spare = false;
+                keep_state_as_spare = false;
+            }
         }
-        if let Some(state) = &self.state_before_last {
-            state.collect_owners(out)?;
+
+        if keep_state || keep_state_as_spare {
+            if let Some(state) = &self.state {
+                state.collect_owners(out)?;
+            }
+            if let Some(binding) = &self.state_binding {
+                binding.collect_owners(out)?;
+            }
         }
-        if let Some(binding) = &self.state_before_last_binding {
-            binding.collect_owners(out)?;
+        if keep_before_last {
+            if let Some(state) = &self.state_before_last {
+                state.collect_owners(out)?;
+            }
+            if let Some(binding) = &self.state_before_last_binding {
+                binding.collect_owners(out)?;
+            }
         }
-        if let Some(state) = &self.spare_state {
-            state.collect_owners(out)?;
+        if keep_spare {
+            if let Some(state) = &self.spare_state {
+                state.collect_owners(out)?;
+            }
+            if let Some(binding) = &self.spare_binding {
+                binding.collect_owners(out)?;
+            }
         }
-        if let Some(binding) = &self.spare_binding {
-            binding.collect_owners(out)?;
+        if keep_checkpoint {
+            if let Some(cp) = &self.checkpoint {
+                out.try_reserve(1)
+                    .map_err(|_| VolasError::allocator_failure(1, "computed owner descriptors"))?;
+                out.push(cp.descriptor());
+                cp.collect_owners(out)?;
+            }
         }
-        if let Some(cp) = &self.checkpoint {
-            out.try_reserve(1)
-                .map_err(|_| VolasError::allocator_failure(1, "computed owner descriptors"))?;
-            out.push(cp.descriptor());
-            cp.collect_owners(out)?;
+        if keep_pending {
+            if let Some(cp) = &self.pending {
+                out.try_reserve(1)
+                    .map_err(|_| VolasError::allocator_failure(1, "computed owner descriptors"))?;
+                out.push(cp.descriptor());
+                cp.collect_owners(out)?;
+            }
         }
-        if let Some(cp) = &self.pending {
-            out.try_reserve(1)
-                .map_err(|_| VolasError::allocator_failure(1, "computed owner descriptors"))?;
-            out.push(cp.descriptor());
-            cp.collect_owners(out)?;
+        match anchors_before {
+            Some(0) => {}
+            Some(abs) => self.anchors.collect_owners_before(abs, out)?,
+            None => self.anchors.collect_owners(out)?,
         }
-        self.anchors.collect_owners(out)?;
         Ok(())
     }
 }
